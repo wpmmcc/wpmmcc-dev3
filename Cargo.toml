@@ -1,0 +1,126 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/hw-advisor",
+    "crates/runtime-mgr",
+    "crates/recipe-parser",
+    "crates/env-providers",
+    "crates/preview-proxy",
+    "crates/agent-adapters",
+    "crates/delivery",
+    "crates/remote-deploy",
+    "crates/core-bus",
+    "crates/pm-engine",
+    "crates/p2p-sync",
+    "crates/app-cli",
+    "crates/app-mcp",
+    "apps/desktop/src-tauri",
+    "apps/relay-server",
+    "apps/cloud-api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["wpmmcc-dev Team"]
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# Internal crates
+wpmmcc-protocol = { path = "crates/protocol" }
+wpmmcc-hw-advisor = { path = "crates/hw-advisor" }
+wpmmcc-runtime-mgr = { path = "crates/runtime-mgr" }
+wpmmcc-recipe-parser = { path = "crates/recipe-parser" }
+wpmmcc-env-providers = { path = "crates/env-providers" }
+wpmmcc-preview-proxy = { path = "crates/preview-proxy" }
+wpmmcc-agent-adapters = { path = "crates/agent-adapters" }
+wpmmcc-delivery = { path = "crates/delivery" }
+wpmmcc-remote-deploy = { path = "crates/remote-deploy" }
+wpmmcc-pm-engine = { path = "crates/pm-engine" }
+wpmmcc-p2p-sync = { path = "crates/p2p-sync" }
+wpmmcc-core-bus = { path = "crates/core-bus" }
+
+# Serialization & Schema
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+toml_edit = "0.22"
+schemars = "1.2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Error handling & Logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Async, HTTP, Archive, Security & System
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+async-trait = "0.1"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-sftp = "4.0"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures = "0.3"
+sha2 = "0.10"
+md5 = "0.8"
+ring = "0.17"
+blake3 = "1.8"
+base64 = "0.22"
+tower-http = { version = "0.6", features = ["cors"] }
+regex = "1"
+flate2 = "1"
+tar = "0.4"
+zstd = "0.14"
+walkdir = "2.5"
+rusqlite = { version = "0.43", features = ["bundled"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
+notify = "8.2"
+fs2 = "0.4"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6"
+sysinfo = "0.40"
+
+# Official MCP SDK (Apache-2.0)
+rmcp = { version = "3.8", features = ["server", "macros", "schemars", "transport-io"] }
+
+# Tauri 2 & Single-Source TypeScript Bindings (MIT / Apache-2.0)
+specta = { version = "=2.0.0-rc.28", features = ["derive", "function", "serde_json", "chrono", "uuid"] }
+specta-typescript = { version = "=0.0.15", features = ["serde"] }
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+
+# Disk / rebuild tradeoffs (local `target/` peaked ~118Gi; ~106Gi was debug/deps DWARF):
+# - Packaging uses `--release` and keeps `target/release/{deps,build}` warm (speed unchanged).
+# - Dev/test use line-tables only so debug artifacts stop dominating the disk.
+# - Do not enable LTO here: it would slow release packaging rebuilds.
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.build-override]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = true
+
+[profile.release]
+strip = "symbols"
+lto = false
+codegen-units = 16
+incremental = false

@@ -1,0 +1,391 @@
+name: v2.0 GitHub Runner Deep Simulation & Dual-UI E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Deep verification scope to run"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - postgres-prod
+          - docker-and-minio
+          - browser-ui
+          - cross-os-matrix
+  push:
+    branches: [main, "v2*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 2 * * *"
+
+concurrency:
+  group: v2-deep-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ===========================================================================
+  # Job 1: Real PostgreSQL 16 4-Phase Production E2E, Modular Billing & Restore
+  # ===========================================================================
+  postgres16-modular-and-restore-drill:
+    name: "PostgreSQL 16 Prod + v2 Modular Billing + Restore Drill"
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'postgres-prod' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wpmmcc
+          POSTGRES_PASSWORD: pg_runner_secret_2026
+          POSTGRES_DB: wpmmcc_prod_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wpmmcc -d wpmmcc_prod_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tauri, PostgreSQL 16 client & zstd deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf pkg-config libdbus-1-dev zstd postgresql-client sqlite3
+
+      - name: Setup Node 22 & pnpm 12
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Build Desktop & Web Portal SPA bundles
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+
+      - name: Build workspace binaries & stage sidecars
+        run: |
+          cargo build --bins --workspace
+          python3 scripts/stage-sidecars.py --target x86_64-unknown-linux-gnu --profile debug
+
+      - name: Run PostgreSQL 16 4-Phase Production E2E + Backup & Restore Drill
+        run: |
+          mkdir -p reports
+          python3 scripts/run-github-runner-v2-deep-suite.py \
+            --scope postgres-prod \
+            --bin-dir target/debug \
+            --database-url "postgres://wpmmcc:pg_runner_secret_2026@127.0.0.1:5432/wpmmcc_prod_e2e" \
+            --report reports/postgres16-prod-report.json
+
+      - name: Run ISS-01..23 Adversarial Concurrency Suite on PostgreSQL 16
+        env:
+          WPMMCC_TEST_DATABASE_URL: "postgres://wpmmcc:pg_runner_secret_2026@127.0.0.1:5432/wpmmcc_prod_e2e"
+        run: python3 scripts/verify-iss-01-23.py
+
+      - name: Upload PostgreSQL E2E Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-postgres16-prod-report
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ===========================================================================
+  # Job 2: Real Docker Engine / Compose + Real MinIO S3/R2 SigV4 Backup/Restore
+  # ===========================================================================
+  docker-compose-and-real-minio-s3:
+    name: "Real Docker Compose + Real MinIO S3/R2 SigV4 + ADE Worktree"
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'docker-and-minio' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    services:
+      minio:
+        image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin123
+        ports:
+          - 9000:9000
+        options: >-
+          --entrypoint /bin/sh
+          --health-cmd="curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure MinIO S3 container is running on 127.0.0.1:9000
+        run: |
+          if ! curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; then
+            docker rm -f wpmmcc-minio-s3 >/dev/null 2>&1 || true
+            docker run -d --name wpmmcc-minio-s3 \
+              -p 127.0.0.1:9000:9000 \
+              -e MINIO_ROOT_USER=minioadmin \
+              -e MINIO_ROOT_PASSWORD=minioadmin123 \
+              minio/minio:RELEASE.2025-02-28T09-55-16Z server /data
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:9000/minio/health/live && break
+              sleep 1
+            done
+          fi
+          docker info
+          docker compose version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tauri & zstd deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf pkg-config libdbus-1-dev zstd sqlite3
+
+      - name: Setup Node 22 & pnpm 12
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Build Desktop & Web Portal SPA bundles
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+
+      - name: Build workspace binaries & stage sidecars
+        run: |
+          cargo build --bins --workspace
+          python3 scripts/stage-sidecars.py --target x86_64-unknown-linux-gnu --profile debug
+
+      - name: Run Real MinIO S3/R2 SigV4 Backup/Restore + CF Tunnel/Git Integration Suite
+        run: |
+          mkdir -p reports
+          python3 scripts/run-github-runner-v2-deep-suite.py \
+            --scope minio-s3-tunnel \
+            --bin-dir target/debug \
+            --minio-endpoint "http://127.0.0.1:9000" \
+            --minio-access-key "minioadmin" \
+            --minio-secret-key "minioadmin123" \
+            --minio-bucket "wpmmcc-v2-backups" \
+            --report reports/minio-s3-report.json
+
+      - name: Run Real Docker Engine / Compose Lifecycle & Container Delivery E2E
+        run: |
+          python3 scripts/run-github-runner-v2-deep-suite.py \
+            --scope docker-containers \
+            --bin-dir target/debug \
+            --report reports/docker-containers-report.json
+
+      - name: Run v2.0 12-Gate Deepened Kanban ADE & Commercial Mock Suite (D01-D12)
+        run: python3 scripts/run-v2-deepened-mock-e2e.py
+
+      - name: Upload Docker & MinIO S3 Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-docker-and-minio-s3-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ===========================================================================
+  # Job 3: Headless Chrome CDP Dual-UI E2E (Web Portal 6 Panels + Desktop 8 Menus)
+  # ===========================================================================
+  headless-chrome-dual-ui-e2e:
+    name: "Headless Chrome CDP Dual-UI (Web Portal + Desktop 8-Menu Workbench)"
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'browser-ui' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Chrome / Chromium for CDP UI Automation
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tauri, Xvfb & zstd deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf pkg-config libdbus-1-dev xvfb zstd
+
+      - name: Setup Node 22 & pnpm 12
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Run Frontend Unit Tests & Production Builds
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
+          pnpm --filter wpmmcc-web-portal test
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+
+      - name: Build workspace binaries & stage sidecars
+        run: |
+          cargo build --bins --workspace
+          python3 scripts/stage-sidecars.py --target x86_64-unknown-linux-gnu --profile debug
+
+      - name: Run Dual-UI Headless Chrome CDP E2E (Web Portal + Desktop 8 Menus)
+        run: |
+          mkdir -p reports
+          python3 scripts/run-github-runner-v2-deep-suite.py \
+            --scope browser-ui \
+            --bin-dir target/debug \
+            --report reports/dual-browser-ui-report.json
+
+      - name: Upload Dual-UI Browser E2E Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-dual-browser-ui-report
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ===========================================================================
+  # Job 4: Cross-OS Native Matrix Smoke (Linux x64 / macOS arm64 WKWebView / Windows x64)
+  # ===========================================================================
+  cross-os-native-matrix-smoke:
+    name: "Cross-OS Native Client + Portal Deep (${{ matrix.platform }})"
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'cross-os-matrix' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - platform: win-x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tauri & zstd dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf pkg-config libdbus-1-dev xvfb zstd
+
+      - name: Install zstd on macOS
+        if: runner.os == 'macOS'
+        run: brew list zstd >/dev/null 2>&1 || brew install zstd
+
+      - name: Install zstd on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install zstd -y --no-progress
+
+      - name: Setup Node 22 & pnpm 12
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Build Desktop & Web Portal SPA bundles
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+
+      - name: Build workspace binaries & stage sidecars
+        shell: bash
+        run: |
+          cargo build --bins --workspace
+          python scripts/stage-sidecars.py --target "${{ matrix.target }}" --profile debug
+
+      - name: Run 6-Platform Cross-OS Runner (PLAT-01..07)
+        shell: bash
+        run: python scripts/verify-6platform-runner.py --bin-dir target/debug
+
+      - name: Run Unified 6-OS Client + Portal Deep E2E (with macOS Native WKWebView UI)
+        shell: bash
+        run: |
+          mkdir -p reports
+          EXTRA=()
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            EXTRA+=(--desktop-ui-e2e target/debug/wpmmcc-desktop)
+          fi
+          export WPMMCC_SKIP_PORTAL_CDP=1
+          python scripts/run-6os-client-portal-deep.py \
+            --bin-dir target/debug \
+            --dist-dir apps/web-portal/dist \
+            --platform "${{ matrix.platform }}" \
+            --report "reports/6os-deep-${{ matrix.platform }}.json" \
+            "${EXTRA[@]}"
+
+      - name: Upload Cross-OS Matrix Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2-cross-os-${{ matrix.platform }}
+          path: |
+            reports/
+            docs/local-native-window-e2e*.json
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,230 @@
+name: Nightly E2E (L4 / L5 / L6 6-Platform Cross-OS)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+jobs:
+  nightly-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-latest
+          - windows-latest
+          - windows-11-arm
+    runs-on: ${{ matrix.os }}
+    # Bound hung PLAT/L5 steps (e.g. blocking UI-bridge banner reads) so a single
+    # matrix cell cannot burn the default 6h Actions job budget.
+    timeout-minutes: 180
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri, keyring & zstd dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
+
+      - name: Ensure zstd CLI is available on macOS
+        if: runner.os == 'macOS'
+        run: command -v zstd >/dev/null 2>&1 || brew install zstd
+
+      - name: Build & test frontend bundles and binaries
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
+          pnpm --filter wpmmcc-web-portal build
+          cargo build --bins
+
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
+
+      - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
+        timeout-minutes: 35
+        env:
+          PYTHONUNBUFFERED: "1"
+          WPMMCC_PLAT_WALL_TIMEOUT_SECS: "1500"
+        run: python scripts/verify-6platform-runner.py --bin-dir target/debug
+
+      - name: Q04 OS Keyring smoke (soft-skip when keyring unavailable; never plaintext fallback)
+        env:
+          # Soft-skip on runners without a usable keyring; set REQUIRE=1 only when deps proven.
+          WPMMCC_Q04_REQUIRE_KEYRING: "0"
+        run: python scripts/verify-q04-keyring-smoke.py
+
+      - name: Beginner Workflow & Hardening E2E Suite (T1..T8, P1..P9, F1..F9, D1..D10, A1..A4, S1..S3)
+        run: python scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug
+
+      - name: L4 — Project init, preflight, release dry-run & provider lifecycle E2E
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, shutil, subprocess, tempfile
+
+          cli = str(pathlib.Path("target/debug/wpmmcc-dev" + (".exe" if os.name == "nt" else "")))
+          tmp = tempfile.mkdtemp(prefix="wpmmcc_l4_")
+          try:
+              proj = os.path.join(tmp, "demo-web")
+              subprocess.run([cli, "--profile", "nightly-l6", "--json", "init", "--dir", proj, "--name", "demo-web", "--project-type", "web"], check=True)
+              r_pre = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "release", "preflight"], check=True, capture_output=True, encoding="utf-8")
+              assert json.loads(r_pre.stdout)["ok"]
+              r_env = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "env", "status"], check=True, capture_output=True, encoding="utf-8")
+              assert json.loads(r_env.stdout)["ok"]
+              print("L4_E2E_PASSED")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
+        # Bound hung tests (e.g. low-CPU global semaphore deadlocks) without starving cold compiles.
+        timeout-minutes: 60
+        run: |
+          cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
+
+      - name: L6 — Isolated Profile CLI, MCP 11-Tool Guard & Desktop Smoke with User File Preservation
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, shutil, subprocess
+
+          ext = ".exe" if os.name == "nt" else ""
+          prof = pathlib.Path.home() / ".wpmmcc-dev-nightly-l6"
+          keep = prof / "user-projects" / "critical.txt"
+          keep.parent.mkdir(parents=True, exist_ok=True)
+          keep.write_text("must-survive-lifecycle", encoding="utf-8")
+
+          try:
+              mcp = str(pathlib.Path("target/debug/wpmmcc-dev-mcp" + ext))
+              desktop = str(pathlib.Path("target/debug/wpmmcc-desktop" + ext))
+
+              r_mcp = subprocess.run([mcp, "--profile", "nightly-l6", "--self-check"], check=True, capture_output=True, encoding="utf-8")
+              mcp_info = json.loads(r_mcp.stdout)
+              assert mcp_info["tool_count"] == 11 and mcp_info["l3_exposed"] is False and mcp_info.get("mcp_contract_version") == "2.1", mcp_info
+
+              r_desk = subprocess.run([desktop, "--profile", "nightly-l6", "--smoke-test"], check=True, capture_output=True, encoding="utf-8")
+              assert json.loads(r_desk.stdout)["ok"] is True
+
+              assert keep.read_text(encoding="utf-8") == "must-survive-lifecycle"
+              print("L6_E2E_PASSED")
+          finally:
+              shutil.rmtree(prof, ignore_errors=True)
+          PY
+
+      - name: Linux (x64 & ARM64) — Local mock commercial E2E suite (Desktop UI Bridge L3 + Docker L-C)
+        if: runner.os == 'Linux'
+        run: python3 scripts/run-local-mock-e2e.py --skip-build
+
+      - name: Linux (x64 & ARM64) — 8-provider external API protocol mock E2E suite (Docker L-C)
+        if: runner.os == 'Linux'
+        run: python3 scripts/run-external-api-mock-e2e.py
+
+      - name: Cross-OS (POSIX) — Full MCP JSON-RPC 2.0 E2E suite
+        if: runner.os != 'Windows'
+        run: python3 scripts/run-mcp-full-e2e.py
+
+      - name: Linux x64 Live — Production PostgreSQL 16 E2E & 12-table backup/restore drill
+        if: matrix.os == 'ubuntu-22.04'
+        run: python3 scripts/run-postgres-prod-e2e.py
+
+      - name: Linux x64 Live — All-profile container verification suite
+        if: matrix.os == 'ubuntu-22.04'
+        run: python3 scripts/verify-all-profile-containers.py
+
+      - name: Linux x64 Live — Chrome Headless CDP Web Portal 6-panel browser E2E
+        if: matrix.os == 'ubuntu-22.04'
+        run: python3 scripts/run-web-portal-browser-e2e.py
+
+      - name: macOS Live — Real native Tauri WKWebView window E2E
+        if: runner.os == 'macOS'
+        run: python3 scripts/run-native-window-e2e.py
+
+  linux-adversarial-e2e:
+    runs-on: ubuntu-22.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wpmmcc
+          POSTGRES_PASSWORD: nightly_pg_password
+          POSTGRES_DB: wpmmcc_nightly
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wpmmcc -d wpmmcc_nightly"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PYTHONUTF8: "1"
+      WPMMCC_TEST_DATABASE_URL: postgres://wpmmcc:nightly_pg_password@127.0.0.1:5432/wpmmcc_nightly?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri, keyring, psql & zstd dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
+
+      - name: Build & test frontend bundles and binaries
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
+          pnpm --filter wpmmcc-web-portal build
+          cargo build --bins
+
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
+
+      - name: Adversarial Review Suite R-01..R-17 + S-01..S-05 + ISS-09-CONCURRENT + P3 (SQLite + PostgreSQL 16)
+        run: python3 scripts/verify-fix-review-r01-17.py
+
+      - name: Adversarial Regression Suite ISS-01..ISS-23 (SQLite + PostgreSQL 16)
+        run: python3 scripts/verify-iss-01-23.py
+
+      - name: Beginner Workflow & Hardening E2E Suite (with Live Container Delivery Startup)
+        run: python3 scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug --with-containers

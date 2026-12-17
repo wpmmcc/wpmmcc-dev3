@@ -1,0 +1,152 @@
+name: Template Flow 6-Platform (L-B / L-C evidence)
+
+# Formal acceptance for template validate harness (architecture 11 W2.4 / Q16).
+# Local machines are for development only — this matrix is the release gate.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/pm-engine/**"
+      - "crates/protocol/**"
+      - "crates/app-cli/**"
+      - "crates/core-bus/**"
+      - "crates/env-providers/**"
+      - "crates/recipe-parser/**"
+      - "apps/cloud-api/src/template*.rs"
+      - ".github/workflows/template-flow-6platform.yml"
+      - "scripts/template-flow-validate.sh"
+      - "scripts/template-lc-fixture.sh"
+  pull_request:
+    paths:
+      - "crates/pm-engine/**"
+      - "crates/protocol/**"
+      - "crates/app-cli/**"
+      - "crates/core-bus/**"
+      - "crates/env-providers/**"
+      - "crates/recipe-parser/**"
+      - "apps/cloud-api/src/template*.rs"
+      - ".github/workflows/template-flow-6platform.yml"
+      - "scripts/template-flow-validate.sh"
+      - "scripts/template-lc-fixture.sh"
+
+jobs:
+  validate-lb:
+    name: L-B instantiate (${{ matrix.name }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: win-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: darwin-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TERM_COLOR: always
+      WPMMCC_VALIDATE_LC_SMOKE: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build CLI
+        run: cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli
+
+      - name: Run L-B template.validate + 45 official catalog harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/wpmmcc-dev"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="${BIN}.exe"
+          fi
+          bash scripts/template-flow-validate.sh \
+            --bin "$BIN" \
+            --level instantiate \
+            --bundle-out "validation-bundle-${{ matrix.name }}.json"
+
+      - name: Upload Validation Bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-bundle-lb-${{ matrix.name }}
+          path: validation-bundle-${{ matrix.name }}.json
+          if-no-files-found: error
+
+  validate-lc-linux:
+    name: L-C compose smoke (linux-x64)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TERM_COLOR: always
+      WPMMCC_VALIDATE_LC_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CLI
+        run: cargo build --release -p wpmmcc-app-cli
+
+      - name: Run L-C env_live with pinned compose fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker version
+          bash scripts/template-flow-validate.sh \
+            --bin target/release/wpmmcc-dev \
+            --level env_live \
+            --compose-fixture \
+            --bundle-out validation-bundle-lc-linux-x64.json
+
+      - name: Assert Bundle smoke digests
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          b = json.load(open("validation-bundle-lc-linux-x64.json", encoding="utf-8"))
+          assert b.get("level") in ("env_live",), b
+          smoke = b.get("smoke_results") or []
+          assert smoke, "missing smoke_results"
+          assert any(s.get("passed") for s in smoke), smoke
+          print("L-C bundle OK:", json.dumps({"services": [s.get("service_id") for s in smoke], "digests": [s.get("image_digest") for s in smoke]}, ensure_ascii=False))
+          PY
+
+      - name: Upload L-C bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-bundle-lc-linux-x64
+          path: validation-bundle-lc-linux-x64.json
+          if-no-files-found: error
+
+  gate-summary:
+    name: Require L-B ×6 + L-C linux smoke
+    needs: [validate-lb, validate-lc-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Confirm matrix green
+        run: echo "All L-B platforms passed; L-C linux-x64 compose smoke passed (W2.4)"

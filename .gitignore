@@ -1,0 +1,38 @@
+# Build outputs & dependencies
+/target/
+**/target/
+node_modules/
+**/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/binaries/
+**/dist/
+dist/
+
+# Local runtime & dogfooding state
+.wpmmcc-dev/
+**/.wpmmcc-dev/
+.cloud-data/
+.relay-data/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+!.env.prod.example
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.bak
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local review notes (keep out of public commits)
+/iss/
