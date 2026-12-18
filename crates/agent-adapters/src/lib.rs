@@ -886,10 +886,10 @@ fn inspect_entry_scoped(
         let Some(bin_path) = resolve_cli_binary_path(c, home_dir) else {
             return false;
         };
-        if entry.id == "cursor" && c == "cursor" && is_cursor_wrapper_shim(&bin_path) && !installed_desktop {
-            return false;
-        }
-        true
+        !(entry.id == "cursor"
+            && c == "cursor"
+            && is_cursor_wrapper_shim(&bin_path)
+            && !installed_desktop)
     });
 
     // Check project-scoped MCP config first ONLY for adapters that actually support project scope.

@@ -226,11 +226,7 @@ fn has_der_private_key_or_pkcs12_header(head: &[u8]) -> bool {
     }
 
     // PKCS#1 RSAPrivateKey: SEQUENCE { version INTEGER 0, modulus INTEGER (long-form len), ... }
-    if body.starts_with(&[0x02, 0x01, 0x00, 0x02]) && matches!(body[4], 0x81 | 0x82) {
-        return true;
-    }
-
-    false
+    body.starts_with(&[0x02, 0x01, 0x00, 0x02]) && matches!(body[4], 0x81 | 0x82)
 }
 
 fn detect_high_risk_binary_keystore(name: &str, head: &[u8]) -> Option<&'static str> {

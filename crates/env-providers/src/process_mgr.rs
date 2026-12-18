@@ -1692,10 +1692,7 @@ fn exec_family_matches_cmdline(exec_tok: &str, cmdline_lower: &str) -> bool {
     {
         return true;
     }
-    if exec_tok.starts_with("php") && cmdline_lower.contains("php") {
-        return true;
-    }
-    false
+    exec_tok.starts_with("php") && cmdline_lower.contains("php")
 }
 
 #[cfg(any(unix, test))]

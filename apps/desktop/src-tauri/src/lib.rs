@@ -4279,16 +4279,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     const homeNavLabel = () =>
       document.querySelector('[data-testid="activity-btn-home"]')?.getAttribute("aria-label") || "";
-    const zhBefore = homeNavLabel() === "项目";
+    const zhBefore = homeNavLabel() === "工作台";
     langBtn.click();
     const switchedToEn = await waitUntil(
-      () => homeNavLabel() === "Projects",
+      () => homeNavLabel() === "Workbench",
       2000,
       80
     );
     langBtn.click();
     const switchedBackToZh = await waitUntil(
-      () => homeNavLabel() === "项目",
+      () => homeNavLabel() === "工作台",
       2000,
       80
     );
@@ -4475,7 +4475,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
 
-    for (const gid of ["templates", "containers", "servers", "agents", "account", "settings", "cli"]) {
+    for (const gid of ["apps", "templates", "agents", "containers", "servers", "tasks", "settings"]) {
       const gBtn = document.querySelector(`[data-testid="activity-btn-${gid}"]`);
       if (!gBtn) {
         throw new Error(`Global activity button not found: ${gid}`);

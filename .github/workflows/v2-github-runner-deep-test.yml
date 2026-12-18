@@ -119,14 +119,13 @@ jobs:
     timeout-minutes: 45
     services:
       minio:
-        image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+        image: docker.io/bitnamilegacy/minio:2024.12.18-debian-12-r1
         env:
           MINIO_ROOT_USER: minioadmin
           MINIO_ROOT_PASSWORD: minioadmin123
         ports:
           - 9000:9000
         options: >-
-          --entrypoint /bin/sh
           --health-cmd="curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"
           --health-interval=5s
           --health-timeout=5s
@@ -142,7 +141,7 @@ jobs:
               -p 127.0.0.1:9000:9000 \
               -e MINIO_ROOT_USER=minioadmin \
               -e MINIO_ROOT_PASSWORD=minioadmin123 \
-              minio/minio:RELEASE.2025-02-28T09-55-16Z server /data
+              docker.io/bitnamilegacy/minio:2024.12.18-debian-12-r1
             for i in $(seq 1 30); do
               curl -fsS http://127.0.0.1:9000/minio/health/live && break
               sleep 1
@@ -301,7 +300,7 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - platform: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
           - platform: win-x64
             os: windows-2022
@@ -336,7 +335,7 @@ jobs:
       - name: Install zstd on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install zstd -y --no-progress
+        run: choco install zstandard -y --no-progress
 
       - name: Setup Node 22 & pnpm 12
         uses: pnpm/action-setup@v4

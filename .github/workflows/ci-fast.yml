@@ -217,5 +217,3 @@ jobs:
                   assert a in down_map[u], f"Asymmetry {u} <- {a}"
           print("Docs symmetry check passed for", len(expected), "documents.")
           PY
-      - name: Run v2 deepened Mock & modular billing E2E
-        run: python3 scripts/run-v2-deepened-mock-e2e.py

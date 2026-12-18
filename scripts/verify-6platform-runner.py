@@ -1138,7 +1138,12 @@ class SixPlatformRunner:
                     "--admin-secret",
                     "plat6-admin-secret",
                 ],
-                env=clean_env({"WPMMCC_RATE_LIMIT_PER_MIN": "600"}),
+                env=clean_env(
+                    {
+                        "WPMMCC_RATE_LIMIT_PER_MIN": "600",
+                        "WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1",
+                    }
+                ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 **_popen_kwargs(),

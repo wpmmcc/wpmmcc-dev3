@@ -306,6 +306,87 @@ def run_preflight(bin_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return summary, checks
 
 
+def _ui_bridge_env(home_dir: Path, ui_token: str, bin_dir: Path, dist_dir: Path | None = None) -> dict[str, str]:
+    """Construct a minimal, clean environment for `wpmmcc-desktop --ui-bridge`."""
+    allow = (
+        "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "ProgramData", "ProgramFiles",
+        "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
+        "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY",
+    )
+    env = {k: os.environ[k] for k in allow if k in os.environ}
+    env.update({
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "NO_PROXY": "127.0.0.1,localhost",
+        "WPMMCC_UI_BRIDGE_TOKEN": ui_token,
+        "PATH": f"{bin_dir.resolve()}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+    })
+    if dist_dir is not None:
+        env["WPMMCC_DESKTOP_DIST_DIR"] = str(dist_dir)
+    return env
+
+
+def _read_ui_bridge_banner(
+    bridge_proc: subprocess.Popen[bytes],
+    home_dir: Path,
+    profile: str,
+    timeout_secs: float = 90.0,
+) -> dict[str, Any]:
+    """Read the initial JSON banner from `wpmmcc-desktop --ui-bridge` within `timeout_secs`."""
+    assert bridge_proc.stdout is not None and bridge_proc.stderr is not None
+    line_box: list[bytes] = []
+    read_err: list[BaseException] = []
+
+    def _read_banner() -> None:
+        try:
+            line_box.append(bridge_proc.stdout.readline())  # type: ignore[union-attr]
+        except BaseException as exc:
+            read_err.append(exc)
+
+    reader = threading.Thread(target=_read_banner, daemon=True)
+    reader.start()
+    reader.join(timeout=timeout_secs)
+    if reader.is_alive() or read_err or not line_box or not line_box[0].strip():
+        timed_out = reader.is_alive()
+        if bridge_proc.poll() is None:
+            bridge_proc.terminate()
+            try:
+                bridge_proc.wait(timeout=5)
+            except Exception:
+                bridge_proc.kill()
+                bridge_proc.wait(timeout=5)
+        err_tail = ""
+        try:
+            err_tail = bridge_proc.stderr.read().decode("utf-8", errors="replace")[-2000:]
+        except Exception:
+            pass
+        prof_dir = home_dir / f".wpmmcc-dev-{profile}"
+        log_snips: list[str] = []
+        if (prof_dir / "logs").is_dir():
+            for log_path in sorted((prof_dir / "logs").glob("*.log")):
+                try:
+                    txt = log_path.read_text(encoding="utf-8", errors="replace")
+                    log_snips.append(f"[{log_path.name}] {txt[-1200:]}")
+                except Exception:
+                    pass
+        daemon_file = prof_dir / "daemon.json"
+        daemon_snip = daemon_file.read_text(encoding="utf-8", errors="replace") if daemon_file.is_file() else "<none>"
+        reason = (
+            f"timed out after {int(timeout_secs)}s waiting for UI Bridge banner"
+            if timed_out
+            else (f"read error {read_err[0]}" if read_err else "UI Bridge exited without banner")
+        )
+        raise RuntimeError(
+            f"wpmmcc-desktop --ui-bridge {reason}; stderr={err_tail!r}; daemon.json={daemon_snip}; logs={' | '.join(log_snips)}"
+        )
+
+    b_line = line_box[0].decode("utf-8", errors="replace").strip()
+    b_info = json.loads(b_line)
+    for stream in (bridge_proc.stdout, bridge_proc.stderr):
+        threading.Thread(target=lambda s=stream: s.read(), daemon=True).start()
+    return b_info
+
+
 def run_scope_minio_s3_tunnel(
     bin_dir: Path,
     minio_endpoint: str,
@@ -348,11 +429,7 @@ def run_scope_minio_s3_tunnel(
     home_dir.mkdir(parents=True, exist_ok=True)
     profile = f"gh-minio-{int(time.time()) % 100000}"
     ui_token = f"minio_tok_{int(time.time())}"
-    env = clean_no_proxy_env({
-        "HOME": str(home_dir),
-        "WPMMCC_UI_BRIDGE_TOKEN": ui_token,
-        "PATH": f"{bin_dir.resolve()}{os.pathsep}{os.environ.get('PATH', '')}",
-    })
+    env = _ui_bridge_env(home_dir, ui_token, bin_dir)
     bridge_proc = subprocess.Popen(
         [str(desktop_bin), "--profile", profile, "--ui-bridge", "127.0.0.1:0"],
         env=env,
@@ -362,13 +439,8 @@ def run_scope_minio_s3_tunnel(
         **({"start_new_session": True} if os.name != "nt" else {}),
     )
     try:
-        assert bridge_proc.stdout is not None and bridge_proc.stderr is not None
-        b_line = bridge_proc.stdout.readline().decode("utf-8", errors="replace").strip()
-        assert_true(bool(b_line), f"UI Bridge failed to start: {bridge_proc.stderr.read().decode('utf-8', errors='replace')}")
-        b_info = json.loads(b_line)
-        for stream in (bridge_proc.stdout, bridge_proc.stderr):
-            threading.Thread(target=lambda s=stream: s.read(), daemon=True).start()
-        bridge_url = f"http://{b_info['listen_addr']}" 
+        b_info = _read_ui_bridge_banner(bridge_proc, home_dir, profile)
+        bridge_url = f"http://{b_info['listen_addr']}"
 
         def call_bus(cmd: str, params: Any = None, proj_dir: str | None = None) -> dict[str, Any]:
             req: dict[str, Any] = {"command": cmd}
@@ -623,14 +695,7 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
     profile = f"gh-ui-{int(time.time()) % 100000}"
     cdp_port = reserve_port()
     ui_token = f"desktop_cdp_tok_{int(time.time())}"
-    env = clean_no_proxy_env(
-        {
-            "HOME": str(home_dir),
-            "WPMMCC_UI_BRIDGE_TOKEN": ui_token,
-            "WPMMCC_DESKTOP_DIST_DIR": str(ROOT / "apps" / "desktop" / "dist"),
-            "PATH": f"{bin_dir.resolve()}{os.pathsep}{os.environ.get('PATH', '')}",
-        }
-    )
+    env = _ui_bridge_env(home_dir, ui_token, bin_dir, ROOT / "apps" / "desktop" / "dist")
 
     bridge_proc = subprocess.Popen(
         [str(desktop_bin), "--profile", profile, "--ui-bridge", "127.0.0.1:0"],
@@ -643,13 +708,8 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
     chrome_proc: subprocess.Popen[bytes] | None = None
     cdp = None
     try:
-        assert bridge_proc.stdout is not None and bridge_proc.stderr is not None
-        b_line = bridge_proc.stdout.readline().decode("utf-8", errors="replace").strip()
-        assert_true(bool(b_line), f"UI Bridge failed to start: {bridge_proc.stderr.read().decode('utf-8', errors='replace')}")
-        b_info = json.loads(b_line)
-        for stream in (bridge_proc.stdout, bridge_proc.stderr):
-            threading.Thread(target=lambda s=stream: s.read(), daemon=True).start()
-        bridge_url = f"http://{b_info['listen_addr']}" 
+        b_info = _read_ui_bridge_banner(bridge_proc, home_dir, profile)
+        bridge_url = f"http://{b_info['listen_addr']}"
 
         chrome_cmd = [
             resolved_chrome,
@@ -773,9 +833,9 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
 
 def run_scope_postgres_prod(database_url: str | None) -> dict[str, str]:
     log("\n=== [Scope: postgres-prod] Real PostgreSQL 16 4-Phase Production E2E & Restore Drill ===")
+    # run-postgres-prod-e2e.py provisions its own disposable Docker PostgreSQL 16 container for docker exec restore drills.
+    _ = database_url
     cmd = [sys.executable, str(ROOT / "scripts" / "run-postgres-prod-e2e.py")]
-    if database_url:
-        cmd.extend(["--database-url", database_url])
     subprocess.run(cmd, cwd=ROOT, check=True)
     return {
         "PG-01_4PHASE_PROD_AND_RESTORE_DRILL": "PostgreSQL 16 4-Phase E2E (16-check commercial + 10-check TOTP/GDPR + 4-check v2.0 modular billing/refunds + backup/restore-drill parity) passed"

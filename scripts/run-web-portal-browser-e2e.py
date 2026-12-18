@@ -1537,12 +1537,13 @@ class PortalBrowserE2E:
                 const h = document.querySelector("header");
                 if (!h) return false;
                 const btn = Array.from(h.querySelectorAll("button")).find((b) => (b.innerText || "").includes("刷新状态"));
-                return Boolean(btn && !btn.disabled);
+                if (!btn || btn.disabled) return false;
+                btn.click();
+                return true;
             })()""",
-            desc="header 刷新状态 button enabled before sync",
+            desc="header 刷新状态 button enabled and clicked",
             timeout=15,
         )
-        cdp.click_button_text("刷新状态", exact=False, container_selector="header")
         return order_id
 
     def _ui_sandbox_subscribe(self) -> str:
@@ -2289,6 +2290,10 @@ class PortalBrowserE2E:
                 desc="collab verify token autofilled",
             )
             cdp.click_button_text("完成验证", exact=True)
+            cdp.wait_for(
+                'document.body.innerText.includes("已验证") && !document.body.innerText.includes("输入邮箱验证令牌")',
+                desc="collab email verified state rendered",
+            )
         collab_order_id = self._ui_sandbox_subscribe()
         self.collab_order_id = collab_order_id
         self.pass_check(
