@@ -470,26 +470,23 @@ def run_scope_minio_s3_tunnel(
                     "oss_endpoint": minio_endpoint,
                     "oss_bucket": minio_bucket,
                     "oss_region": "us-east-1",
-                    "oss_access_key": minio_access_key,
+                    "oss_access_key_id": minio_access_key,
                     "oss_secret_key": minio_secret_key,
                     "r2_account_id": "gh-runner-minio",
                     "r2_endpoint": minio_endpoint,
                     "r2_bucket": minio_bucket,
-                    "r2_access_key": minio_access_key,
+                    "r2_access_key_id": minio_access_key,
                     "r2_secret_key": minio_secret_key,
-                    "cf_account_id": "cf_mock_acc_01",
-                    "cf_tunnel_id": "tun_gh_runner_01",
-                    "cf_zone_name": "runner.wpmmcc.test",
-                    "cf_api_base": cf_api,
-                    "cf_tunnel_token": "cf_mock_tok_runner",
-                    "git_accounts": [
-                        {
-                            "platform": "github",
-                            "username": "gh-runner-bot",
-                            "endpoint": git_api,
-                            "token_secret": "ghp_mock_runner_token_2026",
-                        }
-                    ],
+                    "cf_tunnel_enabled": True,
+                    "cf_tunnel_account_id": "mock_cf_acct_wpmmcc",
+                    "cf_tunnel_zone_domain": "runner.wpmmcc.test",
+                    "cf_tunnel_name": "wpmmcc-local-mock-tunnel",
+                    "cf_tunnel_token": "cf_tun_mock_bearer_2026",
+                    "cf_tunnel_api_base_url": cf_api,
+                    "git_platform": "github",
+                    "git_base_url": f"{git_api.rstrip('/')}/github",
+                    "git_username": "wpmmcc-mock-user",
+                    "git_token": "ghp_mock_git_pat_2026",
                 }
             },
         )
@@ -578,21 +575,31 @@ def run_scope_docker_containers(bin_dir: Path) -> tuple[dict[str, str], list[str
 
     # 1. Real L-C (env_live) container compose template validation
     bundle_out = Path(tempfile.gettempdir()) / f"gh-lc-bundle-{int(time.time())}.json"
-    subprocess.run(
-        [
-            "bash",
-            str(ROOT / "scripts" / "template-flow-validate.sh"),
-            "--bin",
-            str(cli_bin),
-            "--level",
-            "env_live",
-            "--compose-fixture",
-            "--bundle-out",
-            str(bundle_out),
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    tmp_lc_home = Path(tempfile.mkdtemp(prefix="wpmmcc-lc-home-"))
+    lc_profile = f"gh-lc-{os.getpid()}-{int(time.time())}"
+    try:
+        subprocess.run(
+            [
+                "bash",
+                str(ROOT / "scripts" / "template-flow-validate.sh"),
+                "--bin",
+                str(cli_bin),
+                "--level",
+                "env_live",
+                "--compose-fixture",
+                "--profile",
+                lc_profile,
+                "--bundle-out",
+                str(bundle_out),
+            ],
+            cwd=ROOT,
+            env={**os.environ, "HOME": str(tmp_lc_home), "WPMMCC_VALIDATE_LC_SMOKE": "1"},
+            check=True,
+        )
+    finally:
+        if os.name != "nt":
+            subprocess.run(["pkill", "-f", f"--profile {lc_profile}"], capture_output=True, check=False)
+        shutil.rmtree(tmp_lc_home, ignore_errors=True)
     bundle_data = json.loads(bundle_out.read_text(encoding="utf-8"))
     assert_true(
         bundle_data.get("level") == "env_live" and bool(bundle_data.get("smoke_results"))

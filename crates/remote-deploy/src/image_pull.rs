@@ -436,7 +436,7 @@ async fn local_pull_and_save_relay_gz(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        wpmmcc_env_providers::process_mgr::sanitize_child_env(&mut cmd, &BTreeMap::new());
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd, &BTreeMap::new());
         let pull_res = tokio::time::timeout(LOCAL_RELAY_PULL_TIMEOUT, cmd.output()).await;
         match pull_res {
             Ok(Ok(out)) if out.status.success() => {

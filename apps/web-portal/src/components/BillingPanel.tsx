@@ -313,13 +313,13 @@ function BuyerBilling({
         provider,
         traffic_gb: Math.floor(trafficGb),
       });
+      await loadOrders(token).catch(() => false);
+      await onRefreshPortal().catch(() => false);
       setCheckoutModal(resp);
       onNotify(
         `跨设备流量充值订单已创建（${resp.order_id}，${Math.floor(trafficGb)} GB）`,
         "success"
       );
-      await loadOrders(token);
-      await onRefreshPortal();
     } catch (err) {
       onNotify(
         err instanceof Error ? `流量充值下单失败：${err.message}` : "流量充值下单失败",

@@ -7917,6 +7917,32 @@ impl PgMirrorStore {
     }
 
     pub async fn user_has_project_template_permission(&self, user_id: &str) -> Result<bool, CloudError> {
+        let legacy_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM membership_grants
+             WHERE user_id = $1
+               AND status = 'active'
+               AND included_bytes > 0",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询用户历史模板权限授权失败", e))?;
+        if legacy_grants > 0 {
+            return Ok(true);
+        }
+
+        let total_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计用户历史会员授权批次失败", e))?;
+        if total_grants == 0 && self.is_active_paid_member(user_id).await? {
+            return Ok(true);
+        }
+
         let rows = sqlx::query(
             "SELECT spm.role, spm.permissions_json, spe.permissions_json
              FROM shared_project_members spm

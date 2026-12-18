@@ -205,7 +205,77 @@ jobs:
             --report reports/docker-containers-report.json
 
       - name: Run v2.0 12-Gate Deepened Kanban ADE & Commercial Mock Suite (D01-D12)
-        run: python3 scripts/run-v2-deepened-mock-e2e.py
+        run: |
+          set -euo pipefail
+          TMP_D12=$(mktemp -d)
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$TMP_D12/home"
+          mkdir -p "$HOME/.wpmmcc-dev/bin"
+          cp target/debug/wpmmcc-dev target/debug/wpmmcc-dev-mcp "$HOME/.wpmmcc-dev/bin/"
+          PIDS=()
+          BEFORE_CIDS=""
+          cleanup() {
+            set +e
+            "$HOME/.wpmmcc-dev/bin/wpmmcc-dev" --json integrations mock --action stop >/dev/null 2>&1 || true
+            for pid in "${PIDS[@]}"; do
+              kill "$pid" >/dev/null 2>&1 || true
+            done
+            pkill -f "$TMP_D12" >/dev/null 2>&1 || true
+            AFTER_CIDS=$(docker ps -aq | sort || true)
+            NEW_CIDS=$(comm -13 <(printf '%s\n' "$BEFORE_CIDS" | sed '/^$/d') <(printf '%s\n' "$AFTER_CIDS" | sed '/^$/d') || true)
+            for cid in $NEW_CIDS; do
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            done
+            rm -rf "$TMP_D12"
+          }
+          trap cleanup EXIT
+
+          WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK=1 target/debug/wpmmcc-cloud-api \
+            --listen 127.0.0.1:8787 \
+            --data-dir "$TMP_D12/cloud-data" \
+            --billing-hmac-secret dev_billing_hmac_secret_2026 \
+            --admin-secret dev_admin_master_secret_2026 \
+            --internal-hmac-secret dev_internal_hmac_secret_2026 \
+            >"$TMP_D12/cloud.log" 2>&1 &
+          PIDS+=($!)
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8787/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:8787/health >/dev/null
+
+          CLOUD_PUB_B64=$(curl -fsS http://127.0.0.1:8787/v1/meta/relay-public-key | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('public_key_b64') or d['relay_public_key_b64'])")
+          target/debug/wpmmcc-relay-server \
+            --listen 127.0.0.1:8788 \
+            --data-dir "$TMP_D12/relay-data" \
+            --cloud-pub-b64 "$CLOUD_PUB_B64" \
+            --cloud-api-url http://127.0.0.1:8787 \
+            --internal-hmac-secret dev_internal_hmac_secret_2026 \
+            >"$TMP_D12/relay.log" 2>&1 &
+          PIDS+=($!)
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8788/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:8788/health >/dev/null
+
+          python3 -m http.server 5173 --bind 127.0.0.1 --directory apps/web-portal/dist >"$TMP_D12/portal.log" 2>&1 &
+          PIDS+=($!)
+          python3 -m http.server 5174 --bind 127.0.0.1 --directory apps/desktop/dist >"$TMP_D12/desktop.log" 2>&1 &
+          PIDS+=($!)
+          for p in 5173 5174; do
+            for _ in $(seq 1 30); do
+              curl -fsS "http://127.0.0.1:$p/" >/dev/null 2>&1 && break
+              sleep 0.2
+            done
+          done
+
+          "$HOME/.wpmmcc-dev/bin/wpmmcc-dev" --json integrations mock --action start --port 18977 --auto-bind true >/dev/null
+          curl -fsS http://127.0.0.1:18977/healthz >/dev/null
+
+          BEFORE_CIDS=$(docker ps -aq | sort || true)
+          python3 scripts/run-v2-deepened-mock-e2e.py
 
       - name: Upload Docker & MinIO S3 Reports
         if: always()
@@ -245,7 +315,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf pkg-config libdbus-1-dev xvfb zstd
+            patchelf pkg-config libdbus-1-dev xvfb xauth zstd
 
       - name: Setup Node 22 & pnpm 12
         uses: pnpm/action-setup@v4
@@ -326,7 +396,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf pkg-config libdbus-1-dev xvfb zstd
+            patchelf pkg-config libdbus-1-dev xvfb xauth zstd
 
       - name: Install zstd on macOS
         if: runner.os == 'macOS'
@@ -366,17 +436,22 @@ jobs:
         shell: bash
         run: |
           mkdir -p reports
-          EXTRA=()
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            EXTRA+=(--desktop-ui-e2e target/debug/wpmmcc-desktop)
+          UI_BIN="target/debug/wpmmcc-desktop"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            UI_BIN="target/debug/wpmmcc-desktop.exe"
           fi
-          export WPMMCC_SKIP_PORTAL_CDP=1
-          python scripts/run-6os-client-portal-deep.py \
-            --bin-dir target/debug \
-            --dist-dir apps/web-portal/dist \
-            --platform "${{ matrix.platform }}" \
-            --report "reports/6os-deep-${{ matrix.platform }}.json" \
-            "${EXTRA[@]}"
+          CMD=(python scripts/run-6os-client-portal-deep.py
+            --bin-dir target/debug
+            --dist-dir apps/web-portal/dist
+            --platform "${{ matrix.platform }}"
+            --desktop-ui-e2e "$UI_BIN"
+            --skip-portal
+            --report "reports/6os-deep-${{ matrix.platform }}.json")
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            xvfb-run -a -s '-screen 0 1280x1024x24' dbus-run-session -- "${CMD[@]}"
+          else
+            "${CMD[@]}"
+          fi
 
       - name: Upload Cross-OS Matrix Report
         if: always()

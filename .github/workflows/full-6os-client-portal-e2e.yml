@@ -158,7 +158,15 @@ jobs:
         id: arm-msys
         with:
           msystem: CLANGARM64
-          install: mingw-w64-clang-aarch64-qemu
+          install: mingw-w64-clang-aarch64-qemu mingw-w64-clang-aarch64-ncurses
+      - name: Verify ARM64 QEMU binary & DLLs
+        if: matrix.platform == 'win-arm64'
+        shell: pwsh
+        run: |
+          $msys = "${{ steps.arm-msys.outputs.msys2-location }}"
+          $env:PATH = "$msys\clangarm64\bin;$msys\usr\bin;$env:PATH"
+          & "$msys\clangarm64\bin\qemu-system-aarch64.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/setup-go@v5
         if: matrix.platform == 'win-arm64'
         with:
@@ -731,7 +739,7 @@ jobs:
         id: msys
         with:
           msystem: CLANGARM64
-          install: mingw-w64-clang-aarch64-qemu
+          install: mingw-w64-clang-aarch64-qemu mingw-w64-clang-aarch64-ncurses
       - uses: actions/setup-go@v5
         if: inputs.scope != 'windows-arm64-qemu'
         with:

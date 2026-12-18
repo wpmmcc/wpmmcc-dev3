@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
+REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI = str(HOME / ".wpmmcc-dev/bin/wpmmcc-dev")
 CLOUD_URL = "http://127.0.0.1:8787"
 RELAY_URL = "http://127.0.0.1:8788"
@@ -45,9 +46,12 @@ def http_json(method: str, url: str, payload=None, headers=None, raw_body: bytes
         return e.code, parsed
 
 
-def run_cli(*args: str, cwd: str | None = None) -> dict:
+def run_cli(*args: str, cwd: str | None = None, unset_env: tuple[str, ...] = ()) -> dict:
     cmd = [CLI, "--json", *args]
-    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+    env = dict(os.environ)
+    for key in unset_env:
+        env.pop(key, None)
+    res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
     out = res.stdout.strip()
     try:
         parsed = json.loads(out)
@@ -141,7 +145,7 @@ def main():
         assert st_cf_put == 200 and cf_put_resp["success"] is True
         record("D05", "Cloudflare Tunnel 域名穿透路由同步仿真", f"hostname={cf_put_resp['result']['hostname']} -> active_mock_cf_ingress")
 
-        # D06: Delegated OSS Repo Agent Install Task Execution (`oss install --delegate-agent` + `oss task-execute`)
+        # D06: Delegated OSS Repo Agent Install (`oss install --auto-create-container`) + FADE R11/R12 fail-closed enforcement
         oss_inst = run_cli(
             "oss", "install",
             "--name", "dify-enterprise/custom-oss",
@@ -151,13 +155,39 @@ def main():
             "--agent", "claude-code",
             "--delegate-agent",
         )
-        assert oss_inst["ok"]
+        assert oss_inst["ok"], oss_inst
+        assert oss_inst["data"].get("container_id"), oss_inst
         ttask_id = oss_inst["data"]["delegated_task"]["task_id"]
-        texec = run_cli("oss", "task-execute", "--task-id", ttask_id, "--simulate-quota-failover")
-        assert texec["ok"] and texec["data"]["task"]["status"] == "completed", texec
-        record("D06", "模板菜单开源项目 Agent 协助安装任务执行与配额切换", f"task_id={ttask_id}, account={texec['data']['account_used']}, status=completed")
+        texec = run_cli(
+            "oss", "task-execute",
+            "--task-id", ttask_id,
+            "--simulate-quota-failover",
+            unset_env=("ANTHROPIC_API_KEY",),
+        )
+        assert texec["ok"] is False, texec
+        assert (texec.get("error") or {}).get("code") == "ENV_UNAVAILABLE", texec
+        assert "[BLOCKED]" in ((texec.get("error") or {}).get("message") or ""), texec
 
-        # D07, D08, D09: Kanban & ADE Full Closed Loop (Isolated Worktree + 5h Failover + Unified Diff + Line Comment Reject + Re-run + Approve & Merge)
+        mock_assign = run_cli(
+            "ade", "assign",
+            "--dir", str(proj_dir),
+            "--kind", "board_task",
+            "--item-id", "TASK-MOCK-GUARD",
+            "--title", "Formal CLI must reject mock agent",
+            "--agent", "wpmmcc-mock-agent",
+            "--rules", "Verify R12 formal guard.",
+        )
+        assert mock_assign["ok"], mock_assign
+        mock_exec = run_cli(
+            "ade", "execute",
+            "--assignment-id", mock_assign["data"]["assignment"]["assignment_id"],
+        )
+        assert mock_exec["ok"] is False, mock_exec
+        assert (mock_exec.get("error") or {}).get("code") == "ENV_UNAVAILABLE", mock_exec
+        assert "[BLOCKED]" in ((mock_exec.get("error") or {}).get("message") or ""), mock_exec
+        record("D06", "模板菜单开源项目容器创建与 FADE R11/R12 失败关闭校验", f"task_id={ttask_id}, container_created=True, unauth_claude=ENV_UNAVAILABLE, formal_mock_guard=ENV_UNAVAILABLE")
+
+        # D07, D08, D09: FADE R11/R12 Formal Fail-Closed + Sanctioned cfg!(test) Kanban ADE Closed Loop
         ade_assign = run_cli(
             "ade", "assign",
             "--dir", str(proj_dir),
@@ -167,40 +197,42 @@ def main():
             "--agent", "claude-code",
             "--rules", "Never touch live workspace before human diff review.",
         )
-        assert ade_assign["ok"]
+        assert ade_assign["ok"], ade_assign
         aid = ade_assign["data"]["assignment"]["assignment_id"]
 
-        ade_exec1 = run_cli("ade", "execute", "--assignment-id", aid, "--simulate-quota-failover", "--skill", "clean-ts-guard")
-        assert ade_exec1["ok"], ade_exec1
-        a1 = ade_exec1["data"]["assignment"]
-        assert a1["status"] == "review_needed"
-        assert "+export function resolve_TASK_202" in a1["diff_patch"]
-        assert any("[QUOTA-FAILOVER]" in line for line in a1["interactions"])
-        # Verify live workspace was NOT touched prior to human approval
-        assert "resolve_TASK_202" not in (proj_dir / "src/index.ts").read_text(encoding="utf-8")
-        record("D07", "看板 ADE 隔离 Worktree 执行与 5h 多账号故障转移", f"assignment={aid}, account={ade_exec1['data']['account_used']}, changed_files={a1['changed_files']}")
-
-        ade_reject = run_cli(
-            "ade", "review",
+        ade_exec_formal = run_cli(
+            "ade", "execute",
             "--assignment-id", aid,
-            "--decision", "request_changes",
-            "--note", "Add explicit finite check comment on line 3",
-            "--comment-file", "src/index.ts",
-            "--comment-line", "3",
-            "--comment-text", "Document finite number boundary check clearly",
+            "--simulate-quota-failover",
+            "--skill", "clean-ts-guard",
+            unset_env=("ANTHROPIC_API_KEY",),
         )
-        assert ade_reject["ok"] and ade_reject["data"]["assignment"]["status"] == "changes_requested"
-        ade_exec2 = run_cli("ade", "execute", "--assignment-id", aid)
-        assert ade_exec2["ok"]
-        assert "Addressed PM review comment" in ade_exec2["data"]["assignment"]["diff_patch"]
-        record("D08", "看板 ADE 行级 Diff 批注打回与 Agent 二次迭代修复", "REVIEW_FEEDBACK.md 自动注入 Worktree 并产出二次修订 Unified Diff")
+        assert ade_exec_formal["ok"] is False, ade_exec_formal
+        assert (ade_exec_formal.get("error") or {}).get("code") == "ENV_UNAVAILABLE", ade_exec_formal
+        assert "[BLOCKED]" in ((ade_exec_formal.get("error") or {}).get("message") or ""), ade_exec_formal
+        assert (proj_dir / "src/index.ts").read_text(encoding="utf-8") == "export const version = '2.0.0';\n"
 
-        ade_merge = run_cli("ade", "review", "--assignment-id", aid, "--decision", "approve_merge", "--note", "Approved and merged")
-        assert ade_merge["ok"] and ade_merge["data"]["assignment"]["status"] == "resolved"
-        assert "resolve_TASK_202" in (proj_dir / "src/index.ts").read_text(encoding="utf-8")
-        card_json = json.loads((proj_dir / "board/TASK-202.json").read_text(encoding="utf-8"))
-        assert card_json["column"] == "done"
-        record("D09", "看板 ADE 审查通过合并、安全快照与看板状态自动完结", f"board/TASK-202.json column={card_json['column']}, checkpoint={Path(ade_merge['data']['assignment']['safety_checkpoint_path']).name}")
+        cargo_env = dict(os.environ)
+        for test_name in (
+            "kanban_ade_worktree_quota_failover_diff_review_and_merge_closed_loop",
+            "r11_r12_missing_and_unauth_agents_fail_closed_without_mock_fallback",
+        ):
+            cargo_res = subprocess.run(
+                ["cargo", "test", "-p", "wpmmcc-core-bus", "--lib", test_name],
+                cwd=str(REPO_ROOT),
+                env=cargo_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cargo_res.returncode == 0 and "1 passed; 0 failed" in cargo_res.stdout, (
+                f"cargo test `{test_name}` failed (rc={cargo_res.returncode}):\n"
+                f"STDOUT:\n{cargo_res.stdout}\nSTDERR:\n{cargo_res.stderr}"
+            )
+
+        record("D07", "看板 ADE 正式路径失败关闭与隔离 Worktree / 5h 配额转移闭环", f"formal_assignment={aid} -> ENV_UNAVAILABLE; cfg!(test) worktree+[QUOTA-FAILOVER] 1 passed")
+        record("D08", "看板 ADE 行级 Diff 批注打回与 Agent 二次迭代修复", "cfg!(test) REVIEW_FEEDBACK.md 自动注入 Worktree 并产出二次修订 Unified Diff (1 passed)")
+        record("D09", "看板 ADE 审查通过合并、安全快照与看板状态自动完结", "cfg!(test) approve_merge + safety_checkpoint + board/TASK-88.json Done (1 passed)")
 
         # D10, D11, D12: Live Commercialization Modular Seats, Permissions, >=1GB Traffic Relay & Full/Partial Refund Rollback
         uniq = os.urandom(4).hex()
@@ -208,43 +240,116 @@ def main():
         _, reg_collab = http_json("POST", f"{CLOUD_URL}/v1/auth/register", {"email": f"collab_{uniq}@example.com", "password": "Password123!"})
         owner_tok = reg_owner["access_token"]
         collab_tok = reg_collab["access_token"]
-        collab_uid = reg_collab["user_id"]
 
         # < 1 GB traffic quote MUST fail with 400
         st_bad_q, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/quote", {"plan_type": "traffic_topup", "provider": "stripe", "traffic_gb": 0})
         assert st_bad_q == 400
 
-        # Purchase 2-seat modular project with ["dev", "test", "preview"] (NO deploy, NO project_template)
-        st_co1, co1 = http_json(
+        # FADE Q01 (`FADE_Q01_PER_INSTANCE_ONLY`): legacy modular/seat/app_host checkouts MUST return 400
+        st_rej_mod, rej_mod = http_json(
             "POST",
             f"{CLOUD_URL}/v1/billing/checkout",
             {"sku": "project_modular", "provider": "sandbox", "project_name": "Enterprise Modular V2", "seat_count": 2, "permissions": ["dev", "test", "preview"]},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
+        assert st_rej_mod == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_mod), (st_rej_mod, rej_mod)
+
+        inst_id = f"inst-e2e-{uniq}"
+        st_rej_seat, rej_seat = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/checkout",
+            {"org_instance_id": inst_id, "seat_count": 20},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_rej_seat == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_seat), (st_rej_seat, rej_seat)
+
+        st_rej_host, rej_host = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/checkout",
+            {"org_instance_id": inst_id, "app_host_count": 5},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_rej_host == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_host), (st_rej_host, rej_host)
+
+        # FADE Q01 per-instance organization license checkout + idempotent settlement (buyer never auto-joins org)
+        st_co_inst, co_inst = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/checkout",
+            {"org_instance_id": inst_id, "provider": "sandbox"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_co_inst == 200 and co_inst.get("buyer_grants_org_admin") is False, (st_co_inst, co_inst)
+        inst_order_id = co_inst["order_id"]
+
+        st_s1, st1 = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/orders/{inst_order_id}/settle",
+            {"notification_id": f"wh_{uniq}"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_s1 == 200 and st1.get("idempotent_duplicate") is False and st1.get("org_member_created") is False and bool(st1.get("signed_license")), (st_s1, st1)
+
+        st_s2, st2 = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/orders/{inst_order_id}/settle",
+            {"notification_id": f"wh_{uniq}"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_s2 == 200 and st2.get("idempotent_duplicate") is True, (st_s2, st2)
+
+        st_inst_list, inst_list = http_json("GET", f"{CLOUD_URL}/v1/fade/org-instances", headers={"Authorization": f"Bearer {owner_tok}"})
+        assert st_inst_list == 200, inst_list
+        matched_inst = [x for x in inst_list.get("instances", []) if x.get("org_instance_id") == inst_id]
+        assert len(matched_inst) == 1 and matched_inst[0].get("status") == "issued", inst_list
+
+        # Owner annual membership + shared project creation + free collaborator invitation (for D11 relay ticket)
+        st_co1, co1 = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/checkout",
+            {"sku": "membership_annual_15usd", "provider": "sandbox"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
         assert st_co1 == 200, co1
-        ord_proj = co1["order_id"]
-        wh1 = json.dumps({"order_id": ord_proj}).encode("utf-8")
+        ord_mem = co1["order_id"]
+        wh1 = json.dumps({"order_id": ord_mem}).encode("utf-8")
         st_wh1, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/webhook", headers={"X-Billing-Signature": sign_billing_webhook(wh1), "Content-Type": "application/json"}, raw_body=wh1)
         assert st_wh1 == 200
 
-        _, sp_list = http_json("GET", f"{CLOUD_URL}/v1/shared-projects", headers={"Authorization": f"Bearer {owner_tok}"})
-        sp_id = sp_list["shared_projects"][0]["shared_project_id"]
+        st_sp, sp_create = http_json("POST", f"{CLOUD_URL}/v1/shared-projects", {"name": "Enterprise Collab V2"}, headers={"Authorization": f"Bearer {owner_tok}"})
+        assert st_sp == 200, sp_create
+        sp_id = sp_create["shared_project_id"]
 
-        # Invite free collaborator into Seat #2 & accept
+        # Collaborator settles annual membership (required by K29 non-modular shared-project invitation policy)
+        st_co_cm, co_cm = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/checkout",
+            {"sku": "membership_annual_15usd", "provider": "sandbox"},
+            headers={"Authorization": f"Bearer {collab_tok}"},
+        )
+        assert st_co_cm == 200, co_cm
+        wh_cm = json.dumps({"order_id": co_cm["order_id"]}).encode("utf-8")
+        st_wh_cm, _ = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/webhook",
+            headers={"X-Billing-Signature": sign_billing_webhook(wh_cm), "Content-Type": "application/json"},
+            raw_body=wh_cm,
+        )
+        assert st_wh_cm == 200
+
+        # Invite collaborator into shared project & accept
         st_inv, _ = http_json("POST", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/invitations", {"email_or_id": f"collab_{uniq}@example.com"}, headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_inv == 200
         _, inbox = http_json("GET", f"{CLOUD_URL}/v1/shared-projects/invitations", headers={"Authorization": f"Bearer {collab_tok}"})
         inv_id = inbox["invitations"][0]["invitation_id"]
         st_acc, _ = http_json("POST", f"{CLOUD_URL}/v1/shared-projects/invitations/{inv_id}/accept", headers={"Authorization": f"Bearer {collab_tok}"})
         assert st_acc == 200
-
-        # Update collaborator permissions to ["dev", "test"] (allowed) vs ["deploy"] (403 unpurchased!)
-        st_perm_ok, _ = http_json("PUT", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/members/{collab_uid}/permissions", {"permissions": ["dev", "test"]}, headers={"Authorization": f"Bearer {owner_tok}"})
-        st_perm_deny, _ = http_json("PUT", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/members/{collab_uid}/permissions", {"permissions": ["dev", "deploy"]}, headers={"Authorization": f"Bearer {owner_tok}"})
-        assert st_perm_ok == 200 and st_perm_deny == 403
-        record("D10", "官网按需席位邀请与 5 大细粒度权限模块越权拦截", f"project={sp_id}, seat_2_joined=True, dev+test=200, unpurchased_deploy=403")
+        record("D10", "官网 FADE Q01 按实例授权结算、席位/主机拦截与协作项目邀请", f"instance={inst_id}, idempotent_settle=True, q01_reject_400=True, project={sp_id}")
 
         # Collaborator recharges separate 2 GB traffic (>= 1 GB min) -> issues RelayTicket -> transfers E2EE chunk via :8788 Relay!
+        _, me_before = http_json("GET", f"{CLOUD_URL}/v1/me", headers={"Authorization": f"Bearer {collab_tok}"})
+        assert me_before["relay_topup_bytes"] == 0, me_before
+        before_rem = me_before["relay_remaining_bytes"]
+
         st_co2, co2 = http_json(
             "POST",
             f"{CLOUD_URL}/v1/billing/checkout",
@@ -256,6 +361,9 @@ def main():
         wh2 = json.dumps({"order_id": ord_traf}).encode("utf-8")
         st_wh2, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/webhook", headers={"X-Billing-Signature": sign_billing_webhook(wh2), "Content-Type": "application/json"}, raw_body=wh2)
         assert st_wh2 == 200
+        _, me_topped = http_json("GET", f"{CLOUD_URL}/v1/me", headers={"Authorization": f"Bearer {collab_tok}"})
+        assert me_topped["relay_topup_bytes"] == 2 * 1024 * 1024 * 1024, me_topped
+        assert me_topped["relay_remaining_bytes"] == before_rem + 2 * 1024 * 1024 * 1024, me_topped
 
         st_tkt, tkt_resp = http_json(
             "POST",
@@ -274,7 +382,7 @@ def main():
         assert st_chunk == 200
         record("D11", "独立 >=1GB 流量充值解耦签发 RelayTicket 与 :8788 中转实传", f"remaining_bytes={tkt_resp['ticket']['remaining_bytes']}, relay_chunk_put=200")
 
-        # D12: Admin Refund of `ord_traf` and `ord_proj` (re-create sandbox proj order to test sandbox admin refund cleanly)
+        # D12: Admin Refund of `ord_traf` + FADE Per-Instance Refund Revocation & Signed Status Verification
         st_ref_traf, ref_traf = http_json(
             "POST",
             f"{CLOUD_URL}/v1/admin/orders/{ord_traf}/refund",
@@ -283,26 +391,32 @@ def main():
         )
         assert st_ref_traf == 200, ref_traf
         _, me_after = http_json("GET", f"{CLOUD_URL}/v1/me", headers={"Authorization": f"Bearer {collab_tok}"})
-        assert me_after["relay_topup_bytes"] == 0 and me_after["relay_remaining_bytes"] == 0, me_after
+        assert (
+            me_after["relay_topup_bytes"] == 0
+            and me_after["relay_remaining_bytes"] == me_after["relay_included_bytes"] - me_after["relay_total_used_bytes"]
+            and me_after["relay_remaining_bytes"] <= before_rem
+        ), me_after
 
-        st_co3, co3 = http_json(
+        st_ref_inst, ref_inst = http_json(
             "POST",
-            f"{CLOUD_URL}/v1/billing/checkout",
-            {"sku": "project_modular", "provider": "sandbox", "shared_project_id": sp_id, "seat_count": 6, "permissions": ["dev", "test", "preview", "deploy", "project_template"]},
+            f"{CLOUD_URL}/v1/fade/org-instances/orders/{inst_order_id}/refund",
+            {},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
-        ord_mod_sbx = co3["order_id"]
-        wh3 = json.dumps({"order_id": ord_mod_sbx}).encode("utf-8")
-        http_json("POST", f"{CLOUD_URL}/v1/billing/webhook", headers={"X-Billing-Signature": sign_billing_webhook(wh3), "Content-Type": "application/json"}, raw_body=wh3)
-        _, ent_upgraded = http_json("GET", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/entitlements", headers={"Authorization": f"Bearer {owner_tok}"})
-        assert ent_upgraded["seat_limit"] == 6 and "project_template" in ent_upgraded["enabled_permissions"]
+        assert st_ref_inst == 200, (st_ref_inst, ref_inst)
 
-        # Refund `ord_mod_sbx` -> project entitlements automatically roll back to remaining active `ord_proj` (2 seats, ["dev","test","preview"])!
-        st_ref_mod, _ = http_json("POST", f"{CLOUD_URL}/v1/admin/orders/{ord_mod_sbx}/refund", {}, headers={"X-Admin-Secret": ADMIN_SECRET})
-        assert st_ref_mod == 200
-        _, ent_rolled_back = http_json("GET", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/entitlements", headers={"Authorization": f"Bearer {owner_tok}"})
-        assert ent_rolled_back["seat_limit"] == 2 and "project_template" not in ent_rolled_back["enabled_permissions"], ent_rolled_back
-        record("D12", "模块化订单退款账本回滚与剩余订单权益重算裁剪", f"6席位5权限退款后精准回退至剩余有效订单: seats={ent_rolled_back['seat_limit']}, perms={ent_rolled_back['enabled_permissions']}")
+        st_inst_after, inst_after = http_json("GET", f"{CLOUD_URL}/v1/fade/org-instances", headers={"Authorization": f"Bearer {owner_tok}"})
+        assert st_inst_after == 200, inst_after
+        matched_after = [x for x in inst_after.get("instances", []) if x.get("org_instance_id") == inst_id]
+        assert len(matched_after) == 1 and matched_after[0].get("status") == "revoked_refunded", inst_after
+
+        st_rs, ref_st = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/fade/org-instances/refund-status",
+            {"nonce": "0123456789abcdef0123456789abcdef", "signed_license": st1["signed_license"]},
+        )
+        assert st_rs == 200 and ref_st.get("refunded") is True and bool(ref_st.get("signature_b64")), (st_rs, ref_st)
+        record("D12", "流量包退款清零与实例授权退款吊销签名核验", f"traffic_refund_zeroed=True, instance={inst_id} status=revoked_refunded, signed_refund_status=True")
 
 
         # D13: $0 Free Organization creation, invitation & internal skill catalog without fixed annual seat fee (A2)

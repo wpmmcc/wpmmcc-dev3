@@ -1334,6 +1334,7 @@ class ReviewHarness:
         _, cloud_url = self.spawn_cloud(
             cloud_data,
             extra_env={
+                "WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1",
                 "WPMMCC_STRIPE_SECRET_KEY": STRIPE_SECRET_KEY,
                 "WPMMCC_STRIPE_API_BASE": pay_base,
                 "WPMMCC_STRIPE_WEBHOOK_SECRET": STRIPE_WEBHOOK_SECRET,
@@ -2047,7 +2048,11 @@ class ReviewHarness:
         con.commit()
         con.close()
 
-        sq_proc, sq_url = self.spawn_cloud(sq_dir, label="cloud-api-r10-sqlite")
+        sq_proc, sq_url = self.spawn_cloud(
+            sq_dir,
+            extra_env={"WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1"},
+            label="cloud-api-r10-sqlite",
+        )
 
         def verify_legacy_preservation_and_refund_and_cny(api_url: str, label: str) -> None:
             st_m1, m1 = http_json(f"{api_url}/v1/me", token=legacy_tok)
@@ -2278,6 +2283,7 @@ class ReviewHarness:
             pg_proc, pg_api_url = self.spawn_cloud(
                 self.tmp_root / "r10-pg-cloud",
                 database_url=pg_url,
+                extra_env={"WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1"},
                 label="cloud-api-r10-pg",
             )
             verify_legacy_preservation_and_refund_and_cny(pg_api_url, "PostgreSQL 16")

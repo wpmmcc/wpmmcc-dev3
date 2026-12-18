@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
-use wpmmcc_env_providers::process_mgr::{detect_binary_in_path, sanitize_child_env};
+use wpmmcc_env_providers::process_mgr::{detect_binary_in_path, sanitize_local_docker_child_env};
 use wpmmcc_env_providers::{EnvContext, ensure_local_docker_image_smart, extract_compose_images_from_yaml};
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
@@ -462,7 +462,7 @@ async fn run_local_engine_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    sanitize_child_env(&mut cmd, &BTreeMap::new());
+    sanitize_local_docker_child_env(&mut cmd, &BTreeMap::new());
     tokio::time::timeout(timeout_dur, cmd.output())
         .await
         .map_err(|_| CommandError {

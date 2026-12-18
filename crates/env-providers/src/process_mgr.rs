@@ -187,6 +187,66 @@ pub fn sanitize_child_env(
     }
 }
 
+const LOCAL_DOCKER_OVERRIDE_ENV_KEYS: [&str; 7] = [
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "CONTAINER_HOST",
+    "PODMAN_HOST",
+];
+
+/// Return a validated local-only Docker daemon endpoint (`unix:///...` or `npipe:////./pipe/...`)
+/// with no control characters so Colima/OrbStack/Docker Desktop sockets work after stripping
+/// inherited remote/internal environment variables.
+pub fn resolve_verified_local_docker_host(scoped_env: &BTreeMap<String, String>) -> Option<String> {
+    let candidate = scoped_env
+        .get("DOCKER_HOST")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("DOCKER_HOST")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })?;
+    if (candidate.starts_with("unix:///") || candidate.starts_with("npipe:////./pipe/"))
+        && !candidate.chars().any(char::is_control)
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Sanitize a child process environment for local container engine invocations:
+/// removes inherited internal keys and remote Docker override variables, then sets `DOCKER_HOST`
+/// only when `resolve_verified_local_docker_host` returns a verified local socket or pipe.
+pub fn sanitize_local_docker_child_env(
+    cmd: &mut tokio::process::Command,
+    scoped_env: &BTreeMap<String, String>,
+) {
+    for k in inherited_internal_env_keys_to_strip() {
+        cmd.env_remove(k);
+    }
+    for k in LOCAL_DOCKER_OVERRIDE_ENV_KEYS {
+        cmd.env_remove(k);
+    }
+    for (k, v) in project_process_env(scoped_env) {
+        if LOCAL_DOCKER_OVERRIDE_ENV_KEYS
+            .iter()
+            .any(|blocked| k.eq_ignore_ascii_case(blocked))
+        {
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    if let Some(host) = resolve_verified_local_docker_host(scoped_env) {
+        cmd.env("DOCKER_HOST", host);
+    }
+}
+
 /// Sanitize a `std::process::Command` environment (`A3`): strip all inherited `WPMMCC_*`
 /// internal variables from the host process first, then apply only approved `scoped_env` variables.
 pub fn sanitize_std_child_env(
@@ -2648,5 +2708,70 @@ mod tests {
         let _ = unrelated.kill().await;
         let _ = unrelated.wait().await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_only_verified_local_docker_host_endpoints() {
+        let mut unix_env = BTreeMap::new();
+        unix_env.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///Users/macos/.colima/default/docker.sock".to_string(),
+        );
+        assert_eq!(
+            resolve_verified_local_docker_host(&unix_env).as_deref(),
+            Some("unix:///Users/macos/.colima/default/docker.sock")
+        );
+
+        let mut pipe_env = BTreeMap::new();
+        pipe_env.insert(
+            "DOCKER_HOST".to_string(),
+            "npipe:////./pipe/docker_engine".to_string(),
+        );
+        assert_eq!(
+            resolve_verified_local_docker_host(&pipe_env).as_deref(),
+            Some("npipe:////./pipe/docker_engine")
+        );
+
+        for rejected in [
+            "tcp://10.0.0.5:2376",
+            "ssh://root@host",
+            "unix:///tmp/docker.sock\nMALICIOUS=1",
+        ] {
+            let mut bad_env = BTreeMap::new();
+            bad_env.insert("DOCKER_HOST".to_string(), rejected.to_string());
+            assert_eq!(
+                resolve_verified_local_docker_host(&bad_env),
+                None,
+                "must reject non-local or control-char DOCKER_HOST: {rejected:?}"
+            );
+        }
+
+        let mut cmd_scoped = BTreeMap::new();
+        cmd_scoped.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///Users/macos/.colima/default/docker.sock".to_string(),
+        );
+        cmd_scoped.insert("DOCKER_CONTEXT".to_string(), "remote-ctx".to_string());
+        cmd_scoped.insert("DOCKER_TLS_VERIFY".to_string(), "1".to_string());
+        let mut cmd = tokio::process::Command::new("docker");
+        sanitize_local_docker_child_env(&mut cmd, &cmd_scoped);
+        let applied: BTreeMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            applied.get("DOCKER_HOST"),
+            Some(&Some(
+                "unix:///Users/macos/.colima/default/docker.sock".to_string()
+            ))
+        );
+        assert_eq!(applied.get("DOCKER_CONTEXT"), Some(&None));
+        assert_eq!(applied.get("DOCKER_TLS_VERIFY"), Some(&None));
     }
 }

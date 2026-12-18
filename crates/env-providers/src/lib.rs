@@ -2665,14 +2665,11 @@ async fn check_docker_daemon_ready(docker_bin: &Path, ctx: &EnvContext) -> Resul
     let mut info_cmd = tokio::process::Command::new(docker_bin);
     info_cmd
         .args(["info", "--format", "{{.ServerVersion}}"])
-        .envs(project_process_env(&ctx.scoped_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for key in process_mgr::inherited_internal_env_keys_to_strip() {
-        info_cmd.env_remove(key);
-    }
+    process_mgr::sanitize_local_docker_child_env(&mut info_cmd, &ctx.scoped_env);
     let out = tokio::time::timeout(Duration::from_secs(8), info_cmd.output())
         .await
         .map_err(|_| {
@@ -2694,14 +2691,11 @@ async fn check_docker_daemon_ready(docker_bin: &Path, ctx: &EnvContext) -> Resul
 async fn docker_image_cached_locally(docker_bin: &Path, ctx: &EnvContext, image: &str) -> Result<bool, EnvError> {
     let mut cmd = tokio::process::Command::new(docker_bin);
     cmd.args(["image", "inspect", image])
-        .envs(project_process_env(&ctx.scoped_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for key in process_mgr::inherited_internal_env_keys_to_strip() {
-        cmd.env_remove(key);
-    }
+    process_mgr::sanitize_local_docker_child_env(&mut cmd, &ctx.scoped_env);
     let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
         .await
         .map_err(|_| EnvError::Exec("检查本地 Docker 镜像缓存超时 (8s)".into()))??;
@@ -2742,14 +2736,11 @@ async fn docker_image_cached_for_platform(
     };
     let mut cmd = tokio::process::Command::new(docker_bin);
     cmd.args(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image])
-        .envs(project_process_env(&ctx.scoped_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for key in process_mgr::inherited_internal_env_keys_to_strip() {
-        cmd.env_remove(key);
-    }
+    process_mgr::sanitize_local_docker_child_env(&mut cmd, &ctx.scoped_env);
     let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
         .await
         .map_err(|_| EnvError::Exec("检查本地 Docker 镜像平台缓存超时 (8s)".into()))??;
@@ -2828,14 +2819,11 @@ pub async fn ensure_local_docker_image_smart(
         }
         pull_cmd
             .arg(&cand.pull_ref)
-            .envs(project_process_env(&ctx.scoped_env))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        for key in process_mgr::inherited_internal_env_keys_to_strip() {
-            pull_cmd.env_remove(key);
-        }
+        process_mgr::sanitize_local_docker_child_env(&mut pull_cmd, &ctx.scoped_env);
 
         let (succeeded, timed_out, combined) =
             match tokio::time::timeout(per_candidate_timeout, pull_cmd.output()).await {
@@ -2865,14 +2853,11 @@ pub async fn ensure_local_docker_image_smart(
                 let mut tag_cmd = tokio::process::Command::new(docker_bin);
                 tag_cmd
                     .args(["tag", &cand.pull_ref, clean_image])
-                    .envs(project_process_env(&ctx.scoped_env))
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .kill_on_drop(true);
-                for key in process_mgr::inherited_internal_env_keys_to_strip() {
-                    tag_cmd.env_remove(key);
-                }
+                process_mgr::sanitize_local_docker_child_env(&mut tag_cmd, &ctx.scoped_env);
                 let tag_out = tokio::time::timeout(Duration::from_secs(15), tag_cmd.output())
                     .await
                     .map_err(|_| EnvError::Exec(format!("镜像重打标签 `{clean_image}` 超时 (15s)")))??;

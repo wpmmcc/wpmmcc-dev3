@@ -100,6 +100,11 @@ def main() -> int:
     ap.add_argument("--validation-fixtures", type=Path, help="Current-run Linux Docker validation artifacts")
     ap.add_argument("--wsl-portal", action="store_true")
     ap.add_argument("--qemu-portal", action="store_true")
+    ap.add_argument(
+        "--skip-portal",
+        action="store_true",
+        help="Skip Portal CDP check (used by containerless Cross-OS smoke when Dual-UI job covers Portal)",
+    )
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args()
     if args.wsl_portal and (args.platform != "win-x64" or args.validation_fixtures):
@@ -168,27 +173,30 @@ def main() -> int:
     else:
         add("client.gaps.fit_skills", "FAIL", "CLI binary missing")
 
-    chrome = which_chrome()
-    if not chrome:
-        add("portal.cdp", "FAIL", "Chrome/Chromium/Edge not found on this runner")
-    elif not (dist_dir / "index.html").is_file():
-        add("portal.cdp", "FAIL", f"portal dist missing: {dist_dir}")
+    if args.skip_portal:
+        add("portal.cdp", "SKIP", "--skip-portal (covered by dedicated Dual-UI CDP job)")
     else:
-        portal_args = ["--target-dir", str(bin_dir), "--dist-dir", str(dist_dir), "--chrome-bin", chrome]
-        if args.validation_fixtures:
-            portal_args.extend(["--validation-fixtures", str(args.validation_fixtures.resolve())])
-        source = "linux-docker-artifact" if args.validation_fixtures else "local-docker"
-        portal_script = "run-web-portal-browser-e2e.py"
-        if args.wsl_portal:
-            portal_script = "probe-ci-wsl2.py"
-            portal_args = ["x86_64", "--docker", "--portal", *portal_args]
-            source = "same-host-wsl2"
-        if args.qemu_portal:
-            portal_script = "probe-ci-arm64-qemu.py"
-            portal_args = [os.environ["MSYS_ROOT"], "--docker", "--portal", *portal_args]
-            source = "same-host-qemu"
-        streamed("portal.cdp", portal_script, portal_args, timeout=3600 if args.qemu_portal else 2400,
-                 detail=f"validation_source={source}")
+        chrome = which_chrome()
+        if not chrome:
+            add("portal.cdp", "FAIL", "Chrome/Chromium/Edge not found on this runner")
+        elif not (dist_dir / "index.html").is_file():
+            add("portal.cdp", "FAIL", f"portal dist missing: {dist_dir}")
+        else:
+            portal_args = ["--target-dir", str(bin_dir), "--dist-dir", str(dist_dir), "--chrome-bin", chrome]
+            if args.validation_fixtures:
+                portal_args.extend(["--validation-fixtures", str(args.validation_fixtures.resolve())])
+            source = "linux-docker-artifact" if args.validation_fixtures else "local-docker"
+            portal_script = "run-web-portal-browser-e2e.py"
+            if args.wsl_portal:
+                portal_script = "probe-ci-wsl2.py"
+                portal_args = ["x86_64", "--docker", "--portal", *portal_args]
+                source = "same-host-wsl2"
+            if args.qemu_portal:
+                portal_script = "probe-ci-arm64-qemu.py"
+                portal_args = [os.environ["MSYS_ROOT"], "--docker", "--portal", *portal_args]
+                source = "same-host-qemu"
+            streamed("portal.cdp", portal_script, portal_args, timeout=3600 if args.qemu_portal else 2400,
+                     detail=f"validation_source={source}")
 
     ui_bin = args.desktop_ui_e2e.resolve()
     if not ui_bin.is_file() or not cli.is_file():

@@ -317,6 +317,11 @@ echo {marker}
 """
         extra = b""
         devices = ["-nic", "none"]
+        qemu_env = os.environ.copy()
+        qemu_env["PATH"] = (
+            f"{qemu.parent}{os.pathsep}{args.msys_root / 'usr' / 'bin'}"
+            f"{os.pathsep}{qemu_env.get('PATH', '')}"
+        )
         if docker:
             with urllib.request.urlopen(ROOT_URL, timeout=60) as response:
                 root = response.read(8 * 1024 * 1024)
@@ -331,7 +336,7 @@ echo {marker}
             init = init.replace("@DELIVERY@", "1" if mode == "delivery" else "0")
             if mode == "delivery":
                 subprocess.run([qemu.with_name("qemu-img.exe"), "create", "-f", "qcow2",
-                                "delivery.qcow2", "12G"], cwd=work, check=True, timeout=30)
+                                "delivery.qcow2", "12G"], cwd=work, env=qemu_env, check=True, timeout=30)
                 devices.extend(["-drive", "file=delivery.qcow2,format=qcow2,if=none,id=delivery",
                                 "-device", "virtio-blk-device,drive=delivery,serial=delivery"])
         with (package_source() if docker else contextlib.nullcontext()) as server:
@@ -358,7 +363,7 @@ echo {marker}
                  "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
                  *devices, "-rtc", "base=utc", "-no-reboot", "-kernel", "kernel", "-initrd", "initrd",
                  "-append", "console=ttyAMA0 rdinit=/ci-init panic=1"],
-                cwd=work, stdin=subprocess.DEVNULL, capture_output=True,
+                cwd=work, env=qemu_env, stdin=subprocess.DEVNULL, capture_output=True,
                 timeout=3600 if mode in ("portal", "delivery") else 900 if docker else 240,
             )
         lines = result.stdout.splitlines()

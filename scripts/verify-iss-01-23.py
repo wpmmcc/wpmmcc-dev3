@@ -697,7 +697,13 @@ def main() -> int:
                 "--admin-secret",
                 ADMIN_SECRET,
             ],
-            env=clean_env(home_dir, {"WPMMCC_RATE_LIMIT_PER_MIN": "600"}),
+            env=clean_env(
+                home_dir,
+                {
+                    "WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1",
+                    "WPMMCC_RATE_LIMIT_PER_MIN": "600",
+                },
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )

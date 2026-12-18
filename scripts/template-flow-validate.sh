@@ -42,6 +42,8 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
+export WPMMCC_VALIDATE_LC_SMOKE="${WPMMCC_VALIDATE_LC_SMOKE:-1}"
+
 OFFICIAL_OUT="$WORK/official-list.json"
 "$BIN" --json --profile "$PROFILE" template official-list >"$OFFICIAL_OUT"
 python3 - "$(native_path "$OFFICIAL_OUT")" <<'PY'
@@ -91,7 +93,6 @@ BUNDLE_NATIVE="$(native_path "$BUNDLE_OUT")"
 
 RAW_OUT="$WORK/validate.json"
 RAW_NATIVE="$(native_path "$RAW_OUT")"
-export WPMMCC_VALIDATE_LC_SMOKE="${WPMMCC_VALIDATE_LC_SMOKE:-1}"
 
 set +e
 "$BIN" --json --profile "$PROFILE" template validate \
