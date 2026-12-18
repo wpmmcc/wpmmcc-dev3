@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
+import FadeOrgInstanceLicensePanel from "./FadeOrgInstanceLicensePanel";
 import {
   Check,
   Copy,
@@ -10,14 +11,12 @@ import {
   Receipt,
   RefreshCw,
   ShieldCheck,
-  Users,
   Wifi,
   X,
 } from "lucide-react";
 import {
-  PROJECT_PERMISSION_META,
   apiRequest,
-  checkoutModularProject,
+  billingOrderGroup,
   checkoutTrafficTopupGb,
   formatMoney,
   quoteModularBilling,
@@ -26,14 +25,12 @@ import {
   type CheckoutResponse,
   type ModularQuoteResponse,
   type PaymentProvider,
-  type PortalSharedProject,
-  type ProjectPermissionId,
 } from "../api";
 
 interface Props {
   apiBase: string;
   token: string | null;
-  sharedProjects?: PortalSharedProject[];
+  getSessionSignal?: (token: string, apiBase: string) => AbortSignal;
   onRefreshPortal: () => Promise<boolean | void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
@@ -68,6 +65,7 @@ function skuTitle(sku: string): string {
   }
   if (sku === "membership_annual_15usd") return "专业会员 Pro（历史年费包）";
   if (sku === "relay_topup_1tb_3usd") return "官方中转流量包（1 TB）";
+  if (sku.startsWith("org_instance_annual")) return "FADE 组织后台实例年度授权";
   return sku;
 }
 
@@ -109,13 +107,31 @@ function isImageUrl(uri: string): boolean {
   );
 }
 
-export default function BillingPanel({
+export default function BillingPanel(props: Props) {
+  const { apiBase, token } = props;
+  const [session, setSession] = useState({ apiBase, token, generation: 0 });
+  if (session.apiBase !== apiBase || session.token !== token) {
+    setSession({ apiBase, token, generation: session.generation + 1 });
+    return null;
+  }
+  return <BuyerBilling key={session.generation} {...props} />;
+}
+
+function BuyerBilling({
   apiBase,
   token,
-  sharedProjects = [],
+  getSessionSignal,
   onRefreshPortal,
-  onNotify,
+  onNotify: notify,
 }: Props) {
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const onNotify: Props["onNotify"] = (message, tone) => {
+    if (mounted.current) notify(message, tone);
+  };
   const providers = useMemo(
     () => (allowSandboxProvider(apiBase) ? [...LIVE_PROVIDERS, SANDBOX_PROVIDER] : LIVE_PROVIDERS),
     [apiBase]
@@ -129,18 +145,6 @@ export default function BillingPanel({
     }
   }, [providers, provider]);
 
-  // Modular Project Configurator state
-  const [targetProjectId, setTargetProjectId] = useState<string>("");
-  const [newProjectName, setNewProjectName] = useState<string>("开源协同开发项目");
-  const [seatCount, setSeatCount] = useState<number>(5);
-  const [selectedPerms, setSelectedPerms] = useState<ProjectPermissionId[]>([
-    "dev",
-    "test",
-    "preview",
-  ]);
-  const [projectQuote, setProjectQuote] = useState<ModularQuoteResponse | null>(null);
-  const [busyProjectCheckout, setBusyProjectCheckout] = useState(false);
-
   // Separate >= 1 GB Traffic Top-Up state
   const [trafficGb, setTrafficGb] = useState<number>(10);
   const [trafficQuote, setTrafficQuote] = useState<ModularQuoteResponse | null>(null);
@@ -148,6 +152,16 @@ export default function BillingPanel({
 
   const [checkoutModal, setCheckoutModal] = useState<CheckoutResponse | null>(null);
   const [orders, setOrders] = useState<BillingOrderItem[]>([]);
+  const orderGroups = useMemo(() => {
+    const groups = {
+      instances: { title: "实例授权", rows: [] as BillingOrderItem[] },
+      traffic: { title: "独立流量", rows: [] as BillingOrderItem[] },
+      legacy: { title: "历史套餐（仅查询与收据）", rows: [] as BillingOrderItem[] },
+      unknown: { title: "待核对订单", rows: [] as BillingOrderItem[] },
+    };
+    for (const order of orders) groups[billingOrderGroup(order.sku)].rows.push(order);
+    return Object.values(groups);
+  }, [orders]);
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [activeReceipt, setActiveReceipt] = useState<BillingReceipt | null>(null);
   const [loadingReceiptId, setLoadingReceiptId] = useState<string | null>(null);
@@ -162,22 +176,6 @@ export default function BillingPanel({
   const isCny = provider === "alipay" || provider === "wechat_pay";
   const displayCurrency = isCny ? "CNY" : "USD";
 
-  // Client-side instant fallback estimate synchronized with backend pricing
-  const localProjectEstimate = useMemo(() => {
-    const seats = Math.max(1, Math.min(1000, Math.floor(seatCount || 1)));
-    let total = seats * (isCny ? 1400 : 200);
-    for (const p of selectedPerms) {
-      if (p === "dev") total += seats * (isCny ? 1000 : 150);
-      if (p === "test") total += seats * (isCny ? 700 : 100);
-      if (p === "preview") total += seats * (isCny ? 700 : 100);
-      if (p === "deploy") total += seats * (isCny ? 1400 : 200);
-      if (p === "project_template") {
-        total += (isCny ? 2000 : 300) + seats * (isCny ? 700 : 100);
-      }
-    }
-    return total;
-  }, [isCny, seatCount, selectedPerms]);
-
   const localTrafficEstimate = useMemo(() => {
     const gb = Math.max(1, Math.floor(trafficGb || 1));
     return gb * (isCny ? 150 : 20);
@@ -188,23 +186,28 @@ export default function BillingPanel({
       setOrders([]);
       return true;
     }
+    const signal = getSessionSignal ? getSessionSignal(activeTok, apiBase) : new AbortController().signal;
+    if (signal.aborted) return false;
     setLoadingOrders(true);
     try {
       const resp = await apiRequest<{ ok: boolean; orders: BillingOrderItem[] }>(
         apiBase,
         "/v1/billing/orders",
-        activeTok
+        activeTok,
+        { signal }
       );
+      if (signal.aborted) return false;
       setOrders(Array.isArray(resp.orders) ? resp.orders : []);
       return true;
     } catch (err) {
+      if (signal.aborted) return false;
       onNotify(
         err instanceof Error ? `加载订单列表失败：${err.message}` : "加载订单列表失败",
         "error"
       );
       return false;
     } finally {
-      setLoadingOrders(false);
+      if (!signal.aborted) setLoadingOrders(false);
     }
   };
 
@@ -228,48 +231,50 @@ export default function BillingPanel({
   }, [checkoutModal?.qr_code_url]);
 
   const handleRefreshPaymentStatus = async () => {
-    const [ordersOk, portalRes] = await Promise.all([
-      loadOrders(token),
-      onRefreshPortal(),
-    ]);
-    const portalOk = portalRes !== false;
+    if (!token) return;
+    const signal = getSessionSignal ? getSessionSignal(token, apiBase) : new AbortController().signal;
+    if (signal.aborted) return;
+    let portalOk = false;
+    try {
+      const result = await onRefreshPortal();
+      // Support both void and boolean-returning refresh helpers (F02/F03).
+      portalOk = result === undefined ? true : Boolean(result);
+    } catch {
+      portalOk = false;
+    }
+    if (signal.aborted) return;
+    const ordersOk = await loadOrders(token);
+    if (signal.aborted) return;
     if (ordersOk && portalOk) {
-      onNotify("已同步最新订单状态与账户配额。", "info");
+      onNotify("已同步最新订单状态与账户配额。", "success");
+    } else if (!ordersOk && !portalOk) {
+      onNotify(
+        "同步失败：订单与账户状态均未取得新响应；当前仍显示上次数据。",
+        "error"
+      );
+    } else if (!ordersOk) {
+      onNotify(
+        "账户状态可能已刷新，但订单列表未更新；当前订单仍为上次数据。",
+        "error"
+      );
+    } else {
+      onNotify(
+        "订单列表已刷新，但账户配额未取得新响应；配额可能仍为上次数据。",
+        "error"
+      );
     }
   };
 
   useEffect(() => {
+    setOrders([]);
     if (token) {
       void loadOrders(token);
     } else {
-      setOrders([]);
+      setLoadingOrders(false);
       setActiveReceipt(null);
       setCheckoutModal(null);
     }
   }, [apiBase, token]);
-
-  useEffect(() => {
-    if (selectedPerms.length === 0 || seatCount < 1) {
-      setProjectQuote(null);
-      return;
-    }
-    let cancelled = false;
-    void quoteModularBilling(apiBase, {
-      plan_type: "project_modular",
-      provider,
-      seat_count: seatCount,
-      permissions: selectedPerms,
-    })
-      .then((q) => {
-        if (!cancelled) setProjectQuote(q);
-      })
-      .catch(() => {
-        if (!cancelled) setProjectQuote(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [apiBase, provider, seatCount, selectedPerms]);
 
   useEffect(() => {
     if (trafficGb < 1) {
@@ -292,55 +297,6 @@ export default function BillingPanel({
       cancelled = true;
     };
   }, [apiBase, provider, trafficGb]);
-
-  const togglePermission = (perm: ProjectPermissionId) => {
-    setSelectedPerms((prev) => {
-      if (prev.includes(perm)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((p) => p !== perm);
-      }
-      return [...prev, perm];
-    });
-  };
-
-  const handleModularProjectCheckout = async () => {
-    if (!token) {
-      onNotify("请先在上方登录或注册账号后再购买项目席位与功能权限。", "error");
-      return;
-    }
-    if (seatCount < 1) {
-      onNotify("项目成员席位数至少为 1 人。", "error");
-      return;
-    }
-    if (selectedPerms.length === 0) {
-      onNotify("请至少选择 1 项项目管理权限模块。", "error");
-      return;
-    }
-    setBusyProjectCheckout(true);
-    try {
-      const resp = await checkoutModularProject(apiBase, token, {
-        provider,
-        shared_project_id: targetProjectId || undefined,
-        project_name: targetProjectId ? undefined : newProjectName.trim() || "按需协同项目",
-        seat_count: seatCount,
-        permissions: selectedPerms,
-      });
-      setCheckoutModal(resp);
-      onNotify(
-        `项目定制订单已创建（${resp.order_id}，${seatCount} 席位 / ${selectedPerms.length} 项权限）`,
-        "success"
-      );
-      await loadOrders(token);
-      await onRefreshPortal();
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? `创建项目定制订单失败：${err.message}` : "创建订单失败",
-        "error"
-      );
-    } finally {
-      setBusyProjectCheckout(false);
-    }
-  };
 
   const handleTrafficCheckout = async () => {
     if (!token) {
@@ -406,14 +362,15 @@ export default function BillingPanel({
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+      <FadeOrgInstanceLicensePanel apiBase={apiBase} token={token} onNotify={onNotify} />
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900">
             <CreditCard className="h-5 w-5 text-indigo-600" />
-            按需项目管理计费与跨设备流量充值中心
+            独立中继流量与历史订单
           </h2>
           <p className="text-sm text-slate-500">
-            告别固定套餐捆绑：按项目成员席位数与所需权限模块（开发 / 测试 / 预览 / 部署 / 项目模板）自由组合购买；跨设备默认走免费 P2P 直连，握手初始化及 NAT 不通时使用独立充值流量（1 GB 起充）。
+            旧席位和项目功能模块已停止新购，历史订单与收据仍可查询。中继流量独立于组织实例授权。
           </p>
         </div>
 
@@ -464,153 +421,8 @@ export default function BillingPanel({
         </div>
       </div>
 
-      {/* Dual Modular Configurators: [1] Project Seats & Permissions | [2] >= 1 GB Separate Traffic Top-up */}
       <div className="mb-8 grid gap-6 lg:grid-cols-12">
-        {/* Card 1: Modular Project Seats + Granular Permissions */}
-        <div className="flex flex-col justify-between rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/50 via-white to-white p-5 lg:col-span-7">
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-semibold text-indigo-800">
-                <Users className="h-3.5 w-3.5" />
-                按席位与权限模块定制项目
-              </span>
-              <span className="text-xs text-slate-500">席位越多 · 权限越多 · 按需计价</span>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">
-                  绑定目标项目（新建或升级已有项目）
-                </label>
-                <select
-                  value={targetProjectId}
-                  onChange={(e) => setTargetProjectId(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800"
-                >
-                  <option value="">+ 新建按需定制协同项目</option>
-                  {sharedProjects.map((sp) => (
-                    <option key={sp.shared_project_id} value={sp.shared_project_id}>
-                      升级现有项目：{sp.name}（当前上限 {sp.seat_limit ?? 5} 人）
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {!targetProjectId ? (
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">
-                    新建项目名称
-                  </label>
-                  <input
-                    type="text"
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder="输入项目名称"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800"
-                  />
-                </div>
-              ) : (
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">
-                    目标项目 ID
-                  </label>
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-600">
-                    {targetProjectId}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Seat count selector */}
-            <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-800">项目成员席位数量（Seats）</span>
-                <span className="font-bold text-indigo-700">{seatCount} 名成员</span>
-              </div>
-              <div className="mt-2 flex items-center gap-3">
-                <input
-                  type="range"
-                  min={1}
-                  max={100}
-                  value={Math.min(100, seatCount)}
-                  onChange={(e) => setSeatCount(Math.max(1, Number(e.target.value)))}
-                  className="flex-1 accent-indigo-600"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={seatCount}
-                  onChange={(e) => setSeatCount(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-20 rounded border border-slate-300 px-2 py-1 text-right text-xs font-semibold text-slate-900"
-                />
-              </div>
-            </div>
-
-            {/* Granular permission modules */}
-            <div>
-              <div className="mb-2 flex items-center justify-between text-xs">
-                <span className="font-semibold text-slate-800">
-                  勾选项目功能与成员权限模块（可多选）
-                </span>
-                <span className="text-slate-500">已选 {selectedPerms.length} / 5 项</span>
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {PROJECT_PERMISSION_META.map((pm) => {
-                  const checked = selectedPerms.includes(pm.id);
-                  return (
-                    <label
-                      key={pm.id}
-                      className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 text-xs transition ${
-                        checked
-                          ? "border-indigo-500 bg-indigo-50/70 text-slate-900"
-                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => togglePermission(pm.id)}
-                        className="mt-0.5 rounded border-slate-300 text-indigo-600"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="font-semibold">{pm.label}</div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">{pm.desc}</div>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-5 border-t border-indigo-100 pt-4">
-            <div className="mb-3 flex items-baseline justify-between">
-              <span className="text-xs font-medium text-slate-600">
-                实时核算总价（{seatCount} 席位 + {selectedPerms.length} 项权限）
-              </span>
-              <span className="text-2xl font-bold text-slate-900">
-                {formatMoney(
-                  projectQuote?.total_amount_cents ?? localProjectEstimate,
-                  projectQuote?.currency ?? displayCurrency
-                )}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={busyProjectCheckout}
-              onClick={() => void handleModularProjectCheckout()}
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {busyProjectCheckout
-                ? "正在生成项目定制订单..."
-                : "按当前席位与权限组合下单购买"}
-            </button>
-          </div>
-        </div>
-
-        {/* Card 2: Separate Traffic Top-up (>= 1 GB min, P2P default + init/NAT fallback) */}
-        <div className="flex flex-col justify-between rounded-xl border border-emerald-200 bg-gradient-to-br from-emerald-50/50 via-white to-white p-5 lg:col-span-5">
+        <div className="flex flex-col justify-between rounded-xl border border-emerald-200 bg-gradient-to-br from-emerald-50/50 via-white to-white p-5 lg:col-span-12">
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
@@ -712,12 +524,14 @@ export default function BillingPanel({
             {loadingOrders ? "正在加载订单列表..." : "暂无订单记录"}
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
+          orderGroups.map(({ title, rows }) => rows.length > 0 && (
+          <div key={title} className="mb-4 overflow-x-auto rounded-lg border border-slate-200">
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <caption className="p-3 text-left font-semibold">{title}</caption>
               <thead className="bg-slate-50 text-slate-600">
                 <tr>
                   <th className="px-3 py-2.5 font-semibold">订单号</th>
-                  <th className="px-3 py-2.5 font-semibold">项目配置 / 流量内容</th>
+                  <th className="px-3 py-2.5 font-semibold">订单内容</th>
                   <th className="px-3 py-2.5 font-semibold">支付通道</th>
                   <th className="px-3 py-2.5 font-semibold">金额</th>
                   <th className="px-3 py-2.5 font-semibold">状态</th>
@@ -726,7 +540,7 @@ export default function BillingPanel({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {orders.map((ord) => (
+                {rows.map((ord) => (
                   <tr key={ord.order_id} className="hover:bg-slate-50/70">
                     <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700">
                       {ord.order_id}
@@ -767,6 +581,7 @@ export default function BillingPanel({
               </tbody>
             </table>
           </div>
+          ))
         )}
       </div>
 

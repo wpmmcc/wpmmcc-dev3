@@ -103,7 +103,7 @@ R3、R4 只接受已通过 R1、R2 的候选。同一失败在本机复现时，
 |---|---|---|---|
 | **Q01 · P0 · 证据清单** | — | 统一 JSON：候选 SHA、二进制哈希、级别 R0–R4、环境代号、引擎/客户端/Mock 版本、运行链接、结果、已知限制；提交前做脱敏检查，不含公网地址、凭据和用户路径。 | 三套 Mock、Deep Docker 和一次实验室冒烟各产出一份，并通过脱敏检查。 |
 | **Q02 · P0 · 故障替身与契约样本** | Q01 | **首片已挂 CI Fast**：`verify-q02-mock-fault-smoke.py`；external-api + broker 支持 `WPMMCC_MOCK_FAULT`；local-mock 为真 cloud-api（无 vendor Handler，fault N/A）。仍待：本地 registry 假源、默认 E2E 注入 FAULT 回归、厂商金丝雀。 | helper+loopback 429/200 在 R1 可重复；样本变更经评审。 |
-| **Q03 · P0 · 本地 sshd 靶机** | Q01 | **library 片已挂 CI Fast**：`verify-q03-local-sshd.py`（russh in-process）。仍待：Runner 真 sshd + v1→v2→回滚/错口令/无 Docker ACL。 | library：未钉扎拒认证、`REMOTE_HOST_KEY_MISMATCH`；真 sshd 全案仍开。 |
+| **Q03 · P0 · 本地 sshd 靶机** | Q01 | **library 片已挂 CI Fast**：`verify-q03-local-sshd.py`（russh in-process）；`--mode system-sshd` 在非 root 账户运行回环 OpenSSH 和只读 SFTP。尚未接入 Runner 验收。 | 通过未钉扎/指纹不匹配拒认证、不可用的客户端密钥拒绝、正确密钥读 SFTP 且拒写；发布、回滚、密码与 Docker ACL 案例仍未验收。 |
 | **Q04 · P0 · 真实钥匙串冒烟** | Q01 | **已挂 Nightly 六 OS**：`verify-q04-keyring-smoke.py`（`REQUIRE=0` soft-skip）。不可用负例 + 专用 service 前缀写读删。 | 不回退明文，不触碰已有条目；有钥匙串的 Runner 才算真 OS 轮次。 |
 | **Q05 · P0 · 实验室加固** | Q01 | 撤销 `666`、密钥认证、内网或 TLS、收紧 CORS、主机代号、统一轮换策略；与其他集群隔离，或记录共存风险。 | 加固清单逐项复核后，R3 证据才计入 T12。 |
 | **Q06 · P0 · 并发挂起复现** | T00 | 两套隔离 Profile 同时跑 batch2 与 beginner，定位卡住点。 | 有复现脚本和原因；修复后进入 R1 或 R2。 |

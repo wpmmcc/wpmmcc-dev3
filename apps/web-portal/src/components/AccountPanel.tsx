@@ -34,6 +34,7 @@ import {
 interface Props {
   apiBase: string;
   token: string | null;
+  getSessionSignal: (token: string, apiBase: string) => AbortSignal;
   me: PortalMe | null;
   desktopConnect: DesktopConnectRequest | null;
   onClearDesktopConnect: () => void;
@@ -48,6 +49,7 @@ type AuthSubView = "login" | "register" | "reset";
 export default function AccountPanel({
   apiBase,
   token,
+  getSessionSignal,
   me,
   desktopConnect,
   onClearDesktopConnect,
@@ -111,29 +113,35 @@ export default function AccountPanel({
       setSessions([]);
       return;
     }
+    const signal = getSessionSignal(activeTok, apiBase);
+    if (signal.aborted) return;
     setLoadingSessions(true);
     try {
       const resp = await apiRequest<{ ok: boolean; sessions: PortalSessionItem[] }>(
         apiBase,
         "/v1/auth/sessions",
-        activeTok
+        activeTok,
+        { signal }
       );
+      if (signal.aborted) return;
       setSessions(Array.isArray(resp.sessions) ? resp.sessions : []);
     } catch (err) {
+      if (signal.aborted) return;
       onNotify(
         err instanceof Error ? `加载设备会话失败：${err.message}` : "加载设备会话失败",
         "error"
       );
     } finally {
-      setLoadingSessions(false);
+      if (!signal.aborted) setLoadingSessions(false);
     }
   };
 
   useEffect(() => {
+    setSessions([]);
     if (token) {
       void loadSessions(token);
     } else {
-      setSessions([]);
+      setLoadingSessions(false);
       setExportedData(null);
       setDeletePassword("");
       setDeleteConfirmed(false);

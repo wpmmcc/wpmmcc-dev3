@@ -22,6 +22,15 @@ Portal 的社区/付费首发、新版本和管理员官方首发需选择同一
 Cloud 核对上传包的哈希、包内 `template_id`、版本及必需服务。L-C 要求 `parser_contract_version=1.1`、真实 Docker 目标容器的就绪方式和镜像内容 ID，以及由 Cloud 钉扎的独立验证器签发的 `client_attestation`。无签名、未知密钥或签名后改动均拒绝；社区 L-B 仍可用本地实例化报告。当前验证器不为缺少可运行 Compose 服务、含必需原生服务或未验证的引擎出具 L-C，官方/付费不能降级。签名格式和运维配置见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 **严禁**打入运行时二进制、依赖缓存、模型权重、OCI/`docker save` 镜像 blob、项目级 Agent MCP 配置。
 
+### 项目源码与可选内容
+
+桌面「打包模板」保留业务源码、常规构建配置和许可证，可独立勾选两类原项目内容：
+
+- **项目文档和配置**（默认勾选）：文档、规范、变更提案、知识库、项目 Agent 规则、`workspace.toml`、`run.json`、部署目录、源项目向导配置和环境变量示例。取消后，导入时由应用补齐新项目的默认配方和治理文件，不复制作者的配置。
+- **任务数据**（默认不勾选）：看板任务、缺陷和决策文本。新项目的任务回到待开发、缺陷回到打开、决策待选择；不保留人员、租约、验收结果、提交归因、缺陷页面和测试输入。文本仍经过密钥检查，发布前应人工复核。
+
+CLI 示例：`wpmmcc-dev template pack --id starter --name Starter --output starter.tplpkg --include-docs-config=false --include-task-data=true`。任一新参数启用后，另一项默认「包含文档配置、不包含任务数据」；未提供新参数时仍按旧 `--clean-skeleton` 处理。现有 `.tplpkg` 格式、签名和导入逻辑不变。付费发布仍必须通过原有资格、验证和人工审批，不会因本地打包而上架。
+
 ### 1. 包内真实布局（`crates/pm-engine`）
 
 实现中的权威布局是 **顶层清单 + 可选向导 + `scaffold/**` 业务骨架**，不是早期草案里的 6 段平铺目录：

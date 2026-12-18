@@ -11,6 +11,7 @@ import {
 interface Props {
   open: boolean;
   hasActiveProject: boolean;
+  isOrgWorkspace?: boolean;
   projects: readonly PaletteProjectBrief[];
   onClose: () => void;
   onExecute: (item: PaletteItem) => void;
@@ -19,6 +20,7 @@ interface Props {
 export default function CommandPalette({
   open,
   hasActiveProject,
+  isOrgWorkspace = false,
   projects,
   onClose,
   onExecute,
@@ -29,8 +31,8 @@ export default function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const allItems = useMemo(
-    () => buildPaletteItems({ t, hasActiveProject, projects }),
-    [t, hasActiveProject, projects]
+    () => buildPaletteItems({ t, hasActiveProject, projects, isOrgWorkspace }),
+    [t, hasActiveProject, projects, isOrgWorkspace]
   );
 
   const filtered = useMemo(

@@ -74,15 +74,17 @@ flowchart TB
 | **6. 提测与多形态运行** | `test.submit` / `test.run` | `wpmmcc-dev test submit --json`<br/>`wpmmcc-dev test run --target <target_id> --json` | `submit_for_testing` *(仅 `test.submit`；`test.run` 为 CLI/UI L2 独占)* | **L1/L2 软体检** · MCP `submit_for_testing` (`test.submit`) 为 L1 软规范提测，`test.run` 为 L2 受控执行（受 `B3` 执行信任门禁约束）；自动执行冒烟/健康校验，失败附结构化首错提示与柔和告警 |
 | **7. 缺陷与闭环** | `issue.list` / `issue.create` / `issue.claim` / `issue.resolve` / `issue.verify` | `wpmmcc-dev issue <list\|create\|claim\|resolve\|verify> --json` | `manage_issues` *(仅 list/create/claim/resolve；`issue.verify` 仅人类)* | **L0/L1** · 支持 `claimed_by` 多 Agent 认领防撞；**`issue.verify`（关闭/打回）为 L3** |
 | **8. 资产与运行声明** | `asset.upsert` / `secret.set` | `wpmmcc-dev asset upsert --json`<br/>`wpmmcc-dev secret <list\|set> --json` *(set 仅限 UI 票据)* | `sync_project_assets` *(仅 `asset.upsert`；`secret.set` 为 L3 CLI/UI 独占)* | **L1** · 硬性拒绝修改 `constitution.md` 与读取真实 `.env`；**R11** 已有文件缺/旧 `expected_sha256` → `VERSION_CONFLICT`；**`secret.set` 为 L3** |
-| **9. 时光机与模板/协同** | `vcs.checkpoint.*` / `template.*` / `p2p.*` | `wpmmcc-dev checkpoint <status\|create\|restore>`<br/>`wpmmcc-dev template <pack\|preview\|import\|upgrade>` *(支持 `--clean-skeleton`、`--managed-path`、`--answer`、`--accept-conflict`、`--accept-new-path`)*<br/>`wpmmcc-dev p2p ...` | `vcs_checkpoint` *(仅 `vcs.checkpoint.status` / `vcs.checkpoint.create`；`template.*` 与 `p2p.*` 为 CLI/UI 独占)* | **L1 打快照**（Phase 2 默认 BLAKE3 CAS 存储于 `profile.data_dir/checkpoints/<project_id>/`，只读兼容旧 `.tar.zst`）；**还原、远程 Git Push、P2P 同意宿主机 exec、模板导入/升级/发布均为 L3** |
+| **9. 时光机与模板/协同** | `vcs.checkpoint.*` / `template.*` / `p2p.*` | `wpmmcc-dev checkpoint <status\|create\|restore>`<br/>`wpmmcc-dev template <pack\|preview\|import\|upgrade>` *(支持 `--clean-skeleton`、`--include-docs-config`、`--include-task-data`、`--managed-path`、`--answer`、`--accept-conflict`、`--accept-new-path`)*<br/>`wpmmcc-dev p2p ...` | `vcs_checkpoint` *(仅 `vcs.checkpoint.status` / `vcs.checkpoint.create`；`template.*` 与 `p2p.*` 为 CLI/UI 独占)* | **L1 打快照**（Phase 2 默认 BLAKE3 CAS 存储于 `profile.data_dir/checkpoints/<project_id>/`，只读兼容旧 `.tar.zst`）；**还原、远程 Git Push、P2P 同意宿主机 exec、模板导入/升级/发布均为 L3** |
 | **10. 交付打包与导出** | `release.preflight` / `release.prepare` / `release.export` / `deploy.history.list` | `wpmmcc-dev release <preflight\|prepare\|export\|history> --json` | `prepare_release_artifacts` *(仅 prepare)* | **纯离线打包与部署文档生成，零服务器直连**（不连接生产服务器、不收集 SSH/面板凭据）；**`preflight` / `history` 为 L0，`prepare` 为 L2，`export`（生成碰撞免疫 `.tar.gz` 离线包）为 L3 人类独占** |
 | **11. 异步操作治理（正交）** | Owner Operations API (`/v1/operations/{id}`, `/wait`, `/cancel`, `/by-idempotency-key/{key}`) | `wpmmcc-dev operation <get\|wait\|cancel> --json` | **`manage_operation`** *(`action`: `get` / `wait` (`wait_ms <= 45000`) / `cancel`)* | **L0/L2 正交工具（`B2` / `A6`）** · 严格锁定当前会话 `project_id` 作用域，支持查询长耗时操作状态、有界等待（单次 `<= 45s`）及取消当前项目运行中任务；**0 个 L3 能力，禁止跨项目访问** |
 
 > **预览遥测与浏览器交互边界（`B1`）**：`wpmmcc-dev` 内置 `preview-proxy`（限定仅回环上游、流式透传非 HTML 响应、`connect_timeout` + 响应头超时）自动采集 `console_error`、`window_error`、`unhandled_rejection` 与失败 `fetch`，并通过 `get_project_brief` / `env_control(status)` 脱敏暴露给外部 Agent；若需交互式点击、表单联调或 DOM 巡检，项目生成的 `AGENTS.md` / `SKILL.md` 引导外部 Agent 调用其自身内置浏览器 MCP，`wpmmcc-dev` 不内置无头浏览器或 CDP 驱动。
 
+`template.pack` 的可选参数 `content` 对象包含布尔值 `include_docs_config` 和 `include_task_data`。提供 `content` 时使用明确的内容选择；省略或传 `null` 时按既有 `clean_skeleton` 规则打包。包格式、权限和 MCP 可见性不变。分类和数据重置规则见 [DOC-04](./04-template-standard-and-acl-ecosystem.md#项目源码与可选内容)。
+
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[2026-12-10 控制面口径]**：`crates/protocol` 总命令描述符为 **145 条**（含 `host.profile.get` / `host.fit.policy.*` / `host.fit.evaluate`、`skill.catalog` / `skill.import`、以及既有 `template.demo.*`、`env.contrast.build`、`project.resources.list`、`env.managed.*`、`container.*`、`hw.setup_check`、远程部署族等）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[2026-12-18 控制面口径]**：`crates/protocol` 总命令描述符为 **202 条**（含 `host.profile.get` / `host.fit.policy.*` / `host.fit.evaluate`、`skill.catalog` / `skill.import` / `skill.verify_mount` (`L2`) / `skill.upgrade` (`L2`) / `skill.uninstall` (`L3`, 需 `--ui-ticket`)、以及既有 `template.demo.*`、`env.contrast.build`、`project.resources.list`、`env.managed.*`、`container.*`、`hw.setup_check`、远程部署族与 `fade.*` 控制面命令）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -222,6 +224,8 @@ flowchart TB
 }
 ```
 
+Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` 中额外携带 `env_action`（例如 `"status"` 或 `"up"`），不包含操作参数。桌面仍展示 `status` 事件，但不因此刷新项目视图，避免刷新反复触发新的状态查询。不带此字段的事件保留既有刷新行为。
+
 当发生以下任一情形时，Owner 在响应中返回 **`resync_required: true`**，且桌面端事件桥接器向前端发出合成事件 **`bus.resync_required`**（`resync_required: true`），强制客户端丢弃增量假设并重新拉取完整状态快照：
 1. **Owner 重启或实例切换**：客户端持有的 `epoch` / `owner_instance_id`（`instance_id`）与当前活跃 Owner 不一致。
 2. **环形缓冲区溢出断层**：客户端请求的 `since_seq < oldest_seq`，或桌面广播通道发生 Lag 溢出。
@@ -269,3 +273,44 @@ flowchart TB
 * **对能跑 shell 的 Agent：L0–L2 项目沙箱是协作约束，不是安全边界（AGT-01-DOC）**：MCP 单项目 `cwd` 囚笼、路径 `canonicalize`、以及 L0–L2 工具集合，约束的是「经 `wpmmcc-dev-mcp` / 受控 CLI 进入 `CommandBus` 的协作动作」。同一用户下的外部 Agent 若自带终端，可绕过该沙箱直接改文件或调二进制。**真正的安全边界是 L3 一次性票据（`AuthHumanApprovalRequired` / `--ui-ticket`）与本地 `exec_trusted_by_human` 执行信任（B3）**；勿把 L0–L2 沙箱宣传成对宿主机的安全隔离。
 * **宿主机特权或同用户态恶意进程失陷**：若用户操作系统已被恶意程序感染或攻击者已获取同登录态权限，其对已解锁 OS 钥匙串或本地文件系统的直接访问超出 `wpmmcc-dev` 应用层防护范围。
 * **客户自有生产服务器运维安全**：`wpmmcc-dev` 严格止步于离线交付包导出与 `DEPLOY.md` 生成，用户在自有服务器或运维面板上线后的网络安全与运维防护由目标生产环境负责。
+
+---
+
+## 六、FADE 多工作空间、应用中心与组织授权控制面扩展（仅 UI / CLI，MCP 保持 11 个 L0–L2 工具 / 0 个 L3 工具不变）
+
+**R19 账本读取**：`GET /v1/billing/legacy-reconciliation` 按官网买方返回历史套餐 `legacy_seat_or_module_orders`、实例 `fade_org_instance_orders`、流量 `traffic_orders` 及未知 `unclassified_orders`，每笔订单只出现一次。各组按创建时间、订单 ID 降序。`GET /v1/billing/orders/{id}/invoice` 和对账项的 `net_cents` 均为订单原额减累计退款，不表示已付款；负金额或超额退款返回 409。订单、收据、发票、对账和实例列表使用同一配置的存储后端，PostgreSQL 查询失败不回退到 SQLite。实例列表仅分发与已付款订单、购买者、实例和签发公钥一致的签名证书，不授予组织成员身份。
+
+**R17 身份边界**：官网 `/v1/organizations` 及其子路由仅表示旧版官网容器。旧客户端的邀请、成员、Skill、环境、主机和 P2P 接口保留兼容，不得作为独立 `/v1/org/*` 的认证、迁移或授权凭据。官网组织面板仅按需查询旧容器摘要，不自动拉取成员或私有资产；模板发布与共享项目新建不再手填组织 ID。迁移前须核对源资产清单、原负责人、目标实例公钥及目标组织授权，未确认时保持原状，不按同名账号或同名组织推断归属。
+
+`POST /v1/fade/org-instances/refund-status` 是独立的组织服务查询，不使用买方或成员会话。`LicenseRefundQuery` 仅含原始 `signed_license`、每次新生成的 32 位十六进制 `nonce`。`LicenseRefundStatus` 仅含 `refunded`、标准 Base64 `signature_b64`。签发方使用 Ed25519 签署 UTF-8 `wpmmcc-refund-v1:{原证的 signature_b64}:{nonce}:{true 或 false}`（布尔值为小写英文，无空格）。随机数格式错误 400，原证验签失败 403，账本无法核对 409。组织服务用预置公钥验证原证及响应，仅更新仍与请求一致的本地授权。失联或验签失败不复权，`false` 不证明有效、激活或唯一部署。
+
+**Q07**：组织管理员经内部审批后从 `/v1/org/templates/{template_id}/public-bundle` 导出签名包。`POST /v1/org-templates/public-submissions` 提交 `public_submission_bundle`、`org_approval_signature_b64`、`org_public_key_b64`，签名覆盖紧凑序列化的 JSON 包（含原 `license_id`、实例、模板、名称、类型、版本和脱敏标记）。缺字段 400，签名或授权不符 403，重复签名 409。客户端须取得 `pending_review` 和非空单号，不等于已公开。官网超级管理员或模板审核员向 `/v1/admin/org-templates/public-submissions/{id}/decide` 提交布尔 `approved`。批准前复核原包、付款、有效期和激活公钥；旧包缺授权标识、已退款或再购换证不得批准，可拒绝后重新申请。单号不存在 404，已决定 409。公开列表只返回已批准版本的独立元数据，不公开私库。
+
+**R16 组织管理界面**：组织服务同源提供 `/console`、`/console/app.js`、`/console/style.css`，不是官网管理入口。`GET /v1/org/auth/me` 增加 `console_actions`，返回当前成员拥有的管理界面相关 `FadeAction` 字符串数组，授权状态另由 `license_state` 限制。成员、部门、设备列表要求 `member_and_device_manage`，审计、撤权与备份列表要求 `audit_read`。项目列表按元数据权限和项目范围过滤。登录不接受官网会话，组织端逐请求核验。
+
+`POST /v1/org/backups/{id}/restore-isolated` 仅供具备 `backup_restore` 权限、授权未受限的组织会话使用。请求提交 `sha256`（对应备份记录的摘要），不接受用户指定的文件系统路径作为恢复目标。服务端核对记录、文件、组织身份、数据库完整性和空会话，成功返回 `ok=true`、`directory` 和 `switched=false`。格式错误 400，无会话 401，权限不足 403，无记录 404，摘要不符、目录冲突或恢复失败 409。若已生成副本但审计失败，返回 500 `RESTORE_AUDIT`，不得重复覆盖。详见[组织管理说明](fade/org-console.md)。
+
+**R18/R19 实例授权 HTTP 契约（沙箱，非 MCP 工具）**：官网 `/v1/fade/org-instances` 下的购买、结算、激活、退款及列表都使用购买者 Bearer 会话。组织侧 `/v1/org/license/activate` 仅用于初始化前首次安装，`/v1/org/bootstrap` 独立创建管理员，两者需 `x-org-bootstrap-token`；`/v1/org/license/renew` 仅接受有续费权限的组织会话。组织端从独立配置取得可信签发公钥，核对实例、可选组织、签名、年度类型及生效区间 `[issued_at, expires_at)`。过期只限制变更，官网短时失联不等于过期。
+
+组织响应的 `org_public_key_b64` 和 `activation_signature_b64` 分别为实例公钥和实例对 UTF-8 `wpmmcc-activate-v1:{license_id}:{org_instance_id}` 的 Ed25519 签名（标准 Base64）。买方核对后连同这两个 ID 提交官网 `POST /v1/fade/org-instances/activate`。无会话 401，非本人授权 404，缺证明、验签失败或失效 403，已绑定其他公钥 409，同公钥重复确认返回原时间。通用支付回调与管理员退款不处理实例订单。退款后列表不再返回该证书；再购重新签发，保留原实例公钥限制，不继承已退时长。官网记录不等于组织已收到撤销通知。操作与限制见[实例授权说明](fade/instance-license.md)。
+
+依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面新增 16 项 `fade.*` 命令（仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 严格维持 `MCP_CONTRACT_VERSION = "2.1"` 的 11 个 L0–L2 工具与 0 个 L3 工具不变）：
+
+| 命令 ID (`command_id`) | 权限等级与幂等类别 | 用途与不变量 |
+|---|---|---|
+| `fade.workspace.list` | `L0Read` (`PureRead`) | 列出个人空间（免登录默认启用）及已连接的全部独立组织工作空间、成员授权快照与资产归属信封。 |
+| `fade.workspace.connect_org` | `L2ControlledExec` (`ScopedMutate`) | 通过独立组织后台和成员账号登录，不跟随登录重定向。已绑定空间拒绝更换公钥或直接替换成员。组织会话须绑定当前设备才可注册、申请离线租约。重复注册返回已存记录，不修改权限。 |
+| `fade.workspace.switch` | `L1LocalSoftWrite` (`ScopedMutate`) | 切换前台活动工作空间，不中断后台其他空间的运行应用或任务，也不退出组织会话。 |
+| `fade.workspace.disconnect` | `L2ControlledExec` (`ScopedMutate`) | `disconnect` 先持久化本机锁定、移除会话和离线租约，再请求注销该组织会话。组织端未确认时返回 `EnvUnavailable`，不恢复本机访问；其他独立会话不受影响。`leave_org` 走撤权移交流程。 |
+| `fade.revocation.sync` | `L2ControlledExec` (`ScopedMutate`) | 同步成员/设备撤权单。常规 Owner 启动及每 30 秒、登录、桌面重联和任务执行及回写前核验。断网不得延长租约，到期时刻即失效。先锁定目标空间；有文件时须核对[组织接收签名](fade/revocation-handoff.md)后清源。按设备回执，清理失败保持锁定，已清理未确认只重送回执。列表查询不执行清理。 |
+| `fade.legacy.migrate` | `L3HighRiskApproval` (`L3Mutate`) | 核对旧资产记录、已登记空间和项目索引。仅有索引、归属不明或冲突的项目进入 `quarantined_ambiguous_ids`，不自动归个人，不移动或删除原件。项目列表、搜索和最近访问仅使用当前空间已核对的项目；MCP 另以会话绑定项目及实际根目录核对，不跟随桌面切换。 |
+| `fade.app.list` | `L0Read` (`PureRead`) | 按 `workspace_id` 列出应用、版本、部署、备份（含 `format_version`、`source_host_id`）及 `retained_app_data`（卸载后保留在本机的应用目录与卷登记，未删除）。本机 Compose 部署的运行/业务状态按实时引擎与探活覆盖（只读不落盘）。当前空间附 `remote_targets`（授权 SSH 目标的 `target_id`、`env_tier`），`remote_targets_available=false` 时禁用远端操作，不回退到本地。 |
+| `fade.app.install_direct` | 本地 `L2`，远端 `L3` | 远端须指定已登记的 `target_host_id`，测试和生产主机均需人工审批，并复核空间与主机权限。 |
+| `fade.project.publish_release` | `L2ControlledExec` (`ScopedMutate`) | 从同空间项目生成带制品摘要的不可变 `Release`，不强制等同已上线。 |
+| `fade.app.deploy_manage` | 探活、预览 `L0`；远端写入、删卷删项 `L3`；其余 `L2` | 远端启停、备份、卸载必须明确指定与部署一致的 `target_host_id`，缺失或不匹配即拒绝。恢复要求 `backup_id` 与新 `host_port`，不覆盖源卷。直连 `migrate` 指定本机 `deployment_id` 和远端 `target_host_id`，未给端口沿用源端口；`rollback` 指定当前远端部署与主机，备份后回到迁移前本机数据，不合并后续写入。两者均须确认地址变更。已有固定入口且不能验证切换时拒绝。 |
+| `fade.app.convert_to_project` | `L2ControlledExec` (`ScopedMutate`) | 执行 `Q08` 三重门禁校验（具备可修改源码、许可证允许修改、具备同空间权限），在原空间创建保留来源关联的开发项目。 |
+| `fade.template.catalog` | `L0Read` (`PureRead`) | 按当前空间身份与平台过滤官网公开模板、生态扩展及本组织已授权私有模板（严禁按模板 ID 越权直取他组织私库）。 |
+| `fade.org_template.manage` | `L2ControlledExec` (`ScopedMutate`) | 组织空间内创建/更新私有模板、内部审批，以及导出经组织签名的独立脱敏发布包提交官网审核（个人空间禁止制作私有模板）。 |
+| `fade.task.list` | `L0Read` (`PureRead`) | 按工作空间查询固定了 `(workspace_id, member_id, device_id, policy_version)` 的统一队列任务。 |
+| `fade.task.manage` | `L2ControlledExec` (`ScopedMutate`) | 正式模式 `formal` 与 `mock_test` 隔离。`dev_agent_probe` 要求 `AgentUse`，不指定项目，目标固定为 `workspace_root`。仅支持 `external_agent_bin=git`，执行 `git --version`，有效版本记 `tool_available`，不代表开发或验收成功。探测失败记 `FORMAL_TOOL_UNAVAILABLE`；正式开发已指定工具但尚无执行证据时记 `FORMAL_EXECUTION_UNVERIFIED`。终态任务不可取消。 |
+| `fade.project.export_guard` | `L3HighRiskApproval` (`L3Mutate`) | 执行 `Q05` 项目导出守卫：个人项目允许导出，组织项目默认拒绝导出（仅管理员显式按项目授权后放行）。 |

@@ -18,13 +18,16 @@ interface Props {
 }
 
 const CONTEXT_GUIDE: Record<
-  Exclude<GlobalViewId, "home">,
+  Exclude<GlobalViewId, "home" | "projects">,
   { titleKey: MessageKey; bodyKey: MessageKey }
 > = {
+  apps: { titleKey: "shellCtxAppsTitle", bodyKey: "shellCtxAppsBody" },
   templates: { titleKey: "shellCtxTemplatesTitle", bodyKey: "shellCtxTemplatesBody" },
   containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },
   servers: { titleKey: "shellCtxServersTitle", bodyKey: "shellCtxServersBody" },
   agents: { titleKey: "shellCtxAgentsTitle", bodyKey: "shellCtxAgentsBody" },
+  org_admin: { titleKey: "shellCtxOrgAdminTitle", bodyKey: "shellCtxOrgAdminBody" },
+  tasks: { titleKey: "shellCtxTasksTitle", bodyKey: "shellCtxTasksBody" },
   account: { titleKey: "shellCtxAccountTitle", bodyKey: "shellCtxAccountBody" },
   settings: { titleKey: "shellCtxSettingsTitle", bodyKey: "shellCtxSettingsBody" },
   cli: { titleKey: "shellCtxCliTitle", bodyKey: "shellCtxCliBody" },
@@ -43,7 +46,7 @@ export default function GlobalSidePanel({
 }: Props) {
   const { t } = useI18n();
 
-  if (activeGlobal === "home") {
+  if (activeGlobal === "home" || activeGlobal === "projects") {
     return (
       <ProjectRail
         projects={projects}

@@ -241,6 +241,7 @@ interface Props {
   sections?: readonly OverviewSection[];
   onOpenWizard?: () => void;
   wizardPrefill?: WizardTemplatePrefill | null;
+  onRequestInstallTask?: (repository: string) => void;
 }
 
 interface PendingL3Action {
@@ -313,6 +314,7 @@ export default function OverviewTab({
   sections,
   onOpenWizard,
   wizardPrefill,
+  onRequestInstallTask,
 }: Props) {
   const { t } = useI18n();
   const show = (sec: OverviewSection) => !sections || sections.includes(sec);
@@ -369,6 +371,7 @@ export default function OverviewTab({
   const [gitBranch, setGitBranch] = useState("");
   const [gitBaseDir, setGitBaseDir] = useState("");
   const [gitPreview, setGitPreview] = useState<GitDetectionDto | null>(null);
+  const [gitScanFailed, setGitScanFailed] = useState(false);
   const [containerCatalog, setContainerCatalog] = useState<CapabilityCatalogReportDto | null>(null);
   const [selectedArchetype, setSelectedArchetype] = useState<string | null>(null);
   const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
@@ -1246,6 +1249,7 @@ export default function OverviewTab({
     const dest = initDir.trim();
     const name = initName.trim();
     if (!repoUrl || (createProject && (!dest || !name || !gitPreview))) return;
+    setGitScanFailed(false);
     setWizardBusy(true);
     setStatusMsg(null);
     try {
@@ -1263,6 +1267,7 @@ export default function OverviewTab({
       });
       const data = res.data as { detection?: GitDetectionDto; project_dir?: string } | null;
       if (!res.ok || !data?.detection || (createProject && !data.project_dir)) {
+        setGitScanFailed(true);
         setStatusMsg(t("wizardGitFailed", { message: res.error?.message ?? t("issuesUnknownError") }));
         return;
       }
@@ -1272,6 +1277,7 @@ export default function OverviewTab({
         onProjectsChanged();
       }
     } catch (error) {
+      setGitScanFailed(true);
       setStatusMsg(t("wizardGitFailed", { message: error instanceof Error ? error.message : String(error) }));
     } finally {
       setWizardBusy(false);
@@ -1436,6 +1442,11 @@ export default function OverviewTab({
       }
     }
     setTemplateMode(wizardPrefill.mode);
+    if (wizardPrefill.mode === "git") {
+      setGitUrl(wizardPrefill.gitUrl ?? "");
+      setGitPreview(null);
+      setGitScanFailed(false);
+    }
     const nextPinnedId =
       wizardPrefill.mode === "official"
         ? (wizardPrefill.officialTemplateId ?? wizardPrefill.cloudTemplateId ?? null)
@@ -3088,6 +3099,7 @@ export default function OverviewTab({
                         onChange={(event) => {
                           setValue(event.target.value);
                           setGitPreview(null);
+                          setGitScanFailed(false);
                         }}
                         className="w-full rounded-lg border border-slate-200 bg-white p-2"
                       />
@@ -3105,6 +3117,13 @@ export default function OverviewTab({
                       className="rounded-lg bg-slate-900 px-3 py-2 font-medium text-white disabled:opacity-50">
                       {t(gitPreview && (!gitPreview.clone_ok || !gitPreview.scan_ok) ? "wizardGitRecover" : "wizardGitImport")}
                     </button>
+                    {onRequestInstallTask && (gitScanFailed || (gitPreview && (!gitPreview.clone_ok || !gitPreview.scan_ok))) && (
+                      <button type="button" disabled={wizardBusy}
+                        onClick={() => onRequestInstallTask(gitUrl.trim())}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-medium disabled:opacity-50">
+                        {t("templatesInstallTaskSave")}
+                      </button>
+                    )}
                   </div>
                   {wizardBusy && <p role="status">{t("wizardGitBusy")}</p>}
                 </div>

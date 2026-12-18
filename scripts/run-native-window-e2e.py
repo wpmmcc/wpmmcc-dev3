@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Real Native macOS/Desktop Tauri Window E2E Verification Harness.
+"""Real Native Tauri Window E2E Verification Harness.
 
 Spins up a local mock Tauri v2 updater manifest server, launches the real
 `wpmmcc-desktop` native binary in `--ui-e2e <report.json>` mode under an
-isolated `--profile native-win-e2e`, verifies real WKWebView DOM interactions,
+isolated `--profile native-win-e2e`, verifies real WebView DOM interactions,
 IPC commands, updater endpoint hits, DeepLink/BusEvent delivery, 3-step project
 wizard, i18n toggle, and all 8 project navigation views, then cleans up isolated
 profile and temp project directories.
@@ -22,19 +22,26 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
+import hashlib
 import http.server
 import json
 import os
 import pathlib
+import re
+import runpy
 import shutil
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+SIGNING = runpy.run_path(str(pathlib.Path(__file__).with_name("verify-release-signing.py")))
 
 DEFAULT_PROFILE = "native-win-e2e"
 MOCK_SIGNATURE = "dW50cnVzdGVkIGNvbW1lbnQ6IG1vY2s="
@@ -80,131 +87,25 @@ BUGGY_APP_HTML = """<!doctype html>
 """
 
 
-def resolve_openssl_bin() -> str:
-    candidates: list[str] = [
-        "/opt/homebrew/opt/openssl@3/bin/openssl",
-        "/usr/local/opt/openssl@3/bin/openssl",
-        "/opt/homebrew/opt/openssl@1.1/bin/openssl",
-        "/usr/local/opt/openssl@1.1/bin/openssl",
-    ]
-    which_bin = shutil.which("openssl")
-    if which_bin and which_bin not in candidates:
-        candidates.append(which_bin)
-    fallback: str | None = None
-    for cand in candidates:
-        if not cand or not pathlib.Path(cand).is_file():
-            continue
-        if fallback is None:
-            fallback = cand
-        try:
-            ver = subprocess.run([cand, "version"], capture_output=True, text=True, timeout=5)
-            out = (ver.stdout or "") + (ver.stderr or "")
-            if "OpenSSL 3." in out or "OpenSSL 1.1.1" in out:
-                return cand
-        except Exception:
-            continue
-    if fallback:
-        return fallback
-    raise RuntimeError("openssl CLI is required for Ed25519 registry signing in E2E tests")
-
-
-def generate_ed25519_keypair(tmp_dir: pathlib.Path) -> tuple[pathlib.Path, str]:
-    openssl_bin = resolve_openssl_bin()
-    priv_pem = tmp_dir / "trackb-ed25519.pem"
-    pub_der = tmp_dir / "trackb-ed25519.pub.der"
-    subprocess.run(
-        [openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", str(priv_pem)],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [
-            openssl_bin,
-            "pkey",
-            "-in",
-            str(priv_pem),
-            "-pubout",
-            "-outform",
-            "DER",
-            "-out",
-            str(pub_der),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    der_bytes = pub_der.read_bytes()
-    if len(der_bytes) < 32:
-        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
-    raw_pub_32 = der_bytes[-32:]
-    return priv_pem, base64.b64encode(raw_pub_32).decode("ascii")
-
-
 def sign_ed25519_registry_envelope(
-    priv_pem: pathlib.Path,
-    tmp_dir: pathlib.Path,
+    seed: bytes,
+    public: bytes,
     version: str,
     asset_kind: str,
     payload_json: str,
-    sequence: int | None = None,
 ) -> dict:
-    import hashlib
-    import time
-
-    openssl_bin = resolve_openssl_bin()
-    pub_der = tmp_dir / "registry-sign-pub.der"
-    subprocess.run(
-        [
-            openssl_bin,
-            "pkey",
-            "-in",
-            str(priv_pem),
-            "-pubout",
-            "-outform",
-            "DER",
-            "-out",
-            str(pub_der),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    der_bytes = pub_der.read_bytes()
-    if len(der_bytes) < 32:
-        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
-    key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
+    key_id = hashlib.sha256(public).hexdigest()
     now = int(time.time())
     issued_at = f"unix:{now}"
     expires_at = f"unix:{now + 30 * 24 * 60 * 60}"
-    seq = int(sequence) if sequence is not None else max(1, now)
-    if seq <= 0:
-        raise ValueError("registry envelope sequence must be > 0")
+    seq = max(1, now)
     schema_version = 2
     # REG-02 / CURRENT_ENVELOPE_SCHEMA_VERSION=2 canonical (issued_at + sequence bound).
     canonical = (
         f"wpmmcc-registry-v2\n{schema_version}\n{version}\n{asset_kind}\n{key_id}\n"
         f"{expires_at}\n{issued_at}\n{seq}\n{payload_json}"
     ).encode("utf-8")
-    msg_file = tmp_dir / "registry-sign-msg.bin"
-    sig_file = tmp_dir / "registry-sign-sig.bin"
-    msg_file.write_bytes(canonical)
-    subprocess.run(
-        [
-            openssl_bin,
-            "pkeyutl",
-            "-sign",
-            "-inkey",
-            str(priv_pem),
-            "-rawin",
-            "-in",
-            str(msg_file),
-            "-out",
-            str(sig_file),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    sig_bytes = sig_file.read_bytes()
-    if len(sig_bytes) != 64:
-        raise RuntimeError(f"Unexpected Ed25519 signature length: {len(sig_bytes)}")
+    sig_bytes, _ = SIGNING["ed25519_sign"](seed, canonical)
     return {
         "version": version,
         "asset_kind": asset_kind,
@@ -232,9 +133,7 @@ def format_ephemeral_minisign_updater_pubkey(raw_pub_b64: str) -> str:
     return base64.b64encode(outer_text).decode("ascii")
 
 
-def build_mock_helper_server(
-    tmp_dir: pathlib.Path,
-) -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
+def build_mock_helper_server() -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
     hits: list[str] = []
     hits_lock = threading.Lock()
     signed_envelope_box: dict[str, Any] = {}
@@ -271,6 +170,10 @@ def build_mock_helper_server(
                             "url": f"http://127.0.0.1:{port}/mock.tar.gz",
                         },
                         "windows-x86_64": {
+                            "signature": MOCK_SIGNATURE,
+                            "url": f"http://127.0.0.1:{port}/mock.tar.gz",
+                        },
+                        "windows-aarch64": {
                             "signature": MOCK_SIGNATURE,
                             "url": f"http://127.0.0.1:{port}/mock.tar.gz",
                         },
@@ -328,7 +231,9 @@ def build_mock_helper_server(
     port = int(server.server_address[1])
     helper_base = f"http://127.0.0.1:{port}"
 
-    priv_pem, pubkey_b64 = generate_ed25519_keypair(tmp_dir)
+    seed = os.urandom(32)
+    public = SIGNING["ed25519_public_key_from_seed"](seed)
+    pubkey_b64 = base64.b64encode(public).decode("ascii")
     dummy_valid_sha256 = "a" * 64
     uv_platforms = {
         plat: {
@@ -380,7 +285,7 @@ def build_mock_helper_server(
         separators=(",", ":"),
     )
     signed_envelope_box["envelope"] = sign_ed25519_registry_envelope(
-        priv_pem, tmp_dir, "2026.11.30", "mirrors.json", mirrors_payload
+        seed, public, "2026.11.30", "mirrors.json", mirrors_payload
     )
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -400,9 +305,61 @@ def safe_cleanup_path(path: pathlib.Path, allowed_markers: tuple[str, ...]) -> N
     shutil.rmtree(resolved, ignore_errors=True)
 
 
+def run_desktop(cmd: list[str], env: dict[str, str], timeout: int) -> tuple[int | None, bool]:
+    # Windows pipe readers can outlive the desktop if a WebView descendant inherits
+    # a write handle. A regular file lets us wait for the desktop, not for pipe EOF.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+        )
+        print(f"[INFO] Desktop PID {proc.pid}; deadline: {timeout}s", flush=True)
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            print(f"[FAIL] Desktop PID {proc.pid} exceeded {timeout}s; terminating", file=sys.stderr, flush=True)
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"[WARN] Could not terminate desktop PID {proc.pid}: {exc}", file=sys.stderr, flush=True)
+
+        size = os.fstat(output.fileno()).st_size
+        output.seek(0)
+        log = output.read(size).decode("utf-8", errors="replace").strip()
+        if log:
+            print(f"[INFO] Desktop output:\n{log}", flush=True)
+        return proc.returncode, timed_out
+
+
+def read_env_control_trace(profile_data_dir: pathlib.Path) -> list[dict]:
+    phases = deque(maxlen=64)
+    path = profile_data_dir / "native-env-control.trace"
+    pattern = re.compile(
+        r"([0-9]{1,16}) (Status|Prepare|Up|Down|Logs|Exec) "
+        r"(entered|recipe_loaded|context_start|context_ready|services_ready|status_ready|returned|"
+        r"provider_(?:mise|uv|caddy|other)_(?:detect_start|health_start|health_ready)) ([0-9]{1,16})"
+    )
+    try:
+        with path.open(encoding="utf-8", errors="replace") as source:
+            for line in source:
+                match = pattern.fullmatch(line.rstrip("\r\n"))
+                if match:
+                    seq, action, phase, elapsed = match.groups()
+                    phases.append({
+                        "sequence": int(seq), "action": action.lower(), "phase": phase,
+                        "elapsed_ms": int(elapsed),
+                    })
+    except OSError:
+        pass
+    return list(phases)
+
+
 def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    default_binary = repo_root / "target" / "debug" / "wpmmcc-desktop"
+    desktop_name = "wpmmcc-desktop.exe" if os.name == "nt" else "wpmmcc-desktop"
+    default_binary = repo_root / "target" / "debug" / desktop_name
 
     parser = argparse.ArgumentParser(description="Run native Tauri window E2E verification.")
     parser.add_argument(
@@ -429,6 +386,10 @@ def main() -> int:
         help="Optional durable path to copy native-window-e2e-report.json for CI artifacts",
     )
     parser.add_argument(
+        "--trace-env-control", action="store_true",
+        help="Collect phase timings from the diagnostic build of the Owner CLI",
+    )
+    parser.add_argument(
         "--cli-bin",
         type=pathlib.Path,
         default=None,
@@ -439,6 +400,8 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
 
     binary_path: pathlib.Path = args.binary.expanduser().resolve()
     if not binary_path.is_file():
@@ -477,30 +440,6 @@ def main() -> int:
             file=sys.stderr,
         )
 
-    # Fail fast when release binary was built without `--features ui-e2e`
-    # (otherwise `--ui-e2e` was historically ignored and the GUI hung forever).
-    try:
-        strings_proc = subprocess.run(
-            ["strings", str(binary_path)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        blob = (strings_proc.stdout or "") + (strings_proc.stderr or "")
-        if "finish_ui_e2e" not in blob:
-            print(
-                f"[FAIL] {binary_path} does not look like a `ui-e2e` build "
-                "(missing finish_ui_e2e). Rebuild with:\n"
-                "       cargo build -p wpmmcc-desktop --release --features ui-e2e",
-                file=sys.stderr,
-            )
-            return 2
-    except FileNotFoundError:
-        print("[WARN] `strings` not available; skipping ui-e2e feature preflight", file=sys.stderr)
-    except subprocess.TimeoutExpired:
-        print("[WARN] `strings` timed out; skipping ui-e2e feature preflight", file=sys.stderr)
-
     profile_name: str = args.profile
     home_dir = pathlib.Path.home()
     profile_data_dir = home_dir / f".wpmmcc-dev-{profile_name}"
@@ -517,7 +456,7 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="wpmmcc-native-win-e2e-") as tmpdir:
             tmp_path = pathlib.Path(tmpdir)
-            server, port, helper_hits, _thread, registry_pubkey = build_mock_helper_server(tmp_path)
+            server, port, helper_hits, _thread, registry_pubkey = build_mock_helper_server()
             helper_url = f"http://127.0.0.1:{port}"
             updater_url = f"{helper_url}/update.json"
 
@@ -528,6 +467,8 @@ def main() -> int:
             env["WPMMCC_UPDATER_PUBKEY"] = format_ephemeral_minisign_updater_pubkey(registry_pubkey)
             env["WPMMCC_E2E_HELPER_URL"] = helper_url
             env["WPMMCC_E2E_REGISTRY_PUBKEY"] = registry_pubkey
+            if args.trace_env_control:
+                env["WPMMCC_NATIVE_E2E_ENV_TRACE"] = "1"
             existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
             no_proxy_parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
             for item in ("127.0.0.1", "localhost"):
@@ -546,28 +487,34 @@ def main() -> int:
             ]
             print(f"[INFO] Launching native Tauri window E2E: {' '.join(cmd)}")
             print(f"[INFO] Mock helper base URL: {helper_url}")
-            print(f"[INFO] Mock updater endpoint: {updater_url}")
+            print(f"[INFO] Mock updater endpoint: {updater_url}", flush=True)
 
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=args.timeout,
-            )
+            try:
+                returncode, timed_out = run_desktop(cmd, env, args.timeout)
+            except OSError as exc:
+                print(f"[FAIL] Could not run native desktop: {exc}", file=sys.stderr)
+                return 1
+            print(f"[INFO] Desktop exit code: {returncode}", flush=True)
+            print(f"[INFO] Mock helper requests: {helper_hits}", flush=True)
 
-            print(f"[INFO] Process exited with code: {proc.returncode}")
-            if proc.stdout.strip():
-                print(f"[INFO] stdout:\n{proc.stdout.strip()}")
-            if proc.stderr.strip():
-                print(f"[INFO] stderr:\n{proc.stderr.strip()}")
-
-            if not report_path.is_file():
+            trace = read_env_control_trace(profile_data_dir) if args.trace_env_control else []
+            if args.trace_env_control:
+                print(f"[INFO] Owner environment phases: {json.dumps(trace)}", flush=True)
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
                 print(f"[FAIL] Report JSON was not created at {report_path}", file=sys.stderr)
                 return 1
+            except (OSError, ValueError) as exc:
+                print(f"[FAIL] Could not read report JSON at {report_path}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(report, dict):
+                print(f"[FAIL] Report JSON at {report_path} is not an object", file=sys.stderr)
+                return 1
+            if args.trace_env_control:
+                report["env_control_trace"] = trace
 
-            report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
-            print("[INFO] Native WKWebView E2E Report:")
+            print("[INFO] Native WebView E2E Report:")
             print(json.dumps(report, indent=2, ensure_ascii=False))
             if args.report_copy is not None:
                 copy_to = args.report_copy.expanduser().resolve()
@@ -601,7 +548,8 @@ def main() -> int:
             updater_check = report.get("updater_check") or {}
 
             checks: list[tuple[str, bool, str]] = [
-                ("exit_code == 0", proc.returncode == 0, f"exit_code={proc.returncode}"),
+                ("exited before deadline", not timed_out, f"timeout={args.timeout}s"),
+                ("exit_code == 0", returncode == 0, f"exit_code={returncode}"),
                 ("report.ok == True", report.get("ok") is True, f"ok={report.get('ok')}, error={report.get('error')}"),
                 (
                     "is_tauri_runtime == True",
@@ -717,8 +665,23 @@ def main() -> int:
                     f"updater_check={updater_check}",
                 ),
             ]
+            if args.trace_env_control:
+                status_phases: dict[int, set[str]] = {}
+                for row in trace:
+                    if row["action"] == "status":
+                        status_phases.setdefault(row["sequence"], set()).add(row["phase"])
+                expected_phases = {"status_ready"} | {
+                    f"provider_{name}_{phase}"
+                    for name in ("mise", "uv", "caddy")
+                    for phase in ("detect_start", "health_start", "health_ready")
+                }
+                checks.append((
+                    "Owner diagnostic recorded completed service status",
+                    any(expected_phases <= phases for phases in status_phases.values()),
+                    f"tracked_phases={len(trace)}",
+                ))
 
-            print("\n=== Native macOS Tauri Window E2E Check Summary ===")
+            print("\n=== Native Tauri Window E2E Check Summary ===")
             all_passed = True
             for label, passed, detail in checks:
                 mark = "PASS" if passed else "FAIL"
@@ -729,7 +692,7 @@ def main() -> int:
             if not all_passed:
                 return 1
 
-            print("\n[PASS] All native macOS Tauri WKWebView E2E checks passed!")
+            print("\n[PASS] All native Tauri WebView E2E checks passed!")
             return 0
     finally:
         if server is not None:

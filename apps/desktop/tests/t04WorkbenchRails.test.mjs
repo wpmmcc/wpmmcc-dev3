@@ -49,6 +49,14 @@ test("SSR ContainersView / ServersView / AgentsView mount chrome + focused panel
   const containersHtml = renderWithLocale(
     "en",
     createElement(ContainersView, {
+      projects: [
+        { project_id: "p1", name: "Demo", root_path: "/fixture/demo", exists_on_disk: true },
+        { project_id: "p2", name: "Missing", root_path: "/fixture/missing", exists_on_disk: false },
+      ],
+      dockerStatus: { cli_available: true, daemon_reachable: false },
+      onCreateProject: () => {},
+      onOpenEngineSettings: () => {},
+      onOpenServers: () => {},
       runningServices: [
         {
           project_id: "p1",
@@ -68,6 +76,10 @@ test("SSR ContainersView / ServersView / AgentsView mount chrome + focused panel
   );
   assert.ok(containersHtml.includes('data-testid="containers-workbench"'));
   assert.ok(containersHtml.includes('data-testid="containers-svc-web"'));
+  assert.match(containersHtml, /<option value="\/fixture\/demo">Demo<\/option>/);
+  assert.doesNotMatch(containersHtml, /\/fixture\/missing/);
+  assert.ok(containersHtml.includes(MESSAGES.en.dockerStatusStoppedBadge));
+  assert.ok(containersHtml.includes(MESSAGES.en.containersCreateProject));
 
   const serversHtml = renderWithLocale(
     "en",
@@ -78,10 +90,21 @@ test("SSR ContainersView / ServersView / AgentsView mount chrome + focused panel
 
   const agentsHtml = renderWithLocale(
     "en",
-    createElement(AgentsView, { projectDir: "", refreshToken: 0 })
+    createElement(AgentsView, {
+      projectDir: "",
+      refreshToken: 0,
+      tools: [
+        { name: "rg", installed: true, resolved_path: "/fixture/bin/rg" },
+        { name: "jq", installed: false, resolved_path: null },
+      ],
+      probingTools: false,
+      onProbeTools: () => {},
+    })
   );
   assert.ok(agentsHtml.includes('data-testid="agents-workbench"'));
   assert.ok(agentsHtml.includes('data-testid="agent-adapters-section"'));
+  assert.match(agentsHtml, /<code>rg<\/code>.*?>Found<\/span>/);
+  assert.match(agentsHtml, /<code>jq<\/code>.*?>Not found<\/span>/);
 });
 
 test("SSR AppChrome exposes activity buttons for containers/servers/agents", () => {

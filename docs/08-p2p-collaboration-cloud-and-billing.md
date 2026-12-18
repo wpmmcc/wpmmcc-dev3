@@ -98,6 +98,7 @@ flowchart LR
      * **组织模型**：`organizations` / `org_members`（`owner`|`admin`|`member`|`guest`，guest 亦占席）/ `org_invitations`；创建组织与接受邀请均要求有效席位；共享项目挂 `org_id`。
      * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**；组织与共享项目均走邀请同意制。
      * **完整邀请收件箱闭环**：组织邀请与共享项目邀请（`POST …/invitations`、收件箱、accept/decline）；对未注册、无席位或已禁用账号统一脱敏受理提示，叠加频控。
+     * **共享项目成员权限**：官网成员管理根据成员列表中的 `owner` / `collaborator` 角色显示操作。所有者可移除成员或确认将所有权转给有效付费协作者（`POST …/transfer-ownership`），转移后原所有者成为协作者。协作者可确认退出（`POST …/leave`），所有者不能直接退出。服务端校验资格并提高项目 `key_epoch`，不改组织角色、席位或订单。
   3. **席位配额仲裁器与模板/Skill 组织 ACL（`K02` / `K03`）**：
      * 硬性执行**席位**期限检查、组织级 `shared_projects ≤ 100`、成员 ⊆ 组织、设备并发 **3–5** 台及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**（按席位订阅）。
      * 模板 `visibility` 含 `free_public` / `designated_paid` / **`org`**；组织成员对 `org` 模板默认 acquire；Skill 仅组织库元数据 + 签名包 CDN 分发（**无云端执行面**）。

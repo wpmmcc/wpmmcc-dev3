@@ -48,6 +48,11 @@ struct Cli {
 enum Commands {
     /// Run host hardware, disk, proxy, and runtime readiness probe.
     Doctor,
+    /// Dispatch a FADE workspace/application/template/revocation command via OwnerClient (`F01-02`).
+    Fade {
+        #[arg(long)]
+        request_json: String,
+    },
     /// Race candidate download/package mirrors concurrently.
     MirrorTest {
         #[arg(long, default_value = "auto")]
@@ -909,6 +914,12 @@ enum TemplateSub {
             action = clap::ArgAction::Set
         )]
         clean_skeleton: bool,
+        /// Explicitly include or omit author project documentation and configuration.
+        #[arg(long = "include-docs-config", num_args = 0..=1, default_missing_value = "true")]
+        include_docs_config: Option<bool>,
+        /// Include reusable task data without the original project’s live workflow state.
+        #[arg(long = "include-task-data", num_args = 0..=1, default_missing_value = "true")]
+        include_task_data: Option<bool>,
         #[arg(long = "managed-path")]
         managed_paths: Vec<String>,
         /// Optional JSON file declaring template migration rules (`{"renames":[{"from":"...","to":"..."}]}`).
@@ -1248,23 +1259,53 @@ enum HwSub {
 
 #[derive(Subcommand)]
 enum SkillSub {
-    /// Search 7,917 governed ecosystem Skills/MCP/Plugins (`模板 -> Skill`).
+    /// Search Official Cloud-Managed Skills/MCP/Plugins (`模板 -> Skill`).
     Search {
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
+        category_id: Option<String>,
+        #[arg(long)]
         kind: Option<String>,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force_sync: bool,
         #[arg(long, default_value_t = 1)]
         page: u32,
         #[arg(long, default_value_t = 12)]
         page_size: u32,
     },
-    /// Run 6-gate supply-chain verification and mount a Skill to target Agents.
+    /// Run 6-gate supply-chain verification and mount a Skill/MCP/Plugin to target Agents.
     VerifyMount {
         #[arg(long)]
         skill_id: String,
-        #[arg(long, default_value = "claude-code")]
-        agent: String,
+        #[arg(long = "agent", default_values_t = vec!["claude-code".to_string()])]
+        agents: Vec<String>,
+        #[arg(long = "target-project-dir")]
+        target_project_dir: Option<String>,
+    },
+    /// Upgrade an installed Skill/MCP/Plugin after 6-gate verification (with atomic rollback).
+    Upgrade {
+        #[arg(long)]
+        skill_id: String,
+        #[arg(long = "agent", default_values_t = vec!["claude-code".to_string()])]
+        agents: Vec<String>,
+        #[arg(long = "target-project-dir")]
+        target_project_dir: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Cleanly uninstall a mounted Skill/MCP/Plugin (`L3HumanOnly`, requires `--ui-ticket`).
+    Uninstall {
+        #[arg(long = "extension-id", visible_alias = "slug")]
+        extension_id_or_slug: String,
+        #[arg(long = "agent")]
+        agents: Vec<String>,
+        #[arg(long = "target-project-dir")]
+        target_project_dir: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// List official skills (no user upload).
     Catalog,
@@ -1274,8 +1315,8 @@ enum SkillSub {
         skill_id: String,
         #[arg(long, default_value = "user")]
         scope: String,
-        #[arg(long)]
-        project_dir: Option<String>,
+        #[arg(from_global)]
+        project_dir: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -1575,6 +1616,12 @@ enum OssSub {
         query: Option<String>,
         #[arg(long)]
         category: Option<String>,
+        #[arg(long)]
+        delivery_form: Option<String>,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force_sync: bool,
         #[arg(long, default_value_t = 1)]
         page: u32,
         #[arg(long, default_value_t = 12)]
@@ -1640,10 +1687,26 @@ enum AdeSub {
     List {
         #[arg(long)]
         project_id: Option<String>,
+        #[arg(long)]
+        scope_kind: Option<String>,
+        #[arg(long)]
+        target_id: Option<String>,
     },
     Assign {
         #[arg(long)]
+        scope_kind: Option<String>,
+        #[arg(long)]
         dir: Option<String>,
+        #[arg(long)]
+        app_id: Option<String>,
+        #[arg(long)]
+        deployment_id: Option<String>,
+        #[arg(long)]
+        container_id: Option<String>,
+        #[arg(long)]
+        env_stage: Option<String>,
+        #[arg(long)]
+        lifecycle_mode: Option<String>,
         #[arg(long, default_value = "board_task")]
         kind: String,
         #[arg(long)]
@@ -1654,6 +1717,8 @@ enum AdeSub {
         agent: String,
         #[arg(long, default_value = "完成任务并补充验收测试")]
         rules: String,
+        #[arg(long)]
+        follow_up: Option<String>,
     },
     Execute {
         #[arg(long)]
@@ -2319,6 +2384,17 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
     let req = match command {
         Commands::Owner { .. } => unreachable!(),
         Commands::Doctor => CommandRequest::HwDoctor,
+        Commands::Fade { request_json } => {
+            let parsed: CommandRequest = serde_json::from_str(&request_json).unwrap_or_else(|e| {
+                eprintln!("Invalid FADE CommandRequest JSON: {e}");
+                std::process::exit(2);
+            });
+            if !parsed.command_id().starts_with("fade.") {
+                eprintln!("`wpmmcc-dev fade` only accepts `fade.*` commands");
+                std::process::exit(2);
+            }
+            parsed
+        }
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
         Commands::MirrorPreset { action } => match action {
             MirrorPresetSub::Get => CommandRequest::MirrorPresetGet,
@@ -2804,6 +2880,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 version,
                 description,
                 clean_skeleton,
+                include_docs_config,
+                include_task_data,
                 managed_paths,
                 migrations_file,
                 primary_category,
@@ -2820,6 +2898,14 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     version,
                     description,
                     clean_skeleton,
+                    content: if include_docs_config.is_some() || include_task_data.is_some() {
+                        Some(wpmmcc_protocol::TemplatePackContent {
+                            include_docs_config: include_docs_config.unwrap_or(true),
+                            include_task_data: include_task_data.unwrap_or(false),
+                        })
+                    } else {
+                        None
+                    },
                     extra_managed_paths: managed_paths,
                     migrations,
                     primary_category,
@@ -3137,17 +3223,43 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             },
         },
         Commands::Skill { action } => match action {
-            SkillSub::Search { query, kind, page, page_size } => CommandRequest::SkillCatalogSearch {
+            SkillSub::Search { query, category_id, kind, api_url, force_sync, page, page_size } => CommandRequest::SkillCatalogSearch {
                 query,
-                category_id: None,
+                category_id,
                 kind,
+                api_base_url: api_url,
+                force_sync: Some(force_sync),
                 page: Some(page),
                 page_size: Some(page_size),
             },
-            SkillSub::VerifyMount { skill_id, agent } => CommandRequest::SkillVerifyAndMount {
+            SkillSub::VerifyMount { skill_id, agents, target_project_dir } => CommandRequest::SkillVerifyAndMount {
                 skill_id,
-                target_agents: vec![agent],
+                target_agents: agents,
                 inline_content_override: None,
+                project_dir_override: target_project_dir,
+            },
+            SkillSub::Upgrade {
+                skill_id,
+                agents,
+                target_project_dir,
+                scope,
+            } => CommandRequest::SkillUpgrade {
+                skill_id,
+                target_agents: agents,
+                inline_content_override: None,
+                project_dir_override: target_project_dir,
+                scope,
+            },
+            SkillSub::Uninstall {
+                extension_id_or_slug,
+                agents,
+                target_project_dir,
+                scope,
+            } => CommandRequest::SkillUninstall {
+                extension_id_or_slug,
+                target_agents: agents,
+                project_dir_override: target_project_dir,
+                scope,
             },
             SkillSub::Catalog => CommandRequest::SkillCatalog,
             SkillSub::Import {
@@ -3158,7 +3270,21 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             } => CommandRequest::SkillImport {
                 skill_id,
                 scope,
-                project_dir,
+                project_dir: project_dir
+                    .map(|path| {
+                        path.into_os_string().into_string().map_err(|_| {
+                            (
+                                "skill.import",
+                                CommandError {
+                                    code: ErrorCode::ValidationFailed,
+                                    message: "--project-dir must be valid UTF-8".to_string(),
+                                    hint: "Specify a UTF-8 project path.".to_string(),
+                                    retryable: false,
+                                },
+                            )
+                        })
+                    })
+                    .transpose()?,
                 force,
             },
         },
@@ -3374,7 +3500,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             ServerSub::Remove { id, force } => CommandRequest::ServerRemove { server_id: id, force },
         },
         Commands::Oss { action } => match action {
-            OssSub::Search { query, category, page, page_size } => CommandRequest::OssCatalogSearch { query, category, page: Some(page), page_size: Some(page_size) },
+            OssSub::Search { query, category, delivery_form, api_url, force_sync, page, page_size } => CommandRequest::OssCatalogSearch { query, category, delivery_form, api_base_url: api_url, force_sync: Some(force_sync), page: Some(page), page_size: Some(page_size) },
             OssSub::Probe { target } => CommandRequest::OssRepoProbe { git_url_or_path: target },
             OssSub::Install { name, git_url, container_id, auto_create_container, preset, agent, delegate_agent } => CommandRequest::OssRepoInstall {
                 repo_name: name,
@@ -3410,18 +3536,40 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             },
         },
         Commands::Ade { action } => match action {
-            AdeSub::List { project_id } => CommandRequest::AdeTaskList { filter_project_id: project_id },
-            AdeSub::Assign { dir, kind, item_id, title, agent, rules } => CommandRequest::AdeTaskAssign {
+            AdeSub::List { project_id, scope_kind, target_id } => CommandRequest::AdeTaskList {
+                filter_project_id: project_id,
+                filter_scope_kind: scope_kind,
+                filter_target_id: target_id,
+            },
+            AdeSub::Assign {
+                scope_kind,
+                dir,
+                app_id,
+                deployment_id,
+                container_id,
+                env_stage,
+                lifecycle_mode,
+                kind,
+                item_id,
+                title,
+                agent,
+                rules,
+                follow_up,
+            } => CommandRequest::AdeTaskAssign {
+                scope_kind,
                 target_project_dir: dir,
+                app_id,
+                deployment_id,
+                lifecycle_mode,
                 item_kind: kind,
                 item_id,
                 title,
                 assigned_agent_id: agent,
-                container_id: None,
-                env_stage: Some("dev".into()),
+                container_id,
+                env_stage: env_stage.or_else(|| Some("dev".into())),
                 execution_rules: rules,
                 status: None,
-                follow_up_message: None,
+                follow_up_message: follow_up,
             },
             AdeSub::Execute { assignment_id, simulate_quota_failover, skill } => CommandRequest::AdeTaskExecute {
                 assignment_id,
@@ -3513,6 +3661,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                         panel_api_token: args.panel_api_token,
                         capabilities: args.capabilities,
                         labels: args.labels,
+                        public_port_map: None,
                     }
                 }
                 RemoteTargetSub::Remove {
@@ -3851,6 +4000,35 @@ fn print_brief_one_pager(env: &CommandEnvelope<serde_json::Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_import_reuses_global_project_dir() {
+        let path = r"C:\Users\RUNNER~1\AppData\Local\Temp\Skill fixture";
+        let import = [
+            "skill",
+            "import",
+            "--skill-id",
+            "wpmmcc-workflow",
+            "--scope",
+            "project",
+        ];
+        let global = ["--project-dir", path];
+        for options in [
+            [global.as_slice(), import.as_slice()],
+            [import.as_slice(), global.as_slice()],
+        ] {
+            let args = ["wpmmcc-dev"]
+                .into_iter()
+                .chain(options.into_iter().flatten().copied());
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.project_dir.as_deref(), Some(std::path::Path::new(path)));
+            assert!(matches!(
+                build_command_request(cli.command).unwrap(),
+                CommandRequest::SkillImport { scope, project_dir: Some(dir), .. }
+                    if scope == "project" && dir == path
+            ));
+        }
+    }
 
     #[test]
     fn parses_beta1_cloud_and_p2p_network_subcommands() {
@@ -4739,6 +4917,36 @@ mod tests {
             CommandRequest::P2pSyncPack {
                 use_baseline: Some(false),
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn template_pack_content_flags_override_legacy_skeleton_independently() {
+        let base = ["wpmmcc-dev", "template", "pack", "--output", "/tmp/out.tplpkg",
+            "--id", "fixture", "--name", "Fixture"];
+        let request = |flags: &[&str]| {
+            let args = base.iter().chain(flags).copied();
+            build_command_request(Cli::try_parse_from(args).unwrap().command).unwrap()
+        };
+        assert!(matches!(
+            request(&[]),
+            CommandRequest::TemplatePack { content: None, clean_skeleton: true, .. }
+        ));
+        assert!(matches!(
+            request(&["--include-docs-config=false", "--include-task-data=true"]),
+            CommandRequest::TemplatePack {
+                content: Some(wpmmcc_protocol::TemplatePackContent {
+                    include_docs_config: false, include_task_data: true,
+                }), ..
+            }
+        ));
+        assert!(matches!(
+            request(&["--include-task-data"]),
+            CommandRequest::TemplatePack {
+                content: Some(wpmmcc_protocol::TemplatePackContent {
+                    include_docs_config: true, include_task_data: true,
+                }), ..
             }
         ));
     }

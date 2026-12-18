@@ -4,6 +4,7 @@
 //! Trust policy (T11 / TA-04): when `host_key_sha256` is unset, complete KEX only to observe the
 //! fingerprint, then refuse authentication so credentials are never sent to an unpinned host.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode
 use russh::{ChannelMsg, Disconnect, client};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use wpmmcc_protocol::RemoteNodeProbeDto;
@@ -21,7 +23,8 @@ use crate::error::RemoteDeployError;
 
 const MAX_REMOTE_OUTPUT_BYTES: usize = 512 * 1024;
 const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
+const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(360);
+const SFTP_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 /// Captured result of a single remote SSH command execution (already secret-redacted).
 #[derive(Debug, Clone)]
@@ -112,7 +115,9 @@ impl SshClientSession {
             mismatched: Arc::clone(&mismatched),
         };
         let cfg = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(30)),
+            inactivity_timeout: Some(Duration::from_secs(300)),
+            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_max: 6,
             ..Default::default()
         };
 
@@ -214,6 +219,17 @@ impl SshClientSession {
         command: &str,
         auth: Option<&ResolvedTargetAuth>,
     ) -> Result<SshExecOutput, RemoteDeployError> {
+        self.exec_redacted_with_timeout(command, auth, SSH_EXEC_TIMEOUT)
+            .await
+    }
+
+    /// Execute a command remotely with an explicit timeout, bounded capture & secret redaction.
+    pub async fn exec_redacted_with_timeout(
+        &mut self,
+        command: &str,
+        auth: Option<&ResolvedTargetAuth>,
+        exec_timeout: Duration,
+    ) -> Result<SshExecOutput, RemoteDeployError> {
         let mut channel = self
             .handle
             .channel_open_session()
@@ -228,7 +244,7 @@ impl SshClientSession {
         let mut stderr_buf: Vec<u8> = Vec::new();
         let mut exit_code: Option<u32> = None;
 
-        timeout(SSH_EXEC_TIMEOUT, async {
+        timeout(exec_timeout, async {
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { ref data } => {
@@ -254,7 +270,10 @@ impl SshClientSession {
         })
         .await
         .map_err(|_| {
-            RemoteDeployError::ExecutionFailed("SSH 远端命令执行超时 (120s)".to_string())
+            RemoteDeployError::ExecutionFailed(format!(
+                "SSH 远端命令执行超时 ({}s)",
+                exec_timeout.as_secs()
+            ))
         })?;
 
         let raw_out = String::from_utf8_lossy(&stdout_buf);
@@ -277,7 +296,13 @@ impl SshClientSession {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| RemoteDeployError::ExecutionFailed(format!("请求 SFTP 子系统失败: {e}")))?;
-        SftpSession::new(channel.into_stream())
+        let sftp_cfg = russh_sftp::client::Config {
+            request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
+            max_concurrent_reads: 8,
+            max_concurrent_writes: 8,
+            ..Default::default()
+        };
+        SftpSession::new_with_config(channel.into_stream(), sftp_cfg)
             .await
             .map_err(|e| RemoteDeployError::ExecutionFailed(format!("初始化 SFTP 会话失败: {e}")))
     }
@@ -325,6 +350,127 @@ impl SshClientSession {
             RemoteDeployError::ExecutionFailed(format!("SFTP 关闭 `{remote_path}` 失败: {e}"))
         })?;
         Ok(())
+    }
+
+    /// Stream a local regular file to a unique remote temporary file, then atomically rename it.
+    /// Returns the uploaded byte count and SHA-256 without buffering the artifact in memory.
+    pub async fn sftp_upload_file(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        max_bytes: u64,
+    ) -> Result<(u64, String), RemoteDeployError> {
+        let metadata = std::fs::symlink_metadata(local_path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > max_bytes {
+            return Err(RemoteDeployError::InvalidParam("上传源必须是大小受限的普通文件".into()));
+        }
+        let mut local = tokio::fs::File::open(local_path).await?;
+        let temporary = format!("{remote_path}.{}.upload", uuid::Uuid::new_v4().simple());
+        let sftp = self.open_sftp().await?;
+        let mut remote = sftp.open_with_flags(
+            &temporary,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        ).await.map_err(|e| RemoteDeployError::ExecutionFailed(format!("创建远端上传文件失败: {e}")))?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let transfer = async {
+            loop {
+                let read = local.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                total = total.checked_add(read as u64)
+                    .ok_or_else(|| RemoteDeployError::ExecutionFailed("上传大小溢出".into()))?;
+                if total > max_bytes {
+                    return Err(RemoteDeployError::ExecutionFailed("上传超过允许大小".into()));
+                }
+                remote.write_all(&buffer[..read]).await
+                    .map_err(|e| RemoteDeployError::ExecutionFailed(format!("远端流式写入失败: {e}")))?;
+                hash.update(&buffer[..read]);
+            }
+            if total != metadata.len() {
+                return Err(RemoteDeployError::ExecutionFailed("上传源长度已改变".into()));
+            }
+            remote.flush().await
+                .map_err(|e| RemoteDeployError::ExecutionFailed(format!("远端上传刷盘失败: {e}")))?;
+            remote.shutdown().await
+                .map_err(|e| RemoteDeployError::ExecutionFailed(format!("远端上传关闭失败: {e}")))?;
+            sftp.rename(&temporary, remote_path).await
+                .map_err(|e| RemoteDeployError::ExecutionFailed(format!("远端上传提交失败: {e}")))?;
+            Ok(())
+        }.await;
+        if let Err(err) = transfer {
+            sftp.remove_file(&temporary).await.map_err(|_| {
+                RemoteDeployError::ExecutionFailed("上传失败且暂存文件清理失败".into())
+            })?;
+            return Err(err);
+        }
+        Ok((total, format!("{:x}", hash.finalize())))
+    }
+
+    /// Stream a remote regular file into a new local file with a 0600 temporary file and digest verification data.
+    pub async fn sftp_download_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        max_bytes: u64,
+    ) -> Result<(u64, String), RemoteDeployError> {
+        let parent = local_path.parent()
+            .ok_or_else(|| RemoteDeployError::InvalidParam("下载目标缺少父目录".into()))?;
+        std::fs::create_dir_all(parent)?;
+        if std::fs::symlink_metadata(local_path).is_ok() {
+            return Err(RemoteDeployError::VersionConflict("下载目标已存在，拒绝覆盖".into()));
+        }
+        let sftp = self.open_sftp().await?;
+        let metadata = sftp.symlink_metadata(remote_path).await
+            .map_err(|e| RemoteDeployError::ExecutionFailed(format!("读取远端文件属性失败: {e}")))?;
+        if !metadata.is_regular() || metadata.len() > max_bytes {
+            return Err(RemoteDeployError::InvalidParam("远端备份不是大小受限的普通文件".into()));
+        }
+        let mut remote = sftp.open_with_flags(remote_path, OpenFlags::READ).await
+            .map_err(|e| RemoteDeployError::ExecutionFailed(format!("打开远端下载文件失败: {e}")))?;
+        let temporary = local_path.with_extension(format!("{}.download", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temporary)?;
+        let mut guard = wpmmcc_pm_engine::fs_atomic::TempFileGuard::new(temporary);
+        let mut local = tokio::fs::File::from_std(file);
+        let mut buffer = [0u8; 64 * 1024];
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let transfer = async {
+            loop {
+                let read = remote.read(&mut buffer).await
+                    .map_err(|e| RemoteDeployError::ExecutionFailed(format!("远端流式读取失败: {e}")))?;
+                if read == 0 {
+                    break;
+                }
+                total = total.checked_add(read as u64)
+                    .ok_or_else(|| RemoteDeployError::ExecutionFailed("下载大小溢出".into()))?;
+                if total > max_bytes {
+                    return Err(RemoteDeployError::ExecutionFailed("下载超过允许大小".into()));
+                }
+                local.write_all(&buffer[..read]).await?;
+                hash.update(&buffer[..read]);
+            }
+            if total != metadata.len() {
+                return Err(RemoteDeployError::ExecutionFailed("下载文件长度不匹配".into()));
+            }
+            local.sync_all().await?;
+            Ok(())
+        }.await;
+        drop(local);
+        transfer?;
+        std::fs::hard_link(guard.path(), local_path)?;
+        std::fs::remove_file(guard.path())?;
+        guard.defuse();
+        Ok((total, format!("{:x}", hash.finalize())))
     }
 
     /// Check whether a remote file exists over SFTP without mutating it.
@@ -616,6 +762,7 @@ mod tests {
             arch: None,
             capabilities: vec![],
             labels: vec![],
+            public_port_map: Default::default(),
             ssh_config: Some(crate::config::StoredSshConfig {
                 enabled: true,
                 port,
@@ -636,6 +783,71 @@ mod tests {
             ssh_password: Some("pw-1234".into()),
             panel_api_token: None,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "run with scripts/verify-q03-local-sshd.py --mode system-sshd"]
+    async fn q03_system_sshd_handshake_and_brokered_auth() {
+        use crate::broker::{load_target_auth, store_target_secrets};
+        use wpmmcc_pm_engine::secrets::SecretBackend;
+
+        let fixture = std::path::PathBuf::from(
+            std::env::var_os("WPMMCC_Q03_FIXTURE").expect("missing isolated sshd fixture"),
+        );
+        let read = |name: &str| std::fs::read_to_string(fixture.join(name)).unwrap();
+        let port: u16 = read("port").trim().parse().unwrap();
+        let fingerprint = read("fingerprint").trim().to_owned();
+        let mut target = sample_target(port, None);
+        target.ssh_config.as_mut().unwrap().username = read("username").trim().to_owned();
+        let secrets = SecretBackend::for_profile("q03-fixture", &fixture);
+        store_target_secrets(
+            &secrets,
+            &target.target_id,
+            Some(&read("client")),
+            None,
+            None,
+            None,
+        )
+        .expect("store generated SSH key in the isolated profile");
+        let auth = load_target_auth(&secrets, &target.target_id).unwrap();
+
+        let unpinned = SshClientSession::connect(&target, &auth).await;
+        assert!(
+            matches!(unpinned, Err(RemoteDeployError::HostKeyNotPinned { observed_sha256 })
+            if observed_sha256 == fingerprint)
+        );
+        target.ssh_config.as_mut().unwrap().host_key_sha256 =
+            Some(read("wrong-fingerprint").trim().into());
+        let mismatch = SshClientSession::connect(&target, &auth).await;
+        assert!(matches!(
+            mismatch,
+            Err(RemoteDeployError::HostKeyMismatch(_))
+        ));
+
+        target.ssh_config.as_mut().unwrap().host_key_sha256 = Some(fingerprint.clone());
+        let wrong_auth = ResolvedTargetAuth {
+            ssh_privkey: Some(read("wrong-client")),
+            ssh_passphrase: None,
+            ssh_password: None,
+            panel_api_token: None,
+        };
+        let unauthorized = SshClientSession::connect(&target, &wrong_auth).await;
+        assert!(matches!(
+            unauthorized,
+            Err(RemoteDeployError::AuthFailed(_))
+        ));
+        let mut session = SshClientSession::connect(&target, &auth).await.unwrap();
+        assert_eq!(session.host_key_sha256(), Some(fingerprint.as_str()));
+        let sftp = session.open_sftp().await.unwrap();
+        assert_eq!(sftp.read("marker").await.unwrap(), b"wpmmcc-q03-fixture\n");
+        assert!(
+            sftp.write("unexpected-write", b"fixture-only")
+                .await
+                .is_err()
+        );
+        assert!(!fixture.join("unexpected-write").exists());
+        sftp.close().await.unwrap();
+        session.close().await;
     }
 
     #[tokio::test]

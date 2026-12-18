@@ -2,7 +2,9 @@
 //! shared across `core-bus`, `app-cli`, `app-mcp`, and Tauri desktop (`tauri-specta`).
 
 pub mod archive_path;
+pub mod fade;
 pub mod v2_models;
+pub use fade::*;
 pub use v2_models::*;
 
 use std::collections::BTreeMap;
@@ -1247,6 +1249,13 @@ pub struct TemplateMigrations {
 
 /// Alias for declarative template migration manifest passed via `CommandRequest::TemplatePack` (`R-10`).
 pub type TemplateMigrationManifest = TemplateMigrations;
+
+/// Explicit reusable project snapshot instead of the legacy skeleton switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplatePackContent {
+    pub include_docs_config: bool,
+    pub include_task_data: bool,
+}
 
 /// Result of resetting the TOFU template registry public-key pin store (`M-04`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -2987,6 +2996,8 @@ pub struct RemoteTargetSummaryDto {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub public_port_map: BTreeMap<u16, u16>,
     #[serde(default)]
     pub ssh: Option<RemoteTargetSshSummary>,
     #[serde(default)]
@@ -3487,6 +3498,8 @@ pub enum CommandRequest {
         description: String,
         #[serde(default = "default_true_bool")]
         clean_skeleton: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<TemplatePackContent>,
         #[serde(default)]
         extra_managed_paths: Vec<String>,
         #[serde(default)]
@@ -4055,6 +4068,8 @@ pub enum CommandRequest {
         capabilities: Vec<String>,
         #[serde(default)]
         labels: Vec<String>,
+        #[serde(default)]
+        public_port_map: Option<BTreeMap<u16, u16>>,
     },
     RemoteTargetRemove {
         target_id: String,
@@ -4194,6 +4209,12 @@ pub enum CommandRequest {
         #[serde(default)]
         category: Option<String>,
         #[serde(default)]
+        delivery_form: Option<String>,
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        force_sync: Option<bool>,
+        #[serde(default)]
         page: Option<u32>,
         #[serde(default)]
         page_size: Option<u32>,
@@ -4244,6 +4265,10 @@ pub enum CommandRequest {
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        force_sync: Option<bool>,
+        #[serde(default)]
         page: Option<u32>,
         #[serde(default)]
         page_size: Option<u32>,
@@ -4254,6 +4279,28 @@ pub enum CommandRequest {
         target_agents: Vec<String>,
         #[serde(default)]
         inline_content_override: Option<String>,
+        #[serde(default)]
+        project_dir_override: Option<String>,
+    },
+    SkillUpgrade {
+        skill_id: String,
+        #[serde(default)]
+        target_agents: Vec<String>,
+        #[serde(default)]
+        inline_content_override: Option<String>,
+        #[serde(default)]
+        project_dir_override: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    SkillUninstall {
+        extension_id_or_slug: String,
+        #[serde(default)]
+        target_agents: Vec<String>,
+        #[serde(default)]
+        project_dir_override: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     ProjectTemplateExport {
         #[serde(default)]
@@ -4276,10 +4323,22 @@ pub enum CommandRequest {
     AdeTaskList {
         #[serde(default)]
         filter_project_id: Option<String>,
+        #[serde(default)]
+        filter_scope_kind: Option<String>,
+        #[serde(default)]
+        filter_target_id: Option<String>,
     },
     AdeTaskAssign {
         #[serde(default)]
+        scope_kind: Option<String>,
+        #[serde(default)]
         target_project_dir: Option<String>,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        deployment_id: Option<String>,
+        #[serde(default)]
+        lifecycle_mode: Option<String>,
         item_kind: String,
         item_id: String,
         title: String,
@@ -4376,6 +4435,143 @@ pub enum CommandRequest {
         target_dir: Option<String>,
         #[serde(default)]
         prefer_remote_download: Option<bool>,
+    },
+    FadeWorkspaceList,
+    FadeWorkspaceConnectOrg {
+        org_server_url: String,
+        login_handle: String,
+        password: String,
+        #[serde(default)]
+        device_label: Option<String>,
+        #[serde(default)]
+        request_offline_lease: Option<bool>,
+    },
+    FadeWorkspaceSwitch {
+        workspace_id: String,
+    },
+    FadeWorkspaceDisconnect {
+        workspace_id: String,
+        /// `"disconnect"` | `"leave_org"`
+        mode: String,
+    },
+    FadeRevocationSync {
+        workspace_id: String,
+        #[serde(default)]
+        simulate_fail_asset_id: Option<String>,
+    },
+    FadeLegacyMigrate {
+        /// `"migrate"` | `"rollback"`
+        action: String,
+        #[serde(default)]
+        migration_id: Option<String>,
+    },
+    FadeAppList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    FadeAppInstallDirect {
+        workspace_id: String,
+        template_id: String,
+        app_name: String,
+        target_host_id: String,
+        host_port: u16,
+        #[serde(default)]
+        driver_kind: Option<String>,
+        #[serde(default)]
+        allow_try_install_t2: Option<bool>,
+    },
+    FadeProjectPublishRelease {
+        workspace_id: String,
+        project_id: String,
+        app_name: String,
+        version: String,
+        default_port: u16,
+        #[serde(default)]
+        license_spdx: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
+    },
+    FadeAppDeployManage {
+        workspace_id: String,
+        /// `"deploy"` | `"upgrade"` | `"rollback"` | `"probe_health"` | `"start"` | `"stop"` | `"backup"` | `"restore"` | `"migrate"` | `"uninstall_preview"` | `"uninstall"`
+        action: String,
+        app_id: String,
+        #[serde(default)]
+        deployment_id: Option<String>,
+        #[serde(default)]
+        release_id: Option<String>,
+        #[serde(default)]
+        target_host_id: Option<String>,
+        #[serde(default)]
+        host_port: Option<u16>,
+        #[serde(default)]
+        driver_kind: Option<String>,
+        #[serde(default)]
+        backup_id: Option<String>,
+        #[serde(default)]
+        delete_volumes: Option<bool>,
+        #[serde(default)]
+        delete_project: Option<bool>,
+        #[serde(default)]
+        is_emergency_recovery: Option<bool>,
+    },
+    FadeAppConvertToProject {
+        workspace_id: String,
+        app_id: String,
+        new_project_name: String,
+    },
+    FadeTemplateCatalogQuery {
+        workspace_id: String,
+        #[serde(default)]
+        resource_kind: Option<String>,
+        #[serde(default)]
+        target_platform: Option<String>,
+        #[serde(default)]
+        direct_template_id: Option<String>,
+    },
+    FadeOrgTemplateManage {
+        workspace_id: String,
+        /// `"create"` | `"update_version"` | `"approve_internal"` | `"submit_public_package"`
+        action: String,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        resource_kind: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        cloud_api_url: Option<String>,
+    },
+    FadeTaskQueueList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    FadeTaskQueueManage {
+        workspace_id: String,
+        /// `"enqueue_and_run"` | `"cancel"` | `"retry"` | `"recover"`
+        action: String,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        task_kind: Option<String>,
+        #[serde(default)]
+        target_asset_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        /// `"formal"` | `"mock_test"` (`F06-03`)
+        #[serde(default)]
+        execution_mode: Option<String>,
+        #[serde(default)]
+        external_agent_bin: Option<String>,
+    },
+    FadeProjectExportGuard {
+        workspace_id: String,
+        project_id: String,
+        output_path: String,
     },
 }
 
@@ -4646,6 +4842,8 @@ const DESC_TEMPLATE_TASK_LIST: CommandDescriptor = desc("template.task.list", Pe
 const DESC_TEMPLATE_TASK_UPSERT: CommandDescriptor = desc("template.task.upsert", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.template_task_upsert.v2", "wpmmcc.res.template_task.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_SKILL_CATALOG_SEARCH: CommandDescriptor = desc("skill.catalog.search", PermissionLevel::L0Read, None, "wpmmcc.cmd.skill_catalog_search.v2", "wpmmcc.res.skill_catalog_page.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_SKILL_VERIFY_MOUNT: CommandDescriptor = desc("skill.verify_mount", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.skill_verify_mount.v2", "wpmmcc.res.skill_gate_verdict.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_SKILL_UPGRADE: CommandDescriptor = desc("skill.upgrade", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.skill_upgrade.v2", "wpmmcc.res.skill_gate_verdict.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_SKILL_UNINSTALL: CommandDescriptor = desc("skill.uninstall", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.skill_uninstall.v2", "wpmmcc.res.skill_uninstall.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_PROJECT_TEMPLATE_EXPORT: CommandDescriptor = desc("project.template.export", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_template_export.v2", "wpmmcc.res.project_template_export.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_TEMPLATE_RESTORE: CommandDescriptor = desc("project.template.restore", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_template_restore.v2", "wpmmcc.res.project_template_restore.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_ADE_TASK_LIST: CommandDescriptor = desc("ade.task.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.ade_task_list.v2", "wpmmcc.res.ade_task_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -4665,6 +4863,22 @@ const DESC_ADE_TASK_REVIEW: CommandDescriptor = desc("ade.task.review", Permissi
 const DESC_MOCK_SERVICES_CONTROL: CommandDescriptor = desc("mock.services.control", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.mock_services_control.v2", "wpmmcc.res.mock_services_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_INTEGRATIONS_VERIFY: CommandDescriptor = desc("settings.integrations.verify", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.integrations_verify.v2", "wpmmcc.res.integrations_verify.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_BACKUP_RESTORE: CommandDescriptor = desc("backup.restore", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.backup_restore.v2", "wpmmcc.res.backup_restore.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_LIST: CommandDescriptor = desc("fade.workspace.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_workspace_list.v2", "wpmmcc.res.fade_workspace_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_CONNECT_ORG: CommandDescriptor = desc("fade.workspace.connect_org", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_workspace_connect_org.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_SWITCH: CommandDescriptor = desc("fade.workspace.switch", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.fade_workspace_switch.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_DISCONNECT: CommandDescriptor = desc("fade.workspace.disconnect", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_workspace_disconnect.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_REVOCATION_SYNC: CommandDescriptor = desc("fade.revocation.sync", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_revocation_sync.v2", "wpmmcc.res.fade_revocation_sync.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_LEGACY_MIGRATE: CommandDescriptor = desc("fade.workspace.migrate_legacy", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.fade_legacy_migrate.v2", "wpmmcc.res.fade_legacy_migrate.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_LIST: CommandDescriptor = desc("fade.app.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_app_list.v2", "wpmmcc.res.fade_app_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_INSTALL_DIRECT: CommandDescriptor = desc("fade.app.install_direct", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_app_install_direct.v2", "wpmmcc.res.fade_app_install_direct.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_PROJECT_PUBLISH_RELEASE: CommandDescriptor = desc("fade.project.publish_release", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_project_publish_release.v2", "wpmmcc.res.fade_release.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_DEPLOY_MANAGE: CommandDescriptor = desc("fade.app.deploy_manage", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_app_deploy_manage.v2", "wpmmcc.res.fade_app_deploy_manage.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_CONVERT_TO_PROJECT: CommandDescriptor = desc("fade.app.convert_to_project", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_app_convert_to_project.v2", "wpmmcc.res.fade_project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_TEMPLATE_CATALOG_QUERY: CommandDescriptor = desc("fade.template.catalog", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_template_catalog.v2", "wpmmcc.res.fade_template_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_FADE_ORG_TEMPLATE_MANAGE: CommandDescriptor = desc("fade.template.org_manage", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_org_template_manage.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_TASK_QUEUE_LIST: CommandDescriptor = desc("fade.task.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_task_list.v2", "wpmmcc.res.fade_task_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_FADE_TASK_QUEUE_MANAGE: CommandDescriptor = desc("fade.task.manage", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_task_manage.v2", "wpmmcc.res.fade_task.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_FADE_PROJECT_EXPORT_GUARD: CommandDescriptor = desc("fade.project.export", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_project_export.v2", "wpmmcc.res.fade_project_export.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -4833,6 +5047,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_TASK_UPSERT,
     DESC_SKILL_CATALOG_SEARCH,
     DESC_SKILL_VERIFY_MOUNT,
+    DESC_SKILL_UPGRADE,
+    DESC_SKILL_UNINSTALL,
     DESC_PROJECT_TEMPLATE_EXPORT,
     DESC_PROJECT_TEMPLATE_RESTORE,
     DESC_ADE_TASK_LIST,
@@ -4852,6 +5068,22 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_MOCK_SERVICES_CONTROL,
     DESC_INTEGRATIONS_VERIFY,
     DESC_BACKUP_RESTORE,
+    DESC_FADE_WORKSPACE_LIST,
+    DESC_FADE_WORKSPACE_CONNECT_ORG,
+    DESC_FADE_WORKSPACE_SWITCH,
+    DESC_FADE_WORKSPACE_DISCONNECT,
+    DESC_FADE_REVOCATION_SYNC,
+    DESC_FADE_LEGACY_MIGRATE,
+    DESC_FADE_APP_LIST,
+    DESC_FADE_APP_INSTALL_DIRECT,
+    DESC_FADE_PROJECT_PUBLISH_RELEASE,
+    DESC_FADE_APP_DEPLOY_MANAGE,
+    DESC_FADE_APP_CONVERT_TO_PROJECT,
+    DESC_FADE_TEMPLATE_CATALOG_QUERY,
+    DESC_FADE_ORG_TEMPLATE_MANAGE,
+    DESC_FADE_TASK_QUEUE_LIST,
+    DESC_FADE_TASK_QUEUE_MANAGE,
+    DESC_FADE_PROJECT_EXPORT_GUARD,
 ];
 
 impl CommandRequest {
@@ -5023,6 +5255,8 @@ impl CommandRequest {
             Self::TemplateTaskUpsert { .. } => &DESC_TEMPLATE_TASK_UPSERT,
             Self::SkillCatalogSearch { .. } => &DESC_SKILL_CATALOG_SEARCH,
             Self::SkillVerifyAndMount { .. } => &DESC_SKILL_VERIFY_MOUNT,
+            Self::SkillUpgrade { .. } => &DESC_SKILL_UPGRADE,
+            Self::SkillUninstall { .. } => &DESC_SKILL_UNINSTALL,
             Self::ProjectTemplateExport { .. } => &DESC_PROJECT_TEMPLATE_EXPORT,
             Self::ProjectTemplateRestore { .. } => &DESC_PROJECT_TEMPLATE_RESTORE,
             Self::AdeTaskList { .. } => &DESC_ADE_TASK_LIST,
@@ -5042,6 +5276,22 @@ impl CommandRequest {
             Self::MockServicesControl { .. } => &DESC_MOCK_SERVICES_CONTROL,
             Self::IntegrationVerify { .. } => &DESC_INTEGRATIONS_VERIFY,
             Self::BackupRestore { .. } => &DESC_BACKUP_RESTORE,
+            Self::FadeWorkspaceList => &DESC_FADE_WORKSPACE_LIST,
+            Self::FadeWorkspaceConnectOrg { .. } => &DESC_FADE_WORKSPACE_CONNECT_ORG,
+            Self::FadeWorkspaceSwitch { .. } => &DESC_FADE_WORKSPACE_SWITCH,
+            Self::FadeWorkspaceDisconnect { .. } => &DESC_FADE_WORKSPACE_DISCONNECT,
+            Self::FadeRevocationSync { .. } => &DESC_FADE_REVOCATION_SYNC,
+            Self::FadeLegacyMigrate { .. } => &DESC_FADE_LEGACY_MIGRATE,
+            Self::FadeAppList { .. } => &DESC_FADE_APP_LIST,
+            Self::FadeAppInstallDirect { .. } => &DESC_FADE_APP_INSTALL_DIRECT,
+            Self::FadeProjectPublishRelease { .. } => &DESC_FADE_PROJECT_PUBLISH_RELEASE,
+            Self::FadeAppDeployManage { .. } => &DESC_FADE_APP_DEPLOY_MANAGE,
+            Self::FadeAppConvertToProject { .. } => &DESC_FADE_APP_CONVERT_TO_PROJECT,
+            Self::FadeTemplateCatalogQuery { .. } => &DESC_FADE_TEMPLATE_CATALOG_QUERY,
+            Self::FadeOrgTemplateManage { .. } => &DESC_FADE_ORG_TEMPLATE_MANAGE,
+            Self::FadeTaskQueueList { .. } => &DESC_FADE_TASK_QUEUE_LIST,
+            Self::FadeTaskQueueManage { .. } => &DESC_FADE_TASK_QUEUE_MANAGE,
+            Self::FadeProjectExportGuard { .. } => &DESC_FADE_PROJECT_EXPORT_GUARD,
         }
     }
 
@@ -5127,11 +5377,37 @@ impl CommandRequest {
             | Self::AgentConfigGet { .. }
             | Self::IntegrationsGet
             | Self::TunnelRouteList
-            | Self::BackupList => PermissionLevel::L0Read,
+            | Self::BackupList
+            | Self::FadeWorkspaceList
+            | Self::FadeAppList { .. }
+            | Self::FadeTemplateCatalogQuery { .. }
+            | Self::FadeTaskQueueList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
             } => PermissionLevel::L0Read,
+            Self::FadeAppInstallDirect { target_host_id, .. } if target_host_id.trim() != "local" => {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::FadeAppDeployManage {
+                action,
+                target_host_id,
+                delete_volumes,
+                delete_project,
+                ..
+            } => {
+                let act = action.trim();
+                if act == "probe_health" || act == "uninstall_preview" {
+                    PermissionLevel::L0Read
+                } else if target_host_id.as_deref().is_some_and(|host| host != "local")
+                    || delete_volumes == &Some(true)
+                    || delete_project == &Some(true)
+                {
+                    PermissionLevel::L3HumanOnly
+                } else {
+                    PermissionLevel::L2ControlledEnv
+                }
+            }
             Self::SpecPropose { .. }
             | Self::DecisionCreate { .. }
             | Self::BoardUpsert { .. }
@@ -5161,7 +5437,8 @@ impl CommandRequest {
             | Self::ServerProbe { .. }
             | Self::TemplateTaskUpsert { .. }
             | Self::AdeTaskAssign { .. }
-            | Self::IntegrationVerify { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::IntegrationVerify { .. }
+            | Self::FadeWorkspaceSwitch { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -5181,6 +5458,7 @@ impl CommandRequest {
             | Self::ContainerAction { .. }
             | Self::OssRepoInstall { .. }
             | Self::SkillVerifyAndMount { .. }
+            | Self::SkillUpgrade { .. }
             | Self::ProjectTemplateExport { .. }
             | Self::ProjectTemplateRestore { .. }
             | Self::AgentConfigSave { .. }
@@ -5191,7 +5469,16 @@ impl CommandRequest {
             | Self::AdeTaskExecute { .. }
             | Self::AdeTaskReview { .. }
             | Self::MockServicesControl { .. }
-            | Self::BackupRestore { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::BackupRestore { .. }
+            | Self::FadeWorkspaceConnectOrg { .. }
+            | Self::FadeWorkspaceDisconnect { .. }
+            | Self::FadeRevocationSync { .. }
+            | Self::FadeAppInstallDirect { .. }
+            | Self::FadeProjectPublishRelease { .. }
+            | Self::FadeAppConvertToProject { .. }
+            | Self::FadeOrgTemplateManage { .. }
+            | Self::FadeTaskQueueManage { .. }
+            | Self::FadeProjectExportGuard { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -5218,6 +5505,7 @@ impl CommandRequest {
             | Self::ProjectSetExecTrusted { .. }
             | Self::CloudTemplateInstall { .. }
             | Self::TemplateCloudPublish { .. }
+            | Self::FadeLegacyMigrate { .. }
             | Self::P2pSyncApply { .. }
             | Self::P2pAssistApprove { .. }
             | Self::P2pNetPull { .. }
@@ -5240,7 +5528,8 @@ impl CommandRequest {
             | Self::RemoteDeploy { .. }
             | Self::RemoteRollback { .. }
             | Self::RemoteStagingLeaseGrant { .. }
-            | Self::RemoteStagingLeaseRevoke { .. } => PermissionLevel::L3HumanOnly,
+            | Self::RemoteStagingLeaseRevoke { .. }
+            | Self::SkillUninstall { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -5627,8 +5916,27 @@ mod tests {
     }
 
     #[test]
+    fn fade_remote_writes_require_human_approval_even_for_staging() {
+        let request = CommandRequest::FadeAppInstallDirect {
+            workspace_id: "personal".into(), template_id: "tpl_official_n8n_workflows".into(),
+            app_name: "test".into(), target_host_id: "registered-stage".into(),
+            host_port: 18080, driver_kind: None, allow_try_install_t2: None,
+        };
+        assert_eq!(request.permission_level(), PermissionLevel::L3HumanOnly);
+        for action in ["backup", "restore", "start", "stop", "uninstall", "migrate", "rollback"] {
+            let request = CommandRequest::FadeAppDeployManage {
+                workspace_id: "personal".into(), action: action.into(), app_id: "app".into(),
+                target_host_id: Some("registered-stage".into()), deployment_id: None,
+                release_id: None, host_port: None, driver_kind: None, backup_id: None,
+                delete_volumes: None, delete_project: None, is_emergency_recovery: None,
+            };
+            assert_eq!(request.permission_level(), PermissionLevel::L3HumanOnly);
+        }
+    }
+
+    #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 184);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 202);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -5795,6 +6103,7 @@ mod tests {
                 version: "1".into(),
                 description: "d".into(),
                 clean_skeleton: true,
+                content: None,
                 extra_managed_paths: vec![],
                 migrations: None,
                 primary_category: None,
@@ -6185,6 +6494,7 @@ mod tests {
                 panel_api_token: None,
                 capabilities: vec![],
                 labels: vec![],
+                public_port_map: None,
             },
             CommandRequest::RemoteTargetRemove {
                 target_id: "prod-1".into(),
@@ -6275,7 +6585,7 @@ mod tests {
                 env_stage: None,
                 tunnel_domain: None,
             },
-            CommandRequest::OssCatalogSearch { query: None, category: None, page: None, page_size: None },
+            CommandRequest::OssCatalogSearch { query: None, category: None, delivery_form: None, api_base_url: None, force_sync: None, page: None, page_size: None },
             CommandRequest::OssRepoProbe { git_url_or_path: "https://github.com/example/repo".into() },
             CommandRequest::OssRepoInstall {
                 repo_name: "repo".into(),
@@ -6300,11 +6610,25 @@ mod tests {
                 requirements_text: "reqs".into(),
                 progress_note: None,
             },
-            CommandRequest::SkillCatalogSearch { query: None, category_id: None, kind: None, page: None, page_size: None },
+            CommandRequest::SkillCatalogSearch { query: None, category_id: None, kind: None, api_base_url: None, force_sync: None, page: None, page_size: None },
             CommandRequest::SkillVerifyAndMount {
                 skill_id: "registry_0001".into(),
                 target_agents: vec!["claude-code".into()],
                 inline_content_override: None,
+                project_dir_override: None,
+            },
+            CommandRequest::SkillUpgrade {
+                skill_id: "registry_0001".into(),
+                target_agents: vec!["claude-code".into()],
+                inline_content_override: None,
+                project_dir_override: None,
+                scope: None,
+            },
+            CommandRequest::SkillUninstall {
+                extension_id_or_slug: "registry_0001".into(),
+                target_agents: vec!["claude-code".into()],
+                project_dir_override: None,
+                scope: None,
             },
             CommandRequest::ProjectTemplateExport {
                 target_project_dir: String::new(),
@@ -6320,9 +6644,17 @@ mod tests {
                 dest_dir: "dest".into(),
                 new_project_name: None,
             },
-            CommandRequest::AdeTaskList { filter_project_id: None },
+            CommandRequest::AdeTaskList {
+                filter_project_id: None,
+                filter_scope_kind: None,
+                filter_target_id: None,
+            },
             CommandRequest::AdeTaskAssign {
+                scope_kind: None,
                 target_project_dir: None,
+                app_id: None,
+                deployment_id: None,
+                lifecycle_mode: None,
                 item_kind: "board_task".into(),
                 item_id: "card-1".into(),
                 title: "Fix UI".into(),
@@ -6390,6 +6722,99 @@ mod tests {
                 backup_id: "bak_1".into(),
                 target_dir: None,
                 prefer_remote_download: None,
+            },
+            CommandRequest::FadeWorkspaceList,
+            CommandRequest::FadeWorkspaceConnectOrg {
+                org_server_url: "http://127.0.0.1:9901".into(),
+                login_handle: "alice".into(),
+                password: "pw".into(),
+                device_label: None,
+                request_offline_lease: Some(true),
+            },
+            CommandRequest::FadeWorkspaceSwitch {
+                workspace_id: "personal".into(),
+            },
+            CommandRequest::FadeWorkspaceDisconnect {
+                workspace_id: "org_ws_1_1".into(),
+                mode: "disconnect".into(),
+            },
+            CommandRequest::FadeRevocationSync {
+                workspace_id: "org_ws_1_1".into(),
+                simulate_fail_asset_id: None,
+            },
+            CommandRequest::FadeLegacyMigrate {
+                action: "migrate".into(),
+                migration_id: None,
+            },
+            CommandRequest::FadeAppList { workspace_id: None },
+            CommandRequest::FadeAppInstallDirect {
+                workspace_id: "personal".into(),
+                template_id: "tpl_wp".into(),
+                app_name: "WP".into(),
+                target_host_id: "local".into(),
+                host_port: 18080,
+                driver_kind: None,
+                allow_try_install_t2: None,
+            },
+            CommandRequest::FadeProjectPublishRelease {
+                workspace_id: "personal".into(),
+                project_id: "proj_1".into(),
+                app_name: "App".into(),
+                version: "1.0.0".into(),
+                default_port: 18081,
+                license_spdx: None,
+                notes: None,
+            },
+            CommandRequest::FadeAppDeployManage {
+                workspace_id: "personal".into(),
+                action: "stop".into(),
+                app_id: "app_1".into(),
+                deployment_id: Some("dep_1".into()),
+                release_id: None,
+                target_host_id: None,
+                host_port: None,
+                driver_kind: None,
+                backup_id: None,
+                delete_volumes: None,
+                delete_project: None,
+                is_emergency_recovery: None,
+            },
+            CommandRequest::FadeAppConvertToProject {
+                workspace_id: "personal".into(),
+                app_id: "app_1".into(),
+                new_project_name: "App Dev".into(),
+            },
+            CommandRequest::FadeTemplateCatalogQuery {
+                workspace_id: "personal".into(),
+                resource_kind: None,
+                target_platform: None,
+                direct_template_id: None,
+            },
+            CommandRequest::FadeOrgTemplateManage {
+                workspace_id: "org_ws_1_1".into(),
+                action: "create".into(),
+                template_id: None,
+                name: Some("Org Tpl".into()),
+                version: Some("1.0.0".into()),
+                resource_kind: Some("app_template".into()),
+                summary: None,
+                cloud_api_url: None,
+            },
+            CommandRequest::FadeTaskQueueList { workspace_id: None },
+            CommandRequest::FadeTaskQueueManage {
+                workspace_id: "personal".into(),
+                action: "enqueue_and_run".into(),
+                task_id: None,
+                task_kind: Some("dev".into()),
+                target_asset_id: Some("proj_1".into()),
+                title: Some("Run".into()),
+                execution_mode: Some("formal".into()),
+                external_agent_bin: None,
+            },
+            CommandRequest::FadeProjectExportGuard {
+                workspace_id: "personal".into(),
+                project_id: "proj_1".into(),
+                output_path: "/tmp/out.tar.zst".into(),
             },
         ];
 
@@ -6562,7 +6987,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             legacy_pack,
-            CommandRequest::TemplatePack { migrations: None, .. }
+            CommandRequest::TemplatePack { migrations: None, content: None, clean_skeleton: true, .. }
         ));
         let mig_pack: CommandRequest = serde_json::from_value(serde_json::json!({
             "command": "template_pack",
@@ -6572,6 +6997,7 @@ mod tests {
                 "name": "Tpl",
                 "version": "2.0.0",
                 "description": "desc",
+                "content": { "include_docs_config": false, "include_task_data": true },
                 "migrations": {
                     "renames": [{ "from": "deploy/old.yml", "to": "deploy/new.yml" }]
                 }
@@ -6579,7 +7005,9 @@ mod tests {
         }))
         .unwrap();
         match mig_pack {
-            CommandRequest::TemplatePack { migrations: Some(m), .. } => {
+            CommandRequest::TemplatePack { migrations: Some(m), content: Some(content), .. } => {
+                assert!(!content.include_docs_config);
+                assert!(content.include_task_data);
                 assert_eq!(m.renames.len(), 1);
                 assert_eq!(m.renames[0].from, "deploy/old.yml");
                 assert_eq!(m.renames[0].to, "deploy/new.yml");

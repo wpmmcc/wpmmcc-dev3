@@ -335,6 +335,9 @@
       }
     },
     "containers": {
+      "ddn_mirror_prefixes_cn": [
+        "swr.cn-north-4.myhuaweicloud.com/ddn-k8s"
+      ],
       "registries_cn": [
         "docker.m.daocloud.io",
         "docker.1ms.run",

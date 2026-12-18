@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
 import os
 import runpy
 import secrets
+import sqlite3
 import shutil
 import socket
 import struct
@@ -290,7 +292,264 @@ def wait_for_postgres(container_name: str) -> None:
     )
 
 
-def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, keypair: tuple) -> int:
+def verify_instance_transactions(container_name: str, harness: Any) -> None:
+    base = f"{harness.cloud_url}/v1/fade/org-instances"
+    tokens = [harness.register_user(f"ledger-{n}@pg-e2e.local")[1] for n in range(2)]
+
+    def sql(statement: str) -> str:
+        return subprocess.run(
+            ["docker", "exec", "-i", container_name, "psql", "-XqAt", "-U", PG_USER,
+             "-d", PG_DB, "-v", "ON_ERROR_STOP=1"],
+            input=statement, text=True, capture_output=True, check=True, timeout=30,
+        ).stdout.strip()
+
+    def post(token: str, path: str, body: dict) -> tuple[int, dict]:
+        return http_json(f"{base}/{path}", method="POST", json_body=body, token=token)
+
+    def checkout(token: str) -> str:
+        code, data = post(token, "checkout", {"org_instance_id": "pg-race", "provider": "sandbox"})
+        assert_true(code == 200 and data["amount_cents"] == 100, "Instance checkout failed")
+        return data["order_id"]
+
+    orders = [checkout(token) for token in tokens]
+
+    def settle(index: int) -> tuple[int, dict]:
+        return post(tokens[index], f"orders/{orders[index]}/settle", {"notification_id": "first"})
+
+    sql("""ALTER TABLE fade_org_instance_audit_events ADD CONSTRAINT fixture_reject_issue
+           CHECK (org_instance_id <> 'pg-race');""")
+    try:
+        assert_true(settle(0)[0] == 500, "Audit failure must abort settlement")
+        snapshot = sql("""SELECT count(*) FILTER (WHERE status='pending'),
+                    (SELECT count(*) FROM fade_org_instance_licenses WHERE org_instance_id='pg-race'),
+                    (SELECT count(*) FROM fade_payment_notification_nonces n JOIN billing_orders b
+                     ON b.order_id=n.order_id WHERE b.sku='org_instance_annual:pg-race')
+                    FROM billing_orders WHERE sku='org_instance_annual:pg-race';""")
+        assert_true(snapshot == "2|0|0", "Failed audit left a partial order, license or nonce")
+    finally:
+        sql("ALTER TABLE fade_org_instance_audit_events DROP CONSTRAINT fixture_reject_issue;")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(settle, [0, 1]))
+        codes = [code for code, _ in results]
+        assert_true(sorted(codes) == [200, 403], "Only one buyer may bind the instance")
+        winner = codes.index(200)
+        first = results[winner][1]
+        owner = tokens[winner]
+        retries = list(pool.map(settle, [winner, winner]))
+        assert_true(all(code == 200 and row["idempotent_duplicate"]
+                        and row["signed_license"] == first["signed_license"] for code, row in retries),
+                    "Concurrent retries changed the grant")
+        seed, _, public = generate_keypair()
+        message = f"wpmmcc-activate-v1:{first['license_id']}:pg-race".encode()
+        signature, _ = runpy.run_path(str(ROOT / "scripts/verify-release-signing.py"))["ed25519_sign"](seed, message)
+        proof = {"org_instance_id": "pg-race", "license_id": first["license_id"],
+                 "org_public_key_b64": public_key_b64(public),
+                 "activation_signature_b64": base64.b64encode(signature).decode("ascii")}
+        activations = list(pool.map(lambda _: post(owner, "activate", proof), range(2)))
+        assert_true(all(code == 200 for code, _ in activations)
+                    and len({row["activated_at"] for _, row in activations}) == 1
+                    and sum(row["idempotent_duplicate"] for _, row in activations) == 1,
+                    "Concurrent activations must preserve the first binding")
+        renewal = checkout(owner)
+        code, renewed = post(owner, f"orders/{renewal}/settle", {"notification_id": "renew"})
+        assert_true(code == 200 and renewed["renewed_count"] == 1
+                    and renewed["license_id"] == first["license_id"], "Renewal mismatch")
+        assert_true(post(owner, f"orders/{orders[winner]}/refund", {})[0] == 409,
+                    "Historical refund must not revoke a newer order")
+        submissions = f"{harness.cloud_url}/v1/org-templates/public-submissions"
+        sign = runpy.run_path(str(ROOT / "scripts/verify-release-signing.py"))["ed25519_sign"]
+
+        def submit(version: str, license_id: str) -> tuple[int, dict]:
+            bundle = {"license_id": license_id, "org_instance_id": "pg-race",
+                      "source_org_template_id": "pg-template", "name": "PG starter",
+                      "resource_kind": "dev_template", "version": version,
+                      "sanitized_no_private_secrets": True}
+            message = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode()
+            sig, _ = sign(seed, message)
+            return http_json(submissions, method="POST", json_body={
+                "public_submission_bundle": dict(sorted(bundle.items())),
+                "org_public_key_b64": proof["org_public_key_b64"],
+                "org_approval_signature_b64": base64.b64encode(sig).decode("ascii")})
+
+        def decide(sub_id: str, approved: bool) -> int:
+            url = f"{harness.cloud_url}/v1/admin/org-templates/public-submissions/{sub_id}/decide"
+            return http_json(url, method="POST", headers=harness.admin_headers(),
+                             json_body={"approved": approved})[0]
+
+        assert_true(submit("1.0.0", "another-license")[0] == 403, "Wrong grant accepted")
+        attempts = list(pool.map(lambda _: submit("1.0.0", first["license_id"]), range(2)))
+        assert_true(sorted(code for code, _ in attempts) == [200, 409], "Duplicate package accepted")
+        published = next(row["submission_id"] for code, row in attempts if code == 200)
+        decisions = list(pool.map(lambda _: decide(published, True), range(2)))
+        assert_true(sorted(decisions) == [200, 409], "Publication was not single-use")
+        code, pending = submit("1.0.1", first["license_id"])
+        assert_true(code == 200, "Second version was not queued")
+        refunds = list(pool.map(lambda _: post(owner, f"orders/{renewal}/refund", {}), range(2)))
+        assert_true(all(code == 200 for code, _ in refunds)
+                    and sum(row["idempotent_duplicate"] for _, row in refunds) == 1,
+                    "Concurrent refunds were not idempotent")
+    assert_true(decide(pending["submission_id"], True) == 403, "Refunded grant published")
+    assert_true(decide(pending["submission_id"], False) == 200, "Cannot reject stale submission")
+    statuses = sql("""SELECT string_agg(status, ',' ORDER BY version)
+                      FROM fade_public_template_submissions WHERE org_instance_id='pg-race';""")
+    assert_true(statuses == "approved_public,rejected", "PG moderation history mismatch")
+    code, catalog = http_json(submissions)
+    assert_true(code == 200 and [t["version"] for t in catalog["public_templates"]
+                                 if t["name"] == "PG starter"] == ["1.0.0"],
+                "Publication was lost or a rejected version leaked")
+    events = sql("""SELECT string_agg(event_kind, ',' ORDER BY event_kind)
+                    FROM fade_org_instance_audit_events WHERE org_instance_id='pg-race';""")
+    assert_true(events == "activated,issued,refunded,renewed", "Missing or duplicate audit event")
+    code, result = post("", "refund-status", {"signed_license": first["signed_license"],
+                                              "nonce": secrets.token_hex(16)})
+    assert_true(code == 200 and result["refunded"] is True, "Original grant survived renewal refund")
+
+
+LEDGER_COLUMNS = {
+    "billing_orders": (
+        "order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,"
+        "checkout_url,qr_code_url,paid_at,refunded_at,provider_trade_no,refund_request_id,"
+        "refund_channel_status,refund_provider_id,refund_attempt_id,created_at"
+    ),
+    "billing_refund_events": "refund_key,order_id,amount_cents,created_at",
+    "fade_org_instance_licenses": (
+        "license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,signed_license_json,"
+        "activated_at,activated_org_pubkey_b64,expires_at,renewed_count,created_at,updated_at"
+    ),
+    "fade_org_instance_audit_events": "event_id,license_id,org_instance_id,event_kind,detail_json,created_at",
+    "fade_payment_notification_nonces": "notification_key,order_id,processed_at",
+}
+
+
+def copy_ledger_fixture(source: sqlite3.Connection, container_name: str) -> None:
+    statements = ["BEGIN;", "SET LOCAL TIME ZONE 'UTC';", "SET LOCAL lock_timeout = '5s';"]
+    for table, columns in LEDGER_COLUMNS.items():
+        names = columns.split(",")
+        rows = [dict(zip(names, row)) for row in source.execute(f"SELECT {columns} FROM {table}")]
+        # Only fixture rows travel on stdin. Never interpolate raw SQLite values into psql commands.
+        encoded = base64.b64encode(json.dumps(rows).encode()).decode("ascii")
+        statements.append(f"""
+            CREATE TEMP TABLE staged_{table} ON COMMIT DROP AS
+                SELECT {columns} FROM jsonb_populate_recordset(
+                    NULL::{table}, convert_from(decode('{encoded}','base64'),'UTF8')::jsonb);
+            INSERT INTO {table} ({columns}) SELECT {columns} FROM staged_{table}
+                ON CONFLICT DO NOTHING;
+            DO $verify$
+            BEGIN
+                IF EXISTS (SELECT {columns} FROM staged_{table}
+                           EXCEPT ALL SELECT {columns} FROM {table}) THEN
+                    RAISE EXCEPTION 'conflicting fixture row in {table}';
+                END IF;
+            END;
+            $verify$;
+        """)
+    statements.append("COMMIT;")
+    result = subprocess.run(
+        ["docker", "exec", "-i", container_name, "psql", "-Xq", "-U", PG_USER, "-d", PG_DB,
+         "-v", "ON_ERROR_STOP=1"],
+        input="\n".join(statements), text=True, capture_output=True, timeout=30,
+    )
+    if result.returncode:
+        if "conflicting fixture row in fade_org_instance_licenses" in result.stderr:
+            raise ValueError("Conflicting license history")
+        raise AssertionError("SQLite to PostgreSQL ledger fixture import failed")
+
+
+def verify_ledger_copy(container_name: str, schema_path: Path, uid: str) -> None:
+    source = sqlite3.connect(":memory:", uri=True)
+    try:
+        source.execute("ATTACH DATABASE ? AS layout", (schema_path.as_uri() + "?mode=ro",))
+        for table, columns in LEDGER_COLUMNS.items():
+            actual = {row[1] for row in source.execute(f"PRAGMA layout.table_info({table})")}
+            assert_true(actual == set(columns.split(",")), f"Review SQLite column drift in {table}")
+            source.execute(f"CREATE TABLE {table} AS SELECT {columns} FROM layout.{table} WHERE 0")
+        source.execute("DETACH DATABASE layout")
+        created, refunded = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
+        source.executemany("""
+            INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,
+                                        status,provider,paid_at,refunded_at,created_at)
+            VALUES (?,?,?,?,'USD',?,'refunded','sandbox',?,?,?)
+        """, [
+            ("fixture_instance", uid, "org_instance_annual:fixture", 100, 100, created, refunded, created),
+            ("fixture_legacy", uid, "project_modular:fixture", 75, 75, created, refunded, created),
+        ])
+        source.execute("INSERT INTO billing_refund_events VALUES (?,?,?,?)",
+                       ("fixture_refund", "fixture_legacy", 75, refunded))
+        source.execute("""
+            INSERT INTO fade_org_instance_licenses
+                (license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,signed_license_json,
+                 activated_at,activated_org_pubkey_b64,expires_at,renewed_count,created_at,updated_at)
+            VALUES ('fixture_license','fixture_instance',?,'fixture','org_instance_annual','revoked_refunded',
+                    'not-distributable',?,'fixture-pin','2027-01-01T00:00:00Z',0,?,?)
+        """, (uid, created, created, refunded))
+        source.execute("INSERT INTO fade_org_instance_audit_events VALUES (?,?,?,?,?,?)",
+                       ("fixture_event", "fixture_license", "fixture", "refunded", "{}", refunded))
+        source.execute("INSERT INTO fade_payment_notification_nonces VALUES (?,?,?)",
+                       ("fixture_instance:paid", "fixture_instance", created))
+        source.commit()
+        copy_ledger_fixture(source, container_name)
+        baseline = {table: query_row_hashes(container_name, PG_DB, table) for table in LEDGER_COLUMNS}
+        copy_ledger_fixture(source, container_name)
+        source.execute("UPDATE fade_org_instance_licenses SET activated_org_pubkey_b64=NULL")
+        source.execute("""
+            INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,
+                                        status,provider,created_at)
+            VALUES ('fixture_rollback',?,'project_modular',50,'USD',0,'pending','sandbox',?)
+        """, (uid, created))
+        try:
+            copy_ledger_fixture(source, container_name)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Conflicting activation pin accepted")
+        for table, expected in baseline.items():
+            assert_true(query_row_hashes(container_name, PG_DB, table) == expected,
+                        f"Replay or failed import mutated {table}")
+    finally:
+        source.close()
+
+
+def verify_instance_ledger(container_name: str, cloud_url: str, uid: str, owner: str, other: str,
+                           schema_path: Path) -> None:
+    verify_ledger_copy(container_name, schema_path, uid)
+    sql = ""
+    migrations = ROOT / "apps/cloud-api/migrations"
+    for filename in ("0021_v2_project_modular_entitlements.sql", "0022_fade_org_instance_licensing.sql",
+                     "0023_official_curated_catalog_and_license_pin.sql"):
+        sql += "\n" + (migrations / filename).read_text(encoding="utf-8")
+    subprocess.run(
+        ["docker", "exec", "-i", container_name, "psql", "-Xq", "-U", PG_USER, "-d", PG_DB,
+         "-v", "ON_ERROR_STOP=1"],
+        input=sql, text=True, capture_output=True, check=True, timeout=30,
+    )
+    for token, owned in ((owner, True), (other, False)):
+        status, data = http_json(f"{cloud_url}/v1/fade/org-instances", token=token)
+        assert_true(status == 200 and isinstance(data.get("instances"), list), "Instance lookup failed")
+        records = data["instances"]
+        assert_true(len(records) == int(owned), "Incorrect instance buyer scope")
+        if owned:
+            assert_true(records[0]["license_id"] == "fixture_license"
+                        and records[0]["status"] == "revoked_refunded"
+                        and records[0]["signed_license"] is None, "Refunded license must not be distributed")
+        status, invoice = http_json(f"{cloud_url}/v1/billing/orders/fixture_instance/invoice", token=token)
+        assert_true(status == (200 if owned else 403), "Incorrect invoice buyer scope")
+        if owned:
+            assert_true(invoice["net_cents"] == 0 and invoice["refunded_amount_cents"] == 100,
+                        "Refunded invoice mismatch")
+        status, ledger = http_json(f"{cloud_url}/v1/billing/legacy-reconciliation", token=token)
+        assert_true(status == 200 and [o["order_id"] for o in ledger["fade_org_instance_orders"]]
+                    == (["fixture_instance"] if owned else []), "Incorrect instance ledger scope")
+        legacy = [row for row in ledger["legacy_seat_or_module_orders"] if row["order_id"] == "fixture_legacy"]
+        assert_true(len(legacy) == int(owned), "Incorrect historical order ownership")
+        if owned:
+            assert_true(legacy[0]["amount_cents"] == legacy[0]["refunded_amount_cents"] == 75
+                        and legacy[0]["net_cents"] == 0 and legacy[0]["currency"] == "USD",
+                        "Historical refund amounts changed during migration")
+
+
+def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, keypair: tuple,
+                                       container_name: str) -> int:
     log("\n=====================================================================")
     log("[Phase 2] Governance, TOTP MFA, Webhook Grants, CDN & Ban Enforcement")
     log("=====================================================================")
@@ -315,7 +574,7 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
             f"{cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": sku, "provider": "sandbox"},
+            json_body={"sku": sku, "provider": "custom_hmac_proxy"},
         )
         assert_true(st == 200 and co.get("ok"), f"checkout failed: {st} {co}")
         order_id = co["order_id"]
@@ -387,6 +646,11 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     pass_check("5-device session cap evicted oldest (dev-1 -> 401) & DELETE /v1/auth/sessions/dev-2 revoked dev-2 (401)")
 
     creator_tok = dev_tokens["dev-6"]
+    st_disabled, _ = http_json(
+        f"{cloud_url}/v1/billing/checkout", method="POST", token=creator_tok,
+        json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+    )
+    assert_true(st_disabled == 403, "Disabled sandbox checkout must be rejected")
 
     # -------------------------------------------------------------------------
     # 2.2: Billing Orders, Unconfigured Live Provider 502 Guard & Electronic Receipt
@@ -452,6 +716,8 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     buyer_email = "webhook_buyer@pg-e2e.local"
     buyer_pass = "BuyerPass2026!"
     buyer_uid, buyer_tok = register_user(buyer_email, buyer_pass, device_id="buyer-1")
+    verify_instance_ledger(container_name, cloud_url, cap_uid, creator_tok, buyer_tok,
+                           root / "cloud-data" / "cloud.sqlite")
     checkout_and_pay(buyer_tok, "membership_annual_15usd")
 
     # Cross-account receipt protection check
@@ -817,6 +1083,11 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
         },
     )
     assert_true(st_ref == 200 and ref_resp.get("action") == "refunded", f"Stripe topup refund failed: {st_ref} {ref_resp}")
+    ledger_status, ledger = http_json(f"{cloud_url}/v1/billing/legacy-reconciliation", token=creator_tok)
+    assert_true(ledger_status == 200 and [o["order_id"] for o in ledger["legacy_seat_or_module_orders"]] == [order_id],
+                "Traffic and instance orders must not count as legacy membership")
+    assert_true([(o["order_id"], o["net_cents"]) for o in ledger["traffic_orders"]] == [(topup_ord, 0)],
+                "Refunded traffic ledger mismatch")
     st_me_post_ref, me_post_ref = http_json(f"{cloud_url}/v1/me", token=creator_tok)
     assert_true(
         st_me_post_ref == 200 and me_post_ref.get("relay_topup_bytes") == 0,
@@ -942,6 +1213,8 @@ def run_phase3_backup_and_restore_drill(
     container_name: str,
     database_url: str,
     backup_dir: Path,
+    *,
+    include_instance_ledger: bool = False,
 ) -> dict[str, int]:
     log("\n=====================================================================")
     log("[Phase 3] Real Populated PostgreSQL Backup & Restore Drill")
@@ -1036,6 +1309,9 @@ def run_phase3_backup_and_restore_drill(
         "admin_audit_logs",
     ]
     counts: dict[str, int] = {}
+    if include_instance_ledger:
+        tables.extend(["fade_org_instance_licenses", "fade_org_instance_audit_events",
+                       "fade_payment_notification_nonces", "fade_public_template_submissions"])
     for tbl in tables:
         source = query_row_hashes(container_name, PG_DB, tbl)
         restored = query_row_hashes(container_name, DRILL_DB, tbl)
@@ -1139,6 +1415,7 @@ def main() -> int:
             commercial["run_all_scenarios"](harness)
             p1_passed = harness.checks_passed
             assert_true(p1_passed == 16, f"Expected 16 commercial checkpoints, got {p1_passed}")
+            verify_instance_transactions(container_name, harness)
         finally:
             harness.stop_servers()
 
@@ -1177,7 +1454,7 @@ def main() -> int:
             stderr=subprocess.PIPE,
         )
         wait_for_cloud_health(cloud_url, cloud_proc)
-        p2_passed = run_phase2_governance_and_security(cloud_url, cli_bin, tmp_root, keypair)
+        p2_passed = run_phase2_governance_and_security(cloud_url, cli_bin, tmp_root, keypair, container_name)
 
         # Stop Phase 2 cloud-api cleanly before Phase 3 backup & restore drill
         cloud_proc.terminate()
@@ -1191,7 +1468,8 @@ def main() -> int:
         # Phase 3: Real Populated Database Backup & Restore Drill
         backup_dir = tmp_root / "pg-backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
-        counts = run_phase3_backup_and_restore_drill(container_name, database_url, backup_dir)
+        counts = run_phase3_backup_and_restore_drill(container_name, database_url, backup_dir,
+                                                   include_instance_ledger=True)
 
         log("\n=====================================================================")
         log(

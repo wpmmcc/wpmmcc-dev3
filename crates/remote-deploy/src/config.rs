@@ -1,6 +1,7 @@
 //! Declarative zero-plaintext remote target inventory (`remote-targets.json`)
 //! and per-project deployment plan & proposal storage (`remote-plan.json`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,8 @@ pub struct StoredRemoteTarget {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub public_port_map: BTreeMap<u16, u16>,
     #[serde(default)]
     pub ssh_config: Option<StoredSshConfig>,
     #[serde(default)]
@@ -217,6 +220,25 @@ pub fn validate_safe_host(raw: &str) -> Result<String, RemoteDeployError> {
 /// OpenSSH-style host-key pin (`SHA256:…`) as emitted by `russh` fingerprints.
 ///
 /// T11 registration polish: credentials may only be stored alongside a validated pin.
+pub const MAX_PUBLIC_PORT_MAP_ENTRIES: usize = 64;
+
+pub fn validate_public_port_map(
+    map: &BTreeMap<u16, u16>,
+) -> Result<BTreeMap<u16, u16>, RemoteDeployError> {
+    if map.len() > MAX_PUBLIC_PORT_MAP_ENTRIES {
+        return Err(RemoteDeployError::InvalidParam(format!(
+            "public_port_map 最多允许 {MAX_PUBLIC_PORT_MAP_ENTRIES} 条映射，收到 {}",
+            map.len()
+        )));
+    }
+    if map.iter().any(|(&target_port, &public_port)| target_port == 0 || public_port == 0) {
+        return Err(RemoteDeployError::InvalidParam(
+            "public_port_map 的目标端口和公网映射端口均不能为 0".into(),
+        ));
+    }
+    Ok(map.clone())
+}
+
 pub fn validate_host_key_sha256(raw: &str) -> Result<String, RemoteDeployError> {
     let clean = raw.trim();
     if clean.is_empty() {
@@ -395,6 +417,7 @@ pub fn summarize_target(
         arch: target.arch.clone(),
         capabilities: target.capabilities.clone(),
         labels: target.labels.clone(),
+        public_port_map: target.public_port_map.clone(),
         ssh,
         panel,
     })
@@ -784,6 +807,7 @@ mod tests {
                 arch: Some("amd64".into()),
                 capabilities: vec!["docker".into()],
                 labels: vec![],
+                public_port_map: BTreeMap::new(),
                 ssh_config: None,
                 panel_config: Some(StoredPanelConfig {
                     api_base: "https://panel.stg.example.com".into(),
@@ -936,5 +960,52 @@ mod tests {
         assert!(!on_disk.contains("\"password\""));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn public_port_map_backward_compat_and_validation() {
+        let legacy_json = r#"{
+            "schema_version": "1.0",
+            "targets": [{
+                "target_id": "legacy-ssh",
+                "display_name": "Legacy SSH",
+                "env_tier": "staging",
+                "connection_kind": "ssh",
+                "host": "198.51.100.10",
+                "port": 22,
+                "capabilities": ["docker"],
+                "labels": []
+            }]
+        }"#;
+        let parsed: RemoteTargetsStore = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.targets.len(), 1);
+        assert!(parsed.targets[0].public_port_map.is_empty());
+
+        let mut valid = BTreeMap::new();
+        valid.insert(25080, 51727);
+        assert_eq!(validate_public_port_map(&valid).unwrap(), valid);
+
+        let mut zero_key = BTreeMap::new();
+        zero_key.insert(0, 51727);
+        assert!(matches!(
+            validate_public_port_map(&zero_key),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        let mut zero_val = BTreeMap::new();
+        zero_val.insert(25080, 0);
+        assert!(matches!(
+            validate_public_port_map(&zero_val),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        let mut too_many = BTreeMap::new();
+        for p in 1..=(MAX_PUBLIC_PORT_MAP_ENTRIES as u16 + 1) {
+            too_many.insert(10000 + p, 20000 + p);
+        }
+        assert!(matches!(
+            validate_public_port_map(&too_many),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
     }
 }

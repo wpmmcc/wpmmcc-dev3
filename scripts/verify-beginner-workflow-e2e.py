@@ -109,6 +109,23 @@ def reserve_port() -> int:
         return int(sock.getsockname()[1])
 
 
+_qemu_container_ports_used: set[int] = set()
+
+
+def reserve_container_port() -> int:
+    configured = os.environ.get("WPMMCC_CI_QEMU_PORTS")
+    if not configured:
+        return reserve_port()
+    ports = [int(value) for value in configured.split(",")]
+    if not ports or any(not 1 <= port <= 65535 for port in ports):
+        raise RuntimeError("Invalid QEMU container port pool")
+    for port in ports:
+        if port not in _qemu_container_ports_used:
+            _qemu_container_ports_used.add(port)
+            return port
+    raise RuntimeError("QEMU container port pool exhausted")
+
+
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     for k in (
@@ -497,11 +514,13 @@ class BeginnerWorkflowE2ERunner:
         profile: str,
         container_mode: str,
         keep_temp: bool,
+        guest_docker=None,
     ) -> None:
         self.bin_dir = bin_dir
         self.profile = profile
         self.container_mode = container_mode  # "auto" | "force" | "skip"
         self.keep_temp = keep_temp
+        self.guest_docker = guest_docker
 
         self.cli_bin = bin_dir / bin_name("wpmmcc-dev")
         self.mcp_bin = bin_dir / bin_name("wpmmcc-dev-mcp")
@@ -579,6 +598,8 @@ class BeginnerWorkflowE2ERunner:
         )
 
     def detect_container_engine(self) -> tuple[str, list[str]] | None:
+        if self.guest_docker:
+            return "docker", [*self.guest_docker(self.tmp_root), "compose"]
         for eng in ("docker", "podman"):
             exe = shutil.which(eng)
             if not exe:
@@ -2935,7 +2956,7 @@ class BeginnerWorkflowE2ERunner:
             with tarfile.open(archive_path, "r:gz") as tf:
                 tf.extractall(unpack_dir)
 
-            live_port = reserve_port()
+            live_port = reserve_container_port()
             env_example_txt = (unpack_dir / ".env.prod.example").read_text(encoding="utf-8")
             override_keys = {"APP_PORT", *(extra_env or {}).keys()}
             env_lines = [
@@ -2951,21 +2972,100 @@ class BeginnerWorkflowE2ERunner:
             compose_file = str(unpack_dir / "deploy" / "docker-compose.prod.yml")
             env_file = str(unpack_dir / ".env")
             proj_slug_arg = f"beg-e2e-{unpack_name}-{live_port}"
-            base_compose = [*compose_cmd, "-p", proj_slug_arg, "--env-file", env_file, "-f", compose_file]
+            docker_cmd = compose_cmd[:-1]
+            if self.guest_docker:
+                docker_cmd = self.guest_docker(unpack_dir)
+                env_file = ".env"
+            config_arg = "deploy/docker-compose.prod.yml" if self.guest_docker else compose_file
+            base_compose = [*docker_cmd, "compose", "-p", proj_slug_arg, "--env-file", env_file, "-f", config_arg]
+            hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+            qemu = bool(os.environ.get("WPMMCC_CI_QEMU_PORTS"))
+            if hosted or self.guest_docker:
+                # Narrow only the disposable copy; leave the exported archive unchanged.
+                path = Path(compose_file)
+                source = path.read_text(encoding="utf-8")
+                mapping = "${APP_PORT:-8080}:8080"
+                assert_true(source.count(mapping) == 1, "Unexpected delivery port declaration")
+                # Under TCG, starting the Python interpreter alone can exceed the probe timeout.
+                emulated = qemu or (sys.platform == "darwin" and os.getenv("RUNNER_ARCH") == "ARM64")
+                if emulated:
+                    source, count = re.subn(r"(?m)^      timeout: [35]s$", "      timeout: 30s", source)
+                    assert_true(count == source.count("    healthcheck:\n") >= 2, "Unexpected health checks")
+                if qemu and bundle_label == "official-monorepo-fullstack":
+                    # First-volume initdb under TCG can outlast the steady-state retry window.
+                    pg_check = '      test: ["CMD-SHELL", "pg_isready '
+                    assert_true(source.count(pg_check) == 1, "Expected one PostgreSQL readiness probe")
+                    source = source.replace(pg_check, "      start_period: 180s\n" + pg_check)
+                if self.guest_docker or qemu:
+                    # Isolated guest builds use preloaded bases and cannot pull from a registry.
+                    build_key = "    build:\n"
+                    assert_true(source.count(build_key) == 2, "Expected API and web build contexts")
+                    source = source.replace(build_key, build_key + "      network: none\n")
+                path.write_text(source.replace(mapping, "127.0.0.1:" + mapping), encoding="utf-8")
+                config = subprocess.run([*base_compose, "config", "--format", "json"], cwd=unpack_dir,
+                                        capture_output=True, check=True, timeout=30)
+                services = json.loads(config.stdout)["services"]
+                if self.guest_docker or qemu:
+                    assert_true(all(services[key]["build"]["network"] == "none" for key in ("api", "web")),
+                                "Guest image build unexpectedly requires a network")
+                ports = [(name, p["host_ip"], int(p["published"]), p["target"], p["protocol"])
+                         for name, service in services.items() for p in service.get("ports", [])]
+                assert_true(ports == [("web", "127.0.0.1", live_port, 8080, "tcp")], "Unsafe Compose ports")
+
+            def compose_failure(phase: str, result: subprocess.CompletedProcess) -> str:
+                output = (result.stdout + result.stderr).lower()
+                hints = ("failed to resolve", "load metadata", "no such host", "connection refused",
+                         "i/o timeout", "rate limit", "toomanyrequests", "unauthorized", "x509",
+                         "permission denied", "operation not permitted", "no space left", "not found",
+                         "failed to create network", "network bridge", "failed to solve", "failed to mount",
+                         "failed to compute cache key", "unhealthy", "address already in use", "exit code: 1")
+                tags = ", ".join(hint for hint in hints if hint in output) or "unclassified"
+                return f"D-CONTAINER[{bundle_label}] compose {phase}: rc={result.returncode}, {tags}"
 
             try:
+                separate_build = (hosted and sys.platform == "darwin") or self.guest_docker is not None or qemu
+                if separate_build:
+                    log(f"[INFO] {bundle_label}: building delivery images on this runner")
+                    build = subprocess.run([*base_compose, "build"], cwd=unpack_dir, capture_output=True,
+                                           text=True, errors="replace", timeout=900)
+                    if build.returncode:
+                        raise AssertionError(compose_failure("build", build))
+                    log(f"[INFO] {bundle_label}: starting built services")
                 up_res = subprocess.run(
-                    [*base_compose, "up", "-d", "--build"],
+                    [*base_compose, "up", "-d", "--no-build" if separate_build else "--build", *(["--pull", "never"] if qemu else [])],
                     cwd=str(unpack_dir),
                     capture_output=True,
                     text=True,
-                    timeout=300,
+                    timeout=600 if hosted and emulated else 300,
                 )
-                assert_true(
-                    up_res.returncode == 0,
-                    f"D-CONTAINER[{bundle_label}] `{eng_name} compose up -d --build` failed (rc={up_res.returncode}):\nSTDOUT:\n{up_res.stdout}\nSTDERR:\n{up_res.stderr}",
-                )
+                if up_res.returncode:
+                    if hosted and emulated:
+                        for service in services:
+                            try:
+                                ids = subprocess.check_output([*base_compose, "ps", "-aq", service],
+                                                              cwd=unpack_dir, text=True, timeout=30).split()
+                                for cid in ids:
+                                    data = subprocess.check_output(
+                                        [*docker_cmd, "inspect", "--format", '{{json (index .State "Health")}}', cid],
+                                        cwd=unpack_dir, timeout=30)
+                                    health = json.loads(data) or {}
+                                    log(f"[INFO] {service} health: {health.get('Status', 'not started')}")
+                                    for probe in health.get("Log") or []:
+                                        output = probe["Output"].lower()
+                                        hints = ("timeout", "timed out", "deadline exceeded", "exec failed",
+                                                 "permission denied", "not found", "connection refused",
+                                                 "traceback", "no such file", "resource temporarily unavailable",
+                                                 "no response", "rejecting connections")
+                                        tags = [hint for hint in hints if hint in output]
+                                        log(f"[INFO] {service} probe exit={probe['ExitCode']} hints={tags}")
+                            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+                                log(f"[INFO] {service} health unavailable: {type(exc).__name__}")
+                    raise AssertionError(compose_failure("up", up_res))
 
+                if hosted:
+                    bound = subprocess.check_output([*base_compose, "port", "web", "8080"],
+                                                    cwd=unpack_dir, text=True, timeout=30)
+                    assert_true(bound.strip() == f"127.0.0.1:{live_port}", "Unexpected web port binding")
                 deadline = time.monotonic() + wait_secs
                 root_ok = False
                 health_ok = False
@@ -2990,15 +3090,34 @@ class BeginnerWorkflowE2ERunner:
                     root_ok and health_ok,
                     f"D-CONTAINER[{bundle_label}] exported delivery bundle did not serve HTML `/` + JSON `/health` within {int(wait_secs)}s: {last_diag}",
                 )
+                if qemu and bundle_label == "official-monorepo-fullstack":
+                    pg_id = subprocess.check_output([*base_compose, "ps", "-q", "postgres"],
+                                                    cwd=unpack_dir, text=True, timeout=30).strip()
+                    pg_health = subprocess.check_output(
+                        [*docker_cmd, "inspect", "--format", "{{.State.Health.Status}}", pg_id],
+                        cwd=unpack_dir, text=True, timeout=30)
+                    assert_true(pg_health.strip() == "healthy", "PostgreSQL unhealthy after delivery HTTP checks")
+                    log("[PASS] PostgreSQL healthy after delivery HTTP checks")
                 return live_port
             finally:
                 subprocess.run(
                     [*base_compose, "down", "-v", "--rmi", "local"],
+                    check=hosted,
                     cwd=str(unpack_dir),
                     capture_output=True,
                     text=True,
                     timeout=120,
                 )
+
+                if hosted:
+                    for resource in ("container", "network", "volume"):
+                        remaining = subprocess.check_output(
+                            [*docker_cmd, resource, "ls", "-q", *(["-a"] if resource == "container" else []),
+                             "--filter", f"label=com.docker.compose.project={proj_slug_arg}"],
+                            cwd=unpack_dir, timeout=30,
+                        )
+                        assert_true(not remaining.strip(), f"Leaked Compose {resource}")
+                    log(f"[PASS] {bundle_label} Compose cleanup")
 
         vite_live_port = _boot_and_verify_bundle(
             "official-web-vite-api",
@@ -3017,7 +3136,7 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass(
             "D-CONTAINER",
-            f"Live `{eng_name} compose up -d --build` verified BOTH non-root official-web-vite-api (:{vite_live_port}) & 3-service official-monorepo-fullstack (:{mono_live_port}) serving HTTP 200 `/` & `/health`",
+            f"Live `{eng_name} compose` build and startup verified BOTH non-root official-web-vite-api (:{vite_live_port}) & 3-service official-monorepo-fullstack (:{mono_live_port}) serving HTTP 200 `/` & `/health`",
         )
 
     # ------------------------------------------------------------------
@@ -4336,6 +4455,8 @@ class BeginnerWorkflowE2ERunner:
         self.test_04_delivery_bundle_security_and_containers()
         self.test_05_external_agent_adapters()
         self.test_06_cloud_api_billing_and_account_deletion()
+        if self.container_mode == "force":
+            assert_true(not self.skipped and "D-CONTAINER" in self.passed, "Incomplete container gate")
 
         return {
             "ok": True,
@@ -4408,7 +4529,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, guest_docker=None) -> int:
     args = parse_args(argv)
     bin_dir = auto_discover_bin_dir(args.bin_dir)
     container_mode = "force" if args.with_containers else ("skip" if args.no_containers else "auto")
@@ -4418,6 +4539,7 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         container_mode=container_mode,
         keep_temp=args.keep_temp,
+        guest_docker=guest_docker,
     )
     try:
         summary = runner.run_all()

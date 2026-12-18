@@ -13,6 +13,7 @@ import {
   Save,
   Settings,
   Square,
+  Terminal,
 } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
@@ -27,9 +28,10 @@ import {
 } from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import CliView from "./CliView";
 import MachineView, { type MachineSubTab } from "./MachineView";
 
-export type SettingsTab = "localEnv" | "storageBackup" | "tunnel" | "gitAuth" | "system";
+export type SettingsTab = "localEnv" | "storageBackup" | "tunnel" | "gitAuth" | "system" | "advancedCli";
 
 interface BackupRecordDto {
   backup_id: string;
@@ -557,6 +559,15 @@ export default function SettingsView({
           <Settings className="h-3.5 w-3.5" />
           <span>{t("v2SettingsTabSystem")}</span>
         </Button>
+        <Button
+          size="sm"
+          data-testid="settings-tab-advanced-cli"
+          variant={tab === "advancedCli" ? "primary" : "secondary"}
+          onClick={() => setTab("advancedCli")}
+        >
+          <Terminal className="h-3.5 w-3.5" />
+          <span>{t("fadeSettingsAdvancedToolsTab")}</span>
+        </Button>
       </div>
 
       {notice && (
@@ -1052,6 +1063,7 @@ export default function SettingsView({
           </Panel>
         </>
       )}
+      {tab === "advancedCli" && <CliView projectDir={projectDir} />}
     </div>
   );
 }

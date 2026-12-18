@@ -79,6 +79,33 @@ test("shouldRefreshOnBusEvent refreshes on resync, fs.changed, domain events, an
   }
 });
 
+test("environment status stays observable without refreshing the view that requested it", () => {
+  const lastEvents = [];
+  let refreshCount = 0;
+  const actions = {
+    setLastBusEvent: (event) => lastEvents.push(event),
+    loadProjects: () => { refreshCount += 1; },
+    loadRunningServices: () => { refreshCount += 1; },
+    bumpRefreshToken: () => { refreshCount += 1; },
+  };
+  for (const event of ["operation.completed", "operation.failed", "operation.cancelled", "operation.unknown"]) {
+    handleBusEvent(makeEvent({ event, detail: { command_id: "env.control", env_action: "status" } }), actions);
+  }
+  assert.equal(lastEvents.length, 4);
+  assert.equal(refreshCount, 0, "status completion must not schedule another status request");
+  for (const detail of [
+    { command_id: "env.control" },
+    { command_id: "env.control", env_action: "up" },
+    { command_id: "env.control", env_action: "down" },
+  ]) {
+    assert.equal(shouldRefreshOnBusEvent(makeEvent({ detail })), true);
+  }
+  assert.equal(shouldRefreshOnBusEvent(makeEvent({
+    detail: { command_id: "env.control", env_action: "status" },
+    resync_required: true,
+  })), true);
+});
+
 test("handleBusEvent preserves lastBusEvent for e2e.native.ping without triggering loadProjects or refreshToken", () => {
   assert.equal(typeof handleBusEvent, "function", "App.tsx must export handleBusEvent");
 

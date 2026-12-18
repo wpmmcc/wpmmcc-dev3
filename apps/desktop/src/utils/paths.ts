@@ -24,6 +24,15 @@ export function joinOsPath(base: string, ...segments: string[]): string {
   return [cleanedBase, ...cleanedSegs].join(sep);
 }
 
+export function normalizeProjectPath(raw: string): string {
+  const path = raw.trim().replace(/\\/g, "/");
+  // Rust canonicalize returns verbatim Windows paths; the picker/wizard may use DOS or UNC paths.
+  const conventional = path.replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\/(?=[a-z]:\/)/i, "");
+  const isWindows = /^[a-z]:\//i.test(conventional) || /^\/\/[^/?][^/]*\/[^/]/.test(conventional);
+  const cleaned = conventional.replace(/\/+$/, "");
+  return isWindows ? cleaned.toLowerCase() : cleaned;
+}
+
 export function defaultBaseDir(
   profileInfo: { default_projects_dir?: string | null; data_dir?: string | null } | null | undefined,
   subdir?: string

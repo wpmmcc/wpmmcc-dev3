@@ -95,13 +95,8 @@ pub fn normalize_permissions(raw: &[String]) -> Result<Vec<String>, CloudError> 
 }
 
 pub fn compute_modular_quote(req: &ModularQuoteReq) -> Result<ModularQuoteResp, CloudError> {
-    let prov = req
-        .provider
-        .as_deref()
-        .unwrap_or("stripe")
-        .trim()
-        .to_ascii_lowercase();
-    let is_cny = matches!(prov.as_str(), "alipay" | "wechat_pay" | "wechat");
+    let prov = crate::billing::normalize_provider(req.provider.as_deref())?;
+    let is_cny = matches!(prov.as_str(), "alipay" | "wechat_pay");
     let currency = if is_cny { "CNY" } else { "USD" }.to_string();
 
     match req.plan_type.trim() {
@@ -209,6 +204,15 @@ pub async fn quote_modular_billing(
     State(_state): State<CloudState>,
     Json(req): Json<ModularQuoteReq>,
 ) -> Result<impl IntoResponse, CloudError> {
+    let plan = req.plan_type.trim();
+    if !matches!(plan, "traffic_topup" | "traffic_topup_gb")
+        || req.seat_count.is_some()
+        || req.permissions.is_some()
+    {
+        return Err(CloudError::BadRequest(
+            "FADE_Q01_PER_INSTANCE_ONLY: 已停止席位和项目模块报价".into(),
+        ));
+    }
     let quote = compute_modular_quote(&req)?;
     Ok(Json(quote))
 }
@@ -980,6 +984,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let historical_db = state.db.conn.clone();
         let router = crate::build_router(state);
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
@@ -1006,24 +1011,29 @@ mod tests {
         let owner_tok = register_user("owner-v2@example.com").await;
         let collab_tok = register_user("collab-v2@example.com").await;
 
-        // 1. Owner purchases `project_modular` with 2 seats and ONLY `["dev", "test"]` (no `deploy`, no `project_template`)
-        let co: Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&owner_tok)
-            .json(&json!({
-                "sku": "project_modular",
-                "provider": "stripe",
-                "project_name": "Kanban Cloud V2",
-                "seat_count": 2,
-                "permissions": ["dev", "test"]
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord1 = co["order_id"].as_str().unwrap();
+        for provider in ["sandbox", "stripe", "alipay", "wechat_pay", "custom_hmac_proxy"] {
+            for sku in ["project_modular", "app_host", "org_instance_annual"] {
+                let response = client.post(format!("{base}/v1/billing/checkout"))
+                    .bearer_auth(&owner_tok).json(&json!({"sku":sku,"provider":provider}))
+                    .send().await.unwrap();
+                assert_eq!(response.status().as_u16(), 400);
+            }
+        }
+        let ord1 = "legacy_project_order";
+        {
+            let conn = historical_db.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            assert_eq!(conn.execute(
+                "INSERT INTO billing_orders (order_id,user_id,sku,provider,amount_cents,currency,status,created_at)
+                 SELECT ?1,id,'project_modular','stripe',900,'USD','pending',?2 FROM users WHERE email=?3",
+                params![ord1, now, "owner-v2@example.com"],
+            ).unwrap(), 1);
+            conn.execute(
+                "INSERT INTO modular_orders_meta (order_id,plan_type,project_name,seat_count,permissions_json,created_at)
+                 VALUES (?1,'project_modular','Kanban Cloud V2',2,'[\"dev\",\"test\"]',?2)",
+                params![ord1, now],
+            ).unwrap();
+        }
         let wh_body1 = serde_json::to_vec(&json!({ "order_id": ord1 })).unwrap();
         let wh1 = client
             .post(format!("{base}/v1/billing/webhook"))

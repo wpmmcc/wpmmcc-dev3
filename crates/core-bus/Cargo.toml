@@ -10,6 +10,9 @@ description = "Unified CommandBus, L0-L3 security middleware, profile isolation,
 [lints]
 workspace = true
 
+[features]
+native-e2e-diagnostics = []
+
 [dependencies]
 wpmmcc-protocol = { workspace = true }
 wpmmcc-hw-advisor = { workspace = true }

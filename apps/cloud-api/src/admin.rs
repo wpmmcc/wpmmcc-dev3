@@ -1871,6 +1871,7 @@ pub async fn refund_order(
     let Some(order) = load_order_state(&state, &order_id).await? else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
     };
+    crate::billing::require_generic_order(&order.sku)?;
 
     if order.status == "refunded" {
         return Ok(refunded_terminal_response(&order));

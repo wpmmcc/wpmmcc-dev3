@@ -11,9 +11,56 @@ use crate::drivers::{
     DeployApplyResult, DriverContext, HealthVerification, NodeDeploySlice, RemoteTargetDriver,
 };
 use crate::error::RemoteDeployError;
+use crate::image_pull::ensure_remote_images_smart;
 use crate::ssh::{SshClientSession, probe_node_via_ssh, shell_single_quote};
 
 pub struct DirectSshContainerDriver;
+
+fn extract_dockerfile_from_images(bundle_dir: &Path) -> Vec<String> {
+    let mut images = Vec::new();
+    let mut stages = std::collections::BTreeSet::new();
+    for rel in ["Dockerfile", "deploy/Dockerfile"] {
+        let p = bundle_dir.join(rel);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(kw) = parts.next() else {
+                continue;
+            };
+            if !kw.eq_ignore_ascii_case("FROM") {
+                continue;
+            }
+            let mut tokens: Vec<&str> = parts.collect();
+            while let Some(first) = tokens.first() {
+                if first.starts_with("--") {
+                    tokens.remove(0);
+                } else {
+                    break;
+                }
+            }
+            let Some(img) = tokens.first().copied() else {
+                continue;
+            };
+            if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("AS") {
+                stages.insert(tokens[2].to_ascii_lowercase());
+            }
+            if !img.eq_ignore_ascii_case("scratch")
+                && !img.contains('$')
+                && !stages.contains(&img.to_ascii_lowercase())
+                && !images.iter().any(|x| x == img)
+            {
+                images.push(img.to_string());
+            }
+        }
+    }
+    images
+}
 
 fn remote_stack_root(slug: &str) -> String {
     format!("/opt/wpmmcc/stacks/{slug}")
@@ -170,6 +217,36 @@ impl RemoteTargetDriver for DirectSshContainerDriver {
         }
 
         let compose_rel = "deploy/docker-compose.prod.yml";
+        let compose_raw = slice.compose_yaml.clone().or_else(|| {
+            fs::read_to_string(slice.bundle_dir.join(compose_rel)).ok()
+        });
+        let mut required_images = compose_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(wpmmcc_env_providers::extract_compose_images_from_yaml)
+            .unwrap_or_default();
+        for base_img in extract_dockerfile_from_images(&slice.bundle_dir) {
+            if !required_images.contains(&base_img) {
+                required_images.push(base_img);
+            }
+        }
+        if !required_images.is_empty()
+            && let Err(err) = ensure_remote_images_smart(
+                &mut sess,
+                ctx.target,
+                ctx.auth,
+                &required_images,
+                ctx.mirror_preset,
+                ctx.mirrors_override_path,
+                None,
+                true,
+            )
+            .await
+        {
+            sess.close().await;
+            return Err(err);
+        }
+
         let proj_ns = format!("wpmmcc-{}", slice.deploy_slug);
         let ov_env_flag = if !slice.sharded_env.is_empty() {
             format!(" --env-file {}", shell_single_quote(&override_env_path))

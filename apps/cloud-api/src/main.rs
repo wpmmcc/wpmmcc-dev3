@@ -14,6 +14,8 @@ use wpmmcc_cloud_api::{
 #[derive(Parser)]
 #[command(name = "wpmmcc-cloud-api", version)]
 struct CloudCli {
+    #[arg(long, value_name = "BASELINE_REGISTRY_DIR")]
+    import_fade_catalog: Option<PathBuf>,
     #[arg(long, env = "WPMMCC_CLOUD_LISTEN", default_value = "127.0.0.1:8787")]
     listen: String,
     #[arg(long, env = "WPMMCC_CLOUD_DATA_DIR", default_value = "./.cloud-data")]
@@ -54,6 +56,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = CloudCli::parse();
 
     let db = CloudDb::open(&cli.data_dir.join("cloud.sqlite"))?;
+    if let Some(dir) = cli.import_fade_catalog {
+        let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
+        let report = wpmmcc_cloud_api::official_catalog::review::import_baseline(&mut conn, &dir)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let state = CloudState::new(
         db,
         cli.data_dir.join("storage"),
@@ -102,6 +110,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let listener = TcpListener::bind(&cli.listen).await?;
+    if state.allow_mock_checkout_fallback && !listener.local_addr()?.ip().is_loopback() {
+        return Err("模拟结算仅允许回环监听".into());
+    }
     tracing::info!(
         "wpmmcc-cloud-api listening on {} (relay pubkey: {}, community template pubkey: {}, official template pubkey: {}, registry pubkey: {})",
         cli.listen,

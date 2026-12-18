@@ -26,6 +26,7 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckoutReq {
     pub sku: String,
     pub provider: Option<String>,
@@ -158,7 +159,7 @@ pub fn sku_description(sku: &str) -> &'static str {
     sku_description_for_currency(sku, "USD")
 }
 
-fn normalize_provider(raw: Option<&str>) -> Result<String, CloudError> {
+pub(crate) fn normalize_provider(raw: Option<&str>) -> Result<String, CloudError> {
     let clean = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -222,7 +223,27 @@ pub async fn checkout(
     Json(req): Json<CheckoutReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
+    let clean_sku = req.sku.trim();
+    if clean_sku.starts_with("project_modular")
+        || clean_sku.starts_with("app_host")
+        || clean_sku.starts_with("org_instance")
+        || clean_sku == "seat"
+        || clean_sku.starts_with("seat:")
+        || clean_sku.starts_with("seats")
+        || req.seat_count.is_some()
+        || req.permissions.is_some()
+        || req.shared_project_id.is_some()
+        || req.project_name.is_some()
+    {
+        return Err(CloudError::BadRequest(
+            "FADE_Q01_PER_INSTANCE_ONLY: 组织授权请使用实例专用入口；席位、项目模块与应用主机新购已关闭"
+                .into(),
+        ));
+    }
     let provider = normalize_provider(req.provider.as_deref())?;
+    if provider == "sandbox" && !state.allow_mock_checkout_fallback {
+        return Err(CloudError::Forbidden("沙箱支付未启用".into()));
+    }
 
     if req.sku == "relay_topup_1tb_3usd" {
         let is_paid = if let Some(pg) = &state.pg_store {
@@ -238,11 +259,23 @@ pub async fn checkout(
         }
     }
 
-    let parsed_sku_gb = req
-        .sku
-        .strip_prefix("traffic_topup_gb:")
-        .and_then(|v| v.trim().parse::<i64>().ok());
-    let is_modular = matches!(req.sku.as_str(), "project_modular" | "traffic_topup" | "traffic_topup_gb")
+    let parsed_sku_gb = if let Some(raw_gb) = clean_sku.strip_prefix("traffic_topup_gb:") {
+        let gb = raw_gb
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| CloudError::BadRequest("无效的流量充值 GB 参数".to_string()))?;
+        if let Some(body_gb) = req.traffic_gb
+            && body_gb != gb
+        {
+            return Err(CloudError::BadRequest(
+                "traffic_topup_gb SKU 与 traffic_gb 参数不一致".to_string(),
+            ));
+        }
+        Some(gb)
+    } else {
+        None
+    };
+    let is_modular = matches!(clean_sku, "traffic_topup" | "traffic_topup_gb")
         || parsed_sku_gb.is_some();
     let mut modular_quote_opt = None;
     let (amount_cents, currency_owned, hint_owned, stored_sku) = if is_modular {
@@ -393,6 +426,9 @@ async fn resolve_checkout_urls(
     return_url: Option<&str>,
     cancel_url: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), CloudError> {
+    if provider == "sandbox" {
+        return Ok((None, None));
+    }
     if provider == "stripe"
         && let Some(ref sk) = state.stripe_secret_key
         && !sk.trim().is_empty()
@@ -686,8 +722,16 @@ pub async fn list_orders(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    let orders = if let Some(pg) = &state.pg_store {
-        pg.list_user_orders(&authed.user_id).await?
+    let orders = load_user_orders(&state, &authed.user_id).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "orders": orders
+    })))
+}
+
+pub(crate) async fn load_user_orders(state: &CloudState, user_id: &str) -> Result<Vec<OrderRecord>, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        pg.list_user_orders(user_id).await
     } else {
         let conn = state.db.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
@@ -696,9 +740,9 @@ pub async fn list_orders(
                     provider_trade_no, refund_request_id, refund_channel_status, refund_provider_id
              FROM billing_orders
              WHERE user_id = ?1
-             ORDER BY created_at DESC",
+             ORDER BY created_at DESC, order_id DESC",
         )?;
-        let rows = stmt.query_map(params![authed.user_id], |r| {
+        let rows = stmt.query_map(params![user_id], |r| {
             Ok(OrderRecord {
                 order_id: r.get(0)?,
                 user_id: r.get(1)?,
@@ -724,13 +768,8 @@ pub async fn list_orders(
         for r in rows {
             out.push(r?);
         }
-        out
-    };
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "orders": orders
-    })))
+        Ok(out)
+    }
 }
 
 pub(crate) fn load_sqlite_order_by_id(
@@ -772,18 +811,22 @@ pub(crate) fn load_sqlite_order_by_id(
     .map_err(CloudError::Db)
 }
 
+pub(crate) async fn load_order(state: &CloudState, order_id: &str) -> Result<Option<OrderRecord>, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        pg.get_order_by_id(order_id).await
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        load_sqlite_order_by_id(&conn, order_id)
+    }
+}
+
 pub async fn get_order_receipt(
     State(state): State<CloudState>,
     headers: HeaderMap,
     AxumPath(order_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    let order = if let Some(pg) = &state.pg_store {
-        pg.get_order_by_id(&order_id).await?
-    } else {
-        let conn = state.db.conn.lock().expect("db lock");
-        load_sqlite_order_by_id(&conn, &order_id)?
-    };
+    let order = load_order(&state, &order_id).await?;
 
     let Some(ord) = order else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
@@ -1272,6 +1315,13 @@ pub(crate) fn apply_paid_order_settlement_with_trade(
     apply_paid_order_settlement_verified(tx, order_id, provider_trade_no, None, None)
 }
 
+pub(crate) fn require_generic_order(sku: &str) -> Result<(), CloudError> {
+    if sku.trim().starts_with("org_instance") {
+        return Err(CloudError::Conflict("实例订单必须与授权同步结算或撤销，请使用实例专用入口".into()));
+    }
+    Ok(())
+}
+
 /// S-01 + R-10: Apply paid settlement with strict inbound amount/currency verification and legacy backfill.
 pub(crate) fn apply_paid_order_settlement_verified(
     tx: &rusqlite::Transaction<'_>,
@@ -1294,6 +1344,7 @@ pub(crate) fn apply_paid_order_settlement_verified(
     let Some((user_id, sku, status, amount_cents, currency)) = order else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
     };
+    require_generic_order(&sku)?;
 
     if let Some(amt) = expected_amount_cents
         && amt != amount_cents
@@ -1401,16 +1452,17 @@ pub(crate) fn record_partial_or_full_refund(
     let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
 
-    let order: Option<(i64, String)> = tx
+    let order: Option<(i64, String, String)> = tx
         .query_row(
-            "SELECT amount_cents, status FROM billing_orders WHERE order_id = ?1",
+            "SELECT amount_cents, status, sku FROM billing_orders WHERE order_id = ?1",
             params![order_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((amount_cents, status)) = order else {
+    let Some((amount_cents, status, sku)) = order else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
     };
+    require_generic_order(&sku)?;
     if status == "refunded" {
         return Ok("already_refunded");
     }
@@ -1524,6 +1576,7 @@ pub(crate) fn apply_order_refund_with_channel(
     let Some((user_id, sku, status)) = order else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
     };
+    require_generic_order(&sku)?;
     if status == "refunded" {
         return Ok(false);
     }

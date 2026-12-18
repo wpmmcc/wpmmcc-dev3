@@ -6,15 +6,15 @@
 
 ## 0. dev3 FADE 开发入口（2026-12-17 起必读）
 
-接手顺序：[产品架构与 12 项决策](docs/fade/README.md) → [资产、权限及撤权](docs/fade/access.md) → [50 项任务与验收](docs/fade/backlog.md) → 本文第 1～5 节。
+接手顺序：[产品架构与 12 项决策](docs/fade/README.md) → [资产、权限及撤权](docs/fade/access.md) → [50 项任务与验收](docs/fade/backlog.md) → [当前专项整改](docs/fade/remediation.md) → 本文第 1～5 节。
 
 - **优先级**：FADE 是下一阶段目标，不是已交付声明。新产品行为与旧席位/项目模块收费、统一账号、项目唯一管理单元、旧菜单冲突时以 FADE 为准；既有工程红线及数据兼容要求仍有效。变更已确认决策须列出影响、迁移与回退方案并取得确认。
-- **当前顺序**：先评审 F00-01～03，获授权后建立 F00-04～05 版本与六平台基线，再做 F01 空间隔离和 F02 组织授权。M2 真实执行与应用 → M3 模板与外部 Agent → M4 客户端和官网 → M5 验收。UI 原型可提前，不能用隐藏菜单替代鉴权。
+- **当前顺序**：保留 `integration/fade-colleague` 交付快照，在 `development/fade-runtime` 按专项计划整改。先做 FADE-R01 未同步数据保护和 FADE-R02 清理失败处理，完成全部 20 项代码整改及专项回归后再做 V1–V6 真实验收。原 F00–F09 仍是产品范围，交付包自测不代表通过。
 - **身份与计费**：个人免费免登录，可导入导出项目、本地及自有主机部署，默认仅官网公开模板，不提供自定义模板。官网按组织后台实例收费，一实例一组织。成员只用组织独立账号，禁止与官网账号关联或互认；购买者不是当然管理员。授权到期限制变更，不停已部署业务。
 - **资产边界**：个人、组织 A、组织 B 可并行，私有资产和操作不可互通。每次操作绑定可信身份、空间、资产和动作，Owner 与服务端均须校验，授权不明即拒绝。组织本地执行需授权，短期离线可禁用；导出默认拒绝，模板默认私有，对外须组织授权及官网审核。退组或撤权先锁定，再移交和清理受管副本，不能留给个人或误删其他空间及远端业务。
 - **执行真实性**：项目、应用、版本、部署、主机、容器分别建模。应用转开发须有源码、许可和权限。只用真实执行结果更新成功状态；目录收录、端口可达、状态文件、生成配置或 Mock 不等于安装、运行或部署成功。正式路径不能静默回退到 Mock。
 - **交付纪律**：开始前确定任务号、依赖、变更范围、验收与回退方式。契约变更按第 2 节联动，覆盖正常、拒绝、切换、撤权及恢复场景。提交验收附操作步骤、同一提交的运行证据和未验证项；不得自行把待验收标为完成。
-- **运行限制**：本机仅编辑及静态审阅。下文和其他文档内的安装、构建、测试、校验脚本、UI、容器与运行命令均只在 **GitHub 托管 Runner** 执行。六平台同 SHA，适用必测项零跳过，不跨 Runner 借用引擎。未经明确授权不推送、不派发、不发布、不部署、不真实计费。
+- **运行限制**：本机允许编译、单元/专项测试与本机容器测试（用户 2026-12-18 决定）；六平台 GitHub Runner 验证暂不要求；未经明确授权仍不推送、不派发、不发布、不部署、不真实计费、不连真实远端。
 
 ## 1. Non-Negotiable Architecture & Security Boundaries
 
@@ -159,3 +159,22 @@ python3 scripts/verify-release-strip.py
 # 6. Q01 evidence manifests (redaction gate)
 python3 scripts/evidence_manifest.py check-dir docs/modular-workspace-evolution/evidence
 ```
+
+## 本机浏览器 E2E 内核约定（macOS 开发机）
+
+- 本机 `/Applications/Google Chrome.app` 存在问题，**禁止**用它跑任何浏览器 E2E（CDP / headless）。
+- 统一改用本机已安装的 Playwright 浏览器内核（`~/Library/Caches/ms-playwright/`）：
+  - 完整 Chromium（默认）：`$HOME/Library/Caches/ms-playwright/chromium-1243/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`（Chrome for Testing 153.0.8010.12）
+  - 仅 headless 场景可选：`$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1243/chrome-headless-shell-mac-x64/chrome-headless-shell`
+- 运行前必须显式指定内核，避免脚本回退到 `/Applications/Google Chrome.app`：
+
+```bash
+export WPMMCC_CHROME_BIN="$HOME/Library/Caches/ms-playwright/chromium-1243/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+export CHROME_BIN="$WPMMCC_CHROME_BIN"
+python3 scripts/run-web-portal-browser-e2e.py --chrome-bin "$WPMMCC_CHROME_BIN"
+python3 scripts/run-github-runner-v2-deep-suite.py --scope browser-ui --bin-dir target/debug --chrome-bin "$WPMMCC_CHROME_BIN"
+```
+
+- 检查脚本日志第一行 `Using Chrome binary:` 必须指向 `ms-playwright` 路径；若显示 `/Applications/Google Chrome.app` 视为无效运行，需重跑。
+- Playwright 版本目录（如 `chromium-1243`）升级后以 `ls ~/Library/Caches/ms-playwright` 实际结果为准更新本节。
+- 仅约束本机开发机；GitHub Actions Runner 仍使用其自带的 `google-chrome` / `chromium`，不修改 CI 工作流。

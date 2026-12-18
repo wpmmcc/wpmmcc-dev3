@@ -23,6 +23,15 @@ const HOST_TOOLS: &[&str] = &[
     "ollama",
     "git",
     "podman",
+    "rg",
+    "fd",
+    "jq",
+    "node",
+    "pnpm",
+    "python3",
+    "gh",
+    "curl",
+    "cloudflared",
 ];
 
 const DEFAULT_CN_REGISTRY_MIRRORS: &[&str] = &[
@@ -1841,29 +1850,43 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        #[cfg(target_os = "windows")]
-        let stub_name = "pixi.exe";
-        #[cfg(not(target_os = "windows"))]
-        let stub_name = "pixi";
-        let stub_path = dir.join(stub_name);
-        std::fs::write(&stub_path, b"#!/bin/sh\necho pixi\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["pixi", "rg"] {
+            let stub_name = format!("{name}{}", env::consts::EXE_SUFFIX);
+            let stub_path = dir.join(stub_name);
+            std::fs::write(&stub_path, b"#!/bin/sh\nexit 99\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
         }
 
         let report = collect_hardware_report_with_bins(std::slice::from_ref(&dir));
-        let pixi = report
-            .tools
-            .iter()
-            .find(|t| t.name == "pixi")
-            .expect("pixi entry");
-        assert!(pixi.installed, "managed pixi stub must report installed");
-        assert_eq!(
-            pixi.resolved_path.as_deref(),
-            Some(stub_path.to_string_lossy().as_ref())
-        );
+        for name in ["pixi", "rg"] {
+            let tool = report.tools.iter().find(|t| t.name == name).unwrap();
+            let stub_path = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+            assert!(tool.installed, "{name} must be detected without running it");
+            assert_eq!(
+                tool.resolved_path.as_deref(),
+                Some(stub_path.to_string_lossy().as_ref())
+            );
+        }
+        for name in [
+            "fd",
+            "jq",
+            "node",
+            "pnpm",
+            "python3",
+            "gh",
+            "curl",
+            "cloudflared",
+        ] {
+            assert_eq!(
+                report.tools.iter().filter(|tool| tool.name == name).count(),
+                1
+            );
+        }
 
         #[cfg(unix)]
         {

@@ -734,6 +734,7 @@ mod tests {
             arch: Some("amd64".into()),
             capabilities: vec![],
             labels: vec![],
+            public_port_map: Default::default(),
             ssh_config: None,
             panel_config: Some(crate::config::StoredPanelConfig {
                 api_base: format!("http://127.0.0.1:{}", addr.port()),

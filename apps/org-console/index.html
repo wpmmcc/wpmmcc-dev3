@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>组织管理 · FADE</title>
+  <link rel="stylesheet" href="/console/style.css">
+  <script defer src="/console/app.js"></script>
+</head>
+<body>
+<main data-testid="org-console-root">
+  <header><strong>FADE / 组织管理</strong><span id="identity"></span><button hidden id="logout">退出登录</button></header>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <div class="pair" id="entry">
+    <section>
+      <h1>登录组织后台</h1><p>请使用本组织的成员账号，官网账号不能登录。</p>
+      <form id="login" method="post">
+        <label>成员账号<input name="login_handle" autocomplete="username" required></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <button>登录</button>
+      </form>
+    </section>
+    <section>
+      <h2>接受邀请</h2><p>请向组织管理员确认当前服务地址和邀请码。</p>
+      <form id="accept" method="post">
+        <label>一次性邀请码<input name="invite_code" autocomplete="off" required></label>
+        <label>设置密码<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+        <button>加入组织</button>
+      </form>
+    </section>
+  </div>
+  <div hidden id="workspace">
+    <nav aria-label="组织管理功能"></nav>
+    <section><h1 id="title"></h1><div id="actions"></div><div id="rows"></div></section>
+  </div>
+  <dialog id="result"><h2>操作结果</h2><p></p><button>关闭并清除</button></dialog>
+  <dialog id="password-dialog">
+    <h2>重置成员密码</h2>
+    <p id="password-target"></p>
+    <form id="password-form" method="post">
+      <label>新密码（至少 8 位）<input name="new_password" type="password" autocomplete="new-password" minlength="8" required></label>
+      <div class="controls">
+        <button type="submit">确认重置</button>
+        <button type="button" id="password-cancel">取消</button>
+      </div>
+    </form>
+  </dialog>
+</main>
+</body>
+</html>

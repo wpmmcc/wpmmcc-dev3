@@ -44,6 +44,8 @@ flowchart LR
 
 所有外部 Agent 的探测信号、配置路径与格式规则全部抽离到 `registry/agent-adapters.json`（支持轨道 B 应用内热更新，任何外部工具升级改路径都不需要重发客户端）：
 
+桌面端 Agent 页也显示 Owner `hw.doctor` 的通用命令探测结果，如 Git、rg、fd、jq、Node.js、pnpm、Python、GitHub CLI、curl 和 cloudflared。该列表只判断应用托管路径或本机路径中是否有对应的可执行文件；不执行这些工具，不验证登录，也不把 Docker CLI 的存在当成引擎可用。
+
 | 工具名称 | 扫描探测信号（只读） | MCP 全局 / 项目配置路径与格式 | Skills / 规则约定 | 注入策略 |
 |---|---|---|---|---|
 | **腾讯 CodeBuddy / WorkBuddy** | `codebuddy` CLI、`~/.codebuddy/`、`CODEBUDDY_CONFIG_DIR` | `~/.codebuddy/.mcp.json` (JSON `mcpServers`) | `~/.codebuddy/skills/` + `AGENTS.md` | 自动局部合并 |
@@ -71,6 +73,8 @@ flowchart LR
 ---
 
 ## 四、多项目并行与多 Agent 协同的 3 道防呆防线
+
+看板的「复制协同 Agent 提示词」只生成本地交接内容，不启动适配器，也不会获得任务租约。Agent 应保持 MCP 会话绑定原项目目录，使用任务 Worktree 修改代码，通过 `submit_for_testing` 提交测试及人工验收步骤；只有人可以验收完成。
 
 1. **会话级 `project_id` 强制监禁（Scoped Session Token）**：
    * `wpmmcc-dev-mcp` 启动时**仅以自身工作目录 `cwd` 向上查找 `wpmmcc.json`**，向桌面守护进程换取**仅绑定单一 `project_id` 的作用域 Token**。

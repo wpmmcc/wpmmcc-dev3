@@ -574,6 +574,7 @@ mod tests {
             arch: None,
             capabilities: vec![],
             labels: vec![],
+            public_port_map: Default::default(),
             ssh: None,
             panel: None,
         }];

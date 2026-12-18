@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import { Globe, Layers3 } from "lucide-react";
 import { useI18n, type MessageKey } from "../i18n";
-import { GLOBAL_VIEWS, type GlobalViewId } from "./navigation";
+import { visibleGlobalViewsForWorkspace, type GlobalViewId } from "./navigation";
 
 interface Props {
   activeGlobal: GlobalViewId | null;
-  /** When true (project workspace open), highlight the Home activity. */
+  /** When true (project workspace open), highlight the Project Dev activity. */
   inProjectWorkspace?: boolean;
+  /** Controls visibility of the Organization Governance primary entry (`F07-01`). */
+  isOrgWorkspace?: boolean;
   l3PendingCount: number;
   openIssuesCount?: number;
   cloudLoggedIn: boolean;
@@ -26,19 +28,24 @@ interface Props {
 }
 
 const SHORT_LABEL: Record<GlobalViewId, MessageKey> = {
-  home: "shellActivityShortHome",
+  home: "shellActivityShortWorkbench",
+  projects: "shellActivityShortProjects",
+  apps: "shellActivityShortApps",
   templates: "shellActivityShortTemplates",
+  agents: "shellActivityShortAgents",
   containers: "shellActivityShortContainers",
   servers: "shellActivityShortServers",
-  agents: "shellActivityShortAgents",
-  account: "shellActivityShortAccount",
+  org_admin: "shellActivityShortOrgAdmin",
+  tasks: "shellActivityShortTasks",
   settings: "shellActivityShortSettings",
+  account: "shellActivityShortAccount",
   cli: "shellActivityShortCli",
 };
 
 export default function AppChrome({
   activeGlobal,
   inProjectWorkspace = false,
+  isOrgWorkspace = false,
   l3PendingCount,
   openIssuesCount = 0,
   cloudLoggedIn,
@@ -57,31 +64,31 @@ export default function AppChrome({
   children,
 }: Props) {
   const { t } = useI18n();
+  const visibleViews = visibleGlobalViewsForWorkspace(isOrgWorkspace);
 
   return (
     <div className="app-shell">
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label={t("shellActivityLabel")}
-          className="flex w-[58px] shrink-0 flex-col items-center gap-0.5 border-r border-ink-900 bg-ink-950 py-2 text-white"
+          className="flex w-[58px] shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-ink-900 bg-ink-950 py-2 text-white"
         >
           <button
             type="button"
             onClick={() => onSelectGlobal("home")}
             title="wpmmcc-dev"
-            className="mb-1.5 flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-white shadow-sm transition hover:bg-accent-strong"
+            className="mb-1.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-white shadow-sm transition hover:bg-accent-strong"
           >
             <Layers3 className="h-[18px] w-[18px]" />
           </button>
 
-          {GLOBAL_VIEWS.map((item) => {
+          {visibleViews.map((item) => {
             const Icon = item.icon;
             const active =
               activeGlobal === item.id ||
-              (inProjectWorkspace && activeGlobal == null && item.id === "home");
+              (inProjectWorkspace && activeGlobal == null && item.id === "projects");
             // L3 belongs to project safety; surface pending count on Home activity (global inbox cue).
             const showL3 = item.id === "home" && l3PendingCount > 0;
-            const showDot = item.id === "account" && cloudLoggedIn;
             const fullLabel = t(item.labelKey);
             const shortLabel = t(SHORT_LABEL[item.id]);
             return (
@@ -92,7 +99,7 @@ export default function AppChrome({
                 aria-label={fullLabel}
                 aria-current={active ? "page" : undefined}
                 onClick={() => onSelectGlobal(item.id)}
-                className={`activity-btn group relative flex h-auto w-[50px] flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 transition-colors ${
+                className={`activity-btn group relative flex h-auto w-[50px] shrink-0 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 transition-colors ${
                   active
                     ? "bg-white/15 text-white ring-1 ring-white/20"
                     : "text-ink-400 hover:bg-white/10 hover:text-white"
@@ -110,9 +117,6 @@ export default function AppChrome({
                     >
                       {l3PendingCount}
                     </span>
-                  )}
-                  {showDot && (
-                    <span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-emerald-400 ring-2 ring-ink-950" />
                   )}
                 </span>
                 <span

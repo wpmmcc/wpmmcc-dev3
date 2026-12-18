@@ -160,6 +160,13 @@ pub(crate) fn inherited_internal_env_keys_to_strip() -> Vec<std::ffi::OsString> 
         "WPMMCC_INTERNAL_HMAC_SECRET",
         "WPMMCC_SECRET_BACKEND",
         "__WPMMCC_UI_BRIDGE__",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_TLS",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "CONTAINER_HOST",
+        "PODMAN_HOST",
     ] {
         keys.push(std::ffi::OsString::from(explicit));
     }
@@ -513,51 +520,36 @@ pub fn resolve_binary_in_dirs(
         || clean.eq_ignore_ascii_case("python.exe")
         || clean.eq_ignore_ascii_case("python3.exe");
 
-    let effective_exts: Vec<String> = if pathext.is_empty() {
-        DEFAULT_WINDOWS_PATHEXT
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
-    } else {
-        pathext
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.starts_with('.') {
-                    s.to_string()
-                } else {
-                    format!(".{s}")
-                }
-            })
-            .collect()
-    };
+    let windows_candidates = is_windows.then(|| {
+        let pathext = if pathext.is_empty() {
+            DEFAULT_WINDOWS_PATHEXT
+        } else {
+            pathext
+        };
+        let explicit_ext = Path::new(clean).extension().is_some();
+        let mut names = Vec::with_capacity(pathext.len() + 1);
+        if explicit_ext {
+            names.push(clean.to_string());
+        }
+        for ext in pathext.iter().map(|ext| ext.trim()).filter(|ext| !ext.is_empty()) {
+            let dot = if ext.starts_with('.') { "" } else { "." };
+            names.push(format!("{clean}{dot}{ext}"));
+        }
+        if !explicit_ext {
+            names.push(clean.to_string());
+        }
+        names
+    });
 
     for dir in dirs {
         if dir.as_os_str().is_empty() || !dir.is_dir() {
             continue;
         }
-        if is_windows {
-            let lower_dir = dir.to_string_lossy().to_ascii_lowercase();
-            if is_python_alias && lower_dir.contains("windowsapps") {
+        if let Some(candidates) = &windows_candidates {
+            if is_python_alias && dir.to_string_lossy().to_ascii_lowercase().contains("windowsapps") {
                 continue;
             }
-
-            let has_explicit_ext = Path::new(clean).extension().is_some();
-            if has_explicit_ext
-                && let Some(found) = find_file_in_dir_ci(dir, clean)
-            {
-                return Some(found);
-            }
-            for ext in &effective_exts {
-                let target_name = format!("{clean}{ext}");
-                if let Some(found) = find_file_in_dir_ci(dir, &target_name) {
-                    return Some(found);
-                }
-            }
-            if !has_explicit_ext
-                && let Some(found) = find_file_in_dir_ci(dir, clean)
-            {
+            if let Some(found) = find_first_candidate_in_dir_ci(dir, candidates) {
                 return Some(found);
             }
         } else {
@@ -570,25 +562,35 @@ pub fn resolve_binary_in_dirs(
     None
 }
 
-fn find_file_in_dir_ci(dir: &Path, filename: &str) -> Option<PathBuf> {
+fn find_first_candidate_in_dir_ci(dir: &Path, candidates: &[String]) -> Option<PathBuf> {
+    let mut priority = candidates.len();
+    let mut matched = None;
+    // Check names before metadata: unrelated PATH entries may be slow reparse points.
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(filename)
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(rank) = candidates[..priority]
+                .iter()
+                .position(|candidate| name.eq_ignore_ascii_case(candidate))
             {
-                return Some(p);
+                let path = entry.path();
+                if path.is_file() {
+                    priority = rank;
+                    matched = Some(path);
+                    if rank == 0 {
+                        break;
+                    }
+                }
             }
         }
     }
-    let direct = dir.join(filename);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    None
+    // Direct lookup may succeed even if Windows denies directory listing access.
+    candidates[..priority]
+        .iter()
+        .map(|candidate| dir.join(candidate))
+        .find(|path| path.is_file())
+        .or(matched)
 }
 
 /// Detect a binary in `WPMMCC_BIN_DIR` + effective `PATH` from `scoped_env` (falling back to

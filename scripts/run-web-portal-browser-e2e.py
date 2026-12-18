@@ -11,9 +11,8 @@ the compiled static SPA bundle (`apps/web-portal/dist`):
   2. AccountPanel          — configure API Base URL (explicit apply), register account,
                              verify K30 60s single-use desktop exchange code (`wpc_...`),
                              email verification token flow, and active device sessions
-  3. BillingPanel          — $15/year Pro checkout, signed webhook settlement,
-                             UI refresh -> Pro badge + 1024 GB (1 TB) quota,
-                             electronic receipt drawer (`RCPT-...`)
+  3. BillingPanel          — FADE Q01/R18 BillingPanel (>= 1 GB traffic top-up
+                             quote/checkout/webhook/receipt + org-instance license boundary),
   4. TemplateMarketPanel   — build real `.tplpkg` tar.zst, attach via CDP
                              `DOM.setFileInputFiles`, upload `designated_paid`
                              template, verify catalog listing, generate `INV-` code
@@ -41,6 +40,7 @@ import mimetypes
 import os
 import re
 import runpy
+import secrets
 import shutil
 import socket
 import struct
@@ -63,6 +63,13 @@ ATTESTATION = runpy.run_path(str(ROOT / "scripts/validation_attestation_fixture.
 
 ADMIN_SECRET = "portal-e2e-admin"
 ADMIN_TOTP_SECRET = "JBSWY3DPEHPK3PXP"
+VALIDATION_FIXTURES = (
+    ("portal-e2e-rag", "Portal E2E Paid Kit", "ai-llm", "1.0.0", "env_live"),
+    ("portal-e2e-rag", "Portal E2E Paid Kit", "ai-llm", "1.1.0", "env_live"),
+    ("portal-e2e-community", "Portal E2E Community", "script", "1.0.0", "instantiate"),
+    ("official-portal-e2e-web", "Official Portal E2E Web Starter", "web", "1.0.0", "env_live"),
+    ("official-portal-e2e-web", "Official Portal E2E Web Starter", "web", "1.1.0", "env_live"),
+)
 BOOTSTRAP_ADMIN_ACTOR = "bootstrap:root-admin"
 BILLING_HMAC_SECRET = "portal-e2e-billing"
 
@@ -88,6 +95,23 @@ def reserve_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+_qemu_container_ports_used: set[int] = set()
+
+
+def reserve_container_port() -> int:
+    configured = os.environ.get("WPMMCC_CI_QEMU_PORTS")
+    if not configured:
+        return reserve_loopback_port()
+    ports = [int(value) for value in configured.split(",")]
+    if not ports or any(not 1 <= port <= 65535 for port in ports):
+        raise RuntimeError("Invalid QEMU container port pool")
+    for port in ports:
+        if port not in _qemu_container_ports_used:
+            _qemu_container_ports_used.add(port)
+            return port
+    raise RuntimeError("QEMU container port pool exhausted")
 
 
 def clean_no_proxy_env() -> dict[str, str]:
@@ -232,16 +256,17 @@ def find_chrome_binary(explicit: str | None = None) -> str:
     )
 
 
+def log_tail(path: Path, limit: int = 2000) -> str:
+    with path.open("rb") as log_file:
+        log_file.seek(max(0, path.stat().st_size - limit))
+        return log_file.read(limit).decode(errors="replace")
+
+
 def wait_for_health(url: str, proc: subprocess.Popen[bytes], name: str) -> None:
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            out, err = proc.communicate()
-            raise RuntimeError(
-                f"{name} exited early (code={proc.returncode}):\n"
-                f"STDOUT:\n{out.decode(errors='replace')}\n"
-                f"STDERR:\n{err.decode(errors='replace')}"
-            )
+            raise RuntimeError(f"{name} exited early (code={proc.returncode})")
         try:
             status, body = http_json(f"{url}/health", timeout=3.0)
             if status == 200 and isinstance(body, dict) and body.get("ok"):
@@ -792,10 +817,11 @@ class PortalBrowserE2E:
         keep_temp: bool = False,
         verbose: bool = False,
         fixture_database_url: str | None = None,
+        validation_fixtures: Path | None = None,
     ) -> None:
         self.target_dir = target_dir.resolve()
         self.dist_dir = dist_dir.resolve()
-        self.chrome_bin = find_chrome_binary(chrome_bin)
+        self.chrome_bin = chrome_bin
         self.keep_temp = keep_temp
         self.verbose = verbose
         self.fixture_database_url = fixture_database_url
@@ -806,22 +832,31 @@ class PortalBrowserE2E:
 
         ext = ".exe" if os.name == "nt" else ""
         self.cloud_bin = self.target_dir / f"wpmmcc-cloud-api{ext}"
-        if not self.cloud_bin.is_file():
-            raise FileNotFoundError(
-                f"Compiled wpmmcc-cloud-api binary missing: {self.cloud_bin} "
-                "(build with `cargo build -p wpmmcc-cloud-api`)"
-            )
+        self.validation_fixtures = validation_fixtures.resolve() if validation_fixtures else None
+        self.negative_attestations: dict[str, Any] = {}
+        if self.validation_fixtures:
+            manifest = json.loads((self.validation_fixtures / "manifest.json").read_text(encoding="utf-8"))
+            self.validation_public = base64.b64decode(manifest["public_key_b64"], validate=True)
+            if len(self.validation_public) != 32:
+                raise ValueError("Invalid fixture Ed25519 public key")
+            self.negative_attestations = manifest["negative_attestations"]
+            self.validation_seed = self.validation_pkcs8 = None
+        else:
+            self.validation_seed, self.validation_pkcs8, self.validation_public = ATTESTATION["generate_keypair"]()
 
         self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-portal-browser-e2e-"))
         self.cloud_data_dir = self.tmp_root / "cloud-data"
         self.chrome_profile_dir = self.tmp_root / "chrome-profile"
+        self.cloud_log_path = self.tmp_root / "cloud-api.log"
         self.cloud_data_dir.mkdir(parents=True, exist_ok=True)
         self.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
 
-        self.spa_server = StaticSpaServer(self.dist_dir, verbose=verbose)
+        self.spa_server: StaticSpaServer | None = None
         self.cloud_port = reserve_loopback_port()
         self.cloud_url = f"http://127.0.0.1:{self.cloud_port}"
-        self.cdp_port = reserve_loopback_port()
+        self.hosted_intel_mac = (sys.platform == "darwin" and os.getenv("GITHUB_ACTIONS") == "true"
+                                 and os.getenv("RUNNER_ARCH") == "X64")
+        self.cdp_port = 0 if self.hosted_intel_mac else reserve_loopback_port()
 
         self.cloud_proc: subprocess.Popen[bytes] | None = None
         self.chrome_proc: subprocess.Popen[bytes] | None = None
@@ -829,7 +864,6 @@ class PortalBrowserE2E:
         self.collab_order_id: str | None = None
         self.restore_topup_order_id: str | None = None
         self.checks_passed = 0
-        self.validation_seed, self.validation_pkcs8, self.validation_public = ATTESTATION["generate_keypair"]()
 
     def assert_true(self, cond: bool, msg: str) -> None:
         if not cond:
@@ -840,11 +874,19 @@ class PortalBrowserE2E:
         log(f"  [PASS #{self.checks_passed:02d}] {label}")
 
     def start(self) -> None:
+        if not self.cloud_bin.is_file():
+            raise FileNotFoundError(
+                f"Compiled wpmmcc-cloud-api binary missing: {self.cloud_bin} "
+                "(build with `cargo build -p wpmmcc-cloud-api`)"
+            )
+
+        self.chrome_bin = find_chrome_binary(self.chrome_bin)
         log(f"Using Chrome binary: {self.chrome_bin}")
         log(f"Using cloud-api binary: {self.cloud_bin}")
         log(f"Serving static SPA from: {self.dist_dir}")
 
         # 1. Start Static SPA Server
+        self.spa_server = StaticSpaServer(self.dist_dir, verbose=self.verbose)
         self.spa_server.start()
         log(f"Static SPA server listening at {self.spa_server.base_url}")
 
@@ -853,6 +895,7 @@ class PortalBrowserE2E:
                      if key in os.environ}
         cloud_env.update(HOME=str(self.tmp_root), USERPROFILE=str(self.tmp_root), NO_PROXY="127.0.0.1,localhost")
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
+        cloud_env["WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK"] = "1"
         cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
         cloud_env["WPMMCC_CORS_ORIGINS"] = self.spa_server.base_url
         cloud_env["WPMMCC_RATE_LIMIT_PER_MIN"] = "600"
@@ -861,22 +904,24 @@ class PortalBrowserE2E:
             cloud_env["WPMMCC_DATABASE_URL"] = self.fixture_database_url
             cloud_env["WPMMCC_STRIPE_WEBHOOK_SECRET"] = BILLING_HMAC_SECRET
 
-        self.cloud_proc = subprocess.Popen(
-            [
-                str(self.cloud_bin),
-                "--listen",
-                f"127.0.0.1:{self.cloud_port}",
-                "--data-dir",
-                str(self.cloud_data_dir),
-                "--admin-secret",
-                ADMIN_SECRET,
-                "--billing-hmac-secret",
-                BILLING_HMAC_SECRET,
-            ],
-            env=cloud_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        # Cloud tracing writes synchronously; an unread pipe can stall request handlers.
+        with self.cloud_log_path.open("wb") as cloud_log:
+            self.cloud_proc = subprocess.Popen(
+                [
+                    str(self.cloud_bin),
+                    "--listen",
+                    f"127.0.0.1:{self.cloud_port}",
+                    "--data-dir",
+                    str(self.cloud_data_dir),
+                    "--admin-secret",
+                    ADMIN_SECRET,
+                    "--billing-hmac-secret",
+                    BILLING_HMAC_SECRET,
+                ],
+                env=cloud_env,
+                stdout=cloud_log,
+                stderr=subprocess.STDOUT,
+            )
         wait_for_health(self.cloud_url, self.cloud_proc, "wpmmcc-cloud-api")
         if self.fixture_database_url is not None:
             status, health = http_json(f"{self.cloud_url}/health")
@@ -907,8 +952,8 @@ class PortalBrowserE2E:
         self.chrome_proc = subprocess.Popen(
             chrome_cmd,
             env=clean_no_proxy_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL if self.hosted_intel_mac else subprocess.PIPE,
+            stderr=subprocess.DEVNULL if self.hosted_intel_mac else subprocess.PIPE,
         )
 
         ws_url = self._discover_page_ws_url()
@@ -916,10 +961,13 @@ class PortalBrowserE2E:
         log(f"Connected to Headless Chrome CDP on 127.0.0.1:{self.cdp_port}")
 
     def _discover_page_ws_url(self) -> str:
-        list_url = f"http://127.0.0.1:{self.cdp_port}/json/list"
-        deadline = time.monotonic() + 20.0
+        started = time.monotonic()
+        deadline = started + (90.0 if self.hosted_intel_mac else 20.0)
+        phase = "DevToolsActivePort" if not self.cdp_port else "target list"
         while time.monotonic() < deadline:
             if self.chrome_proc is not None and self.chrome_proc.poll() is not None:
+                if self.hosted_intel_mac:
+                    raise RuntimeError(f"Chrome exited during {phase} (code={self.chrome_proc.returncode})")
                 out, err = self.chrome_proc.communicate()
                 raise RuntimeError(
                     f"Chrome exited early (code={self.chrome_proc.returncode}):\n"
@@ -927,15 +975,26 @@ class PortalBrowserE2E:
                     f"STDERR:\n{err.decode(errors='replace')}"
                 )
             try:
+                if not self.cdp_port:
+                    # Chrome publishes its bound port in the fresh profile when launched with port 0.
+                    active = (self.chrome_profile_dir / "DevToolsActivePort").read_text(encoding="ascii")
+                    port, path, *_ = active.splitlines()
+                    if not path.startswith("/devtools/browser/") or not 0 < int(port) <= 65535:
+                        raise ValueError("Incomplete Chrome endpoint")
+                    self.cdp_port = int(port)
+                    phase = "target list"
+                    log(f"Chrome CDP port ready after {time.monotonic() - started:.1f}s")
+                list_url = f"http://127.0.0.1:{self.cdp_port}/json/list"
                 status, targets = http_json(list_url, timeout=3.0)
                 if status == 200 and isinstance(targets, list):
+                    phase = "page target"
                     for target in targets:
                         if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
                             return str(target["webSocketDebuggerUrl"])
             except Exception:
                 pass
             time.sleep(0.15)
-        raise RuntimeError(f"Timed out waiting for Chrome CDP target list at {list_url}")
+        raise RuntimeError(f"Timed out waiting for Chrome CDP {phase} after {time.monotonic() - started:.1f}s")
 
     def _settle_order_webhook(self, order_id: str) -> None:
         raw_body = json.dumps({"order_id": order_id}).encode("utf-8")
@@ -981,7 +1040,13 @@ class PortalBrowserE2E:
     def _validation_fixture(
         self, slug: str, name: str, profile: str, version: str, level: str
     ) -> tuple[Path, Path]:
-        """Pack and validate an actual fixture via the CLI and an isolated Owner."""
+        """Return verified CLI artifacts, generated locally or by this run's Docker job."""
+        if self.validation_fixtures:
+            directory = self.validation_fixtures / f"{slug}-{version}"
+            package, evidence = directory / f"{slug}.tplpkg", directory / "validation.json"
+            self._verify_fixture(package, evidence, slug, version, level)
+            return package, evidence
+
         ext = ".exe" if os.name == "nt" else ""
         cli = self.target_dir / f"wpmmcc-dev{ext}"
         root = self.tmp_root / f"{slug}-{version}"
@@ -1001,7 +1066,39 @@ class PortalBrowserE2E:
         if not host.startswith(("unix://", "npipe://")):
             raise RuntimeError("Portal L-C fixture requires a local Docker engine")
         env["DOCKER_HOST"] = host
-        base = [str(cli), "--json", "--profile", "portal-fixture"]
+        if os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform in ("win32", "darwin"):
+            # The isolated HOME hides per-user Docker plugins. Expose only the runner's
+            # selected Compose executable, never its config.json or registry credentials.
+            for key in ("ProgramFiles", "ProgramData", "COMSPEC"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+            config = home / ".docker"
+            plugins = config / "cli-plugins"
+            plugins.mkdir(parents=True)
+            env["DOCKER_CONFIG"] = str(config)
+            version_cmd = ["docker", "compose", "version", "--short"]
+            outer = subprocess.check_output(version_cmd, text=True, timeout=20).strip()
+            initial = subprocess.run(version_cmd, env=env, capture_output=True, text=True, timeout=20)
+            if initial.returncode or initial.stdout.strip() != outer:
+                query = '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}'
+                selected = Path(subprocess.check_output(
+                    ["docker", "--host", host, "info", "--format", query], text=True, timeout=20,
+                ).strip())
+                if not selected.is_absolute() or not selected.is_file():
+                    raise RuntimeError("Runner Compose executable not found")
+                shutil.copy2(selected, plugins / f"docker-compose{ext}")
+            actual = subprocess.check_output(version_cmd, env=env, text=True, timeout=20).strip()
+            if not outer or actual != outer:
+                raise RuntimeError("Isolated Owner Compose version mismatch")
+            log("[PASS] Isolated Owner environment resolves the runner's Compose plugin")
+        # Rust dirs::home_dir uses the Windows known folder, not the child's USERPROFILE.
+        profile_name = "portal-" + secrets.token_hex(8)
+        profile_root = Path.home() if os.name == "nt" else home
+        profile_dir = profile_root / f".wpmmcc-dev-{profile_name}"
+        projects_dir = profile_root / f"wpmmcc-projects-{profile_name}"
+        if profile_dir.exists() or projects_dir.exists():
+            raise RuntimeError("Disposable fixture profile already exists")
+        base = [str(cli), "--json", "--profile", profile_name]
         owner = subprocess.Popen(
             [*base, "__owner"],
             env={**env, "WPMMCC_TEMPLATE_VALIDATION_SIGNING_KEY_PKCS8_B64": self.validation_pkcs8},
@@ -1009,9 +1106,9 @@ class PortalBrowserE2E:
         )
         try:
             deadline = time.monotonic() + 12
-            while not (home / ".wpmmcc-dev-portal-fixture" / "daemon.json").is_file():
+            while not (profile_dir / "daemon.json").is_file():
                 if owner.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("Isolated CLI Owner did not start")
+                    raise RuntimeError(f"Isolated CLI Owner did not start (exit={owner.poll()})")
                 time.sleep(0.08)
 
             def cli_call(*args: str) -> dict:
@@ -1022,7 +1119,7 @@ class PortalBrowserE2E:
 
             cli_call("init", "--dir", str(project), "--name", name, "--project-type", profile)
             if level == "env_live":
-                port = reserve_loopback_port()
+                port = reserve_container_port()
                 (project / "compose.yaml").write_text(
                     "services:\n  nginx:\n    image: nginx:1.27-alpine\n"
                     f'    ports:\n      - "127.0.0.1:{port}:80"\n', encoding="utf-8")
@@ -1037,15 +1134,9 @@ class PortalBrowserE2E:
                      "--id", slug, "--name", name, "--version", version)
             report = cli_call("template", "validate", "--file", str(package), "--level", level,
                               "--bundle-out", str(evidence))
-            bundle = json.loads(evidence.read_text(encoding="utf-8"))
-            assert report["passed"] and bundle["level"] == level, report.get("errors")
-            assert bundle["package_sha256"] == hashlib.sha256(package.read_bytes()).hexdigest()
-            if level == "env_live":
-                assert bundle["host"]["engine"] == "docker", bundle["host"]
-                assert ATTESTATION["verify_bundle"](bundle, self.validation_public), "invalid Owner attestation"
-                assert [row["service_id"] for row in bundle["smoke_results"] if row["passed"]] == ["nginx"]
-                assert bundle["smoke_results"][0].get("image_digest")
-            else:
+            assert report["passed"], report.get("errors")
+            self._verify_fixture(package, evidence, slug, version, level)
+            if level == "instantiate":
                 denied = cli_call("template", "validate", "--file", str(package),
                                   "--level", "env_live")
                 assert not denied["passed"] and any(
@@ -1054,13 +1145,91 @@ class PortalBrowserE2E:
                 assert not any(row["passed"] for row in denied["bundle"]["smoke_results"])
             return package, evidence
         finally:
-            owner.terminate()
-            owner.wait(timeout=15)
+            try:
+                if owner.poll() is None and (profile_dir / "daemon.json").is_file():
+                    ATTESTATION["stop_fixture_owner"](profile_dir / "daemon.json")
+                elif owner.poll() is None:
+                    owner.terminate()
+                owner.wait(timeout=15)
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.wait(timeout=10)
+                if os.name == "nt":
+                    for directory in (profile_dir, projects_dir):
+                        if directory.exists():
+                            shutil.rmtree(directory)
+
+    def _verify_fixture(self, package: Path, evidence: Path, slug: str, version: str, level: str) -> None:
+        bundle = json.loads(evidence.read_text(encoding="utf-8"))
+        assert bundle["level"] == level
+        assert bundle["template_id"] == slug and bundle["version"] == version, bundle
+        assert bundle["package_sha256"] == hashlib.sha256(package.read_bytes()).hexdigest()
+        if level == "env_live":
+            assert bundle["host"]["engine"] == "docker", bundle["host"]
+            assert ATTESTATION["verify_bundle"](bundle, self.validation_public), "invalid Owner attestation"
+            assert [row["service_id"] for row in bundle["smoke_results"] if row["passed"]] == ["nginx"]
+            assert bundle["smoke_results"][0].get("image_digest")
+
+    @staticmethod
+    def invalid_identity_patches(bundle: dict[str, Any]) -> tuple:
+        return (
+            ({"smoke_results": [{**bundle["smoke_results"][0], "service_id": "wrong-service"}]}, "smoke_results"),
+            ({"template_id": "wrong-template"}, "template_id"),
+        )
+
+    def export_validation_fixtures(self, output: Path) -> None:
+        output.mkdir(parents=True, exist_ok=False)
+        for fixture in VALIDATION_FIXTURES:
+            slug, _, _, version, _ = fixture
+            package, evidence = self._validation_fixture(*fixture)
+            directory = output / f"{slug}-{version}"
+            directory.mkdir()
+            shutil.copyfile(package, directory / package.name)
+            shutil.copyfile(evidence, directory / evidence.name)
+        bundle = json.loads((output / "portal-e2e-rag-1.1.0" / "validation.json").read_text(encoding="utf-8"))
+        attestations = {
+            diagnostic: ATTESTATION["sign_bundle"]({**bundle, **patch}, self.validation_seed)
+            for patch, diagnostic in self.invalid_identity_patches(bundle)
+        }
+        # Consumers need valid negative attestations, not the ephemeral private key.
+        manifest = {"public_key_b64": ATTESTATION["public_key_b64"](self.validation_public),
+                    "negative_attestations": attestations}
+        (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        log(f"Exported {len(VALIDATION_FIXTURES)} real CLI validation fixtures to {output}")
+
+    @staticmethod
+    def _remove_installer_profile(profile_dir: Path) -> None:
+        daemon = profile_dir / "daemon.json"
+        ATTESTATION["stop_fixture_owner"](daemon)
+        deadline = time.monotonic() + 15
+        while daemon.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Installer Owner did not exit: {profile_dir.name}")
+            time.sleep(0.1)
+
+        def handle_remove_error(_func, path, exc):
+            # The marker disappears before Owner finishes closing SQLite. Match
+            # Python 3.13 rmtree semantics on 3.12 without hiding a missing root.
+            if not isinstance(exc, FileNotFoundError) or Path(path) == profile_dir:
+                raise exc
+
+        while True:
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(profile_dir, onexc=handle_remove_error)
+                else:
+                    shutil.rmtree(profile_dir, onerror=lambda func, path, info: handle_remove_error(func, path, info[1]))
+                return
+            except PermissionError as exc:
+                # Windows can still hold the staged executable open just after Owner clears its marker.
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
     def _verify_reinstall(self, template_id: str, slug: str, version: str, advertised_key: str) -> None:
         harness = runpy.run_path(str(ROOT / "scripts/verify-beginner-workflow-e2e.py"))
         ext = ".exe" if os.name == "nt" else ""
-        cli = self.target_dir / f"wpmmcc-dev{ext}"
         desktop = self.target_dir / f"wpmmcc-desktop{ext}"
 
         # The harness owns this loopback Cloud and its fresh data dir. Pin its
@@ -1082,17 +1251,17 @@ class PortalBrowserE2E:
         for mode in ("unpinned", "pinned"):
             home = self.tmp_root / f"installer-{mode}-home"
             home.mkdir()
-            profile = f"portal-installer-{mode}"
-            profile_dir = home / f".wpmmcc-dev-{profile}"
+            # Windows Rust resolves FOLDERID_Profile, not the temporary USERPROFILE.
+            profile = f"portal-installer-{mode}-{secrets.token_hex(4)}"
+            profile_home = Path.home() if os.name == "nt" else home
+            profile_dir = profile_home / f".wpmmcc-dev-{profile}"
             profile_dir.mkdir(mode=0o700)
             pin_file = profile_dir / "trusted-template-registries.json"
             if mode == "pinned":
                 fd = os.open(pin_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as out:
                     json.dump({self.cloud_url: pin_keys}, out)
-            bridge = harness["DesktopUiBridge"](desktop, home, profile)
-            owner = subprocess.Popen([str(cli), "--profile", profile, "__owner"],
-                                     env=harness["clean_env"](home), stdout=subprocess.DEVNULL)
+            bridge = harness["DesktopUiBridge"](desktop, profile_home, profile)
 
             def install(dest: Path) -> dict[str, Any]:
                 return bridge.dispatch(None, {"command": "cloud_template_install", "params": {
@@ -1101,11 +1270,6 @@ class PortalBrowserE2E:
                 }})
 
             try:
-                deadline = time.monotonic() + 12
-                while not (profile_dir / "daemon.json").is_file():
-                    if owner.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError("Isolated install Owner did not start")
-                    time.sleep(0.08)
                 bridge.start()
                 assert Path(bridge.profile_info()["data_dir"]).resolve() == profile_dir.resolve()
                 if mode == "unpinned":
@@ -1257,9 +1421,11 @@ class PortalBrowserE2E:
                 self.desktop_published_slug = desktop_pub_slug
                 self.pass_check(f"Desktop instantiated built-in official template, packed L1/L2 + wizard field, validated, exchanged auth code, and published `{desktop_pub_slug}`")
             finally:
+                bridge_proc = bridge.proc
                 bridge.stop()
-                owner.terminate()
-                owner.wait(timeout=15)
+                if bridge_proc is not None and bridge_proc.poll() is None:
+                    raise RuntimeError(f"Installer Desktop bridge did not exit: {profile}")
+                self._remove_installer_profile(profile_dir)
 
     def _ui_click_portal_tab(self, label: str) -> None:
         assert self.cdp is not None
@@ -1276,36 +1442,46 @@ class PortalBrowserE2E:
         )
         self.assert_true(bool(clicked), f"Failed to click portal tab {label!r}")
 
-    def _ui_logout_if_needed(self) -> None:
+    def _ui_logout_if_needed(self) -> str | None:
         assert self.cdp is not None
         cdp = self.cdp
         self._ui_click_portal_tab("账号与设备会话")
-        has_logout = cdp.eval_js(
-            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").includes("退出登录"))'
+        notice_js = """document.querySelector('header [aria-live="polite"]')?.innerText || ''"""
+        logout_button = 'Array.from(document.querySelectorAll("button")).some((b) => b.innerText.trim() === "退出登录")'
+        if not cdp.eval_js(logout_button):
+            return None
+        previous_notice = cdp.eval_js(f"({notice_js})")
+        cdp.click_button_text("退出登录", exact=True)
+        # The login form can be ready before the previous session's revoke completes.
+        return cdp.wait_for(
+            f"""(() => {{
+                const notice = {notice_js};
+                const authReady = Array.from(document.querySelectorAll("button")).some(
+                    (b) => !b.disabled && ["登录官网", "注册并登录官网"].includes(b.innerText.trim())
+                );
+                const guest = Array.from(document.querySelectorAll("header span")).some(
+                    (badge) => badge.innerText.trim() === "免登录访客"
+                );
+                return authReady && !({logout_button}) && guest &&
+                    notice !== {json.dumps(previous_notice)} &&
+                    (notice.includes("已吊销当前官网会话") || notice.includes("本机已退出登录")) ? notice : "";
+            }})()""",
+            desc="F06 logout notice (revoke vs local-only) and guest auth form ready",
         )
-        if has_logout:
-            cdp.click_button_text("退出登录", exact=False)
-            # F06: wait for logout notice itself — auth buttons can appear before notify()
-            # replaces a stale toast (e.g. shared-project create), which caused false fails.
-            cdp.wait_for(
-                """(() => {
-                  const t = document.querySelector('[aria-live="polite"]')?.innerText || "";
-                  return t.includes("已吊销当前官网会话") || t.includes("本机已退出登录");
-                })()""",
-                desc="F06 logout notice (revoke vs local-only)",
-            )
-            notice = cdp.eval_js(
-                'document.querySelector(\'[aria-live="polite"]\')?.innerText || ""'
-            )
-            notice_s = str(notice or "")
-            self.assert_true(
-                ("已吊销当前官网会话" in notice_s) or ("本机已退出登录" in notice_s),
-                f"F06 logout copy missing revoke/local distinction markers: {notice_s[:200]!r}",
-            )
-            cdp.wait_for(
-                'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "登录官网" || (b.innerText || "").trim() === "注册并登录官网")',
-                desc="logged out — auth submit buttons visible",
-            )
+
+    def _ui_wait_signed_in(self, email: str, device_id: str) -> None:
+        assert self.cdp is not None
+        self.cdp.wait_for(
+            f"""(() => {{
+                return Array.from(document.querySelectorAll("header span")).some(
+                    (badge) => badge.innerText.startsWith({json.dumps(email + " · ")})
+                ) && Array.from(document.querySelectorAll("tr")).some(
+                    (row) => row.cells[0]?.innerText.trim() === {json.dumps(device_id)} &&
+                        row.innerText.includes("当前设备")
+                );
+            }})()""",
+            desc=f"account status and current session loaded for {email} on {device_id}",
+        )
 
     def _ui_register(self, email: str, password: str, device_id: str) -> None:
         assert self.cdp is not None
@@ -1320,11 +1496,7 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="密码 (>=6位)"]', password)
         cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', device_id)
         cdp.click_button_text("注册并登录官网", exact=True)
-        cdp.wait_for(
-            f'(document.querySelector("header")?.innerText || "").includes({json.dumps(email)}) || '
-            f'document.body.innerText.includes({json.dumps(email)})',
-            desc=f"registered/logged-in as {email}",
-        )
+        self._ui_wait_signed_in(email, device_id)
 
     def _ui_login(self, email: str, password: str, device_id: str) -> None:
         assert self.cdp is not None
@@ -1339,18 +1511,54 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="密码 (>=6位)"]', password)
         cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', device_id)
         cdp.click_button_text("登录官网", exact=True)
-        cdp.wait_for(
-            f'(document.querySelector("header")?.innerText || "").includes({json.dumps(email)})',
-            desc=f"account status loaded for {email} on {device_id}",
-        )
+        self._ui_wait_signed_in(email, device_id)
 
-    def _ui_sandbox_subscribe(self) -> str:
-        """Drive BillingPanel sandbox checkout in the UI; settle webhook; refresh modal. Returns order_id."""
+    def _provision_legacy_pro_for_current_session(self) -> str:
+        """Provision legacy `membership_annual_15usd` via API (new-purchase UI retired by FADE R18)."""
         assert self.cdp is not None
         cdp = self.cdp
+        token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token") || ""')
+        self.assert_true(bool(token), "Missing active portal token before API Pro provisioning")
+        co_st, co = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=str(token),
+            json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+        )
+        self.assert_true(
+            co_st == 200 and isinstance(co, dict) and co.get("ok") is True,
+            f"legacy entitlement API checkout failed: HTTP {co_st} {co}",
+        )
+        order_id = str(co["order_id"])
+        self._settle_order_webhook(order_id)
+        log(f"  legacy entitlement provisioned via API (new-purchase UI retired by FADE R18): {order_id}")
+        cdp.wait_for(
+            """(() => {
+                const h = document.querySelector("header");
+                if (!h) return false;
+                const btn = Array.from(h.querySelectorAll("button")).find((b) => (b.innerText || "").includes("刷新状态"));
+                return Boolean(btn && !btn.disabled);
+            })()""",
+            desc="header 刷新状态 button enabled before sync",
+            timeout=15,
+        )
+        cdp.click_button_text("刷新状态", exact=False, container_selector="header")
+        return order_id
+
+    def _ui_sandbox_subscribe(self) -> str:
+        """Provision legacy Pro via API (R18 retired UI) and verify BillingPanel 10 GB traffic checkout + modal."""
+        assert self.cdp is not None
+        cdp = self.cdp
+        self._provision_legacy_pro_for_current_session()
+        self._ui_click_portal_tab("账号与设备会话")
+        cdp.wait_for(
+            'document.body.innerText.includes("Pro 年费有效")',
+            desc="Pro membership reflected in AccountPanel after API provisioning + UI refresh",
+            timeout=25,
+        )
         self._ui_click_portal_tab("按需项目计费与流量充值")
         cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
-        cdp.click_button_text("订阅 $15", exact=False)
+        cdp.click_button_text("立即充值 10 GB 流量", exact=False)
         checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
         modal_text = cdp.wait_for(
             f"""(() => {{
@@ -1366,21 +1574,61 @@ class PortalBrowserE2E:
         order_id = m_ord.group(0)
         # Payment-channel simulation only (not a substitute for form clicks).
         self._settle_order_webhook(order_id)
-        cdp.click_button_text("我已完成支付，刷新状态", exact=False, container_selector=checkout_dialog)
-        cdp.click_selector(f'{checkout_dialog} button[aria-label="关闭弹窗"]')
+        cdp.click_button_text("我已完成支付，刷新权益", exact=False, container_selector=checkout_dialog)
         cdp.wait_for(
-            """(() => {
-                const header = document.querySelector("header")?.innerText || "";
-                const body = document.body.innerText || "";
-                const notice = document.querySelector('[aria-live="polite"]')?.innerText || "";
-                return header.includes("Pro")
-                    || body.includes("Pro 年费有效")
-                    || notice.includes("已同步最新订单状态");
-            })()""",
-            desc="Pro membership reflected after UI checkout refresh",
+            """(document.querySelector('header [aria-live="polite"]')?.innerText || "")
+                .includes("已同步最新订单状态与账户配额")""",
+            desc="checkout refresh completed for both account and order list",
             timeout=25,
         )
         return order_id
+
+    def _ui_logout_with_pending_panel_refreshes(self) -> None:
+        assert self.cdp is not None
+        cdp = self.cdp
+        checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
+        # Inject late failures even after abort, to exercise the stale continuations.
+        cdp.eval_js("""(() => {
+            const original = window.fetch;
+            const held = window.panelRefreshGate = {};
+            const paths = ["/v1/billing/orders", "/v1/auth/sessions"];
+            window.fetch = (input, init) => {
+                const path = new URL(input, location.href).pathname;
+                if (!paths.includes(path) || held[path]) return original(input, init);
+                return new Promise((_, reject) => {
+                    held[path] = { signal: init?.signal, reject };
+                });
+            };
+            held.restore = () => { window.fetch = original; delete window.panelRefreshGate; };
+        })()""")
+        try:
+            cdp.click_button_text("我已完成支付，刷新权益", exact=False, container_selector=checkout_dialog)
+            cdp.wait_for('Boolean(window.panelRefreshGate["/v1/billing/orders"])', desc="payment sync order list held")
+            cdp.click_selector(f'{checkout_dialog} button[aria-label="关闭弹窗"]')
+            self._ui_click_portal_tab("账号与设备会话")
+            cdp.wait_for('Boolean(window.panelRefreshGate["/v1/auth/sessions"])', desc="account session list held")
+            logout_notice = self._ui_logout_if_needed()
+            self.assert_true(bool(logout_notice), "Expected an active session to log out during pending refreshes")
+            result = cdp.eval_js("""(async () => {
+                const held = window.panelRefreshGate;
+                const orders = held["/v1/billing/orders"];
+                const sessions = held["/v1/auth/sessions"];
+                orders.reject(new Error("Delayed order list failure"));
+                sessions.reject(new Error("Delayed session list failure"));
+                await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                return {
+                    notice: document.querySelector('header [aria-live="polite"]')?.innerText,
+                    ordersAborted: orders.signal?.aborted === true,
+                    sessionsAborted: sessions.signal?.aborted === true
+                };
+            })()""")
+            self.assert_true(
+                result == {"notice": logout_notice, "ordersAborted": True, "sessionsAborted": True},
+                f"Pending account/billing refreshes survived logout or replaced its notice: {result!r}",
+            )
+        finally:
+            cdp.eval_js("window.panelRefreshGate.restore()")
+        self.pass_check("Logout cancels pending account and billing reads without losing its notice")
 
     def run_all_panels(self) -> None:
         assert self.cdp is not None
@@ -1609,13 +1857,9 @@ class PortalBrowserE2E:
         cdp.wait_for(
             f"""(() => {{
                 const rows = Array.from(document.querySelectorAll("table tbody tr"));
-                const hasA = rows.some((r) => (r.innerText || "").includes({json.dumps(CREATOR_DEVICE)}));
-                const hasB = rows.some((r) => (r.innerText || "").includes({json.dumps(CREATOR_DEVICE_B)}));
-                const bCurrent = rows.some((r) => {{
-                    const t = r.innerText || "";
-                    return t.includes({json.dumps(CREATOR_DEVICE_B)}) && t.includes("当前设备");
-                }});
-                return hasA && hasB && bCurrent;
+                const hasA = rows.some((r) => r.cells[0]?.innerText.trim() === {json.dumps(CREATOR_DEVICE)});
+                const b = rows.find((r) => r.cells[0]?.innerText.trim() === {json.dumps(CREATOR_DEVICE_B)});
+                return hasA && b?.innerText.includes("当前设备");
             }})()""",
             desc="both creator sessions listed; device B is current",
             timeout=25,
@@ -1623,17 +1867,7 @@ class PortalBrowserE2E:
         kicked = cdp.eval_js(
             f"""(() => {{
                 const rows = Array.from(document.querySelectorAll("table tbody tr"));
-                let row = rows.find((r) => {{
-                    const t = r.innerText || "";
-                    return t.includes({json.dumps(CREATOR_DEVICE)}) && !t.includes("当前设备");
-                }});
-                if (!row) {{
-                    // Fallback: exact device-a cell match (avoid prefix collisions)
-                    row = rows.find((r) => {{
-                        const cells = Array.from(r.querySelectorAll("td"));
-                        return cells.some((c) => (c.innerText || "").trim() === {json.dumps(CREATOR_DEVICE)});
-                    }});
-                }}
+                const row = rows.find((r) => r.cells[0]?.innerText.trim() === {json.dumps(CREATOR_DEVICE)});
                 if (!row) return "missing-row:" + rows.map((r) => (r.innerText || "").slice(0, 80));
                 // Never kick the row marked 当前设备
                 if ((row.innerText || "").includes("当前设备")) return "refusing-current-row";
@@ -1656,49 +1890,53 @@ class PortalBrowserE2E:
             desc="kick notice for device A while session remains",
             timeout=15,
         )
-        # Refresh is best-effort; empty session tables are acceptable as long as A is gone and we stayed logged in.
-        try:
-            cdp.click_button_text("刷新会话", exact=False)
-        except Exception:
-            pass
-        post = cdp.eval_js(
+        # The success notice precedes the automatic session-list refresh.
+        cdp.wait_for(
             f"""(() => {{
                 const stillLoggedIn = Array.from(document.querySelectorAll("button"))
                     .some((b) => (b.innerText || "").includes("退出登录"));
                 const rows = Array.from(document.querySelectorAll("table tbody tr"));
-                const hasA = rows.some((r) => (r.innerText || "").includes({json.dumps(CREATOR_DEVICE)}));
-                return {{ stillLoggedIn, hasA, rowCount: rows.length }};
-            }})()"""
-        )
-        self.assert_true(
-            isinstance(post, dict) and post.get("stillLoggedIn") and not post.get("hasA"),
-            f"After kick refresh expected logged-in without device A, got {post!r}",
+                const hasA = rows.some((r) => r.cells[0]?.innerText.trim() === {json.dumps(CREATOR_DEVICE)});
+                const b = rows.find((r) => r.cells[0]?.innerText.trim() === {json.dumps(CREATOR_DEVICE_B)});
+                return stillLoggedIn && !hasA && b?.innerText.includes("当前设备");
+            }})()""",
+            desc="session refresh removes device A and keeps device B current",
+            timeout=25,
         )
         self.pass_check(
             f"Frontend session kick: removed `{CREATOR_DEVICE}` via 踢出下线; stayed logged-in on `{CREATOR_DEVICE_B}`"
         )
 
         # =====================================================================
-        # Panel 3: BillingPanel ($15/year USD & ¥108/year CNY toggle, webhook settle, 1TB quota, receipt)
+        # Panel 3: BillingPanel (FADE Q01/R18 10 GB traffic top-up, org instance boundary, receipt)
         # =====================================================================
         log("\n[Panel 3/6] BillingPanel")
-        # Verify R-13 currency switch (Alipay -> ¥108.00 CNY, Stripe -> $15.00 USD)
+        has_org_panel = cdp.eval_js(
+            'Boolean(document.querySelector(\'[data-testid="fade-org-instance-license-panel"]\'))'
+        )
+        self.assert_true(bool(has_org_panel), "Missing fade-org-instance-license-panel in BillingPanel")
+        has_legacy_15_btn = cdp.eval_js(
+            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").includes("订阅 $15"))'
+        )
+        self.assert_true(not has_legacy_15_btn, "Retired '订阅 $15' button must not render under FADE Q01/R18")
+
+        # Verify currency switch for default 10 GB traffic top-up (Alipay -> ¥15.00 CNY, Stripe -> $2.00 USD)
         cdp.click_button_text("支付宝 Alipay", exact=False)
         cdp.wait_for(
-            'document.body.innerText.includes("¥108.00") && document.body.innerText.includes("CNY 计价")',
-            desc="Alipay currency toggle renders ¥108.00 CNY pricing",
+            'document.body.innerText.includes("¥15.00")',
+            desc="Alipay currency toggle renders ¥15.00 CNY traffic quote",
         )
-        cdp.click_button_text("Stripe", exact=True)
+        cdp.click_button_text("Stripe", exact=False)
         cdp.wait_for(
-            'document.body.innerText.includes("$15.00") && document.body.innerText.includes("USD 计价")',
-            desc="Stripe currency toggle renders $15.00 USD pricing",
+            'document.body.innerText.includes("$2.00")',
+            desc="Stripe currency toggle renders $2.00 USD traffic quote",
         )
         cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
         cdp.wait_for(
-            'document.body.innerText.includes("$15.00") && document.body.innerText.includes("USD 计价")',
-            desc="Sandbox provider selected for local E2E checkout",
+            'document.body.innerText.includes("$2.00")',
+            desc="Sandbox provider selected for local E2E traffic checkout",
         )
-        cdp.click_button_text("订阅 $15", exact=False)
+        cdp.click_button_text("立即充值 10 GB 流量", exact=False)
         checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
         modal_text = cdp.wait_for(
             f"""(() => {{
@@ -1717,27 +1955,26 @@ class PortalBrowserE2E:
         self._settle_order_webhook(order_id)
 
         # Click UI refresh inside checkout modal and close it
-        cdp.click_button_text("我已完成支付，刷新状态", exact=False, container_selector=checkout_dialog)
+        cdp.click_button_text("我已完成支付，刷新权益", exact=False, container_selector=checkout_dialog)
+        cdp.wait_for(
+            """(document.querySelector('header [aria-live="polite"]')?.innerText || "")
+                .includes("已同步最新订单状态")""",
+            desc="traffic checkout UI refresh reflected",
+            timeout=25,
+        )
         cdp.click_selector(f'{checkout_dialog} button[aria-label="关闭弹窗"]')
         cdp.wait_for(
             f'!document.querySelector({json.dumps(checkout_dialog)})',
             desc="checkout modal closed",
         )
 
-        # Assert Pro membership badge & 1024.00 GB (1 TB) relay quota rendered in DOM
-        cdp.wait_for(
-            'document.body.innerText.includes("Pro 年费有效") && '
-            'document.body.innerText.includes("1024.00 GB") && '
-            f'document.body.innerText.includes({json.dumps(order_id)})',
-            desc="Pro membership active badge and 1024.00 GB (1 TB) quota rendered",
-        )
-        # Verify order row shows paid and click "电子收据"
+        # Verify order row shows paid and traffic SKU title, then click "电子收据"
         cdp.wait_for(
             f"""(() => {{
                 const rows = Array.from(document.querySelectorAll("table tbody tr"));
                 return rows.some((r) => {{
                     const t = r.innerText || "";
-                    return t.includes({json.dumps(order_id)}) && t.includes("paid");
+                    return t.includes({json.dumps(order_id)}) && t.includes("paid") && t.includes("10 GB");
                 }});
             }})()""",
             desc=f"order {order_id} settled to paid in billing table",
@@ -1770,13 +2007,13 @@ class PortalBrowserE2E:
         expected_rcpt = f"RCPT-{order_id.upper()}"
         self.assert_true(
             expected_rcpt in str(receipt_text)
-            and "$15.00" in str(receipt_text)
+            and "$2.00" in str(receipt_text)
             and "paid" in str(receipt_text),
             f"Receipt drawer missing expected details ({expected_rcpt}): {receipt_text!r}",
         )
         cdp.click_selector(f'{receipt_dialog} button[aria-label="关闭收据抽屉"]')
         cdp.wait_for(f'!document.querySelector({json.dumps(receipt_dialog)})', desc="receipt drawer closed")
-        self.pass_check(f"Settled Pro checkout ({order_id}), verified 1024.00 GB quota & receipt `{expected_rcpt}`")
+        self.pass_check(f"Settled 10 GB traffic checkout ({order_id}), verified FADE billing boundary & receipt `{expected_rcpt}`")
         # Explicit finance-surface evidence (Mock channels only; not production merchants).
         finance_surface = cdp.eval_js(
             """(() => {
@@ -1784,22 +2021,28 @@ class PortalBrowserE2E:
                 return {
                   ok:
                     t.includes("Mock") || t.includes("沙箱") || t.includes("演示通道"),
-                  hasPro: t.includes("Pro 年费有效"),
-                  hasQuota: t.includes("1024.00 GB"),
-                  hasUsd: t.includes("$15") || t.includes("$15.00"),
+                  hasTraffic: t.includes("独立中继流量") || t.includes("跨设备通信独立流量包 (10 GB)"),
+                  hasUsd: t.includes("$2.00"),
                 };
             })()"""
         )
         self.assert_true(
             isinstance(finance_surface, dict)
             and finance_surface.get("ok")
-            and finance_surface.get("hasPro")
-            and finance_surface.get("hasQuota")
+            and finance_surface.get("hasTraffic")
             and finance_surface.get("hasUsd"),
             f"FIN finance surface evidence missing: {finance_surface!r}",
         )
         self.pass_check(
-            "FIN finance surface: Mock/sandbox channel + Pro + $15 + 1TB quota visible"
+            "FIN finance surface: Mock/sandbox channel + 10 GB traffic + $2.00 visible"
+        )
+        # Provision Creator legacy Pro entitlement via API (R18 retired UI checkout) for Panel 5 shared project gates.
+        self._provision_legacy_pro_for_current_session()
+        cdp.wait_for(
+            'document.body.innerText.includes("Pro 年费有效") && '
+            '/(?:1024|1034)\\.00 GB/.test(document.body.innerText || "")',
+            desc="Creator legacy Pro badge and >= 1 TB relay quota rendered in AccountPanel",
+            timeout=25,
         )
 
         # =====================================================================
@@ -1919,12 +2162,13 @@ class PortalBrowserE2E:
                      "X-Validation-Bundle": urllib.parse.quote(json.dumps(bundle))},
         )
         assert mismatch_status == 400 and "package_sha256" in mismatch.get("error", ""), mismatch
-        for patch, diagnostic in (
-            ({"smoke_results": [{**bundle["smoke_results"][0], "service_id": "wrong-service"}]}, "smoke_results"),
-            ({"template_id": "wrong-template"}, "template_id"),
-        ):
+        for patch, diagnostic in self.invalid_identity_patches(bundle):
             invalid = {**bundle, **patch}
-            invalid["client_attestation"] = ATTESTATION["sign_bundle"](invalid, self.validation_seed)
+            invalid["client_attestation"] = (
+                self.negative_attestations[diagnostic] if self.validation_fixtures
+                else ATTESTATION["sign_bundle"](invalid, self.validation_seed)
+            )
+            assert ATTESTATION["verify_bundle"](invalid, self.validation_public)
             status, denied = http_json(
                 f"{self.cloud_url}/v1/templates/{tpl_id}/versions", method="POST", token=token,
                 json_body={"version": "1.1.0", "tplpkg_b64": base64.b64encode(next_pkg.read_bytes()).decode(),
@@ -2019,7 +2263,7 @@ class PortalBrowserE2E:
         # Panel 5: SharedProjectsPanel — full frontend path (no API invite accept)
         # =====================================================================
         log("\n[Panel 5/6] SharedProjectsPanel (frontend-only invite/accept)")
-        self._ui_click_portal_tab("组织共享项目")
+        self._ui_click_portal_tab("旧版共享项目")
         shared_name = "Portal E2E Shared Team"
         cdp.set_input_value('input[placeholder="新建共享项目名称"]', shared_name)
         cdp.click_button_text("创建共享项目", exact=True)
@@ -2068,9 +2312,9 @@ class PortalBrowserE2E:
             self.pass_check("PostgreSQL persisted a real template redemption and sandbox quota top-up")
 
         # Back to creator → send invite via UI (re-fill shr_ id after re-login)
-        self._ui_logout_if_needed()
+        self._ui_logout_with_pending_panel_refreshes()
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
-        self._ui_click_portal_tab("组织共享项目")
+        self._ui_click_portal_tab("旧版共享项目")
         cdp.set_input_value('input[placeholder="共享项目 ID (shr_...)"]', shared_id)
         cdp.set_input_value('input[placeholder="受邀付费成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
         cdp.click_button_text("发送协作邀请", exact=True)
@@ -2082,7 +2326,7 @@ class PortalBrowserE2E:
         # Collaborator accepts invite in SharedProjectsPanel inbox (frontend)
         self._ui_logout_if_needed()
         self._ui_login(COLLAB_EMAIL, COLLAB_PASS, "collab-ui-dev")
-        self._ui_click_portal_tab("组织共享项目")
+        self._ui_click_portal_tab("旧版共享项目")
         # 刷新邀请 may be disabled while a fetch is in-flight — wait until enabled or skip.
         cdp.eval_js(
             """(() => {
@@ -2139,7 +2383,7 @@ class PortalBrowserE2E:
         # Creator verifies member list & removes collaborator in UI
         self._ui_logout_if_needed()
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
-        self._ui_click_portal_tab("组织共享项目")
+        self._ui_click_portal_tab("旧版共享项目")
         cdp.wait_for(
             f"""(() => {{
                 const cards = Array.from(document.querySelectorAll("div")).filter(
@@ -2181,6 +2425,19 @@ class PortalBrowserE2E:
             }})()"""
         )
         self.assert_true(bool(clicked_remove), f"Failed to click 移除成员 for {COLLAB_EMAIL}")
+
+        clicked_confirm = cdp.eval_js(
+            """(() => {
+                const panel = document.querySelector('[aria-label="确认成员操作"]');
+                if (!panel) return false;
+                const btn = Array.from(panel.querySelectorAll("button"))
+                    .find((b) => !b.disabled && (b.innerText || "").trim() === "确认移除");
+                if (!btn) return false;
+                btn.click();
+                return true;
+            })()"""
+        )
+        self.assert_true(bool(clicked_confirm), f"Failed to confirm 移除成员 for {COLLAB_EMAIL}")
 
         cdp.wait_for(
             f"""(() => {{
@@ -2354,8 +2611,9 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
         cdp.click_button_text("验证并进入管理后台", exact=True)
 
-        expected_revenue_cents = 3300 if self.fixture_database_url is not None else 3000
-        expected_paid_orders = 3 if self.fixture_database_url is not None else 2
+        # Creator + Collaborator each have API Pro ($15) + UI 10 GB traffic top-up ($2) = 4 orders / $34.00
+        expected_revenue_cents = 3700 if self.fixture_database_url is not None else 3400
+        expected_paid_orders = 5 if self.fixture_database_url is not None else 4
         cdp.wait_for(
             'document.body.innerText.includes("已验证解锁") && '
             'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes("bootstrap:root-admin") && '
@@ -2943,6 +3201,14 @@ class PortalBrowserE2E:
             cdp.set_select_value('select[aria-label="模板一级分类筛选"]', "all")
             cdp.set_select_value('select[aria-label="模板二级子类筛选"]', "all")
             self.pass_check(f"Chrome Web Portal verified Desktop-published `{desktop_pub_slug}` under data-bi/bi filter")
+        # Cached catalog rows can render before the preceding refresh finishes.
+        # Installing the fetch gate too early could hold that refresh instead of the next one.
+        cdp.wait_for(
+            """Array.from(document.querySelectorAll("header button")).some(
+                btn => (btn.innerText || "").trim() === "刷新状态" && !btn.disabled
+            )""",
+            desc="previous portal refresh completed before the logout race",
+        )
         # Hold an inbox request and an authenticated catalog response until logout.
         cdp.eval_js("""(() => {
           const original = window.fetch;
@@ -2974,7 +3240,7 @@ class PortalBrowserE2E:
           };
           gate.restore = () => { window.fetch = original; delete window.portalRefreshGate; };
         })()""")
-        self._ui_click_portal_tab("组织共享项目")
+        self._ui_click_portal_tab("旧版共享项目")
         cdp.wait_for("window.portalRefreshGate.inboxWaiting", desc="authenticated inbox request held")
         cdp.click_button_text("刷新状态", exact=False, container_selector="header")
         cdp.wait_for("window.portalRefreshGate.waiting", desc="authenticated refresh response held")
@@ -3112,7 +3378,8 @@ class PortalBrowserE2E:
         self.chrome_proc = None
         self.cloud_proc = None
 
-        self.spa_server.stop()
+        if self.spa_server is not None:
+            self.spa_server.stop()
 
         if not self.keep_temp and self.tmp_root.exists():
             shutil.rmtree(self.tmp_root, ignore_errors=True)
@@ -3150,6 +3417,9 @@ def main() -> int:
         action="store_true",
         help="Log SPA requests and CDP error events verbosely",
     )
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument("--validation-fixtures", type=Path, help="Read current-run Linux Docker validation fixtures")
+    fixtures.add_argument("--export-validation-fixtures", type=Path, help="Generate real Docker fixtures without starting the browser or API")
     args = parser.parse_args()
 
     harness = PortalBrowserE2E(
@@ -3158,8 +3428,12 @@ def main() -> int:
         chrome_bin=args.chrome_bin,
         keep_temp=args.keep_temp,
         verbose=args.verbose,
+        validation_fixtures=args.validation_fixtures,
     )
     try:
+        if args.export_validation_fixtures:
+            harness.export_validation_fixtures(args.export_validation_fixtures)
+            return 0
         harness.start()
         harness.run_all_panels()
         log(
@@ -3169,15 +3443,8 @@ def main() -> int:
         return 0
     except Exception as exc:
         log(f"\n[FAIL] Web Portal Browser E2E failed: {exc}")
-        if harness.cloud_proc is not None and harness.cloud_proc.poll() is None:
-            harness.cloud_proc.terminate()
-        if harness.cloud_proc is not None:
-            try:
-                _, err = harness.cloud_proc.communicate(timeout=3)
-                if err:
-                    log(f"--- wpmmcc-cloud-api stderr ---\n{err.decode(errors='replace')[-2000:]}")
-            except Exception:
-                pass
+        if harness.cloud_log_path.is_file():
+            log(f"--- wpmmcc-cloud-api log tail ---\n{log_tail(harness.cloud_log_path)}")
         return 1
     finally:
         harness.cleanup()

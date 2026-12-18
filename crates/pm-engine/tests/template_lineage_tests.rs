@@ -9,7 +9,10 @@ use wpmmcc_pm_engine::template::{
     read_template_lock_summary, upgrade_template_with_options, TemplateImportOptions,
     TemplatePackOptions, TemplateUpgradeOptions,
 };
-use wpmmcc_protocol::{ProjectMode, ProjectProfile, TemplateWizardField, WpmmccProject};
+use wpmmcc_protocol::{
+    BoardCard, BoardColumn, DecisionCard, IssueRecord, IssueStatus, ProjectMode, ProjectProfile,
+    TemplatePackContent, TemplateWizardField, WpmmccProject,
+};
 
 fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -55,6 +58,131 @@ fn seed_minimal_project(root: &Path, name: &str) {
         "{\"schema_version\":\"1.0\",\"targets\":[]}\n",
     )
     .unwrap();
+}
+
+#[test]
+fn reusable_content_signed_roundtrip_keeps_four_combinations_independent() {
+    let root = make_temp_dir("content-selection");
+    let src = root.join("author");
+    seed_minimal_project(&src, "AuthorApp");
+    let put = |path: &str, body: &[u8]| {
+        let path = src.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        wpmmcc_pm_engine::atomic_write_bytes(&path, body).unwrap();
+    };
+    put("src/app.ts", b"export const answer = 42;");
+    put("LICENSE", b"Fixture license");
+    put("README.md", b"Only include this document when selected.");
+    put("docs/guide.md", b"Author fixture guide.");
+    put("deploy/config.txt", b"Author deployment settings.");
+    put(".env.local", b"FIXTURE_TOKEN=not-a-real-key");
+    put(".wpmmcc-dev/worktrees/old/main", b"worktree state");
+    put(".ssh/id_ed25519", b"key file fixture");
+    put("cache.sqlite", b"database fixture");
+    put("prior.tplpkg", b"old package fixture");
+    put(
+        "board/TASK-01.json",
+        br#"{
+            "card_id":"TASK-01","title":"Check the code","note":"Fixture task notes",
+            "column":"done","updated_by":"author","updated_at":"2026-01-01T00:00:00Z",
+            "checklist":[{"step":1,"action":"Open the page","expected":"Page is ready","passed":true}],
+            "revision":14,"claimed_by":"agent","owner_session_id":"old-session",
+            "lease_expires_at":"2030-01-01T00:00:00Z","baseline_commit":"old-commit",
+            "changed_files":["old/path"],"attributed_files":["old/path"]
+        }"#,
+    );
+    put(
+        "issues/ISS-01.json",
+        br#"{
+            "issue_id":"ISS-01","title":"Fixture issue","description":"Verify the result",
+            "status":"closed","claimed_by":"agent","claimed_session_id":"old-session",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z",
+            "page_url":"https://fixtures.invalid/old","fix_summary_plain":"Previously fixed",
+            "target_inputs":{"token":"discarded-input"},"fix_baseline_commit":"old-commit"
+        }"#,
+    );
+    put(
+        "decisions/DEC-01.json",
+        br#"{
+            "decision_id":"DEC-01","status":"resolved","question_plain":"Choose a display mode",
+            "context_plain":"A fixture choice","options":[{"id":"a","label":"Mode A","tradeoff":null}],
+            "chosen_option_id":"a","created_at":"2026-01-01T00:00:00Z"
+        }"#,
+    );
+    let original_id: WpmmccProject =
+        serde_json::from_slice(&fs::read(src.join("wpmmcc.json")).unwrap()).unwrap();
+
+    for (docs, tasks) in [(false, false), (true, false), (false, true), (true, true)] {
+        let package = root.join(format!("{docs}-{tasks}.tplpkg"));
+        let dest = root.join(format!("restored-{docs}-{tasks}"));
+        let opts = TemplatePackOptions {
+            clean_skeleton: true,
+            content: Some(TemplatePackContent {
+                include_docs_config: docs,
+                include_task_data: tasks,
+            }),
+            ..Default::default()
+        };
+        pack_template_with_options(&src, &package, "sample", "Sample", "1.0.0", "", None, &opts)
+            .unwrap();
+        let preview = preview_template(&package).unwrap();
+        assert!(preview.signature_verified && preview.safe_to_import, "{:?}", preview.safety_warnings);
+        assert_eq!(preview.managed_paths.contains(&"workspace.toml".into()), docs);
+        import_template_with_wizard(
+            &package, &dest, "Restored fixture", &[],
+            &TemplateImportOptions { require_signature: true, ..Default::default() },
+        ).unwrap();
+        for path in ["README.md", "docs/guide.md", "deploy/config.txt"] {
+            assert_eq!(dest.join(path).exists(), docs, "{path}");
+        }
+        for path in ["board/TASK-01.json", "issues/ISS-01.json", "decisions/DEC-01.json"] {
+            assert_eq!(dest.join(path).exists(), tasks, "{path}");
+        }
+        for path in [".env.local", ".ssh/id_ed25519", "cache.sqlite", "prior.tplpkg", ".wpmmcc-dev/worktrees/old/main"] {
+            assert!(!dest.join(path).exists(), "{path}");
+        }
+        assert_eq!(fs::read(dest.join("src/app.ts")).unwrap(), b"export const answer = 42;");
+        assert!(dest.join("LICENSE").is_file());
+        assert!(dest.join("workspace.toml").is_file());
+        let new_project: WpmmccProject =
+            serde_json::from_slice(&fs::read(dest.join("wpmmcc.json")).unwrap()).unwrap();
+        assert_ne!(new_project.project_id, original_id.project_id);
+        if tasks {
+            let card: BoardCard =
+                serde_json::from_slice(&fs::read(dest.join("board/TASK-01.json")).unwrap()).unwrap();
+            assert_eq!(card.column, BoardColumn::Todo);
+            assert_eq!(card.note.as_deref(), Some("Fixture task notes"));
+            assert!(!card.checklist[0].passed && card.claimed_by.is_none());
+            assert!(card.owner_session_id.is_none() && card.lease_expires_at.is_none());
+            assert!(card.baseline_commit.is_none() && card.changed_files.is_empty());
+            let issue: IssueRecord =
+                serde_json::from_slice(&fs::read(dest.join("issues/ISS-01.json")).unwrap()).unwrap();
+            assert_eq!(issue.status, IssueStatus::Open);
+            assert!(issue.claimed_session_id.is_none() && issue.fix_baseline_commit.is_none());
+            assert!(issue.page_url.is_none() && issue.target_inputs.is_empty());
+            let decision: DecisionCard =
+                serde_json::from_slice(&fs::read(dest.join("decisions/DEC-01.json")).unwrap()).unwrap();
+            assert_eq!(decision.status, "pending");
+            assert_eq!(decision.options.len(), 1);
+            assert!(decision.chosen_option_id.is_none());
+        }
+    }
+
+    let task_path = src.join("board/TASK-01.json");
+    let mut card: BoardCard = serde_json::from_slice(&fs::read(&task_path).unwrap()).unwrap();
+    card.note = Some("A sample line\nTOKEN=fixture-synthetic-token\nend".into());
+    put("board/TASK-01.json", &serde_json::to_vec(&card).unwrap());
+    let opts = TemplatePackOptions {
+        content: Some(TemplatePackContent { include_docs_config: false, include_task_data: true }),
+        ..Default::default()
+    };
+    let blocked = root.join("blocked.tplpkg");
+    assert!(matches!(
+        pack_template_with_options(&src, &blocked, "sample", "Sample", "1.0.0", "", None, &opts),
+        Err(wpmmcc_pm_engine::PmError::SecretDetected(_))
+    ));
+    assert!(!blocked.exists());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -823,6 +823,8 @@ export interface RuntimeInstallReportDto {
 
 export interface WizardTemplatePrefill {
   mode: "none" | "official" | "cloud" | "local" | "git";
+  gitUrl?: string;
+  openEnvironment?: boolean;
   profile?: string | null;
   primaryCategory?: string | null;
   category?: string | null;
@@ -1445,6 +1447,10 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "integrations_get",
   "tunnel_route_list",
   "backup_list",
+  "fade_workspace_list",
+  "fade_app_list",
+  "fade_template_catalog_query",
+  "fade_task_queue_list",
   "ade_task_list",
 ]);
 

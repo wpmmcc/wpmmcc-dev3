@@ -432,6 +432,7 @@ pub struct OwnerHandle {
     shutdown_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
     sweep_task: Option<JoinHandle<()>>,
+    policy_task: Option<JoinHandle<()>>,
     watchers: Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
 }
 
@@ -446,6 +447,9 @@ impl OwnerHandle {
 
     /// Gracefully stop HTTP listener, watchers, lease sweeper, managed services, preview proxies, `daemon.json`, and `owner.lock`.
     pub async fn shutdown(&mut self) {
+        if let Some(task) = self.policy_task.take() {
+            task.abort();
+        }
         if let Ok(mut map) = self.watchers.lock() {
             map.clear();
         }
@@ -472,6 +476,9 @@ impl OwnerHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        if let Some(task) = self.policy_task.take() {
+            task.abort();
+        }
         if let Some(sweep) = self.sweep_task.take() {
             sweep.abort();
         }
@@ -490,6 +497,9 @@ impl OwnerHandle {
 
 impl Drop for OwnerHandle {
     fn drop(&mut self) {
+        if let Some(task) = self.policy_task.take() {
+            task.abort();
+        }
         if let Ok(mut map) = self.watchers.lock() {
             map.clear();
         }
@@ -541,6 +551,9 @@ impl OwnerServer {
 
         if !bus.has_storage_init_error() {
             reconcile_startup_orphans(&bus, &owner_instance_id, safe_mode);
+            bus.invalidate_stale_online_state().map_err(|_| {
+                owner_unavailable("启动时无法复核组织工作空间状态")
+            })?;
         }
 
         let token = Uuid::new_v4().simple().to_string();
@@ -578,6 +591,27 @@ impl OwnerServer {
         }
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let policy_task = if safe_mode || bus.has_storage_init_error() {
+            None
+        } else {
+            let policy_bus = bus.clone();
+            let mut stop = shutdown_tx.subscribe();
+            Some(tokio::spawn(async move {
+                // The first interval tick is immediate. Network waits must not stall preview cleanup.
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = interval.tick() => {
+                            if let Err(err) = policy_bus.refresh_org_policies().await {
+                                tracing::warn!(code = ?err.code, "FADE policy refresh failed");
+                            }
+                        }
+                    }
+                }
+            }))
+        };
         let mut sweep_shutdown_rx = shutdown_tx.subscribe();
         let sweep_bus = bus.clone();
         let sweep_task = tokio::spawn(async move {
@@ -633,6 +667,7 @@ impl OwnerServer {
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
             sweep_task: Some(sweep_task),
+            policy_task,
             watchers,
         })
     }
@@ -1516,6 +1551,10 @@ async fn handle_dispatch(
         {
             stop_watcher_for_project_dir(&bg_state.watchers, Path::new(&project.root_path));
         }
+        let env_action = match &bg_request {
+            CommandRequest::EnvControl { action, .. } => Some(*action),
+            _ => None,
+        };
         let mut env = bg_state
             .bus
             .dispatch_with_cancel(
@@ -1616,16 +1655,20 @@ async fn handle_dispatch(
                 OperationState::Unknown => "operation.unknown",
                 _ => "operation.failed",
             };
+            let mut detail = serde_json::json!({
+                "command_id": bg_command_id,
+                "ok": env.ok,
+                "state": final_state,
+            });
+            if let Some(action) = env_action {
+                detail["env_action"] = serde_json::json!(action);
+            }
             let _ = bg_state.bus.emit_scoped(
                 evt_name,
                 env.project_id.as_deref().or(bg_project_id.as_deref()),
                 bg_env_project_id.as_deref(),
                 Some(&bg_operation_id),
-                serde_json::json!({
-                    "command_id": bg_command_id,
-                    "ok": env.ok,
-                    "state": final_state,
-                }),
+                detail,
             );
         }
 
@@ -4325,6 +4368,69 @@ mod tests {
             "mutating command must still emit operation.completed"
         );
 
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn env_control_terminal_events_include_the_action() {
+        let home = temp_home("env-action-events");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("envaction"));
+        let proj = home.join("proj");
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-envaction".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-envaction"))
+            .await
+            .unwrap();
+        let init = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().into_owned(),
+                    name: "Env action events".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok, "err={:?}", init.error);
+        let before = client.poll_events(None, None).await.unwrap();
+        for (action, target, event, expected) in [
+            (EnvAction::Status, None, "operation.completed", "status"),
+            (
+                EnvAction::Down,
+                Some("not-a-workspace-service"),
+                "operation.failed",
+                "down",
+            ),
+        ] {
+            let response = client
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::EnvControl {
+                        action,
+                        target_service: target.map(str::to_owned),
+                        command: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.ok, action == EnvAction::Status, "{response:?}");
+            let events = client
+                .poll_events(Some(before.current_seq), Some(&before.epoch))
+                .await
+                .unwrap();
+            let detail = &events
+                .events
+                .iter()
+                .find(|e| e.event == event && e.detail["command_id"] == "env.control")
+                .expect("missing env.control terminal event")
+                .detail;
+            assert_eq!(detail["env_action"], expected);
+            assert!(detail.get("target_service").is_none());
+        }
         owner.shutdown().await;
         let _ = fs::remove_dir_all(home);
     }

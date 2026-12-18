@@ -512,6 +512,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	version: string,
 	description: string,
 	clean_skeleton?: boolean,
+	content?: TemplatePackContent | null,
 	extra_managed_paths?: string[],
 	migrations?: TemplateMigrations_Deserialize | null,
 	primary_category?: string | null,
@@ -880,6 +881,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	panel_api_token?: string | null,
 	capabilities?: string[],
 	labels?: string[],
+	public_port_map?: { [key in number]: number } | null,
 } } | { command: "remote_target_remove"; params: {
 	target_id: string,
 	purge_credentials?: boolean,
@@ -955,6 +957,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "oss_catalog_search"; params: {
 	query?: string | null,
 	category?: string | null,
+	delivery_form?: string | null,
+	api_base_url?: string | null,
+	force_sync?: boolean | null,
 	page?: number | null,
 	page_size?: number | null,
 } } | { command: "oss_repo_probe"; params: {
@@ -983,12 +988,26 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	query?: string | null,
 	category_id?: string | null,
 	kind?: string | null,
+	api_base_url?: string | null,
+	force_sync?: boolean | null,
 	page?: number | null,
 	page_size?: number | null,
 } } | { command: "skill_verify_and_mount"; params: {
 	skill_id: string,
 	target_agents?: string[],
 	inline_content_override?: string | null,
+	project_dir_override?: string | null,
+} } | { command: "skill_upgrade"; params: {
+	skill_id: string,
+	target_agents?: string[],
+	inline_content_override?: string | null,
+	project_dir_override?: string | null,
+	scope?: string | null,
+} } | { command: "skill_uninstall"; params: {
+	extension_id_or_slug: string,
+	target_agents?: string[],
+	project_dir_override?: string | null,
+	scope?: string | null,
 } } | { command: "project_template_export"; params: {
 	target_project_dir?: string,
 	output_path?: string,
@@ -1003,8 +1022,14 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	new_project_name?: string | null,
 } } | { command: "ade_task_list"; params: {
 	filter_project_id?: string | null,
+	filter_scope_kind?: string | null,
+	filter_target_id?: string | null,
 } } | { command: "ade_task_assign"; params: {
+	scope_kind?: string | null,
 	target_project_dir?: string | null,
+	app_id?: string | null,
+	deployment_id?: string | null,
+	lifecycle_mode?: string | null,
 	item_kind: string,
 	item_id: string,
 	title: string,
@@ -1064,6 +1089,93 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	backup_id: string,
 	target_dir?: string | null,
 	prefer_remote_download?: boolean | null,
+} } | { command: "fade_workspace_list" } | { command: "fade_workspace_connect_org"; params: {
+	org_server_url: string,
+	login_handle: string,
+	password: string,
+	device_label?: string | null,
+	request_offline_lease?: boolean | null,
+} } | { command: "fade_workspace_switch"; params: {
+	workspace_id: string,
+} } | { command: "fade_workspace_disconnect"; params: {
+	workspace_id: string,
+	/**  `"disconnect"` | `"leave_org"` */
+	mode: string,
+} } | { command: "fade_revocation_sync"; params: {
+	workspace_id: string,
+	simulate_fail_asset_id?: string | null,
+} } | { command: "fade_legacy_migrate"; params: {
+	/**  `"migrate"` | `"rollback"` */
+	action: string,
+	migration_id?: string | null,
+} } | { command: "fade_app_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "fade_app_install_direct"; params: {
+	workspace_id: string,
+	template_id: string,
+	app_name: string,
+	target_host_id: string,
+	host_port: number,
+	driver_kind?: string | null,
+	allow_try_install_t2?: boolean | null,
+} } | { command: "fade_project_publish_release"; params: {
+	workspace_id: string,
+	project_id: string,
+	app_name: string,
+	version: string,
+	default_port: number,
+	license_spdx?: string | null,
+	notes?: string | null,
+} } | { command: "fade_app_deploy_manage"; params: {
+	workspace_id: string,
+	/**  `"deploy"` | `"upgrade"` | `"rollback"` | `"probe_health"` | `"start"` | `"stop"` | `"backup"` | `"restore"` | `"migrate"` | `"uninstall_preview"` | `"uninstall"` */
+	action: string,
+	app_id: string,
+	deployment_id?: string | null,
+	release_id?: string | null,
+	target_host_id?: string | null,
+	host_port?: number | null,
+	driver_kind?: string | null,
+	backup_id?: string | null,
+	delete_volumes?: boolean | null,
+	delete_project?: boolean | null,
+	is_emergency_recovery?: boolean | null,
+} } | { command: "fade_app_convert_to_project"; params: {
+	workspace_id: string,
+	app_id: string,
+	new_project_name: string,
+} } | { command: "fade_template_catalog_query"; params: {
+	workspace_id: string,
+	resource_kind?: string | null,
+	target_platform?: string | null,
+	direct_template_id?: string | null,
+} } | { command: "fade_org_template_manage"; params: {
+	workspace_id: string,
+	/**  `"create"` | `"update_version"` | `"approve_internal"` | `"submit_public_package"` */
+	action: string,
+	template_id?: string | null,
+	name?: string | null,
+	version?: string | null,
+	resource_kind?: string | null,
+	summary?: string | null,
+	cloud_api_url?: string | null,
+} } | { command: "fade_task_queue_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "fade_task_queue_manage"; params: {
+	workspace_id: string,
+	/**  `"enqueue_and_run"` | `"cancel"` | `"retry"` | `"recover"` */
+	action: string,
+	task_id?: string | null,
+	task_kind?: string | null,
+	target_asset_id?: string | null,
+	title?: string | null,
+	/**  `"formal"` | `"mock_test"` (`F06-03`) */
+	execution_mode?: string | null,
+	external_agent_bin?: string | null,
+} } | { command: "fade_project_export_guard"; params: {
+	workspace_id: string,
+	project_id: string,
+	output_path: string,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -1209,6 +1321,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	version: string,
 	description: string,
 	clean_skeleton: boolean,
+	content?: TemplatePackContent,
 	extra_managed_paths: string[],
 	migrations: TemplateMigrations_Serialize | null,
 	primary_category: string | null,
@@ -1577,6 +1690,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	panel_api_token: string | null,
 	capabilities: string[],
 	labels: string[],
+	public_port_map: { [key in number]: number } | null,
 } } | { command: "remote_target_remove"; params: {
 	target_id: string,
 	purge_credentials: boolean,
@@ -1652,6 +1766,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "oss_catalog_search"; params: {
 	query: string | null,
 	category: string | null,
+	delivery_form: string | null,
+	api_base_url: string | null,
+	force_sync: boolean | null,
 	page: number | null,
 	page_size: number | null,
 } } | { command: "oss_repo_probe"; params: {
@@ -1680,12 +1797,26 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	query: string | null,
 	category_id: string | null,
 	kind: string | null,
+	api_base_url: string | null,
+	force_sync: boolean | null,
 	page: number | null,
 	page_size: number | null,
 } } | { command: "skill_verify_and_mount"; params: {
 	skill_id: string,
 	target_agents: string[],
 	inline_content_override: string | null,
+	project_dir_override: string | null,
+} } | { command: "skill_upgrade"; params: {
+	skill_id: string,
+	target_agents: string[],
+	inline_content_override: string | null,
+	project_dir_override: string | null,
+	scope: string | null,
+} } | { command: "skill_uninstall"; params: {
+	extension_id_or_slug: string,
+	target_agents: string[],
+	project_dir_override: string | null,
+	scope: string | null,
 } } | { command: "project_template_export"; params: {
 	target_project_dir: string,
 	output_path: string,
@@ -1700,8 +1831,14 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	new_project_name: string | null,
 } } | { command: "ade_task_list"; params: {
 	filter_project_id: string | null,
+	filter_scope_kind: string | null,
+	filter_target_id: string | null,
 } } | { command: "ade_task_assign"; params: {
+	scope_kind: string | null,
 	target_project_dir: string | null,
+	app_id: string | null,
+	deployment_id: string | null,
+	lifecycle_mode: string | null,
 	item_kind: string,
 	item_id: string,
 	title: string,
@@ -1761,6 +1898,93 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	backup_id: string,
 	target_dir: string | null,
 	prefer_remote_download: boolean | null,
+} } | { command: "fade_workspace_list" } | { command: "fade_workspace_connect_org"; params: {
+	org_server_url: string,
+	login_handle: string,
+	password: string,
+	device_label: string | null,
+	request_offline_lease: boolean | null,
+} } | { command: "fade_workspace_switch"; params: {
+	workspace_id: string,
+} } | { command: "fade_workspace_disconnect"; params: {
+	workspace_id: string,
+	/**  `"disconnect"` | `"leave_org"` */
+	mode: string,
+} } | { command: "fade_revocation_sync"; params: {
+	workspace_id: string,
+	simulate_fail_asset_id: string | null,
+} } | { command: "fade_legacy_migrate"; params: {
+	/**  `"migrate"` | `"rollback"` */
+	action: string,
+	migration_id: string | null,
+} } | { command: "fade_app_list"; params: {
+	workspace_id: string | null,
+} } | { command: "fade_app_install_direct"; params: {
+	workspace_id: string,
+	template_id: string,
+	app_name: string,
+	target_host_id: string,
+	host_port: number,
+	driver_kind: string | null,
+	allow_try_install_t2: boolean | null,
+} } | { command: "fade_project_publish_release"; params: {
+	workspace_id: string,
+	project_id: string,
+	app_name: string,
+	version: string,
+	default_port: number,
+	license_spdx: string | null,
+	notes: string | null,
+} } | { command: "fade_app_deploy_manage"; params: {
+	workspace_id: string,
+	/**  `"deploy"` | `"upgrade"` | `"rollback"` | `"probe_health"` | `"start"` | `"stop"` | `"backup"` | `"restore"` | `"migrate"` | `"uninstall_preview"` | `"uninstall"` */
+	action: string,
+	app_id: string,
+	deployment_id: string | null,
+	release_id: string | null,
+	target_host_id: string | null,
+	host_port: number | null,
+	driver_kind: string | null,
+	backup_id: string | null,
+	delete_volumes: boolean | null,
+	delete_project: boolean | null,
+	is_emergency_recovery: boolean | null,
+} } | { command: "fade_app_convert_to_project"; params: {
+	workspace_id: string,
+	app_id: string,
+	new_project_name: string,
+} } | { command: "fade_template_catalog_query"; params: {
+	workspace_id: string,
+	resource_kind: string | null,
+	target_platform: string | null,
+	direct_template_id: string | null,
+} } | { command: "fade_org_template_manage"; params: {
+	workspace_id: string,
+	/**  `"create"` | `"update_version"` | `"approve_internal"` | `"submit_public_package"` */
+	action: string,
+	template_id: string | null,
+	name: string | null,
+	version: string | null,
+	resource_kind: string | null,
+	summary: string | null,
+	cloud_api_url: string | null,
+} } | { command: "fade_task_queue_list"; params: {
+	workspace_id: string | null,
+} } | { command: "fade_task_queue_manage"; params: {
+	workspace_id: string,
+	/**  `"enqueue_and_run"` | `"cancel"` | `"retry"` | `"recover"` */
+	action: string,
+	task_id: string | null,
+	task_kind: string | null,
+	target_asset_id: string | null,
+	title: string | null,
+	/**  `"formal"` | `"mock_test"` (`F06-03`) */
+	execution_mode: string | null,
+	external_agent_bin: string | null,
+} } | { command: "fade_project_export_guard"; params: {
+	workspace_id: string,
+	project_id: string,
+	output_path: string,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -3275,6 +3499,7 @@ export type RemoteTargetSummaryDto_Deserialize = {
 	arch?: string | null,
 	capabilities?: string[],
 	labels?: string[],
+	public_port_map?: { [key in number]: number },
 	ssh?: RemoteTargetSshSummary_Deserialize | null,
 	panel?: RemoteTargetPanelSummary_Deserialize | null,
 };
@@ -3292,6 +3517,7 @@ export type RemoteTargetSummaryDto_Serialize = {
 	arch: string | null,
 	capabilities: string[],
 	labels: string[],
+	public_port_map?: { [key in number]: number },
 	ssh: RemoteTargetSshSummary_Serialize | null,
 	panel: RemoteTargetPanelSummary_Serialize | null,
 };
@@ -3474,6 +3700,12 @@ export type TemplateMigrations_Deserialize = {
 /**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
 export type TemplateMigrations_Serialize = {
 	renames: TemplateRenameRule[],
+};
+
+/**  Explicit reusable project snapshot instead of the legacy skeleton switch. */
+export type TemplatePackContent = {
+	include_docs_config: boolean,
+	include_task_data: boolean,
 };
 
 /**  Declarative path rename rule in `template.json` (`migrations.renames[]`). */

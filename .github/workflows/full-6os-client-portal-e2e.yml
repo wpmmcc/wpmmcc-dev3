@@ -3,21 +3,82 @@ name: Full 6-OS Client + Portal Deep E2E
 # Every matrix cell is a native GitHub runner that:
 #   1) builds & packs the desktop client for that OS/arch,
 #   2) builds/serves the web portal + cloud-api on the same runner,
-#   3) deep-tests client smoke / Fit-Skills / portal CDP / (macOS) native UI.
+#   3) deep-tests client smoke / Fit-Skills / portal CDP / native UI.
 #
 # Production signing / real payments / public NAT remain outside this gate.
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Run the full matrix or recheck one platform gate"
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-fit-skills
+          - windows-portal
+          - windows-native-ui
+          - linux-arm64-portal
+          - docker-capabilities
+          - windows-wsl2
+          - windows-x64-docker
+          - windows-x64-delivery
+          - windows-x64-portal
+          - darwin-x64-docker
+          - darwin-arm64-docker
+          - darwin-arm64-client
+          - darwin-x64-client
+          - linux-install
+          - windows-arm64-wsl2
+          - windows-arm64-qemu
+          - windows-arm64-docker
+          - windows-arm64-portal
+          - windows-arm64-delivery
   schedule:
     - cron: "30 4 * * *"
 
 concurrency:
-  group: full-6os-client-portal-${{ github.ref }}
+  # A repair on a new commit must not cancel the other runners still testing the previous commit.
+  group: full-6os-client-portal-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', inputs.scope, github.sha) || 'scheduled' }}
   cancel-in-progress: true
 
 jobs:
+  portal-validation-fixtures:
+    name: Generate real Docker validation fixtures
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-portal'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build validation CLI
+        run: cargo build --locked -p wpmmcc-app-cli
+      - name: Run real Docker L-C validation and export signed fixtures
+        run: |
+          docker info --format '{{.OSType}}'
+          docker compose version
+          python scripts/run-web-portal-browser-e2e.py \
+            --target-dir target/debug \
+            --export-validation-fixtures "$RUNNER_TEMP/portal-validation-fixtures"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portal-validation-fixtures
+          path: ${{ runner.temp }}/portal-validation-fixtures
+          if-no-files-found: error
+          retention-days: 3
+
   client-portal-6os:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all'
     name: ${{ matrix.name }} client+portal
     permissions:
       contents: read
@@ -35,23 +96,26 @@ jobs:
             target: aarch64-pc-windows-msvc
             tauri_args: --target aarch64-pc-windows-msvc --bundles nsis
             platform: win-arm64
-          - name: darwin-x64
+          - &darwin-x64
+            name: darwin-x64
             os: macos-15-intel
             target: x86_64-apple-darwin
-            # Skip DMG: hdiutil "Resource busy" flakes on GitHub macOS runners; .app is enough for verify.
-            tauri_args: --target x86_64-apple-darwin --bundles app
+            tauri_args: --target x86_64-apple-darwin --bundles app,dmg
             platform: darwin-x64
-          - name: darwin-arm64
-            os: macos-latest
+          - &darwin-arm64
+            name: darwin-arm64
+            os: macos-15
             target: aarch64-apple-darwin
-            tauri_args: --target aarch64-apple-darwin --bundles app
+            tauri_args: --target aarch64-apple-darwin --bundles app,dmg
             platform: darwin-arm64
-          - name: linux-x64
+          - &linux-x64
+            name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             tauri_args: --target x86_64-unknown-linux-gnu
             platform: linux-x64
-          - name: linux-arm64
+          - &linux-arm64
+            name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             tauri_args: --target aarch64-unknown-linux-gnu
@@ -63,13 +127,17 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
+    env: &client-env
       PYTHONUTF8: "1"
       CARGO_TERM_COLOR: always
       WPMMCC_SECRET_BACKEND: file
+      PYTHONUNBUFFERED: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
 
-    steps:
+    steps: &client-steps
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4
@@ -85,19 +153,59 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: msys2/setup-msys2@v2
+        if: matrix.platform == 'win-arm64'
+        id: arm-msys
+        with:
+          msystem: CLANGARM64
+          install: mingw-w64-clang-aarch64-qemu
+      - uses: actions/setup-go@v5
+        if: matrix.platform == 'win-arm64'
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Build native ARM64 Docker tools and image downloader
+        if: matrix.platform == 'win-arm64'
+        shell: pwsh
+        run: |
+          $env:GOBIN = Join-Path $env:RUNNER_TEMP "wpmmcc-arm-tools"
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cliGopath = Join-Path $env:RUNNER_TEMP "wpmmcc-docker-cli-gopath"
+          $cliSource = Join-Path $cliGopath "src/github.com/docker/cli"
+          git clone --depth 1 --branch v28.5.1 https://github.com/docker/cli.git $cliSource
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOPATH = $cliGopath
+          $env:GO111MODULE = "auto"
+          go -C $cliSource build -trimpath -o "$env:GOBIN/docker.exe" ./cmd/docker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $composeSource = Join-Path $env:RUNNER_TEMP "wpmmcc-compose-src"
+          git clone --depth 1 --branch v2.40.3 https://github.com/docker/compose.git $composeSource
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GO111MODULE = "on"
+          go -C $composeSource build -trimpath -tags "e2e" -ldflags "-w -X github.com/docker/compose/v2/internal.Version=v2.40.3" -o "$env:GOBIN/docker-compose.exe" ./cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $config = Join-Path $env:RUNNER_TEMP "wpmmcc-arm-docker"
+          New-Item -ItemType Directory -Force -Path "$config/cli-plugins" | Out-Null
+          Copy-Item "$env:GOBIN/docker-compose.exe" "$config/cli-plugins/docker-compose.exe"
+          $env:GOBIN >> $env:GITHUB_PATH
+          "DOCKER_CONFIG=$config" >> $env:GITHUB_ENV
+          "MSYS_ROOT=${{ steps.arm-msys.outputs.msys2-location }}" >> $env:GITHUB_ENV
+
       - name: Install Rust toolchain & target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install Linux Tauri / Xvfb deps
+      - &linux-tauri-deps
+        name: Install Linux Tauri / Xvfb deps
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
-            pkg-config libdbus-1-dev zstd xvfb
+            pkg-config libdbus-1-dev zstd xvfb xauth
 
       # apt chromium is unreliable on GH Ubuntu images; use setup-chrome on x64 only.
       - name: Install Chrome (Linux x64)
@@ -117,6 +225,17 @@ jobs:
           test -n "${BIN}" && test -x "${BIN}"
           echo "WPMMCC_CHROME_BIN=${BIN}" >> "$GITHUB_ENV"
           echo "Chrome: ${BIN}"
+
+      - &linux-arm64-chromium
+        name: Install Chromium (Linux ARM64)
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/playwright-browsers"
+          npx --yes playwright@1.58.2 install --with-deps chromium
+          BIN="$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome -print -quit)"
+          test -n "$BIN" && test -x "$BIN"
+          echo "WPMMCC_CHROME_BIN=$BIN" >> "$GITHUB_ENV"
 
       - name: Ensure zstd on macOS
         if: runner.os == 'macOS'
@@ -175,9 +294,8 @@ jobs:
           -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
 
       - name: Build Desktop ui-e2e binary (deep UI harness)
-        # Debug+ui-e2e stays on host triple for native-window; packaging uses release strip.
-        if: runner.os == 'macOS'
-        run: cargo build -p wpmmcc-desktop --features ui-e2e
+        # The packaged release build must not contain test hooks.
+        run: cargo build --locked --target ${{ matrix.target }} -p wpmmcc-desktop --features ui-e2e
 
       - name: Stage sidecars for Tauri pack
         run: python scripts/stage-sidecars.py --target ${{ matrix.target }} --profile release
@@ -214,46 +332,105 @@ jobs:
           echo "ERROR: release bin dir not found" >&2
           exit 1
 
+      - name: Install this runner's package and smoke-test installed Desktop, CLI and MCP
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python scripts/verify-ci-install.py "${{ steps.bins.outputs.dir }}"
+
       - name: PLAT-01..07 on this native runner
+        if: ${{ !cancelled() && steps.bins.outcome == 'success' }}
         run: python scripts/verify-6platform-runner.py --bin-dir ${{ steps.bins.outputs.dir }}
 
+      - name: Precompile recovery and demo tests before starting the Intel VM
+        if: ${{ !cancelled() && matrix.platform == 'darwin-x64' && steps.bins.outcome == 'success' }}
+        run: cargo test --locked --target x86_64-apple-darwin -p wpmmcc-core-bus --lib --no-run
+
+      - name: Install macOS Docker and VM tools
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.bins.outcome == 'success' }}
+        id: mac-tools
+        run: &mac-tools |
+          set -euo pipefail
+          if [[ "$(uname -m)" == arm64 ]]; then
+            brew install qemu
+          else
+            test "$(uname -m)" = x86_64
+            test "$(sysctl -n kern.hv_support)" = 1
+          fi
+          brew install colima docker docker-compose
+      - name: Start macOS runner Docker engine
+        if: ${{ !cancelled() && steps.mac-tools.outcome == 'success' }}
+        env: &mac-env
+          COLIMA_HOME: ${{ runner.temp }}/wpmmcc-colima
+          DOCKER_CONFIG: ${{ runner.temp }}/wpmmcc-docker-cli
+        run: &mac-start |
+          set -euo pipefail
+          unset COLIMA_PROFILE LIMA_HOME DOCKER_CONTEXT DOCKER_HOST
+          # Colima falls back to ~/.colima if its configured home does not exist.
+          mkdir -m 700 "$COLIMA_HOME"
+          mkdir -p "$DOCKER_CONFIG/cli-plugins" "$RUNNER_TEMP/wpmmcc-docker-work"
+          ln -s "$(brew --prefix docker-compose)/bin/docker-compose" "$DOCKER_CONFIG/cli-plugins/docker-compose"
+          VM=(--vm-type vz --arch x86_64)
+          if [[ "$(uname -m)" == arm64 ]]; then
+            VM=(--vm-type qemu --arch aarch64 --mount-type sshfs)
+          fi
+          colima start --runtime docker "${VM[@]}" --cpus 2 --memory 4 \
+            --disk 20 --binfmt=false --activate=false --ssh-config=false --template=false \
+            --mount "$RUNNER_TEMP/wpmmcc-docker-work:w"
+          test -S "$COLIMA_HOME/default/docker.sock"
+          export DOCKER_HOST="unix://$COLIMA_HOME/default/docker.sock"
+          python scripts/probe-ci-local-docker.py
+          printf 'DOCKER_HOST=%s\nDOCKER_CONFIG=%s\nTMPDIR=%s\n' "$DOCKER_HOST" "$DOCKER_CONFIG" "$RUNNER_TEMP/wpmmcc-docker-work" >> "$GITHUB_ENV"
+
       - name: Unified client + in-runner portal deep E2E
-        shell: bash
+        if: ${{ !cancelled() && steps.bins.outcome == 'success' }}
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          BIN_DIR="${{ steps.bins.outputs.dir }}"
-          EXTRA=()
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            UI_BIN="target/debug/wpmmcc-desktop"
-            test -x "$UI_BIN"
-            EXTRA+=(--desktop-ui-e2e "$UI_BIN")
+          UI_BIN="target/${{ matrix.target }}/debug/wpmmcc-desktop"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            UI_BIN+=.exe
+          fi
+          CMD=(python scripts/run-6os-client-portal-deep.py
+            --bin-dir "${{ steps.bins.outputs.dir }}"
+            --dist-dir apps/web-portal/dist
+            --platform "${{ matrix.platform }}"
+            --desktop-ui-e2e "$UI_BIN"
+            --report "docs/local-6os-client-portal-${{ matrix.platform }}.json")
+          if [[ "${{ matrix.platform }}" == win-x64 ]]; then
+            CMD+=(--wsl-portal)
+          fi
+          if [[ "${{ matrix.platform }}" == win-arm64 ]]; then
+            CMD+=(--qemu-portal)
           fi
           if [[ "${{ runner.os }}" == "Linux" ]]; then
-            # Headless display for any GTK/WebKit side effects during smoke.
-            export DISPLAY="${DISPLAY:-:99}"
-            if ! pgrep -a Xvfb >/dev/null 2>&1; then
-              Xvfb :99 -screen 0 1280x1024x24 >/tmp/xvfb.log 2>&1 &
-              sleep 1
-            fi
+            xvfb-run -a -s '-screen 0 1280x1024x24' dbus-run-session -- "${CMD[@]}"
+          else
+            "${CMD[@]}"
           fi
-          # Portal CDP is hard-required on x64; ARM runners keep pack/smoke/gaps
-          # (GH-hosted Chromium/Edge CDP on ARM is unstable — see orchestrator SKIP).
-          case "${{ matrix.platform }}" in
-            *-arm64) export WPMMCC_SKIP_PORTAL_CDP=1 ;;
-          esac
-          python scripts/run-6os-client-portal-deep.py \
-            --bin-dir "$BIN_DIR" \
-            --dist-dir apps/web-portal/dist \
-            --platform "${{ matrix.platform }}" \
-            --report "docs/local-6os-client-portal-${{ matrix.platform }}.json" \
-            "${EXTRA[@]}"
 
-      - name: Beginner workflow (containerless) on packed CLI
+      - name: Beginner workflow on packed CLI
+        if: ${{ !cancelled() && steps.bins.outcome == 'success' }}
         run: |
+          if [[ "${{ matrix.platform }}" == win-x64 ]]; then
+            exec python scripts/probe-ci-wsl2.py x86_64 --docker --delivery-bin-dir "${{ steps.bins.outputs.dir }}"
+          fi
+          if [[ "${{ matrix.platform }}" == win-arm64 ]]; then
+            exec python scripts/probe-ci-arm64-qemu.py "$MSYS_ROOT" --docker --delivery-bin-dir "${{ steps.bins.outputs.dir }}"
+          fi
           python scripts/verify-beginner-workflow-e2e.py \
             --bin-dir ${{ steps.bins.outputs.dir }} \
-            --no-containers \
+            --with-containers \
             --profile "6os-beginner-${{ matrix.platform }}"
+
+      - name: Stop macOS runner Docker engine
+        if: always() && runner.os == 'macOS'
+        env: *mac-env
+        run: &mac-stop |
+          unset COLIMA_PROFILE LIMA_HOME DOCKER_CONTEXT DOCKER_HOST
+          if [[ -f "$COLIMA_HOME/_lima/colima/lima.yaml" ]]; then
+            colima stop
+          fi
 
       - name: Upload pack + deep reports
         if: always()
@@ -268,10 +445,554 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  darwin-x64-client:
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'darwin-x64-client'
+    name: darwin-x64 full client and delivery recheck
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - *darwin-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env: *client-env
+    steps: *client-steps
+
+  darwin-arm64-client:
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'darwin-arm64-client'
+    name: darwin-arm64 full client and delivery recheck
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - *darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env: *client-env
+    steps: *client-steps
+
+  linux-install:
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'linux-install'
+    name: ${{ matrix.name }} DEB and full client recheck
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - *linux-x64
+          - *linux-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env: *client-env
+    steps: *client-steps
+
+  windows-recheck:
+    name: ${{ matrix.name }} ${{ inputs.scope }} recheck
+    needs: portal-validation-fixtures
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      contains(fromJSON('["windows-fit-skills","windows-portal","windows-native-ui"]'), inputs.scope) &&
+      (inputs.scope != 'windows-portal' || needs.portal-validation-fixtures.result == 'success')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: win-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Fit and Skills CLI
+        if: inputs.scope == 'windows-fit-skills'
+        run: cargo build --locked --target ${{ matrix.target }} -p wpmmcc-app-cli
+      - name: Verify Fit and Skills
+        if: inputs.scope == 'windows-fit-skills'
+        run: python scripts/verify-core-product-gaps-e2e.py --bin-dir target/${{ matrix.target }}/debug
+
+      - uses: pnpm/action-setup@v4
+        if: inputs.scope != 'windows-fit-skills'
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        if: inputs.scope != 'windows-fit-skills'
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Build desktop frontend
+        if: inputs.scope != 'windows-fit-skills'
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter wpmmcc-desktop build
+
+      - name: Install Chrome for Portal CDP (x64)
+        if: inputs.scope == 'windows-portal' && matrix.name == 'win-x64'
+        id: recheck-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+      - name: Get this run's signed Docker evidence
+        if: inputs.scope == 'windows-portal'
+        uses: actions/download-artifact@v4
+        with:
+          name: portal-validation-fixtures
+          path: ${{ runner.temp }}/portal-validation-fixtures
+      - name: Build and verify Portal in the native browser
+        if: inputs.scope == 'windows-portal'
+        env:
+          CHROME_X64: ${{ steps.recheck-chrome.outputs.chrome-path }}
+        run: |
+          pnpm --filter wpmmcc-web-portal build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --target ${{ matrix.target }} -p wpmmcc-app-cli -p wpmmcc-cloud-api -p wpmmcc-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $browser = $env:CHROME_X64
+          if ("${{ matrix.name }}" -eq "win-arm64") {
+            $browser = @(
+              "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+              "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $browser -or -not (Test-Path $browser)) { throw "Required native CDP browser not found" }
+          python scripts/run-web-portal-browser-e2e.py --target-dir target/${{ matrix.target }}/debug `
+            --validation-fixtures "$env:RUNNER_TEMP/portal-validation-fixtures" --chrome-bin "$browser"
+
+      - name: Build native WebView harness
+        if: inputs.scope == 'windows-native-ui'
+        run: >-
+          cargo build --locked --target ${{ matrix.target }} -p wpmmcc-app-cli -p wpmmcc-desktop
+          --features wpmmcc-desktop/ui-e2e,wpmmcc-app-cli/native-e2e-diagnostics
+      - name: Verify native WebView
+        if: inputs.scope == 'windows-native-ui'
+        run: |
+          $bin = "target/${{ matrix.target }}/debug"
+          python scripts/run-native-window-e2e.py --binary "$bin/wpmmcc-desktop.exe" `
+            --cli-bin "$bin/wpmmcc-dev.exe" --profile "recheck-native-${{ matrix.name }}" `
+            --timeout 240 --trace-env-control --report-copy "docs/recheck-native-${{ matrix.name }}.json"
+      - name: Upload native WebView report
+        if: always() && inputs.scope == 'windows-native-ui'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recheck-native-${{ matrix.name }}
+          path: docs/recheck-native-${{ matrix.name }}.json
+          retention-days: 7
+
+  linux-arm64-portal-recheck:
+    name: linux-arm64 Portal (local Docker) recheck
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'linux-arm64-portal'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+      CARGO_BUILD_TARGET: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Reproduce concurrent installer cleanup
+        run: python scripts/test-portal-installer-cleanup.py
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - *linux-tauri-deps
+      - *linux-arm64-chromium
+      - name: Build the Portal and its local client and server
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+          cargo build --locked -p wpmmcc-app-cli -p wpmmcc-cloud-api -p wpmmcc-desktop
+      - name: Verify native Chromium Portal with local Docker
+        run: |
+          set -euo pipefail
+          docker info --format '{{.OSType}}'
+          docker compose version
+          xvfb-run -a -s '-screen 0 1280x1024x24' dbus-run-session -- \
+            python scripts/run-web-portal-browser-e2e.py \
+              --target-dir "target/$CARGO_BUILD_TARGET/debug" --chrome-bin "$WPMMCC_CHROME_BIN"
+
+  docker-capabilities:
+    name: ${{ matrix.os }} local Docker preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'docker-capabilities'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, macos-15-intel, macos-latest, ubuntu-22.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Probe only the local Docker engine
+        run: python scripts/probe-ci-local-docker.py
+
+  windows-wsl2:
+    name: ${{ matrix.os }} local WSL2 boot preflight
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-wsl2'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 7
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x86_64
+          - os: windows-11-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Boot and unregister a disposable same-architecture Linux instance
+        run: python scripts/probe-ci-wsl2.py ${{ matrix.arch }}
+
+  windows-arm64-qemu:
+    name: win-arm64 ${{ inputs.scope }}
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["windows-arm64-qemu","windows-arm64-docker","windows-arm64-portal","windows-arm64-delivery"]'), inputs.scope)
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        id: msys
+        with:
+          msystem: CLANGARM64
+          install: mingw-w64-clang-aarch64-qemu
+      - uses: actions/setup-go@v5
+        if: inputs.scope != 'windows-arm64-qemu'
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Build native ARM64 Docker tools and image downloader
+        if: inputs.scope != 'windows-arm64-qemu'
+        shell: pwsh
+        run: |
+          $env:GOBIN = Join-Path $env:RUNNER_TEMP "wpmmcc-arm-tools"
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cliGopath = Join-Path $env:RUNNER_TEMP "wpmmcc-docker-cli-gopath"
+          $cliSource = Join-Path $cliGopath "src/github.com/docker/cli"
+          git clone --depth 1 --branch v28.5.1 https://github.com/docker/cli.git $cliSource
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOPATH = $cliGopath
+          $env:GO111MODULE = "auto"
+          go -C $cliSource build -trimpath -o "$env:GOBIN/docker.exe" ./cmd/docker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $composeSource = Join-Path $env:RUNNER_TEMP "wpmmcc-compose-src"
+          git clone --depth 1 --branch v2.40.3 https://github.com/docker/compose.git $composeSource
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GO111MODULE = "on"
+          go -C $composeSource build -trimpath -tags "e2e" -ldflags "-w -X github.com/docker/compose/v2/internal.Version=v2.40.3" -o "$env:GOBIN/docker-compose.exe" ./cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $config = Join-Path $env:RUNNER_TEMP "wpmmcc-arm-docker"
+          New-Item -ItemType Directory -Force -Path "$config/cli-plugins" | Out-Null
+          Copy-Item "$env:GOBIN/docker-compose.exe" "$config/cli-plugins/docker-compose.exe"
+          $env:GOBIN >> $env:GITHUB_PATH
+          "DOCKER_CONFIG=$config" >> $env:GITHUB_ENV
+      - name: Verify same-architecture offline Linux boot without WSL
+        if: inputs.scope == 'windows-arm64-qemu'
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: python scripts/probe-ci-arm64-qemu.py "$env:MSYS_ROOT"
+      - name: Verify Docker build, image loading and Compose execution inside ARM64 QEMU
+        if: inputs.scope == 'windows-arm64-docker'
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: python scripts/probe-ci-arm64-qemu.py "$env:MSYS_ROOT" --docker
+      - uses: pnpm/action-setup@v4
+        if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Build native Windows ARM64 clients and services
+        if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-web-portal build
+          pnpm --filter wpmmcc-desktop build
+          cargo build --locked --target aarch64-pc-windows-msvc \
+            -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
+      - name: Use Edge for native ARM64 Portal CDP
+        if: inputs.scope == 'windows-arm64-portal'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+          )
+          $bin = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $bin) { throw "msedge.exe not found on Windows ARM64 runner" }
+          "WPMMCC_CHROME_BIN=$bin" >> $env:GITHUB_ENV
+      - name: Verify native Windows ARM64 Portal with same-host QEMU Docker
+        if: inputs.scope == 'windows-arm64-portal'
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: python scripts/probe-ci-arm64-qemu.py "$env:MSYS_ROOT" --docker --portal --target-dir target/aarch64-pc-windows-msvc/debug --dist-dir apps/web-portal/dist
+      - name: Verify both real deliveries with native Windows ARM64 CLI and QEMU Docker
+        if: inputs.scope == 'windows-arm64-delivery'
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: python scripts/probe-ci-arm64-qemu.py "$env:MSYS_ROOT" --docker --delivery-bin-dir target/aarch64-pc-windows-msvc/debug
+  windows-arm64-wsl2:
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'windows-arm64-wsl2'
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check hosted ARM64 virtualization and WSL status
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Architecture, VirtualizationFirmwareEnabled, SecondLevelAddressTranslationExtensions
+          Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform | Select-Object FeatureName, State
+          wsl.exe --status *> $null
+          Write-Host "wsl --status exit: $LASTEXITCODE"
+          python scripts/probe-ci-wsl2.py aarch64
+
+  windows-x64-docker:
+    name: win-x64 ${{ inputs.scope }}
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["windows-x64-docker","windows-x64-delivery","windows-x64-portal"]'), inputs.scope)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify probe failure and cleanup paths
+        run: python scripts/test-probe-ci-wsl2.py
+      - name: Build and serve a disposable Compose fixture to Windows
+        if: inputs.scope == 'windows-x64-docker'
+        run: python scripts/probe-ci-wsl2.py x86_64 --docker
+      - uses: pnpm/action-setup@v4
+        if: inputs.scope != 'windows-x64-docker'
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        if: inputs.scope != 'windows-x64-docker'
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.scope != 'windows-x64-docker'
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build native Windows client and services
+        if: inputs.scope != 'windows-x64-docker'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+          cargo build --locked --target x86_64-pc-windows-msvc \
+            -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
+      - name: Verify Windows export and HTTP with same-job WSL2 Compose
+        if: inputs.scope == 'windows-x64-delivery'
+        run: python scripts/probe-ci-wsl2.py x86_64 --docker --delivery-bin-dir target/x86_64-pc-windows-msvc/debug
+      - name: Verify native Windows Portal against this runner's Docker engine
+        if: inputs.scope == 'windows-x64-portal'
+        run: |
+          pnpm --filter wpmmcc-web-portal build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/probe-ci-wsl2.py x86_64 --docker --portal --target-dir target/x86_64-pc-windows-msvc/debug --dist-dir apps/web-portal/dist
+
+  darwin-arm64-docker:
+    name: darwin-arm64 same-host Docker readiness
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'darwin-arm64-docker'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ARM64 VM tools
+        run: *mac-tools
+      - name: Verify ARM64 Linux Docker and Compose
+        env: *mac-env
+        run: *mac-start
+      - name: Stop the disposable engine
+        if: always()
+        env: *mac-env
+        run: *mac-stop
+
+  darwin-x64-docker:
+    name: darwin-x64 local Docker delivery recheck
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'darwin-x64-docker'
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install local Docker and VM tools
+        run: *mac-tools
+      - name: Start and verify the isolated Linux Docker engine
+        env: *mac-env
+        run: *mac-start
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - name: Build the Desktop frontend for the Beginner UI bridge
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Build the native Intel macOS Beginner binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --target x86_64-apple-darwin \
+            -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
+          for bin in wpmmcc-dev wpmmcc-dev-mcp wpmmcc-cloud-api wpmmcc-desktop; do
+            test -x "target/x86_64-apple-darwin/debug/$bin"
+          done
+      - name: Precompile recovery and demo tests
+        run: cargo test --locked --target x86_64-apple-darwin -p wpmmcc-core-bus --lib --no-run
+      - name: Verify Fit, Skills, recovery and demos
+        env:
+          CARGO_BUILD_TARGET: x86_64-apple-darwin
+        run: python scripts/verify-core-product-gaps-e2e.py --bin-dir target/x86_64-apple-darwin/debug
+      - name: Verify both real Compose deliveries
+        if: ${{ !cancelled() && env.DOCKER_HOST != '' }}
+        run: |
+          unset DOCKER_CONTEXT
+          export TMPDIR="$RUNNER_TEMP/wpmmcc-docker-work"
+          python scripts/verify-beginner-workflow-e2e.py --bin-dir target/x86_64-apple-darwin/debug \
+            --profile recheck-docker-darwin-x64 --with-containers
+      - name: Stop the disposable engine
+        if: always()
+        env: *mac-env
+        run: *mac-stop
+
   summarize:
     name: Confirm 6/6 client+portal green
     needs: client-portal-6os
     runs-on: ubuntu-22.04
     steps:
       - name: All matrix cells passed
-        run: echo "Full 6-OS client packaging + in-runner portal deep E2E passed."
+        run: echo "All six runners passed packaging, Fit/Skills, native WebView and Portal CDP."

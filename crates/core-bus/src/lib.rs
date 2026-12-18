@@ -4,11 +4,14 @@
 pub mod daemon;
 mod fit_engine;
 mod host_admission;
+#[cfg(feature = "native-e2e-diagnostics")]
+mod native_e2e_diagnostics;
 mod official_skills;
 pub mod recovery_cta;
 pub mod owner;
 pub mod profile;
 pub mod sandbox;
+pub mod fade_runtime;
 pub mod v2_hub;
 pub mod v2_mock_and_ade;
 
@@ -1013,6 +1016,8 @@ impl CommandBus {
                     | CommandRequest::TemplateTaskUpsert { .. }
                     | CommandRequest::SkillCatalogSearch { .. }
                     | CommandRequest::SkillVerifyAndMount { .. }
+                    | CommandRequest::SkillUpgrade { .. }
+                    | CommandRequest::SkillUninstall { .. }
                     | CommandRequest::ProjectTemplateExport { .. }
                     | CommandRequest::ProjectTemplateRestore { .. }
                     | CommandRequest::AdeTaskList { .. }
@@ -1032,6 +1037,22 @@ impl CommandBus {
                     | CommandRequest::MockServicesControl { .. }
                     | CommandRequest::IntegrationVerify { .. }
                     | CommandRequest::BackupRestore { .. }
+                    | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                    | CommandRequest::FadeWorkspaceSwitch { .. }
+                    | CommandRequest::FadeWorkspaceDisconnect { .. }
+                    | CommandRequest::FadeRevocationSync { .. }
+                    | CommandRequest::FadeLegacyMigrate { .. }
+                    | CommandRequest::FadeAppList { .. }
+                    | CommandRequest::FadeAppInstallDirect { .. }
+                    | CommandRequest::FadeProjectPublishRelease { .. }
+                    | CommandRequest::FadeAppDeployManage { .. }
+                    | CommandRequest::FadeAppConvertToProject { .. }
+                    | CommandRequest::FadeTemplateCatalogQuery { .. }
+                    | CommandRequest::FadeOrgTemplateManage { .. }
+                    | CommandRequest::FadeTaskQueueList { .. }
+                    | CommandRequest::FadeTaskQueueManage { .. }
+                    | CommandRequest::FadeProjectExportGuard { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -1086,6 +1107,7 @@ impl CommandBus {
                     _ => {}
                 }
             }
+            self.require_agent_project(caller, project_dir)?;
         }
         Ok(())
     }
@@ -1205,6 +1227,41 @@ impl CommandBus {
                     };
                     self.verify_and_consume_l3_ticket(token, project_dir, req)?;
                 }
+            }
+        }
+
+        if let CallerContext::AgentMcp {
+            session_project_id, ..
+        } = caller
+            && !matches!(req, CommandRequest::ManageOperation { .. })
+            && let Some(project_root) = project_dir.and_then(sandbox::find_project_root)
+            && let Ok(project) = load_project(&project_root)
+        {
+            match session_project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message:
+                            "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝项目级操作"
+                                .to_string(),
+                        hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。"
+                            .to_string(),
+                        retryable: false,
+                    });
+                }
+                Some(bound_id) if bound_id != project.project_id => {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
+                        hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
+                        retryable: false,
+                    });
+                }
+                _ => {}
             }
         }
 
@@ -1881,6 +1938,33 @@ impl CommandBus {
         if let Err(err) = self.authorize_caller(caller, project_dir, &req) {
             return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
         }
+        if matches!(caller, CallerContext::AgentMcp { .. })
+            && let Err(err) = self.require_agent_project(caller, project_dir)
+        {
+            return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+        }
+        if let Some(dir) = match &req {
+            CommandRequest::ProjectInit { dir, .. }
+            | CommandRequest::ProjectSmartInit { dir, .. }
+            | CommandRequest::TemplateImport { dest_dir: dir, .. }
+            | CommandRequest::CloudTemplateInstall { dest_dir: dir, .. }
+            | CommandRequest::TemplateInstantiateOfficial { dest_dir: dir, .. }
+            | CommandRequest::TemplateDemoPromote { dest_dir: dir, .. } => Some(dir.as_str()),
+            CommandRequest::GithubSoftScan {
+                local_path,
+                dest_dir,
+                ensure_governance: true,
+                ..
+            } => local_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())),
+            _ => None,
+        } && let Err(err) = self.check_personal_destination(Path::new(dir))
+        {
+            return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+        }
 
         // Global commands that do not require an existing project directory.
         match &req {
@@ -1953,11 +2037,11 @@ impl CommandBus {
                 return self.handle_project_init(dir, name, *profile, *overwrite, started);
             }
             CommandRequest::ProjectList => {
-                return match self.index.list_projects() {
+                return match self.visible_projects(caller) {
                     Ok(projects) => {
                         ok_json(command_id, None, &serde_json::json!({ "projects": projects }), vec![], started)
                     }
-                    Err(e) => CommandEnvelope::failure(command_id, None, pm_err_to_cmd_err(e), meta_elapsed(started)),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
             CommandRequest::ProjectOrphanVolumesList => {
@@ -2016,24 +2100,10 @@ impl CommandBus {
                     .await;
             }
             CommandRequest::ProjectSearch { query } => {
-                let scoped_pid = project_dir
-                    .and_then(sandbox::find_project_root)
-                    .and_then(|root| load_project(&root).ok())
-                    .map(|p| p.project_id);
-                return match self.index.search(scoped_pid.as_deref(), query, 25) {
-                    Ok(hits) => ok_json(
-                        command_id,
-                        scoped_pid,
-                        &serde_json::json!({ "hits": hits }),
-                        vec![],
-                        started,
-                    ),
-                    Err(e) => CommandEnvelope::failure(
-                        command_id,
-                        scoped_pid,
-                        pm_err_to_cmd_err(e),
-                        meta_elapsed(started),
-                    ),
+                let result = self.search_visible_projects(caller, project_dir, query);
+                return match result {
+                    Ok((pid, hits)) => ok_json(command_id, pid, &serde_json::json!({ "hits": hits }), vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
             CommandRequest::TemplatePreview { template_path } => {
@@ -2108,7 +2178,9 @@ impl CommandBus {
                     ),
                 };
             }
-            scan @ CommandRequest::GithubSoftScan { .. } => {
+            scan @ CommandRequest::GithubSoftScan {
+                ensure_governance, ..
+            } => {
                 return match handle_github_soft_scan(&self.index, scan).await {
                     Ok(rep) => {
                         let pack = rep
@@ -2116,6 +2188,17 @@ impl CommandBus {
                             .and_then(|v| v.as_str())
                             .unwrap_or("none");
                         let project_id = rep.pointer("/project/project_id").and_then(|v| v.as_str());
+                        if *ensure_governance
+                            && let Some(pid) = project_id
+                            && let Err(err) = self.register_personal_project(pid)
+                        {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(pid.to_string()),
+                                err,
+                                meta_elapsed(started),
+                            );
+                        }
                         if let Some(dir) = rep.get("project_dir").and_then(|v| v.as_str()) {
                             self.emit("project.created", project_id, dir);
                         }
@@ -2198,6 +2281,9 @@ impl CommandBus {
                                 pm_err_to_cmd_err(e),
                                 meta_elapsed(started),
                             );
+                        }
+                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
                         }
                         self.emit(
                             "project.imported",
@@ -2373,9 +2459,15 @@ impl CommandBus {
                 };
             }
             CommandRequest::RunningServicesList => {
+                let visible = match self.visible_projects(caller) {
+                    Ok(projects) => projects.into_iter().map(|p| p.project_id).collect::<BTreeSet<_>>(),
+                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
                 return match self.collect_running_services().await {
                     Ok((running, warnings)) => {
-                        let services: Vec<_> = running.into_iter().map(|s| s.summary).collect();
+                        let services: Vec<_> = running.into_iter().map(|s| s.summary)
+                            .filter(|s| s.ownership_kind == "demo" || visible.contains(&s.project_id))
+                            .collect();
                         ok_json(command_id, None, &serde_json::json!({ "services": services }), warnings, started)
                     }
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
@@ -2406,8 +2498,14 @@ impl CommandBus {
                 let schemas = wpmmcc_protocol::export_workspace_json_schemas();
                 return ok_json(command_id, None, &schemas, vec![], started);
             }
+            fade_req if Self::is_fade_command(fade_req) => {
+                return match Box::pin(self.handle_fade_command(caller, fade_req.clone())).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
             v2_req if Self::is_v2_hub_command(v2_req) => {
-                return match self.handle_v2_hub_command(project_dir, v2_req).await {
+                return match Box::pin(self.handle_v2_hub_command(caller, project_dir, v2_req)).await {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
                 };
@@ -3042,6 +3140,9 @@ impl CommandBus {
                                 meta_elapsed(started),
                             );
                         }
+                        if let Err(e) = self.register_personal_project(&rep.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                        }
                         if trust_official {
                             // Bind trust to the actual dest root (IMP-01), even on first insert.
                             if let Err(e) = self.index.set_project_exec_trusted(
@@ -3244,6 +3345,9 @@ impl CommandBus {
                                 meta_elapsed(started),
                             );
                         }
+                        if let Err(e) = self.register_personal_project(&promoted.import.project.project_id) {
+                            return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                        }
                         if let Err(e) = self.index.set_project_exec_trusted(
                             &promoted.import.project.project_id,
                             false,
@@ -3385,6 +3489,9 @@ impl CommandBus {
                 .await
                 {
                     Ok(rep) => {
+                        let _ = self
+                            .sync_official_curated_catalog(Some(&validated_base), *force)
+                            .await;
                         if !rep.updated_assets.is_empty() {
                             let preset_now = self.profile.effective_mirror_preset();
                             self.refresh_mirror_managed_configs(&preset_now);
@@ -4653,6 +4760,7 @@ impl CommandBus {
                 version,
                 description,
                 clean_skeleton,
+                content,
                 extra_managed_paths,
                 migrations,
                 primary_category,
@@ -4667,6 +4775,7 @@ impl CommandBus {
                         Ok(key_bytes) => {
                             let pack_opts = TemplatePackOptions {
                                 clean_skeleton,
+                                content,
                                 extra_managed_paths,
                                 include_deploy_managed: true,
                                 migrations: validated_migrations,
@@ -5178,6 +5287,8 @@ impl CommandBus {
                     | CommandRequest::TemplateTaskUpsert { .. }
                     | CommandRequest::SkillCatalogSearch { .. }
                     | CommandRequest::SkillVerifyAndMount { .. }
+                    | CommandRequest::SkillUpgrade { .. }
+                    | CommandRequest::SkillUninstall { .. }
                     | CommandRequest::ProjectTemplateExport { .. }
                     | CommandRequest::ProjectTemplateRestore { .. }
                     | CommandRequest::AdeTaskList { .. }
@@ -5196,7 +5307,23 @@ impl CommandBus {
                     | CommandRequest::AdeTaskReview { .. }
                     | CommandRequest::MockServicesControl { .. }
                     | CommandRequest::IntegrationVerify { .. }
-                    | CommandRequest::BackupRestore { .. } => unreachable!(),
+                    | CommandRequest::BackupRestore { .. }
+                    | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                    | CommandRequest::FadeWorkspaceSwitch { .. }
+                    | CommandRequest::FadeWorkspaceDisconnect { .. }
+                    | CommandRequest::FadeRevocationSync { .. }
+                    | CommandRequest::FadeLegacyMigrate { .. }
+                    | CommandRequest::FadeAppList { .. }
+                    | CommandRequest::FadeAppInstallDirect { .. }
+                    | CommandRequest::FadeProjectPublishRelease { .. }
+                    | CommandRequest::FadeAppDeployManage { .. }
+                    | CommandRequest::FadeAppConvertToProject { .. }
+                    | CommandRequest::FadeTemplateCatalogQuery { .. }
+                    | CommandRequest::FadeOrgTemplateManage { .. }
+                    | CommandRequest::FadeTaskQueueList { .. }
+                    | CommandRequest::FadeTaskQueueManage { .. }
+                    | CommandRequest::FadeProjectExportGuard { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -5603,6 +5730,9 @@ impl CommandBus {
                 pm_err_to_cmd_err(e),
                 meta_elapsed(started),
             );
+        }
+        if let Err(e) = self.register_personal_project(&project_id) {
+            return CommandEnvelope::failure(command_id, Some(project_id), e, meta_elapsed(started));
         }
         self.emit("project.created", Some(&project_id), target.to_string_lossy());
         let mut payload = serde_json::json!({
@@ -6693,6 +6823,7 @@ impl CommandBus {
             panel_api_token,
             capabilities,
             labels,
+            public_port_map,
         } = req
         else {
             return Err(invalid_params("unexpected remote upsert variant"));
@@ -6714,6 +6845,12 @@ impl CommandBus {
             .map(wpmmcc_remote_deploy::config::validate_safe_host)
             .transpose()
             .map_err(remote_err_to_cmd_err)?;
+        let clean_public_port_map = public_port_map
+            .as_ref()
+            .map(wpmmcc_remote_deploy::config::validate_public_port_map)
+            .transpose()
+            .map_err(remote_err_to_cmd_err)?
+            .unwrap_or_default();
 
         let mut store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
             .map_err(remote_err_to_cmd_err)?;
@@ -6803,6 +6940,7 @@ impl CommandBus {
             arch: arch.clone(),
             capabilities: capabilities.clone(),
             labels: labels.clone(),
+            public_port_map: clean_public_port_map,
             ssh_config: ssh_cfg,
             panel_config: panel_cfg,
         };
@@ -8011,6 +8149,8 @@ impl CommandBus {
         operation_id: Option<&str>,
         cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        #[cfg(feature = "native-e2e-diagnostics")]
+        let diagnostic = native_e2e_diagnostics::EnvTrace::new(&self.profile.data_dir, action);
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(cancelled_cmd_err("环境操作已取消"));
         }
@@ -8020,6 +8160,8 @@ impl CommandBus {
             hint: "请检查 workspace.toml 的语法、schema_version、provider 与服务字段。".to_string(),
             retryable: false,
         })?;
+        #[cfg(feature = "native-e2e-diagnostics")]
+        diagnostic.mark("recipe_loaded");
 
         let target_trimmed = target_service
             .as_deref()
@@ -8147,6 +8289,8 @@ impl CommandBus {
 
         // The UI can have a status/Log request queued when unindex completes. It may
         // observe the retained directory, but cannot recreate its bindings or leases.
+        #[cfg(feature = "native-e2e-diagnostics")]
+        diagnostic.mark("context_start");
         let register_environment = matches!(action, EnvAction::Up | EnvAction::Prepare | EnvAction::Exec)
             || self.index.get_project(&project.project_id).map_err(pm_err_to_cmd_err)?.is_some();
         let mut ctx = self.build_env_context(
@@ -8156,11 +8300,25 @@ impl CommandBus {
             target_trimmed.filter(|raw| !raw.eq_ignore_ascii_case("all")),
             register_environment,
         )?;
+        #[cfg(feature = "native-e2e-diagnostics")]
+        diagnostic.mark("context_ready");
 
         match action {
             EnvAction::Status => {
+                #[cfg(not(feature = "native-e2e-diagnostics"))]
                 let services = self.orchestrator.status(&ctx, &recipe).await;
+                #[cfg(feature = "native-e2e-diagnostics")]
+                let services = self
+                    .orchestrator
+                    .status_with_probe_observer(&ctx, &recipe, |provider, phase| {
+                        diagnostic.mark_provider(provider, phase)
+                    })
+                    .await;
+                #[cfg(feature = "native-e2e-diagnostics")]
+                diagnostic.mark("services_ready");
                 let preview_telemetry = self.get_project_preview_telemetry_summary(root, 20).await;
+                #[cfg(feature = "native-e2e-diagnostics")]
+                diagnostic.mark("status_ready");
                 Ok((
                     serde_json::json!({
                         "project_id": project.project_id,
@@ -9424,7 +9582,7 @@ impl CommandBus {
             inputs,
             &empty_overrides,
             Some(&env_ctx),
-            Duration::from_secs(30),
+            Duration::from_secs(60),
             cancel_rx,
         )
         .await;
@@ -11823,6 +11981,7 @@ impl CommandBus {
         self.index
             .reindex_project_from_fs_with_origin(&dest, origin, is_official_trusted)
             .map_err(pm_err_to_cmd_err)?;
+        self.register_personal_project(&rep.project.project_id)?;
         if is_official_trusted {
             self.index
                 .set_project_exec_trusted(&rep.project.project_id, true, Some(&dest))
@@ -16280,7 +16439,7 @@ pub fn validate_cloud_api_url_with_policy(
     Ok(trimmed.to_string())
 }
 
-fn validate_cloud_api_url(raw: &str, allow_custom_api_url: bool) -> Result<String, CommandError> {
+pub(crate) fn validate_cloud_api_url(raw: &str, allow_custom_api_url: bool) -> Result<String, CommandError> {
     let allow_loopback_dev = cfg!(test)
         || cfg!(debug_assertions)
         || std::env::var("WPMMCC_ALLOW_LOCAL_API_URL").ok().as_deref() == Some("1");
@@ -19804,6 +19963,7 @@ mod tests {
                 panel_api_token: None,
                 capabilities: vec![],
                 labels: vec![],
+                public_port_map: None,
             },
             CommandRequest::RemoteTargetRemove {
                 target_id: "t-stg".into(),
@@ -19829,6 +19989,16 @@ mod tests {
                 ttl_minutes: Some(60),
             },
             CommandRequest::RemoteStagingLeaseRevoke { lease_id: None },
+            CommandRequest::FadeLegacyMigrate {
+                action: "migrate".into(),
+                migration_id: None,
+            },
+            CommandRequest::SkillUninstall {
+                extension_id_or_slug: "demo-skill".into(),
+                target_agents: vec!["claude-code".into()],
+                project_dir_override: None,
+                scope: None,
+            },
         ];
 
         let declared_l3: BTreeSet<_> = ALL_COMMAND_DESCRIPTORS
@@ -20334,6 +20504,7 @@ mod tests {
                     version: "1.0.0".into(),
                     description: "Demo starter".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec![],
                     migrations: None,
                     primary_category: None,
@@ -28992,6 +29163,7 @@ profile = "script"
                     version: "1.0.0".into(),
                     description: "v1".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
                     migrations: None,
                     primary_category: None,
@@ -29034,6 +29206,7 @@ profile = "script"
                     version: "1.1.0".into(),
                     description: "v2".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
                     migrations: None,
                     primary_category: None,
@@ -30669,6 +30842,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     version: "1.0.0".into(),
                     description: "v1".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/old.yml".into()],
                     migrations: Some(TemplateMigrationManifest {
                         renames: vec![wpmmcc_protocol::TemplateRenameRule {
@@ -30696,6 +30870,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     version: "1.0.0".into(),
                     description: "v1".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/old.yml".into()],
                     migrations: Some(TemplateMigrationManifest {
                         renames: vec![wpmmcc_protocol::TemplateRenameRule {
@@ -30723,6 +30898,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     version: "1.0.0".into(),
                     description: "v1".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/old.yml".into()],
                     migrations: None,
                     primary_category: None,
@@ -30762,6 +30938,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     version: "2.0.0".into(),
                     description: "v2".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec!["deploy/new.yml".into()],
                     migrations: Some(TemplateMigrationManifest {
                         renames: vec![wpmmcc_protocol::TemplateRenameRule {
@@ -32484,6 +32661,7 @@ compose_service = "db"
                     version: "1.0.0".into(),
                     description: "MCP + Vector DB starter".into(),
                     clean_skeleton: true,
+                    content: None,
                     extra_managed_paths: vec![],
                     migrations: None,
                     primary_category: Some("ai-agents".into()),
@@ -33081,6 +33259,7 @@ compose_service = "db"
                         panel_api_token: tok,
                         capabilities: vec!["docker".into()],
                         labels: vec![],
+                        public_port_map: None,
                     },
                 )
                 .await;

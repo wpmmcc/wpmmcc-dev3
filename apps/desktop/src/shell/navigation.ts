@@ -1,12 +1,16 @@
 import {
   Bot,
   Boxes,
+  Building2,
   Cloud,
+  Code2,
   Container,
   FileText,
   KanbanSquare,
+  LayoutGrid,
   LayoutTemplate,
   Link2,
+  ListChecks,
   PackageCheck,
   Server,
   Settings,
@@ -20,17 +24,33 @@ import {
 import type { MessageKey, TranslateFn } from "../i18n";
 
 /**
- * Global workbench rails (T04).
- * Skills (official) + CLI directory sit with templates / machine / agents.
+ * FADE 10 Primary Workbench Entries (`docs/fade/README.md` §4 & `F07-01`):
+ * 1. home       -> Workbench (`工作台`)
+ * 2. projects   -> Project Development (`项目开发`)
+ * 3. apps       -> Application Center (`应用中心`)
+ * 4. templates  -> Template Center (`模板中心`)
+ * 5. agents     -> Agent Center (`Agent 中心`)
+ * 6. containers -> Container Management (`容器管理`)
+ * 7. servers    -> Servers (`服务器`)
+ * 8. org_admin  -> Organization Governance (`组织管理`, visible ONLY in Organization workspace)
+ * 9. tasks      -> Task Center (`任务中心`)
+ * 10. settings  -> System Settings (`系统设置`, houses Advanced Tools / CLI)
+ *
+ * `account` lives in the TopBar (`顶栏常驻账号`), and `cli` lives under Settings -> Advanced Tools,
+ * while remaining valid `GlobalViewId` targets for programmatic navigation.
  */
 export type GlobalViewId =
   | "home"
+  | "projects"
+  | "apps"
   | "templates"
+  | "agents"
   | "containers"
   | "servers"
-  | "agents"
-  | "account"
+  | "org_admin"
+  | "tasks"
   | "settings"
+  | "account"
   | "cli";
 
 export type ProjectViewId =
@@ -53,6 +73,7 @@ export interface GlobalViewDef {
   labelKey: MessageKey;
   descKey: MessageKey;
   icon: LucideIcon;
+  orgOnly?: boolean;
 }
 
 export interface ProjectViewDef {
@@ -62,15 +83,49 @@ export interface ProjectViewDef {
 }
 
 export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
-  { id: "home", labelKey: "shellGlobalHome", descKey: "shellGlobalHomeDesc", icon: Boxes },
+  { id: "home", labelKey: "shellGlobalWorkbench", descKey: "shellGlobalWorkbenchDesc", icon: Boxes },
+  { id: "projects", labelKey: "shellGlobalProjects", descKey: "shellGlobalProjectsDesc", icon: Code2 },
+  { id: "apps", labelKey: "shellGlobalApps", descKey: "shellGlobalAppsDesc", icon: LayoutGrid },
   { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate },
+  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
   { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container },
   { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server },
-  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
-  { id: "account", labelKey: "shellGlobalAccount", descKey: "shellGlobalAccountDesc", icon: UserRound },
+  {
+    id: "org_admin",
+    labelKey: "shellGlobalOrgAdmin",
+    descKey: "shellGlobalOrgAdminDesc",
+    icon: Building2,
+    orgOnly: true,
+  },
+  { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks },
   { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings },
-  { id: "cli", labelKey: "shellGlobalCli", descKey: "shellGlobalCliDesc", icon: Terminal },
 ];
+
+export const TOPBAR_EXTRA_VIEW_DEFS: Record<"account" | "cli", GlobalViewDef> = {
+  account: {
+    id: "account",
+    labelKey: "shellGlobalAccount",
+    descKey: "shellGlobalAccountDesc",
+    icon: UserRound,
+  },
+  cli: {
+    id: "cli",
+    labelKey: "shellGlobalCli",
+    descKey: "shellGlobalCliDesc",
+    icon: Terminal,
+  },
+};
+
+export function resolveGlobalViewDef(view: GlobalViewId): GlobalViewDef {
+  if (view === "account" || view === "cli") {
+    return TOPBAR_EXTRA_VIEW_DEFS[view];
+  }
+  return GLOBAL_VIEWS.find((g) => g.id === view) ?? GLOBAL_VIEWS[0];
+}
+
+export function visibleGlobalViewsForWorkspace(isOrgWorkspace: boolean): readonly GlobalViewDef[] {
+  return isOrgWorkspace ? GLOBAL_VIEWS : GLOBAL_VIEWS.filter((v) => !v.orgOnly);
+}
 
 export const PROJECT_VIEWS: readonly ProjectViewDef[] = [
   { id: "overview", labelKey: "navCharter", icon: FileText },
@@ -139,6 +194,7 @@ export function primaryCtaFor(
 
   switch (location.view) {
     case "home":
+    case "projects":
       return { kind: "open_wizard", labelKey: "shellCtaNewProject" };
     case "templates":
       return { kind: "open_wizard", labelKey: "shellCtaOpenWizard" };
@@ -170,11 +226,12 @@ export function buildPaletteItems(params: {
   t: TranslateFn;
   hasActiveProject: boolean;
   projects: readonly PaletteProjectBrief[];
+  isOrgWorkspace?: boolean;
 }): PaletteItem[] {
-  const { t, hasActiveProject, projects } = params;
+  const { t, hasActiveProject, projects, isOrgWorkspace = false } = params;
   const items: PaletteItem[] = [];
 
-  for (const g of GLOBAL_VIEWS) {
+  for (const g of visibleGlobalViewsForWorkspace(isOrgWorkspace)) {
     items.push({
       id: `global:${g.id}`,
       groupKey: "shellCommandGroupGlobal",

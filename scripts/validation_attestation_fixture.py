@@ -89,21 +89,29 @@ def isolated_fixture_env(home: Path) -> dict[str, str]:
     return env
 
 
+def stop_fixture_owner(daemon: Path) -> None:
+    """Shut down the Owner registered by a disposable fixture profile."""
+    try:
+        info = json.loads(daemon.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    host, _, port = info["listen_addr"].rpartition(":")
+    if host != "127.0.0.1" or not port.isdecimal():
+        raise RuntimeError("Refusing to shut down an Owner outside the local fixture")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        f"http://{host}:{port}/v1/owner/shutdown", method="POST",
+        headers={"Authorization": f"Bearer {info['token']}"},
+    )
+    with opener.open(req, timeout=10) as resp:
+        if not json.load(resp).get("shutting_down"):
+            raise RuntimeError(f"Fixture Owner did not shut down: {daemon.parent.name}")
+
+
 def stop_fixture_owners(home: Path) -> None:
     """Shut down only Owners belonging to this run's disposable HOME."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for daemon in home.glob(".wpmmcc-dev-*/daemon.json"):
-        info = json.loads(daemon.read_text(encoding="utf-8"))
-        host, _, port = info["listen_addr"].rpartition(":")
-        if host != "127.0.0.1" or not port.isdecimal():
-            raise RuntimeError("Refusing to shut down an Owner outside the local fixture")
-        req = urllib.request.Request(
-            f"http://{host}:{port}/v1/owner/shutdown", method="POST",
-            headers={"Authorization": f"Bearer {info['token']}"},
-        )
-        with opener.open(req, timeout=10) as resp:
-            if not json.load(resp).get("shutting_down"):
-                raise RuntimeError(f"Fixture Owner did not shut down: {daemon.parent.name}")
+        stop_fixture_owner(daemon)
 
 
 def local_docker_host() -> str:

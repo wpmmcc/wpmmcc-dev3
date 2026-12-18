@@ -118,6 +118,99 @@ const flushMicrotasks = async () => {
   await Promise.resolve();
 };
 
+test("preview-only sync does not queue environment status, but still loads proxy and runner metadata", async () => {
+  const bridge = createFakeBridge();
+  const controller = createTestingController(bridge);
+  const statuses = () => bridge.calls.filter((call) => call.request?.params?.action === "status");
+  controller.syncProps("/proj/a", 0, false);
+  controller.syncProps("/proj/a", 1, false);
+  await flushMicrotasks();
+  assert.equal(statuses().length, 0);
+  assert.equal(bridge.calls.filter((call) => call.method === "listWorkspaceServices").length, 2);
+  assert.equal(bridge.calls.filter((call) => call.method === "listRunTargets").length, 2);
+
+  controller.syncProps("/proj/a", 1, true);
+  controller.syncProps("/proj/a", 1, true);
+  controller.syncProps("/proj/a", 2, true);
+  await flushMicrotasks();
+  assert.equal(statuses().length, 2, "the visible environment loads on activation and refresh");
+});
+
+test("only the current failed start opens the install task handoff", async () => {
+  const bridge = createFakeBridge();
+  const controller = createTestingController(bridge, { initialProjectDir: "/proj/a", t: (key) => key });
+  let failure = "engine unavailable";
+  bridge.handlers.dispatch = async (_dir, req) => {
+    if (req.params?.action === "status") return okResponse(req.command, { services: [] });
+    return failure ? errResponse(req.command, failure) : okResponse(req.command, { message: "started" });
+  };
+  const render = (projectDir) => renderToStaticMarkup(createElement(TestingTab, {
+    projectDir, controller, sections: ["env"], onRequestInstallTask: () => {},
+  }));
+  controller.mount();
+  await flushMicrotasks();
+  assert.doesNotMatch(render("/proj/a"), /templatesInstallTaskSave|创建安装待办|Create install task/);
+  await controller.handleEnvAction("web", "up");
+  assert.equal(controller.getSnapshot().failedEnvStart, "web");
+  assert.match(render("/proj/a"), /创建安装待办|Create install task/);
+  assert.doesNotMatch(render("/proj/b"), /创建安装待办|Create install task/);
+  await controller.handleEnvAction("web", "logs");
+  assert.equal(controller.getSnapshot().failedEnvStart, null);
+  failure = "required variable API_TOKEN is missing";
+  await controller.handleEnvAction("web", "up");
+  assert.doesNotMatch(render("/proj/a"), /创建安装待办|Create install task/);
+  failure = null;
+  await controller.handleEnvAction("web", "up");
+  assert.equal(controller.getSnapshot().failedEnvStart, null);
+  assert.doesNotMatch(render("/proj/a"), /创建安装待办|Create install task/);
+  controller.unmount();
+});
+
+test("the GitHub install entry marks only scoped Compose services and requires human trust", async () => {
+  const bridge = createFakeBridge();
+  const controller = createTestingController(bridge, { initialProjectDir: "/proj/a", t: (key) => key });
+  bridge.handlers.dispatch = async (_dir, req) => {
+    if (req.params?.action === "status") return okResponse(req.command, { services: [
+      { service_id: "db", provider: "docker-compose", healthy: false, detail: "stopped" },
+      { service_id: "native", provider: "native-process", healthy: false, detail: "stopped" },
+    ] });
+    return okResponse(req.command, {});
+  };
+  const render = (trusted, runningServices, projectDir = "/proj/a") =>
+    renderToStaticMarkup(createElement(TestingTab, {
+      projectDir, controller, sections: ["env"],
+      gitHubInstall: { repository: "https://github.com/fixture/app.git", trusted, runningServices },
+    }));
+  controller.mount();
+  await controller.loadEnvStatus("/proj/a");
+
+  const untrusted = render(false, []);
+  assert.match(untrusted, /data-testid="env-start-all-btn" disabled=""/);
+  assert.match(untrusted, /data-testid="managed-github-up-db" disabled=""/);
+  assert.doesNotMatch(untrusted, /managed-github-up-native/);
+  assert.match(render(true, []), /安装并启动托管服务|Install and start managed service/);
+  assert.match(render(true, ["db"]), /应用到已有托管服务|Apply to existing managed service/);
+  assert.doesNotMatch(render(true, ["db"], "/proj/b"), /managed-github-install|managed-github-up-db/);
+  controller.unmount();
+});
+
+test("an imported project without Compose offers a handoff instead of an install action", () => {
+  const html = renderToStaticMarkup(createElement(TestingTab, {
+    projectDir: "/proj/a",
+    sections: ["env"],
+    onRequestInstallTask: () => {},
+    gitHubInstall: {
+      repository: "https://github.com/fixture/app.git",
+      trusted: false,
+      missingCompose: true,
+      runningServices: [],
+    },
+  }));
+  assert.match(html, /没有声明托管 Compose 服务|declares no managed Compose services/);
+  assert.match(html, /创建安装待办|Create install task/);
+  assert.doesNotMatch(html, /managed-github-up-|env-start-all-btn/);
+});
+
 test("M-11: A->B switch immediately clears envServices, envBusyId, services, targets, runningTarget, serialLines, serialErr, serialTarget while B is pending", async () => {
   const bridge = createFakeBridge();
   const bEnvDeferred = createDeferred();

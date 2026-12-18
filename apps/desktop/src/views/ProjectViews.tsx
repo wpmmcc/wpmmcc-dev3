@@ -39,6 +39,7 @@ interface Props {
   onOpenWizard: () => void;
   onOpenTrustModal: () => void;
   onBackToHome: () => void;
+  onRequestInstallTask?: (projectDir: string, serviceId?: string) => void;
 }
 
 const TIP_BY_VIEW: Record<ProjectViewId, MessageKey> = {
@@ -71,6 +72,7 @@ export default function ProjectViews({
   onOpenWizard,
   onOpenTrustModal,
   onBackToHome,
+  onRequestInstallTask,
 }: Props) {
   const { t } = useI18n();
   const trusted = activeProject?.exec_trusted_by_human !== false;
@@ -137,6 +139,7 @@ export default function ProjectViews({
 
       {view === "environment" && (
         <EnvironmentView
+          key={projectDir}
           projectDir={projectDir}
           activeProject={activeProject}
           refreshToken={refreshToken}
@@ -146,6 +149,8 @@ export default function ProjectViews({
           onProjectsChanged={onProjectsChanged}
           onNavigateView={onNavigateView}
           onGoMachine={onGoMachine}
+          onRequestInstallTask={onRequestInstallTask}
+          onOpenTrustModal={onOpenTrustModal}
         />
       )}
 

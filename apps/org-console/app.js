@@ -1,0 +1,562 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const element = (tag, text = "") => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+};
+let token = "";
+let generation = 0;
+let busy = false;
+let current = "";
+let passwordTarget = null;
+
+function notice(message, error = false) {
+  $("#notice").className = error ? "error" : "";
+  $("#notice").textContent = message;
+}
+
+function clearSession() {
+  generation++;
+  token = "";
+  current = "";
+  passwordTarget = null;
+  if ($("#result").open) $("#result").close();
+  $("#result p").textContent = "";
+  if ($("#password-dialog").open) $("#password-dialog").close();
+  $("#password-target").textContent = "";
+  $("#password-form").reset();
+  for (const selector of ["nav", "#rows", "#actions", "#identity", "#title"]) $(selector).replaceChildren();
+  $("#entry").hidden = false;
+  $("#workspace").hidden = $("#logout").hidden = true;
+  $("#login").reset();
+  $("#accept").reset();
+}
+
+async function api(path, data, method = data ? "POST" : "GET") {
+  const epoch = generation;
+  const response = await fetch(`/v1/org/${path}`, {
+    method, redirect: "error", cache: "no-store", credentials: "omit",
+    signal: AbortSignal.timeout(20000),
+    headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const rawText = await response.text();
+  let value;
+  try {
+    value = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    value = { ok: false, error: rawText || `请求失败 (${response.status})` };
+  }
+  if (epoch !== generation) throw new Error("会话已切换");
+  if (response.status === 401 && token) clearSession();
+  if (!response.ok || value.ok !== true) throw new Error(value.error || `请求失败 (${response.status})`);
+  return value;
+}
+
+async function run(task) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll("button").forEach(button => button.disabled = true);
+  notice("正在处理…");
+  try {
+    notice(await task() || "");
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    busy = false;
+    document.querySelectorAll("button").forEach(button => button.disabled = false);
+  }
+}
+
+function result(message) {
+  $("#result p").textContent = message;
+  $("#result").showModal();
+}
+$("#result button").onclick = () => $("#result").close();
+$("#result").onclose = () => { $("#result p").textContent = ""; };
+
+function openPasswordDialog(member, isSelf) {
+  passwordTarget = { memberId: member.member_id, isSelf };
+  $("#password-target").textContent = `账号：${member.login_handle}（${member.display_name}）`;
+  $("#password-form").reset();
+  $("#password-dialog").showModal();
+}
+$("#password-cancel").onclick = () => {
+  passwordTarget = null;
+  $("#password-form").reset();
+  $("#password-dialog").close();
+};
+$("#password-dialog").onclose = () => {
+  passwordTarget = null;
+  $("#password-form").reset();
+};
+
+function submit(form, task) {
+  form.onsubmit = event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    form.querySelectorAll("input[type=password]").forEach(input => input.value = "");
+    run(() => task(data));
+  };
+}
+
+submit($("#login"), async data => {
+  const session = await api("auth/login", data);
+  if (!session.access_token) throw new Error("缺少组织会话");
+  token = session.access_token;
+  $("#entry").hidden = true;
+  $("#workspace").hidden = $("#logout").hidden = false;
+  return refresh();
+});
+submit($("#accept"), async data => {
+  const { member } = await api("invitations/accept", data);
+  $("#accept").reset();
+  $("#login").elements.login_handle.value = member.login_handle;
+  return "已加入，请用刚设置的密码登录。";
+});
+submit($("#password-form"), async data => {
+  const target = passwordTarget;
+  if (!target) throw new Error("未选择目标成员");
+  $("#password-dialog").close();
+  await api(`members/${encodeURIComponent(target.memberId)}/reset-password`, {
+    new_password: data.new_password,
+  });
+  if (target.isSelf) {
+    clearSession();
+    return "已修改本人密码，请使用新密码重新登录。";
+  }
+  await refresh();
+  return "成员密码已重置，旧会话已全部失效。";
+});
+$("#logout").onclick = () => run(async () => {
+  try {
+    await api("auth/logout", {});
+    return "已退出组织后台。";
+  } finally {
+    clearSession();
+  }
+});
+window.addEventListener("pagehide", clearSession);
+
+function button(label, task, danger = false, secondary = false) {
+  const node = element("button", label);
+  node.type = "button";
+  if (danger) node.className = "danger";
+  else if (secondary) node.className = "secondary";
+  node.onclick = () => run(task);
+  return node;
+}
+
+function select(name, options) {
+  const node = element("select");
+  node.name = name;
+  for (const [value, label] of options) node.add(new Option(label, value));
+  return node;
+}
+
+function actionForm(id, fields, label, task) {
+  const form = element("form");
+  form.id = id;
+  form.method = "post";
+  for (const [name, title, control, optional = false] of fields) {
+    const wrapper = element("label", title);
+    if (control && control.tagName === "TEXTAREA") wrapper.className = "wide";
+    const input = control || element("input");
+    input.name = name;
+    if (!control && !optional) input.required = true;
+    wrapper.append(input);
+    form.append(wrapper);
+  }
+  form.append(element("button", label));
+  submit(form, task);
+  $("#actions").append(form);
+  return form;
+}
+
+async function downloadHandoffAsset(revocationId, asset) {
+  const epoch = generation;
+  const query = new URLSearchParams({ device_id: asset.device_id, path: asset.original_path });
+  const response = await fetch(
+    `/v1/org/revocations/${encodeURIComponent(revocationId)}/handoff/download?${query.toString()}`,
+    {
+      method: "GET",
+      redirect: "error",
+      cache: "no-store",
+      credentials: "omit",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    },
+  );
+  if (epoch !== generation) throw new Error("会话已切换");
+  if (!response.ok) {
+    let msg = `下载失败 (${response.status})`;
+    try {
+      const errBody = await response.json();
+      if (errBody?.error) msg = errBody.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  const blob = await response.blob();
+  const sha = response.headers.get("x-content-sha256") || asset.sha256 || "";
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = asset.original_path.split("/").pop() || "handoff-asset.bin";
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return `已流式恢复 ${asset.original_path}（${blob.size} 字节，SHA-256 ${sha.slice(0, 12)}…）`;
+}
+
+const tabs = [
+  ["members", "成员与角色", "member_and_device_manage", { display_name: "成员", login_handle: "账号", role: "角色", status: "状态" }],
+  ["departments", "部门", "member_and_device_manage", { name: "部门", department_id: "编号" }],
+  ["devices", "设备", "member_and_device_manage", { device_label: "设备", member_id: "成员编号", platform_os: "平台", status: "状态" }],
+  ["projects", "资产与项目", "project_read_meta", { asset_type: "类型", display_name: "名称", asset_id: "编号", host_or_version: "主机/版本", remote_only: "仅远程", export_allowed: "允许导出" }],
+  ["templates", "组织模板", "template_use_org_private", { name: "模板", latest_version: "版本", visibility: "范围", approved_internal: "内部通过" }],
+  ["revocations", "撤权进度", "audit_read", { member_id: "成员", target_device_id: "目标设备", state: "总状态", device_progress: "设备回执与移交", updated_at: "更新时间" }],
+  ["backups", "备份与恢复", "audit_read", { backup_id: "备份", created_at: "时间", size_bytes: "字节", sha256: "SHA-256" }],
+  ["audit-logs", "审计", "audit_read", { created_at: "时间", actor_id: "操作人", action: "操作", target_id: "对象", outcome: "结果" }],
+  ["policy", "策略与授权", "policy_configure", {}],
+];
+
+async function refresh(requested = current) {
+  for (const selector of ["nav", "#rows", "#actions", "#title", "#identity"]) $(selector).replaceChildren();
+  const me = await api("auth/me");
+  const can = action => me.console_actions.includes(action);
+  const restricted = me.license_state === "expired_restricted";
+  const owner = me.member.role === "owner";
+  const available = tabs.filter(([id, , permission]) => can(permission)
+    || (id === "templates" && (can("template_author_internal") || can("template_approve_internal")))
+    || (id === "policy" && can("license_renew")));
+  $("#identity").textContent = `${me.organization_id} · ${me.member.display_name} · ${me.member.role}`;
+  const tab = available.find(([key]) => key === requested) || available[0];
+  if (!tab) return "当前账号没有可查看的管理功能。";
+  const [key, title, , columns] = tab;
+  current = key;
+  for (const [id, name] of available) {
+    const link = button(name, () => refresh(id));
+    link.dataset.tab = id;
+    if (id === key) link.setAttribute("aria-current", "page");
+    $("nav").append(link);
+  }
+  $("#title").textContent = title;
+
+  const roles = [["viewer", "只读"], ["developer", "开发"], ["operator", "运维"], ["tester", "测试"]];
+  if (owner) roles.push(["admin", "管理员"]);
+  const reload = async (path, body, method) => {
+    await api(path, body, method);
+    return refresh();
+  };
+
+  if (key === "policy") {
+    if (can("policy_configure") && !restricted) {
+      const allowedSel = select("offline_allowed", [["true", "允许短期离线"], ["false", "禁止离线"]]);
+      allowedSel.value = me.offline_allowed ? "true" : "false";
+      const ttlInput = element("input");
+      ttlInput.type = "number";
+      ttlInput.min = "0";
+      ttlInput.max = "168";
+      ttlInput.required = true;
+      ttlInput.value = String(me.offline_lease_ttl_hours ?? 72);
+      actionForm("offline-policy", [
+        ["offline_allowed", "离线策略", allowedSel],
+        ["offline_lease_ttl_hours", "离线租约有效期（小时，0-168）", ttlInput],
+      ], "保存离线策略", async body => {
+        await api("policy/offline", {
+          offline_allowed: body.offline_allowed === "true",
+          offline_lease_ttl_hours: Number(body.offline_lease_ttl_hours),
+        });
+        return refresh("policy");
+      });
+    }
+    if (can("license_renew")) {
+      const licInput = element("textarea");
+      licInput.required = true;
+      licInput.placeholder = '{"payload":{...},"issuer_public_key_b64":"...","signature_b64":"..."}';
+      actionForm("license-renew", [
+        ["signed_license", "签名实例许可证 JSON（续费）", licInput],
+      ], "导入续费许可证", async body => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body.signed_license);
+        } catch {
+          throw new Error("许可证 JSON 格式无效");
+        }
+        await api("license/renew", { signed_license: parsed });
+        return refresh("policy");
+      });
+    }
+    const grid = element("div");
+    grid.className = "card-grid";
+    const cards = [
+      ["实例编号", me.org_instance_id],
+      ["组织名称 / 编号", `${me.organization_name || "—"} (${me.organization_id})`],
+      ["实例授权状态", me.license_state],
+      ["当前许可证编号", me.license_id || "—"],
+      ["授权到期时间", me.license_expires_at || "—"],
+      ["云端连通状态", me.cloud_unreachable ? "失联宽限中" : "正常"],
+      ["离线工作策略", me.offline_allowed ? `允许（${me.offline_lease_ttl_hours} 小时）` : "已禁用"],
+      ["策略版本", String(me.policy_version)],
+      ["组织实例公钥", me.org_public_key_b64 || "—"],
+    ];
+    for (const [label, value] of cards) {
+      const card = element("div");
+      card.className = "kv-card";
+      card.append(element("small", label), element("strong", value));
+      grid.append(card);
+    }
+    $("#rows").append(grid);
+    return restricted ? "授权受限，请导入有效续费许可证。已有业务继续运行。" : "策略与授权状态已加载";
+  }
+
+  if (key === "projects") {
+    const assetData = await api("assets");
+    const creatableTypes = [];
+    if (can("project_create")) creatableTypes.push(["project", "项目 (project)"]);
+    if (can("app_operate")) creatableTypes.push(["application", "应用 (application)"]);
+    if (can("remote_deploy_staging") || can("app_operate")) creatableTypes.push(["deployment", "部署 (deployment)"]);
+    if (can("host_manage")) creatableTypes.push(["host_server", "主机 (host_server)"]);
+    if (!restricted && creatableTypes.length > 0) {
+      const typeSel = select("asset_type", creatableTypes);
+      const remoteSel = select("remote_only", [["false", "否"], ["true", "是（仅远程）"]]);
+      const exportSel = select("export_allowed", [["false", "否（默认禁止）"], ["true", "允许导出"]]);
+      const hostInput = element("input");
+      hostInput.placeholder = "部署必填 host_id，其他可选";
+      const metaInput = element("input");
+      metaInput.placeholder = "可选 JSON 或说明";
+      actionForm("asset-form", [
+        ["asset_type", "资产类型", typeSel],
+        ["display_name", "资产名称"],
+        ["host_id", "关联主机编号", hostInput, true],
+        ["remote_only", "仅远程", remoteSel],
+        ["export_allowed", "导出权限", exportSel],
+        ["metadata_note", "元数据备注", metaInput, true],
+      ], "登记资产", async body => {
+        let metadata = {};
+        if (body.metadata_note && body.metadata_note.trim()) {
+          try {
+            const parsed = JSON.parse(body.metadata_note);
+            metadata = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { note: body.metadata_note.trim() };
+          } catch {
+            metadata = { note: body.metadata_note.trim() };
+          }
+        }
+        await api("assets", {
+          asset_type: body.asset_type,
+          display_name: body.display_name,
+          host_id: body.host_id?.trim() || undefined,
+          remote_only: body.remote_only === "true",
+          export_allowed: body.export_allowed === "true",
+          metadata,
+        });
+        return refresh("projects");
+      });
+    }
+    const summary = element("div");
+    summary.className = "summary-bar";
+    for (const text of [
+      `项目 ${assetData.projects.length}`,
+      `应用 ${assetData.applications.length}`,
+      `部署 ${assetData.deployments.length}`,
+      `主机 ${assetData.hosts.length}`,
+      `模板 ${assetData.templates.length}`,
+    ]) {
+      const badge = element("span", text);
+      badge.className = "badge";
+      summary.append(badge);
+    }
+    $("#rows").append(summary);
+
+    const items = assetData.assets || [];
+    const table = element("table");
+    const head = table.createTHead().insertRow();
+    for (const label of [...Object.values(columns), "元数据"]) head.append(element("th", label));
+    const tbody = table.createTBody();
+    for (const item of items) {
+      const row = tbody.insertRow();
+      const hostOrVer = item.host_id || item.metadata?.latest_version || "—";
+      const values = [
+        item.asset_type,
+        item.display_name,
+        item.asset_id,
+        hostOrVer,
+        item.remote_only ? "是" : "否",
+        item.export_allowed ? "是" : "否",
+        Object.keys(item.metadata || {}).length ? JSON.stringify(item.metadata) : "—",
+      ];
+      for (const val of values) row.insertCell().textContent = val;
+    }
+    $("#rows").append(items.length ? table : element("p", "暂无可见资产"));
+    return restricted ? "授权受限，不能新增或变更资产。已有业务继续运行。" : `共 ${items.length} 条可见资产`;
+  }
+
+  const data = await api(key);
+  const items = data[key.replace("-", "_")];
+  let invitations = [];
+  if (key === "members") {
+    const invRes = await api("invitations");
+    invitations = invRes.invitations || [];
+  }
+
+  if (key === "members" && !restricted) {
+    const { departments } = await api("departments");
+    const depts = departments.map(d => [d.department_id, d.name]);
+    actionForm("invite", [["login_handle", "成员账号"], ["display_name", "姓名"],
+      ["department_id", "部门", select("department_id", [["", "未分配"], ...depts])],
+      ["role", "角色", select("role", roles)]], "生成邀请", async body => {
+      if (!body.department_id) delete body.department_id;
+      const invitation = await api("invitations", body);
+      $("#invite").reset();
+      result(`请通过安全渠道交给受邀人。一次性邀请码：${invitation.invite_code}`);
+      await refresh("members");
+      return "邀请已创建。";
+    });
+    const pwInput = element("input");
+    pwInput.type = "password";
+    pwInput.minLength = 8;
+    pwInput.required = true;
+    pwInput.autocomplete = "new-password";
+    actionForm("create-member", [
+      ["login_handle", "直接创建账号"],
+      ["display_name", "姓名"],
+      ["password", "初始密码（至少 8 位）", pwInput],
+      ["department_id", "部门", select("department_id", [["", "未分配"], ...depts])],
+      ["role", "角色", select("role", roles)],
+    ], "直接创建成员", async body => {
+      if (!body.department_id) delete body.department_id;
+      await api("members", body);
+      $("#create-member").reset();
+      return refresh("members");
+    });
+  }
+  if (key === "departments" && !restricted) {
+    actionForm("department", [["name", "部门名称"]], "新建部门", body => reload(key, body));
+  }
+  if (key === "templates" && !restricted && can("template_author_internal")) {
+    actionForm("template-form", [
+      ["name", "模板名称"],
+      ["resource_kind", "资源类型", select("resource_kind", [["project_template", "项目模板"], ["app_recipe", "应用配方"], ["skill", "Skill"], ["mcp", "MCP"]])],
+      ["version", "版本号"],
+      ["summary", "说明"],
+    ], "保存内部模板", body => reload("templates", body));
+  }
+  if (key === "backups" && can("backup_create")) {
+    actionForm("backup", [["note", "备份说明"]], "创建备份", body => reload(key, body));
+  }
+
+  const table = element("table");
+  const head = table.createTHead().insertRow();
+  for (const label of [...Object.values(columns), "操作"]) head.append(element("th", label));
+  const tbody = table.createTBody();
+  for (const item of items) {
+    const row = tbody.insertRow();
+    for (const name of Object.keys(columns)) {
+      if (key === "revocations" && name === "device_progress") {
+        const cell = row.insertCell();
+        const ul = element("ul");
+        ul.className = "sublist";
+        const receipts = item.device_receipts || [];
+        if (receipts.length) {
+          for (const rec of receipts) {
+            const detail = rec.last_failure_reason ? `（${rec.last_failure_reason}）` : "";
+            ul.append(element("li", `设备 ${rec.device_id}: ${rec.state}${detail}`));
+          }
+        } else {
+          ul.append(element("li", "暂无已登记设备回执"));
+        }
+        const batchCount = item.handoff_batch_count ?? 0;
+        const batchSummary = (item.handoff_batches || [])
+          .map(b => `${b.device_id}#${String(b.manifest_sha256 || "").slice(0, 8)}(${b.entries_count}文件/${b.chunked_assets_count}分块)`)
+          .join("; ");
+        ul.append(element("li", `移交批次: ${batchCount}${batchSummary ? ` · ${batchSummary}` : ""}`));
+        cell.append(ul);
+        continue;
+      }
+      const value = item[name];
+      row.insertCell().textContent = typeof value === "boolean" ? (value ? "是" : "否") : value ?? "—";
+    }
+    const actions = element("div");
+    actions.className = "controls";
+    row.insertCell().append(actions);
+    const other = item.member_id !== me.member.member_id;
+    const manageable = (other || key === "devices") && item.status === "active"
+      && item.role !== "owner" && (owner || item.role !== "admin");
+    if (key === "members" && manageable && can("policy_configure") && !restricted) {
+      const role = select("role", roles);
+      role.setAttribute("aria-label", `${item.display_name} 的角色`);
+      role.value = item.role;
+      actions.append(role, button("保存角色", () => reload(`members/${encodeURIComponent(item.member_id)}/grants`,
+        { role: role.value }, "PUT")));
+    }
+    if (["members", "devices"].includes(key) && manageable && can("revoke_member_or_device")) {
+      const device = key === "devices";
+      actions.append(button(device ? "撤销设备" : "撤销成员", async () => {
+        const reason = prompt(`确认撤销 ${item.display_name || item.device_label}？请输入原因，受管副本将进入移交流程。`);
+        if (!reason?.trim()) return "已取消。";
+        await api("revocations", { member_id: item.member_id, target_device_id: item.device_id,
+          trigger: device ? "device_revoked" : "admin_remove_member", reason });
+        return refresh("revocations");
+      }, true));
+    }
+    if (key === "members" && (manageable || !other) && item.status === "active" && !restricted) {
+      const resetBtn = element("button", other ? "重置密码" : "修改密码");
+      resetBtn.type = "button";
+      resetBtn.className = "secondary";
+      resetBtn.dataset.action = "reset-password";
+      resetBtn.onclick = () => openPasswordDialog(item, !other);
+      actions.append(resetBtn);
+    }
+    if (key === "templates" && !restricted && can("template_approve_internal") && !item.approved_internal) {
+      actions.append(button("内部通过", () => reload(`templates/${encodeURIComponent(item.template_id)}/approve`, {})));
+    }
+    if (key === "templates" && !restricted && can("template_submit_public") && item.approved_internal) {
+      actions.append(button("导出公开审核包", async () => {
+        const bundle = await api(`templates/${encodeURIComponent(item.template_id)}/public-bundle`, {});
+        result(`已生成签名公开审核包（组织库保持 ${bundle.org_repo_visibility_unchanged}）：${JSON.stringify(bundle.public_submission_bundle)}`);
+        return "公开审核包已生成。";
+      }, false, true));
+    }
+    if (key === "revocations" && can("revoke_member_or_device")) {
+      for (const asset of (item.recoverable_assets || [])) {
+        const kindTag = asset.kind === "chunked" ? `分块(${asset.chunk_count})` : "直传";
+        actions.append(button(`恢复 ${asset.original_path} [${kindTag}]`, () => downloadHandoffAsset(item.revocation_id, asset), false, true));
+      }
+    }
+    if (key === "backups" && !restricted && can("backup_restore")) {
+      actions.append(button("隔离恢复", async () => {
+        if (!confirm(`将 ${item.backup_id} 还原至新目录，不覆盖或切换当前组织。继续？`)) return "已取消。";
+        const copy = await api(`backups/${encodeURIComponent(item.backup_id)}/restore-isolated`, { sha256: item.sha256 });
+        result(`已还原至独立目录 ${copy.directory}。请核对授权、成员及撤权记录，当前服务未切换。`);
+      }));
+    }
+  }
+  $("#rows").append(items.length ? table : element("p", "暂无记录"));
+
+  if (key === "members") {
+    $("#rows").append(element("h3", "邀请记录"));
+    if (invitations.length) {
+      const invTable = element("table");
+      invTable.id = "invitations-table";
+      const invHead = invTable.createTHead().insertRow();
+      for (const label of ["账号", "姓名", "角色", "状态", "邀请码前缀", "创建时间"]) invHead.append(element("th", label));
+      const invBody = invTable.createTBody();
+      for (const inv of invitations) {
+        const row = invBody.insertRow();
+        for (const val of [inv.login_handle, inv.display_name, inv.role, inv.status, inv.invite_code_preview, inv.created_at]) {
+          row.insertCell().textContent = val ?? "—";
+        }
+      }
+      $("#rows").append(invTable);
+    } else {
+      $("#rows").append(element("p", "暂无邀请记录"));
+    }
+  }
+
+  return restricted ? "授权受限，不能新增成员或发布模板。已有业务继续运行。" : `共 ${items.length} 条记录`;
+}

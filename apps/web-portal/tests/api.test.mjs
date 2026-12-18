@@ -27,6 +27,7 @@ import {
   formatMoney,
   inviteSharedProjectMember,
   isCurrentAccountRequest,
+  leaveSharedProject,
   logoutSession,
   normalizeTemplateTags,
   parseDesktopConnectParams,
@@ -40,6 +41,7 @@ import {
   requestDesktopCode,
   resolveDownloadUrl,
   revokeSharedProjectInvitation,
+  transferSharedProjectOwnership,
   uploadBinaryTemplate,
   validateDesktopLoopbackCallback,
 } from "../src/api.ts";
@@ -49,6 +51,37 @@ import {
   inferPrimaryCategory,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../src/templateTaxonomy.ts";
+
+test("owner transfer and collaborator exit use the existing scoped API and session signal", async () => {
+  const base = "http://127.0.0.1:8787";
+  const signal = new AbortController().signal;
+  const request = { ok: true, shared_project_id: "shr_fixture", key_rotation_required: true, key_epoch: 2 };
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json(request);
+  };
+  try {
+    assert.deepEqual(await transferSharedProjectOwnership(base, "session", "shr_fixture", "usr_target", signal), request);
+    assert.deepEqual(await leaveSharedProject(base, "session", "shr_fixture", signal), request);
+    assert.deepEqual(calls.map(({ url }) => url), [
+      `${base}/v1/shared-projects/shr_fixture/transfer-ownership`,
+      `${base}/v1/shared-projects/shr_fixture/leave`,
+    ]);
+    for (const { init } of calls) {
+      assert.equal(init.method, "POST");
+      assert.equal(init.signal, signal);
+      assert.equal(init.headers.Authorization, "Bearer session");
+    }
+    assert.deepEqual(JSON.parse(calls[0].init.body), { new_owner_user_id: "usr_target" });
+    assert.equal(calls[1].init.body, undefined);
+    globalThis.fetch = async () => Response.json({ error: "仅共享项目所有者可转移所有权" }, { status: 401 });
+    await assert.rejects(transferSharedProjectOwnership(base, "session", "shr_fixture", "usr_target", signal), /仅共享项目所有者/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("CLI evidence is version- and level-checked and sent on each binary upload path", async () => {
   const bundle = {

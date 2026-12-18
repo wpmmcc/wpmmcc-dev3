@@ -9,6 +9,7 @@ pub mod broker;
 pub mod config;
 pub mod drivers;
 pub mod error;
+pub mod image_pull;
 pub mod ssh;
 pub mod supervisors;
 pub mod topology;

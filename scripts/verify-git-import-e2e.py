@@ -205,14 +205,16 @@ def verify_browser_delete(bridge, addresses, project):
                                        cwd=ROOT, text=True, timeout=35)
     try:
         browser("open", bridge.base_url)
-        browser("find", "testid", "activity-btn-machine", "click")
+        browser("find", "testid", "activity-btn-settings", "click")
+        browser("wait", '[data-testid="machine-tab-hardware"]')
+        browser("find", "testid", "machine-tab-hardware", "click")
         selector = '[data-testid="running-services-panel"]'
         browser("wait", selector)
         browser("wait", "--fn", f'document.querySelector({json.dumps(selector)})?.innerText.includes("健康检查未通过")')
         output = browser("get", "text", selector)
         assert "docker · 运行中，未验证就绪" in output and "docker · 健康检查未通过" in output, output
         assert all(f"127.0.0.1:{urlsplit(address).port} → 80/tcp" in output for address in addresses), output
-        print("PASS rendered Machine view shows Docker address, readiness unverified, and unhealthy", flush=True)
+        print("PASS rendered Settings/Machine view shows Docker address, readiness unverified, and unhealthy", flush=True)
 
         browser("find", "testid", "activity-btn-home", "click")
         browser("find", "text", project, "click", "--exact")

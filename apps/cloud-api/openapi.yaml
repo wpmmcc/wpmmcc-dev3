@@ -29,9 +29,394 @@ tags:
   - name: Collaboration
     description: Shared projects, membership, P2P rendezvous, and RelayTicket v2 issuance
   - name: Organizations
-    description: Org containers ($0), seat-gated invites, skill catalog, env bindings, remote targets, and P2P expose
+    description: Legacy website containers only. These IDs and sessions never confer membership or access on an independent FADE organization server.
 
 paths:
+
+  /v1/fade/org-instances:
+    get:
+      summary: Reconcile purchased FADE organization server instance licenses and activation status (F08-03)
+      operationId: fadeListOrgInstances
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Buyer-owned orders only. No signed_license for refunded, unpaid or mismatched SKUs. No member access.
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: License signature or signed order details cannot be reconciled
+  /v1/fade/org-instances/checkout:
+    post:
+      summary: Create an instance order in an explicitly enabled SQLite or PostgreSQL sandbox
+      operationId: fadeCheckoutOrgInstance
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [org_instance_id]
+              additionalProperties: false
+              properties:
+                org_instance_id:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{1,128}$'
+                sku:
+                  type: string
+                  enum: [org_instance_annual]
+                provider:
+                  type: string
+                  enum: [sandbox]
+      responses:
+        "400":
+          description: Invalid instance, unsupported provider or retired billing model
+        "403":
+          description: Sandbox disabled or instance owned by another buyer
+        "200":
+          description: Instance license order created (rejects seat/module/app-host charges)
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/fade/org-instances/orders/{id}/settle:
+    post:
+      summary: Atomically settle an eligible sandbox instance order; no real payment
+      operationId: fadeSettleOrgInstanceOrder
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [notification_id]
+              properties:
+                notification_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                provider_trade_no:
+                  type: string
+      responses:
+        "403":
+          description: Sandbox disabled, wrong buyer or invalid required payment signature
+        "409":
+          description: Refunded, inconsistent or superseded order
+        "200":
+          description: Signed license issued without double-granting on duplicate notifications
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/fade/org-instances/orders/{id}/refund:
+    post:
+      summary: Refund only the current sandbox instance order and revoke its license atomically
+      operationId: fadeRefundOrgInstanceOrder
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Refund processed or already recorded for this order
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Wrong buyer or sandbox disabled
+        "409":
+          description: Unpaid or superseded order
+  /v1/fade/org-instances/refund-status:
+    post:
+      summary: Check a signed instance license for a recorded refund without a member or buyer session
+      operationId: fadeOrgInstanceRefundStatus
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [signed_license, nonce]
+              properties:
+                signed_license:
+                  type: object
+                  required: [payload, issuer_public_key_b64, signature_b64]
+                  properties:
+                    payload:
+                      type: object
+                      description: Original unmodified instance license payload
+                    issuer_public_key_b64:
+                      type: string
+                      format: byte
+                    signature_b64:
+                      type: string
+                      format: byte
+                nonce:
+                  type: string
+                  pattern: '^[0-9A-Fa-f]{32}$'
+      responses:
+        "200":
+          description: "Ed25519 over UTF-8 wpmmcc-refund-v1:{license signature_b64}:{nonce}:{true|false}. Not proof of activation or validity."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [refunded, signature_b64]
+                properties:
+                  refunded:
+                    type: boolean
+                  signature_b64:
+                    type: string
+                    format: byte
+        "400":
+          description: Invalid nonce
+        "403":
+          description: Untrusted issuer or invalid license signature
+        "409":
+          description: No verifiable matching ledger entry
+  /v1/fade/org-instances/activate:
+    post:
+      summary: Buyer confirms the signed organization instance binding in the sandbox
+      operationId: fadeActivateOrgInstance
+      security:
+        - BearerAuth: []
+      description: "Ed25519 signature over UTF-8 wpmmcc-activate-v1:{license_id}:{org_instance_id}. Repeat confirmations preserve activated_at."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [license_id, org_instance_id, org_public_key_b64, activation_signature_b64]
+              properties:
+                license_id:
+                  type: string
+                org_instance_id:
+                  type: string
+                org_public_key_b64:
+                  type: string
+                  format: byte
+                activation_signature_b64:
+                  type: string
+                  format: byte
+      responses:
+        "401":
+          description: Missing buyer session
+        "404":
+          description: No matching license owned by this buyer
+        "403":
+          description: Missing or incorrect proof, revoked or expired license, or sandbox disabled
+        "409":
+          description: Different public key already pinned
+        "200":
+          description: Activation recorded
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/fade/releases/catalog:
+    get:
+      summary: Multi-OS / Multi-Arch version distribution catalog for desktop_client and org_server (F08-04)
+      operationId: fadeGetReleasesCatalog
+      responses:
+        "200":
+          description: Release distribution items with compatibility and rollback versions
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/org-templates/public-submissions:
+    get:
+      summary: List standalone public templates approved via dual-approval workflow (Q07 / F05-04)
+      operationId: fadeListPublicTemplateSubmissions
+      responses:
+        "200":
+          description: Public templates list
+          content:
+            application/json:
+              schema:
+                type: object
+    post:
+      summary: Submit org-signed sanitized public template release bundle for website moderation (Q07)
+      operationId: fadeSubmitPublicTemplate
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [public_submission_bundle, org_approval_signature_b64, org_public_key_b64]
+              properties:
+                org_approval_signature_b64:
+                  type: string
+                  format: byte
+                org_public_key_b64:
+                  type: string
+                  format: byte
+                public_submission_bundle:
+                  type: object
+                  required: [license_id, org_instance_id, source_org_template_id, name, resource_kind, version, sanitized_no_private_secrets]
+                  properties:
+                    license_id:
+                      type: string
+                      minLength: 1
+                    org_instance_id:
+                      type: string
+                      minLength: 1
+                    source_org_template_id:
+                      type: string
+                      minLength: 1
+                    name:
+                      type: string
+                      minLength: 1
+                    resource_kind:
+                      type: string
+                      minLength: 1
+                    version:
+                      type: string
+                      minLength: 1
+                    sanitized_no_private_secrets:
+                      type: boolean
+                      enum: [true]
+      responses:
+        "400":
+          description: Invalid or incomplete release bundle
+        "409":
+          description: Previously submitted signature
+        "403":
+          description: Missing active unexpired license, mismatched instance key or invalid signature
+        "200":
+          description: Submission queued for moderation
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/admin/org-templates/public-submissions/{id}/decide:
+    post:
+      summary: Moderate org public template submission into standalone public version (Q07 / F08-01)
+      operationId: fadeAdminDecidePublicTemplateSubmission
+      description: Super administrator or template reviewer. Static administrator authentication requires TOTP when configured.
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              properties:
+                approved:
+                  type: boolean
+      responses:
+        "401":
+          description: Administrator authentication required
+        "403":
+          description: Insufficient role or approval lacks a valid signed package and matching active license
+        "404":
+          description: Unknown submission
+        "409":
+          description: Decision already recorded
+        "200":
+          description: Moderation decision recorded
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/billing/legacy-reconciliation:
+    get:
+      summary: Reconcile preserved historical seat/module billing orders alongside FADE instance orders (F08-05)
+      operationId: fadeLegacyBillingReconciliation
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Each buyer order appears once. Amounts are in minor currency units.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, historical_records_preserved, legacy_seat_or_module_orders, fade_org_instance_orders, traffic_orders, unclassified_orders]
+                properties:
+                  ok:
+                    type: boolean
+                  historical_records_preserved:
+                    type: boolean
+                  sqlite_postgres_schema_migration:
+                    type: string
+                  legacy_seat_or_module_orders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReconciledOrder"
+                  fade_org_instance_orders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReconciledOrder"
+                  traffic_orders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReconciledOrder"
+                  unclassified_orders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ReconciledOrder"
+        "409":
+          description: Invalid gross or refunded amount
+  /v1/billing/orders/{id}/invoice:
+    get:
+      summary: Retrieve commercial invoice for an order (F08-05)
+      operationId: fadeGetOrderInvoice
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Buyer invoice including amount_cents, refunded_amount_cents and net_cents (gross minus refunds)
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Order belongs to another buyer
+        "404":
+          description: Order not found
+        "409":
+          description: Invalid gross or refunded amount
   /health:
     get:
       tags: [Meta]
@@ -594,7 +979,7 @@ paths:
   /v1/billing/checkout:
     post:
       tags: [Billing]
-      summary: Create a commercial billing order and checkout/QR URL
+      summary: Legacy non-project billing only; instance, seat, project-module and host checkout rejected
       operationId: billingCheckout
       security:
         - BearerAuth: []
@@ -2449,6 +2834,7 @@ paths:
       tags: [Admin]
       summary: Initiate an upstream channel refund (or local sandbox refund) and revoke entitlements on success
       operationId: adminRefundOrder
+      description: Instance orders return 409 before upstream dispatch. Use the dedicated instance refund route.
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -3567,7 +3953,7 @@ paths:
   /v1/billing/quote:
     post:
       tags: [Billing]
-      summary: Quote modular project seat, permission, and traffic top-up pricing
+      summary: Quote standalone traffic only; seat and module quotes are retired
       operationId: billingModularQuote
       security:
         - BearerAuth: []
@@ -3581,15 +3967,9 @@ paths:
               properties:
                 plan_type:
                   type: string
-                  enum: [project_modular, traffic_topup]
+                  enum: [traffic_topup, traffic_topup_gb]
                 provider:
                   type: string
-                seat_count:
-                  type: integer
-                permissions:
-                  type: array
-                  items:
-                    type: string
                 traffic_gb:
                   type: integer
       responses:
@@ -3674,6 +4054,323 @@ paths:
           $ref: "#/components/responses/ErrorUnauthorized"
         "403":
           $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/meta/catalog/snapshot:
+    get:
+      tags: [Registry]
+      summary: Fetch signed official OSS and skill catalog snapshot metadata
+      operationId: getSignedCatalogSnapshot
+      responses:
+        "200":
+          description: Signed official catalog snapshot metadata
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/catalog/oss:
+    get:
+      tags: [Templates]
+      summary: Search published official OSS project catalog
+      operationId: searchPublicOssCatalog
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: delivery_form
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: page_size
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Paginated OSS catalog items
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/catalog/skills:
+    get:
+      tags: [Templates]
+      summary: Search published official Skill, MCP and plugin catalog
+      operationId: searchPublicSkillCatalog
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: category_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: kind
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: page_size
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Paginated Skill/MCP/plugin catalog items
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/oss:
+    get:
+      tags: [Admin]
+      summary: Admin list official OSS catalog entries
+      operationId: adminListOssCatalog
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Admin OSS catalog listing
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Admin]
+      summary: Admin upsert official OSS catalog item
+      operationId: adminUpsertOssItem
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: OSS catalog item saved
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/oss/{id}/status:
+    post:
+      tags: [Admin]
+      summary: Admin update official OSS catalog item publication status
+      operationId: adminUpdateOssStatus
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: OSS catalog item status updated
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/catalog/oss/{id}:
+    delete:
+      tags: [Admin]
+      summary: Admin delete official OSS catalog item
+      operationId: adminDeleteOssItem
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: OSS catalog item deleted
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/catalog/skills:
+    get:
+      tags: [Admin]
+      summary: Admin list official Skill/MCP/plugin catalog entries
+      operationId: adminListSkillCatalog
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Admin Skill catalog listing
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Admin]
+      summary: Admin upsert official Skill/MCP/plugin catalog item
+      operationId: adminUpsertSkillItem
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Skill catalog item saved
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/skills/{id}/status:
+    post:
+      tags: [Admin]
+      summary: Admin update official Skill/MCP/plugin catalog item publication status
+      operationId: adminUpdateSkillStatus
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Skill catalog item status updated
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/catalog/skills/{id}:
+    delete:
+      tags: [Admin]
+      summary: Admin delete official Skill/MCP/plugin catalog item
+      operationId: adminDeleteSkillItem
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Skill catalog item deleted
+          content:
+            application/json:
+              schema:
+                type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
 
@@ -4254,7 +4951,9 @@ components:
       properties:
         sku:
           type: string
-          enum: [membership_annual_15usd, relay_topup_1tb_3usd]
+          enum: [membership_annual_15usd, relay_topup_1tb_3usd, traffic_topup, traffic_topup_gb]
+        traffic_gb:
+          type: integer
         provider:
           type: string
           nullable: true
@@ -4292,6 +4991,42 @@ components:
           type: string
           nullable: true
 
+    ReconciledOrder:
+      type: object
+      required:
+        - order_id
+        - sku
+        - amount_cents
+        - refunded_amount_cents
+        - net_cents
+        - currency
+        - status
+        - created_at
+      properties:
+        order_id:
+          type: string
+        sku:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        refunded_amount_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        net_cents:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "Order amount less cumulative refunds, not proof of payment"
+        currency:
+          type: string
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
     OrderRecord:
       type: object
       required:

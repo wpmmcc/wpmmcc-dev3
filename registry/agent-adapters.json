@@ -141,6 +141,22 @@
       "skills_dir": ".agents/skills/wpmmcc-dev"
     },
     {
+      "id": "grok",
+      "name": "Grok Build CLI",
+      "region": "global",
+      "cli_names": ["grok"],
+      "config_dirs": ["~/.grok"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.grok/mcp.json",
+        "project_path": ".grok/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
       "id": "opencode",
       "name": "OpenCode",
       "region": "global",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Container, Network, RefreshCw, Server, SlidersHorizontal } from "lucide-react";
 import type { HardwareReport_Serialize, ProjectProfile } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
@@ -17,6 +17,7 @@ import {
   type WorkspaceServiceBrief_Serialize,
 } from "../services/bridge";
 import { checkCapabilityHostCompat } from "../utils/capabilityCompat";
+import { normalizeGitHubRepository } from "../utils/githubRepository";
 import { isNonEmptyDirError } from "../utils/templateHelpers";
 import { Badge, Button, EmptyHint, Panel, PanelHeader } from "../shell/primitives";
 import { ComposeAddresses, ComposeStatus } from "./ComposeRuntime";
@@ -36,7 +37,11 @@ interface Props {
   onProjectsChanged?: () => void;
   onNavigateView: (view: ProjectViewId) => void;
   onGoMachine: () => void;
+  onRequestInstallTask?: (projectDir: string, serviceId?: string) => void;
+  onOpenTrustModal?: () => void;
 }
+
+const EMPTY_SERVICES: WorkspaceServiceBrief_Serialize[] = [];
 
 function isComposeServiceProvider(provider: string | null | undefined): boolean {
   const norm = (provider ?? "").trim().toLowerCase();
@@ -57,11 +62,22 @@ export default function EnvironmentView({
   onProjectsChanged,
   onNavigateView,
   onGoMachine,
+  onRequestInstallTask,
+  onOpenTrustModal,
 }: Props) {
   const { t } = useI18n();
-  const [services, setServices] = useState<WorkspaceServiceBrief_Serialize[]>([]);
+  const [catalogResult, setCatalogResult] = useState<{
+    refreshToken: number;
+    services: WorkspaceServiceBrief_Serialize[];
+  } | null>(null);
+  const services = catalogResult?.services ?? EMPTY_SERVICES;
+  const catalogRequest = useRef(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gitOrigin, setGitOrigin] = useState<{ projectId: string; refreshToken: number; url: string } | null>(null);
+  const projectId = activeProject?.project_id;
+  const origin = gitOrigin && gitOrigin.projectId === projectId && gitOrigin.refreshToken === refreshToken
+    && activeProject?.exists_on_disk ? gitOrigin.url : null;
 
   // Smart container reconfigure state
   const [smartOpen, setSmartOpen] = useState(false);
@@ -82,23 +98,45 @@ export default function EnvironmentView({
 
   const load = async () => {
     if (!projectDir.trim()) return;
+    const request = ++catalogRequest.current;
     setLoading(true);
     setError(null);
     try {
       const list = await listWorkspaceServices(projectDir);
-      setServices(Array.isArray(list) ? list : []);
+      if (request === catalogRequest.current) {
+        setCatalogResult({ refreshToken, services: list });
+      }
     } catch (e) {
+      if (request !== catalogRequest.current) return;
       setError(e instanceof Error ? e.message : String(e));
-      setServices([]);
+      setCatalogResult(null);
     } finally {
-      setLoading(false);
+      if (request === catalogRequest.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     void load();
+    return () => { catalogRequest.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectDir, refreshToken]);
+
+  useEffect(() => {
+    if (!projectDir.trim() || !projectId || !activeProject?.exists_on_disk) return;
+    let cancelled = false;
+    void dispatch(projectDir, {
+      command: "project_git_remote_get",
+      params: { name: "origin" },
+    }).then((result) => {
+      if (cancelled) return;
+      const data = result.data as { url?: unknown } | null;
+      const url = result.ok && typeof data?.url === "string" ? normalizeGitHubRepository(data.url) : null;
+      setGitOrigin(url ? { projectId, refreshToken, url } : null);
+    }).catch(() => {
+      if (!cancelled) setGitOrigin(null);
+    });
+    return () => { cancelled = true; };
+  }, [projectDir, projectId, activeProject?.exists_on_disk, refreshToken]);
 
   useEffect(() => {
     if (activeProject?.profile) {
@@ -175,6 +213,8 @@ export default function EnvironmentView({
     () => services.filter((s) => isComposeServiceProvider(s.provider)),
     [services]
   );
+  const missingCompose = origin !== null && catalogResult?.refreshToken === refreshToken
+    && !loading && !error && composeServices.length === 0;
   const nativeServices = useMemo(
     () => services.filter((s) => !isComposeServiceProvider(s.provider)),
     [services]
@@ -485,6 +525,15 @@ export default function EnvironmentView({
         sections={["env"]}
         projectDir={projectDir}
         refreshToken={refreshToken}
+        onRequestInstallTask={onRequestInstallTask}
+        requireProjectTrust={!activeProject?.exists_on_disk || activeProject.exec_trusted_by_human !== true}
+        gitHubInstall={origin ? {
+          repository: origin,
+          trusted: activeProject?.exec_trusted_by_human === true,
+          missingCompose,
+          runningServices: projectRunning.filter((service) => service.compose != null).map((service) => service.service_id),
+          onReviewTrust: onOpenTrustModal,
+        } : null}
       />
 
       <ConfirmL3Modal

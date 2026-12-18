@@ -1025,6 +1025,28 @@ test("M-13 bridge rejection hardening: rejected bridge promises never throw unha
   await ctrl.handlePickCloudDestBase();
 });
 
+test("template pack sends independent content choices and resets task inclusion on project switch", async () => {
+  const bridge = createFakeBridge();
+  const ctrl = createWorkspaceSafetyController(bridge, { initialProjectDir: "/proj/a" });
+  ctrl.mount();
+  ctrl.syncProps("/proj/a", 0);
+  await flushMicrotasks();
+  assert.equal(ctrl.getSnapshot().packIncludeDocsConfig, true);
+  assert.equal(ctrl.getSnapshot().packIncludeTaskData, false);
+  ctrl.setPackIncludeDocsConfig(false);
+  ctrl.setPackIncludeTaskData(true);
+  await ctrl.handlePackTemplate();
+  const request = bridge.calls.find((call) => call.request?.command === "template_pack");
+  assert.deepEqual(request?.request.params.content, {
+    include_docs_config: false,
+    include_task_data: true,
+  });
+  ctrl.syncProps("/proj/b", 0);
+  assert.equal(ctrl.getSnapshot().packIncludeDocsConfig, true);
+  assert.equal(ctrl.getSnapshot().packIncludeTaskData, false);
+  ctrl.unmount();
+});
+
 test("R-10 & M-04: template pack parses optional migrations JSON and trust-reset requires L3 confirmation", async () => {
   const bridge = createFakeBridge();
   const ctrl = createWorkspaceSafetyController(bridge, { initialProjectDir: "/proj/a" });

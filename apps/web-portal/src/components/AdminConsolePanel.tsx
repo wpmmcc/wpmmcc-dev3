@@ -2,6 +2,7 @@ import { type ChangeEvent, useState } from "react";
 import {
   Activity,
   Ban,
+  BookOpen,
   CheckCircle2,
   ClipboardList,
   CreditCard,
@@ -47,6 +48,7 @@ import {
   type TemplateReviewAction,
 } from "../api";
 import { getPrimaryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../templateTaxonomy";
+import AdminCatalogManager from "./AdminCatalogManager";
 import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
@@ -55,7 +57,7 @@ interface Props {
   onRefreshTemplates?: () => Promise<void>;
 }
 
-type AdminTab = "overview" | "templates" | "users" | "orders" | "audit";
+type AdminTab = "overview" | "templates" | "catalog" | "users" | "orders" | "audit";
 type AdminAuthMode = "bootstrap" | "session";
 type AdminRole = "super_admin" | "billing_admin" | "template_reviewer";
 
@@ -139,6 +141,7 @@ function isTabPermitted(tab: AdminTab, caps: AdminRoleCapabilities): boolean {
     case "overview":
       return caps.canOverview;
     case "templates":
+    case "catalog":
       return caps.canTemplates;
     case "users":
       return caps.canUsersRead;
@@ -993,6 +996,12 @@ export default function AdminConsolePanel({
                     allowed: caps.canTemplates,
                   },
                   {
+                    id: "catalog" as const,
+                    label: "开源与 Skill 官方目录",
+                    icon: BookOpen,
+                    allowed: caps.canTemplates,
+                  },
+                  {
                     id: "users" as const,
                     label: `用户与会员管理 (${users.length})`,
                     icon: Users,
@@ -1820,6 +1829,20 @@ export default function AdminConsolePanel({
                 </div>
               )}
             </div>
+          )}
+
+          {/* 6. Official Curated Open-Source & Agent Skills Remote Catalog Governance */}
+          {activeTab === "catalog" && caps.canTemplates && (
+            <AdminCatalogManager
+              apiBase={apiBase}
+              adminAuth={
+                authMode === "session" && sessionToken
+                  ? sessionToken
+                  : currentCreds
+              }
+              adminRole={adminRole}
+              onNotify={onNotify}
+            />
           )}
         </>
       )}

@@ -10,6 +10,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
+import type { HardwareReport_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
 import {
   dispatch,
@@ -51,6 +52,8 @@ export interface ManagedContainerDto {
   git_url?: string | null;
   project_id?: string | null;
   project_dir?: string | null;
+  app_id?: string | null;
+  deployment_id?: string | null;
   env_stage?: string | null;
   host_port: number;
   container_port: number;
@@ -63,6 +66,10 @@ export interface ManagedContainerDto {
 interface Props {
   projects?: readonly IndexedProjectDto[];
   refreshToken?: number;
+  dockerStatus?: HardwareReport_Serialize["docker_status"] | null;
+  onCreateProject?: () => void;
+  onOpenEngineSettings?: () => void;
+  onOpenServers?: () => void;
   onGoServers?: () => void;
   runningServices?: readonly RunningServiceSummaryDto[];
   stoppingServices?: boolean;
@@ -75,6 +82,10 @@ interface Props {
 export default function ContainersView({
   projects = [],
   refreshToken = 0,
+  dockerStatus = null,
+  onCreateProject,
+  onOpenEngineSettings,
+  onOpenServers,
   onGoServers,
   runningServices = [],
   stoppingServices = false,
@@ -84,6 +95,15 @@ export default function ContainersView({
   onSelectProjectDir = () => {},
 }: Props) {
   const { t } = useI18n();
+  const openServers = onOpenServers ?? onGoServers;
+  const availableProjects = projects.filter((project) => project.exists_on_disk);
+  const engineStatus = !dockerStatus
+    ? "runtimeUnknown"
+    : dockerStatus.daemon_reachable
+      ? "dockerStatusReadyBadge"
+      : dockerStatus.cli_available
+        ? "dockerStatusStoppedBadge"
+        : "dockerStatusMissingBadge";
   const [presets, setPresets] = useState<BasePresetDto[]>([]);
   const [servers, setServers] = useState<RemoteServerDto[]>([]);
   const [containers, setContainers] = useState<ManagedContainerDto[]>([]);
@@ -186,6 +206,60 @@ export default function ContainersView({
     }
   };
 
+  const handleContainerAgentOps = async (c: ManagedContainerDto) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const assignRes = await dispatch(null, {
+        command: "ade_task_assign",
+        params: {
+          scope_kind: "container",
+          target_project_dir: null,
+          app_id: c.app_id ?? null,
+          deployment_id: c.deployment_id ?? null,
+          lifecycle_mode: "stateless_followup",
+          item_kind: "container_ops",
+          item_id: `CTR-OPS-${c.container_id}`,
+          title: `${c.name} Runtime Inspection`,
+          assigned_agent_id: "claude-code",
+          container_id: c.container_id,
+          env_stage: c.env_stage ?? "prod",
+          execution_rules:
+            "Inspect container port health, runtime driver status, and non-privileged security posture.",
+          status: null,
+          follow_up_message: null,
+        },
+      });
+      if (!assignRes.ok || !assignRes.data) {
+        setFeedback(assignRes.error?.message ?? "ADE assign failed");
+        return;
+      }
+      const aid =
+        (
+          assignRes.data as {
+            assignment?: { assignment_id?: string };
+          }
+        ).assignment?.assignment_id ?? "";
+      if (!aid) return;
+      const execRes = await dispatch(null, {
+        command: "ade_task_execute",
+        params: {
+          assignment_id: aid,
+          simulate_quota_failover: false,
+          bound_skill_ids: null,
+        },
+      });
+      if (execRes.ok) {
+        const round = ((execRes.data ?? {}) as { round?: number }).round ?? 1;
+        setFeedback(t("v2ContainerAgentOpsDone", { round }));
+      } else {
+        setFeedback(execRes.error?.message ?? "ADE execute failed");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleStopAll = () => {
     if (!window.confirm(t("containersStopAllConfirm"))) return;
     onStopAllServices();
@@ -197,12 +271,65 @@ export default function ContainersView({
 
       <Panel>
         <PanelHeader
+          title={t("containersManageEnvsTitle")}
+          desc={t("containersManageEnvsDesc")}
+          action={
+            <Badge tone={dockerStatus?.daemon_reachable ? "good" : "neutral"}>
+              {t(engineStatus)}
+            </Badge>
+          }
+        />
+        <div className="flex flex-wrap items-center gap-2 p-4">
+          {availableProjects.length > 0 ? (
+            <label className="flex items-center gap-2 text-xs">
+              {t("containersOpenProjectEnv")}
+              <select
+                value=""
+                onChange={(event) => {
+                  if (event.target.value) onSelectProjectDir(event.target.value);
+                }}
+                className="max-w-64 rounded-md border border-ink-200 px-2 py-1"
+              >
+                <option value="" disabled>{t("containersChooseProject")}</option>
+                {availableProjects.map((project) => (
+                  <option key={project.project_id} value={project.root_path}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p className="text-xs text-ink-600">{t("containersNoIndexedProject")}</p>
+          )}
+          {onCreateProject && (
+            <Button size="sm" onClick={onCreateProject}>
+              {t("containersCreateProject")}
+            </Button>
+          )}
+          {onOpenEngineSettings && (
+            <Button size="sm" variant="secondary" onClick={onOpenEngineSettings}>
+              {t("machineTabDocker")}
+            </Button>
+          )}
+          {openServers && (
+            <Button size="sm" variant="secondary" onClick={openServers}>
+              {t("containersOpenRemoteTargets")}
+            </Button>
+          )}
+        </div>
+      </Panel>
+      <p className="px-1 text-[11px] text-slate-600" data-testid="containers-demo-hint">
+        {t("containersStopDemoHint")}
+      </p>
+
+      <Panel>
+        <PanelHeader
           title={t("v2ContainersTitle")}
           desc={t("v2ContainersDesc")}
           action={
             <div className="flex items-center gap-2">
-              {onGoServers && (
-                <Button size="sm" variant="secondary" onClick={onGoServers}>
+              {openServers && (
+                <Button size="sm" variant="secondary" onClick={openServers}>
                   <Server className="h-3.5 w-3.5" />
                   <span>{t("v2ManageRemoteServersBtn")}</span>
                 </Button>
@@ -396,6 +523,9 @@ export default function ContainersView({
                         ? `${t("v2ContainerRemoteBadge")}: ${c.server_name ?? c.server_id ?? "-"}`
                         : t("v2ContainerLocalBadge")}
                     </Badge>
+                    {c.binding_kind === "app_deployment" && (
+                      <Badge tone="accent">{`${t("v2BindAppDeployBadge")}: ${c.app_id ?? "-"}`}</Badge>
+                    )}
                     {c.env_stage && (
                       <Badge tone="neutral">{`${t("v2EnvBadgePrefix")}: ${c.env_stage}`}</Badge>
                     )}
@@ -415,6 +545,16 @@ export default function ContainersView({
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`container-agent-ops-btn-${c.container_id}`}
+                    disabled={busy}
+                    onClick={() => void handleContainerAgentOps(c)}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>{t("v2ContainerAgentOpsBtn")}</span>
+                  </Button>
                   {c.status !== "running" ? (
                     <Button
                       size="sm"

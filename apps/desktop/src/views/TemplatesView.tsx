@@ -6,11 +6,13 @@ import {
   FolderPlus,
   GitBranch,
   Package,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
+import OpenSourceProjectsView from "./OpenSourceProjectsView";
 import SkillsView from "./SkillsView";
 import {
   getPrimaryCategoryGroup,
@@ -28,6 +30,11 @@ import {
 } from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import {
+  fetchFadeTemplateCatalog,
+  type FadeEvaluatedTemplateDto,
+  type FadeWorkspaceDto,
+} from "../controllers/fadeWorkspaceController";
 import type { ManagedContainerDto } from "./ContainersView";
 
 export type TemplateSubTab = "oss" | "tasks" | "skills" | "projectTemplates";
@@ -35,6 +42,9 @@ export type TemplateSubTab = "oss" | "tasks" | "skills" | "projectTemplates";
 interface OssItem {
   id: number;
   cat: string;
+  sub?: string;
+  primary_category?: string;
+  delivery_form?: string;
   name: string;
   url: string;
   lang: string;
@@ -72,10 +82,12 @@ interface SkillItem {
   slug: string;
   name: string;
   kind: string;
+  primary_category?: string;
   category_name: string;
   publisher: string;
   description: string;
   install_cmd: string;
+  content_sha256?: string;
 }
 
 interface Props {
@@ -87,7 +99,10 @@ interface Props {
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   onOpenWizard: () => void;
+  activeWorkspace?: FadeWorkspaceDto;
+  onInstallTemplateToApps?: (templateId: string) => void;
   onUseTemplateInWizard?: (prefill: WizardTemplatePrefill) => void;
+  onUseGitHubRepository?: (gitUrl: string) => void;
   onNavigateToSafety?: () => void;
 }
 
@@ -99,8 +114,11 @@ export default function TemplatesView({
   initialSubTab = "oss",
   onSelectProjectDir,
   onProjectsChanged,
+  activeWorkspace,
+  onInstallTemplateToApps,
   onOpenWizard,
   onUseTemplateInWizard,
+  onUseGitHubRepository,
 }: Props) {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<TemplateSubTab>(initialSubTab);
@@ -109,6 +127,9 @@ export default function TemplatesView({
   const [selectedSubCat, setSelectedSubCat] = useState<string>("all");
   const [officialTemplates, setOfficialTemplates] = useState<OfficialTemplateSummaryDto[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
+  const [fadeTemplates, setFadeTemplates] = useState<FadeEvaluatedTemplateDto[]>([]);
+  const isPersonalFadeWorkspace = activeWorkspace?.workspace_type === "personal";
+  const activeWorkspaceId = activeWorkspace?.workspace_id ?? "personal";
 
   useEffect(() => {
     void (async () => {
@@ -123,16 +144,26 @@ export default function TemplatesView({
       if (cldRes.ok && cldRes.data && Array.isArray((cldRes.data as { items?: unknown[] }).items)) {
         setCloudTemplates((cldRes.data as { items: CloudTemplateItemDto[] }).items);
       }
+      const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
+      setFadeTemplates(fadeList);
     })();
-  }, [refreshToken]);
+  }, [refreshToken, activeWorkspaceId]);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Official Remote Catalog Sync & 2-D Taxonomy state
+  const [catalogApiUrl, setCatalogApiUrl] = useState("");
+  const [catalogVersion, setCatalogVersion] = useState("2026.12.1");
+  const [catalogSeq, setCatalogSeq] = useState(0);
+  const [catalogSyncSource, setCatalogSyncSource] = useState("uninitialized_offline");
+
   // 1. Open-Source Projects state
   const [ossQuery, setOssQuery] = useState("");
+  const [ossDomainFilter, setOssDomainFilter] = useState("all");
+  const [ossFormFilter, setOssFormFilter] = useState("all");
   const [ossTotal, setOssTotal] = useState(0);
   const [ossItems, setOssItems] = useState<OssItem[]>([]);
-  const [customGitUrl, setCustomGitUrl] = useState("https://github.com/NousResearch/hermes-agent");
+  const [customGitUrl, setCustomGitUrl] = useState("https://github.com/langgenius/dify");
   const [probeResult, setProbeResult] = useState<ProbeDto | null>(null);
   const [containers, setContainers] = useState<ManagedContainerDto[]>([]);
   const [selectedContainerId, setSelectedContainerId] = useState("__auto__");
@@ -149,6 +180,8 @@ export default function TemplatesView({
 
   // 3. Skills Catalog state
   const [skillQuery, setSkillQuery] = useState("");
+  const [skillDomainFilter, setSkillDomainFilter] = useState("all");
+  const [skillKindFilter, setSkillKindFilter] = useState("all");
   const [skillTotal, setSkillTotal] = useState(0);
   const [skillItems, setSkillItems] = useState<SkillItem[]>([]);
   const [mountAgent, setMountAgent] = useState("claude-code");
@@ -164,17 +197,45 @@ export default function TemplatesView({
   const [restoreDestDir, setRestoreDestDir] = useState("");
   const [restoreProjName, setRestoreProjName] = useState("restored-from-template");
 
-  const loadOss = useCallback(async (q: string) => {
-    const res = await dispatch(null, {
-      command: "oss_catalog_search",
-      params: { query: q || null, category: null, page: 1, page_size: 12 },
-    });
-    if (res.ok && res.data) {
-      const d = res.data as { total: number; items: OssItem[] };
-      setOssTotal(d.total ?? 0);
-      setOssItems(d.items ?? []);
-    }
-  }, []);
+  const loadOss = useCallback(
+    async (
+      q: string,
+      domain = ossDomainFilter,
+      form = ossFormFilter,
+      forceSync = false,
+      overrideApiUrl?: string
+    ) => {
+      const res = await dispatch(null, {
+        command: "oss_catalog_search",
+        params: {
+          query: q || null,
+          category: domain === "all" ? null : domain,
+          delivery_form: form === "all" ? null : form,
+          api_base_url: (overrideApiUrl ?? catalogApiUrl).trim() || null,
+          force_sync: forceSync || null,
+          page: 1,
+          page_size: 24,
+        },
+      });
+      if (res.ok && res.data) {
+        const d = res.data as {
+          total: number;
+          items: OssItem[];
+          catalog_version?: string;
+          sequence?: number;
+          sync_source?: string;
+        };
+        setOssTotal(d.total ?? 0);
+        setOssItems(d.items ?? []);
+        if (d.catalog_version) setCatalogVersion(d.catalog_version);
+        if (typeof d.sequence === "number") setCatalogSeq(d.sequence);
+        if (d.sync_source) setCatalogSyncSource(d.sync_source);
+        return d;
+      }
+      return null;
+    },
+    [ossDomainFilter, ossFormFilter, catalogApiUrl]
+  );
 
   const loadContainersAndTasks = useCallback(async () => {
     const [cRes, tRes] = await Promise.all([
@@ -189,23 +250,76 @@ export default function TemplatesView({
     }
   }, []);
 
-  const loadSkills = useCallback(async (q: string) => {
-    const res = await dispatch(null, {
-      command: "skill_catalog_search",
-      params: { query: q || null, category_id: null, kind: null, page: 1, page_size: 12 },
-    });
-    if (res.ok && res.data) {
-      const d = res.data as { total: number; items: SkillItem[] };
-      setSkillTotal(d.total ?? 0);
-      setSkillItems(d.items ?? []);
+  const loadSkills = useCallback(
+    async (
+      q: string,
+      domain = skillDomainFilter,
+      kind = skillKindFilter,
+      forceSync = false,
+      overrideApiUrl?: string
+    ) => {
+      const res = await dispatch(null, {
+        command: "skill_catalog_search",
+        params: {
+          query: q || null,
+          category_id: domain === "all" ? null : domain,
+          kind: kind === "all" ? null : kind,
+          api_base_url: (overrideApiUrl ?? catalogApiUrl).trim() || null,
+          force_sync: forceSync || null,
+          page: 1,
+          page_size: 24,
+        },
+      });
+      if (res.ok && res.data) {
+        const d = res.data as {
+          total: number;
+          items: SkillItem[];
+          catalog_version?: string;
+          sequence?: number;
+          sync_source?: string;
+        };
+        setSkillTotal(d.total ?? 0);
+        setSkillItems(d.items ?? []);
+        if (d.catalog_version) setCatalogVersion(d.catalog_version);
+        if (typeof d.sequence === "number") setCatalogSeq(d.sequence);
+        if (d.sync_source) setCatalogSyncSource(d.sync_source);
+        return d;
+      }
+      return null;
+    },
+    [skillDomainFilter, skillKindFilter, catalogApiUrl]
+  );
+
+  const handleSyncOfficialCatalogNow = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter, true, catalogApiUrl);
+      await loadSkills(skillQuery, skillDomainFilter, skillKindFilter, false, catalogApiUrl);
+      if (d && d.sequence) {
+        setNotice(
+          t("officialCatSyncedOkMsg", {
+            version: d.catalog_version || "2026.12.1",
+            seq: d.sequence,
+          })
+        );
+      }
+    } finally {
+      setBusy(false);
     }
-  }, []);
+  };
 
   useEffect(() => {
-    void loadOss("");
+    void loadOss(ossQuery, ossDomainFilter, ossFormFilter);
+  }, [ossDomainFilter, ossFormFilter, refreshToken]);
+
+  useEffect(() => {
+    void loadSkills(skillQuery, skillDomainFilter, skillKindFilter);
+  }, [skillDomainFilter, skillKindFilter, refreshToken]);
+
+  useEffect(() => {
     void loadContainersAndTasks();
-    void loadSkills("");
-  }, [loadOss, loadContainersAndTasks, loadSkills, refreshToken]);
+  }, [loadContainersAndTasks, refreshToken]);
 
   useEffect(() => {
     if (projectDir && !exportSourceDir) {
@@ -364,6 +478,10 @@ export default function TemplatesView({
   };
 
   const handleExportProjectTemplate = async () => {
+    if (isPersonalFadeWorkspace) {
+      setNotice(t("fadeTplPersonalNoPrivateNotice"));
+      return;
+    }
     if (!exportSourceDir.trim()) return;
     setBusy(true);
     setNotice(null);
@@ -475,9 +593,150 @@ export default function TemplatesView({
         </div>
       )}
 
+      <div
+        data-testid="official-catalog-sync-bar"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-ink-200 bg-white px-4 py-3 text-xs"
+      >
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2 font-semibold text-ink-900">
+            <span>{t("officialCatSyncBarTitle")}</span>
+            <Badge
+              tone={
+                catalogSyncSource === "official_cloud_synced"
+                  ? "good"
+                  : catalogSyncSource === "local_verified_cache"
+                    ? "neutral"
+                    : "warn"
+              }
+            >
+              {catalogSyncSource === "official_cloud_synced"
+                ? t("officialCatSourceCloudBadge")
+                : catalogSyncSource === "local_verified_cache"
+                  ? t("officialCatSourceCacheBadge")
+                  : t("officialCatSourceOfflineBadge")}
+            </Badge>
+            {catalogSeq > 0 && (
+              <span className="font-mono text-[11px] text-ink-500">
+                {`v${catalogVersion} · #${catalogSeq}`}
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-ink-500">{t("officialCatSyncBarDesc")}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={catalogApiUrl}
+            onChange={(e) => setCatalogApiUrl(e.target.value)}
+            placeholder={t("officialCatApiUrlPlaceholder")}
+            className="w-64 rounded-lg border border-ink-200 px-2.5 py-1 font-mono text-xs"
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid="official-catalog-sync-btn"
+            disabled={busy}
+            onClick={() => void handleSyncOfficialCatalogNow()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>{t("officialCatSyncNowBtn")}</span>
+          </Button>
+        </div>
+      </div>
+
+      <Panel>
+        <PanelHeader
+          title={t("fadeTplMaturityTitle")}
+          desc={t("fadeTplMaturityDesc")}
+        />
+        <div
+          data-testid="fade-template-maturity-panel"
+          className="grid gap-2.5 px-4 py-3 md:grid-cols-2 lg:grid-cols-3"
+        >
+          {fadeTemplates.map((item) => {
+            const tier = item.effective_maturity;
+            const tplId = item.entry.template_id;
+            return (
+              <div
+                key={tplId}
+                data-testid={`fade-tpl-card-${tplId}`}
+                className="flex flex-col justify-between rounded-xl border border-ink-200 bg-white p-3 text-xs space-y-2"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-ink-900">{item.entry.name}</span>
+                    <Badge
+                      tone={
+                        tier === "T4" || tier === "T3"
+                          ? "good"
+                          : tier === "T2"
+                            ? "warn"
+                            : "neutral"
+                      }
+                    >
+                      {`${tier} · ${item.entry.version}`}
+                    </Badge>
+                  </div>
+                  <div className="font-mono text-[10px] text-ink-500">
+                    {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
+                  </div>
+                  <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
+                </div>
+                <div className="flex justify-end pt-1">
+                  {item.allows_verified_one_click ? (
+                    <Button
+                      size="sm"
+                      data-testid={`fade-tpl-install-${tplId}`}
+                      onClick={() => onInstallTemplateToApps?.(tplId)}
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{t("fadeTplOneClickInstallBtn")}</span>
+                    </Button>
+                  ) : tier === "T2" ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`fade-tpl-try-${tplId}`}
+                      onClick={() => onInstallTemplateToApps?.(tplId)}
+                    >
+                      <span>{t("fadeTplTryInstallT2Btn")}</span>
+                    </Button>
+                  ) : tier === "T1" ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`fade-tpl-dev-${tplId}`}
+                      onClick={onOpenWizard}
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>{t("fadeTplImportDevT1Btn")}</span>
+                    </Button>
+                  ) : (
+                    <span
+                      data-testid={`fade-tpl-inspect-${tplId}`}
+                      className="rounded-md bg-ink-100 px-2 py-1 text-[11px] font-medium text-ink-600"
+                    >
+                      {t("fadeTplInspectT0Badge")}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Panel>
+
       {/* Sub-tab 1: Open-Source Projects Auto-Probe & Container Install */}
       {subTab === "oss" && (
         <>
+          <OpenSourceProjectsView
+            onUseRepository={
+              onUseGitHubRepository ??
+              ((gitUrl) => {
+                onUseTemplateInWizard?.({ mode: "git", gitUrl, openEnvironment: true });
+              })
+            }
+          />
           <Panel>
             <PanelHeader
               title={t("v2OssProbePanelTitle")}
@@ -588,7 +847,34 @@ export default function TemplatesView({
               title={t("v2OssCatalogTitle")}
               desc={t("v2OssCatalogDesc", { total: ossTotal })}
               action={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    data-testid="oss-domain-filter"
+                    value={ossDomainFilter}
+                    onChange={(e) => setOssDomainFilter(e.target.value)}
+                    className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="all">{t("officialCatDomainAll")}</option>
+                    <option value="ai-agents">{t("officialCatDomainAiAgents")}</option>
+                    <option value="web-content">{t("officialCatDomainWebContent")}</option>
+                    <option value="app-backend">{t("officialCatDomainAppBackend")}</option>
+                    <option value="data-bi">{t("officialCatDomainDataBi")}</option>
+                    <option value="automation-ops">{t("officialCatDomainAutomationOps")}</option>
+                    <option value="collab-office">{t("officialCatDomainCollabOffice")}</option>
+                    <option value="client-apps">{t("officialCatDomainClientApps")}</option>
+                    <option value="hardware-iot">{t("officialCatDomainHardwareIot")}</option>
+                  </select>
+                  <select
+                    data-testid="oss-delivery-form-filter"
+                    value={ossFormFilter}
+                    onChange={(e) => setOssFormFilter(e.target.value)}
+                    className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="all">{t("officialOssFormAll")}</option>
+                    <option value="deployable_service">{t("officialOssFormDeployable")}</option>
+                    <option value="dev_framework_starter">{t("officialOssFormFramework")}</option>
+                    <option value="cli_desktop_tool">{t("officialOssFormCliDesktop")}</option>
+                  </select>
                   <input
                     type="text"
                     value={ossQuery}
@@ -596,38 +882,69 @@ export default function TemplatesView({
                     placeholder={t("v2SearchPlaceholder")}
                     className="rounded-lg border border-ink-200 px-2.5 py-1 text-xs"
                   />
-                  <Button size="sm" variant="secondary" onClick={() => void loadOss(ossQuery)}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void loadOss(ossQuery, ossDomainFilter, ossFormFilter)}
+                  >
                     <Search className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               }
             />
-            <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2">
-              {ossItems.map((it) => (
-                <div
-                  key={it.id}
-                  className="flex flex-col justify-between rounded-xl border border-ink-200 p-3 text-xs space-y-2"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-ink-900">{it.name}</span>
-                      <Badge tone="neutral">{`${it.tier} · ★ ${it.stars}`}</Badge>
+            {ossItems.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-ink-500">
+                {t("officialCatEmptyOfflineHint")}
+              </div>
+            ) : (
+              <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2">
+                {ossItems.map((it) => (
+                  <div
+                    key={it.id}
+                    className="flex flex-col justify-between rounded-xl border border-ink-200 p-3 text-xs space-y-2"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-ink-900">{it.name}</span>
+                        <Badge tone="neutral">{`${it.tier} · ★ ${it.stars}`}</Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-500">
+                        <span>{`${it.cat} · ${it.lang}`}</span>
+                        {it.delivery_form && (
+                          <Badge
+                            tone={
+                              it.delivery_form === "deployable_service"
+                                ? "good"
+                                : it.delivery_form === "cli_desktop_tool"
+                                  ? "warn"
+                                  : "neutral"
+                            }
+                          >
+                            {it.delivery_form}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-ink-600">{it.desc}</p>
                     </div>
-                    <div className="text-[11px] text-ink-500">{`${it.cat} · ${it.lang}`}</div>
-                    <p className="line-clamp-2 text-[11px] text-ink-600">{it.desc}</p>
+                    <div className="flex justify-end gap-1.5">
+                      {it.delivery_form === "cli_desktop_tool" ? (
+                        <span className="rounded-md bg-ink-100 px-2 py-1 text-[11px] font-medium text-ink-600">
+                          {t("officialOssCliToolNoContainerBadge")}
+                        </span>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => void handleProbeRepo(it.url)}
+                        >
+                          <span>{t("v2SelectAndProbeBtn")}</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex justify-end gap-1.5">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => void handleProbeRepo(it.url)}
-                    >
-                      <span>{t("v2SelectAndProbeBtn")}</span>
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </Panel>
         </>
       )}
@@ -761,7 +1078,35 @@ export default function TemplatesView({
             title={t("v2SkillCatalogTitle")}
             desc={t("v2SkillCatalogDesc", { total: skillTotal })}
             action={
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  data-testid="skill-domain-filter"
+                  value={skillDomainFilter}
+                  onChange={(e) => setSkillDomainFilter(e.target.value)}
+                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="all">{t("officialCatDomainAll")}</option>
+                  <option value="ai-agents">{t("officialCatDomainAiAgents")}</option>
+                  <option value="web-content">{t("officialCatDomainWebContent")}</option>
+                  <option value="app-backend">{t("officialCatDomainAppBackend")}</option>
+                  <option value="data-bi">{t("officialCatDomainDataBi")}</option>
+                  <option value="automation-ops">{t("officialCatDomainAutomationOps")}</option>
+                  <option value="collab-office">{t("officialCatDomainCollabOffice")}</option>
+                  <option value="client-apps">{t("officialCatDomainClientApps")}</option>
+                  <option value="hardware-iot">{t("officialCatDomainHardwareIot")}</option>
+                </select>
+                <select
+                  data-testid="skill-kind-filter"
+                  value={skillKindFilter}
+                  onChange={(e) => setSkillKindFilter(e.target.value)}
+                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="all">{t("officialSkillKindAll")}</option>
+                  <option value="skill_md">{t("officialSkillKindMd")}</option>
+                  <option value="mcp_stdio">{t("officialSkillKindMcpStdio")}</option>
+                  <option value="mcp_http">{t("officialSkillKindMcpHttp")}</option>
+                  <option value="agent_plugin">{t("officialSkillKindPlugin")}</option>
+                </select>
                 <select
                   value={mountAgent}
                   onChange={(e) => setMountAgent(e.target.value)}
@@ -779,45 +1124,57 @@ export default function TemplatesView({
                   placeholder={t("v2SearchPlaceholder")}
                   className="rounded-lg border border-ink-200 px-2.5 py-1 text-xs"
                 />
-                <Button size="sm" variant="secondary" onClick={() => void loadSkills(skillQuery)}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void loadSkills(skillQuery, skillDomainFilter, skillKindFilter)}
+                >
                   <Search className="h-3.5 w-3.5" />
                 </Button>
               </div>
             }
           />
-          <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2">
-            {skillItems.map((sk) => (
-              <div
-                key={sk.id}
-                className="flex flex-col justify-between rounded-xl border border-ink-200 p-3 text-xs space-y-2"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-ink-900">{sk.name}</span>
-                    <Badge tone="good">{sk.kind}</Badge>
+          {skillItems.length === 0 ? (
+            <div className="px-4 py-8 text-center text-xs text-ink-500">
+              {t("officialCatEmptyOfflineHint")}
+            </div>
+          ) : (
+            <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2">
+              {skillItems.map((sk) => (
+                <div
+                  key={sk.id}
+                  className="flex flex-col justify-between rounded-xl border border-ink-200 p-3 text-xs space-y-2"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-ink-900">{sk.name}</span>
+                      <Badge tone="good">{sk.kind}</Badge>
+                    </div>
+                    <div className="text-[11px] text-ink-500">
+                      {`${sk.publisher} · ${sk.category_name}`}
+                    </div>
+                    <p className="line-clamp-2 text-[11px] text-ink-600">{sk.description}</p>
                   </div>
-                  <div className="text-[11px] text-ink-500">
-                    {`${sk.publisher} · ${sk.category_name}`}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="truncate font-mono text-[10px] text-ink-400">
+                      {sk.content_sha256
+                        ? `${sk.install_cmd} · sha256:${sk.content_sha256.slice(0, 12)}`
+                        : sk.install_cmd}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() => void handleVerifyMountSkill(sk.id)}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>{t("v2VerifyAndMountBtn")}</span>
+                    </Button>
                   </div>
-                  <p className="line-clamp-2 text-[11px] text-ink-600">{sk.description}</p>
                 </div>
-                <div className="flex items-center justify-between pt-1">
-                  <span className="truncate font-mono text-[10px] text-ink-400">
-                    {sk.install_cmd}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => void handleVerifyMountSkill(sk.id)}
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span>{t("v2VerifyAndMountBtn")}</span>
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </Panel>
         </div>
       )}
@@ -825,6 +1182,14 @@ export default function TemplatesView({
       {/* Sub-tab 4: Paid Project Templates (Code + Selectable Docs & Task-Board Configs) */}
       {subTab === "projectTemplates" && (
         <>
+          {isPersonalFadeWorkspace && (
+            <div
+              data-testid="fade-b03-personal-no-private-tpl"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
+            >
+              {t("fadeTplPersonalNoPrivateNotice")}
+            </div>
+          )}
           <Panel>
             <PanelHeader
               title={t("v2ProjectTplTitle")}
@@ -883,7 +1248,8 @@ export default function TemplatesView({
               </span>
               <Button
                 size="sm"
-                disabled={busy}
+                data-testid="fade-export-private-tpl-btn"
+                disabled={busy || isPersonalFadeWorkspace}
                 onClick={() => void handleExportProjectTemplate()}
               >
                 <Package className="h-3.5 w-3.5" />

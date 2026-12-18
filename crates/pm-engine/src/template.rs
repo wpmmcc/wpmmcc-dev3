@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_protocol::{
     ProjectMode, ProjectProfile, TemplateConflictItem, TemplateImportReport, TemplateManifest,
-    TemplateLockSummary, TemplateMigrations, TemplatePendingRename, TemplatePreviewReport,
+    TemplateLockSummary, TemplateMigrations, TemplatePackContent, TemplatePendingRename, TemplatePreviewReport,
     TemplateRenameRule, TemplateSmokeResult, TemplateUpgradeReport, TemplateValidateReport,
     TemplateValidationLevel, TemplateWizardField, ValidationBundle, WizardVisibleWhen, WpmmccProject,
     normalize_template_category_pair, parse_and_validate_run_manifest,
@@ -30,6 +30,9 @@ mod template_lc;
 
 #[path = "template_escaping.rs"]
 mod template_escaping;
+
+#[path = "template_content.rs"]
+mod template_content;
 
 use template_lc::{detect_container_engine_summary, run_env_live_smoke_harness};
 #[cfg(test)]
@@ -179,6 +182,7 @@ pub fn read_template_lock_summary(project_root: &Path) -> Option<TemplateLockSum
 #[derive(Debug, Clone)]
 pub struct TemplatePackOptions {
     pub clean_skeleton: bool,
+    pub content: Option<TemplatePackContent>,
     pub extra_managed_paths: Vec<String>,
     pub include_deploy_managed: bool,
     pub migrations: Option<TemplateMigrations>,
@@ -191,6 +195,7 @@ impl Default for TemplatePackOptions {
     fn default() -> Self {
         Self {
             clean_skeleton: false,
+            content: None,
             extra_managed_paths: Vec::new(),
             include_deploy_managed: true,
             migrations: None,
@@ -462,6 +467,13 @@ pub fn pack_template_with_options(
                 "禁止将容器镜像/OCI 导出物打入模板: `{rel_posix}`（模板只允许配置与骨架源码）"
             )));
         }
+        if let Some(content) = opts.content {
+            if template_content::excludes(content, rel_posix) {
+                continue;
+            }
+        } else if opts.clean_skeleton && is_clean_skeleton_excluded(rel_posix) {
+            continue;
+        }
         if rel_posix == "wizard.schema.json" {
             let bytes = fs::read(abs_path)?;
             if let Ok(text) = std::str::from_utf8(&bytes)
@@ -477,10 +489,10 @@ pub fn pack_template_with_options(
             custom_wizard_bytes = Some(bytes);
             continue;
         }
-        if opts.clean_skeleton && is_clean_skeleton_excluded(rel_posix) {
-            continue;
-        }
         let mut bytes = fs::read(abs_path)?;
+        if opts.content.is_some() && let Some(record) = template_content::task_record(rel_posix) {
+            bytes = template_content::reusable_task(record, &bytes)?;
+        }
         if let Ok(text) = std::str::from_utf8(&bytes)
             && text.lines().any(|line| redact_secrets(line) != line)
         {
@@ -495,7 +507,7 @@ pub fn pack_template_with_options(
             proj.code_baseline = None;
             bytes = format!("{}\n", serde_json::to_string_pretty(&proj)?).into_bytes();
         }
-        if opts.clean_skeleton {
+        if opts.clean_skeleton || opts.content.is_some() {
             bytes = parameterize_governance_file(rel_posix, bytes, src_project.as_ref());
         }
         let mode = sanitize_tplpkg_mode(read_file_mode(abs_path).unwrap_or(0o644));
@@ -505,6 +517,9 @@ pub fn pack_template_with_options(
 
     // Build managed_paths: default governance + existing `deploy/*` + safe `extra_managed_paths`.
     let mut managed_paths = default_managed_paths();
+    if let Some(content) = opts.content {
+        managed_paths.retain(|path| !template_content::excludes(content, path));
+    }
     let mut managed_seen: BTreeSet<String> = managed_paths.iter().cloned().collect();
     if opts.include_deploy_managed {
         for (rel_posix, _) in &scaffold_entries {
@@ -519,6 +534,9 @@ pub fn pack_template_with_options(
             continue;
         }
         let norm = normalize_safe_rel_path(Path::new(trimmed))?;
+        if opts.content.is_some_and(|content| template_content::excludes(content, &norm)) {
+            return Err(PmError::InvalidParam(format!("模板内容选项排除了托管路径 `{norm}`")));
+        }
         if !is_safe_template_manageable_path(&norm) {
             return Err(PmError::SecurityBlocked(format!(
                 "extra_managed_paths 禁止将业务代码路径 `{norm}` 纳入模板托管"
@@ -536,6 +554,9 @@ pub fn pack_template_with_options(
         for r in &mig.renames {
             let from_norm = normalize_safe_rel_path(Path::new(r.from.trim()))?;
             let to_norm = normalize_safe_rel_path(Path::new(r.to.trim()))?;
+            if opts.content.is_some_and(|content| template_content::excludes(content, &to_norm)) {
+                return Err(PmError::InvalidParam(format!("模板内容选项排除了迁移目标 `{to_norm}`")));
+            }
             if from_norm == to_norm {
                 return Err(PmError::InvalidParam(format!(
                     "模板迁移重命名规则无效 (`from` == `to`: `{from_norm}`)"

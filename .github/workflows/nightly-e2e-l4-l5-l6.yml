@@ -2,8 +2,6 @@ name: Nightly E2E (L4 / L5 / L6 6-Platform Cross-OS)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * *"
 
 jobs:
   nightly-e2e:

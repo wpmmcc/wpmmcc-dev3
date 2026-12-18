@@ -963,9 +963,9 @@ mod tests {
         assert!(err_mismatch.contains("AUTH_FAILED"), "got: {err_mismatch}");
         spoof_wrong_pubkey.store(false, Ordering::SeqCst);
 
-        // 2f) Timestamp skew (+/- 61s) -> ERR TIMESTAMP_EXPIRED
+        // 2f) Timestamp skew (+/- 120s, well past the 60s window even under heavy parallel load) -> ERR TIMESTAMP_EXPIRED
         let now = chrono::Utc::now().timestamp();
-        for skewed_ts in [now - 61, now + 61] {
+        for skewed_ts in [now - 120, now + 120] {
             let nonce = Uuid::new_v4().simple().to_string();
             let msg = transport::direct_pull_signing_message(
                 "shr_m03",

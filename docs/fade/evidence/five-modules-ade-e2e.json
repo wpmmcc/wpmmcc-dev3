@@ -1,0 +1,33 @@
+{
+  "schema": "wpmmcc.five_modules_ade_e2e.v1",
+  "generated_at": "2026-12-17T14:52:47.032182+00:00",
+  "checks_total": 5,
+  "checks_passed": 5,
+  "checks": [
+    {
+      "id": "M1-TEMPLATE-OSS-PROBE-AND-SIGNED-SYNC",
+      "status": "PASS",
+      "detail": "Synced 36 OSS + 24 Skills via Ed25519 snapshot; verified catalog URL L1 probe, local Compose sidecar detection, L4 Agent-assist trigger, and SEC-001/002 preflight block"
+    },
+    {
+      "id": "M2-TEMPLATE-TO-APP-AND-CONTAINER-BIDIRECTIONAL",
+      "status": "PASS",
+      "detail": "Installed oss_tpl_n8n-io-n8n-501 -> live HTTP 200 + paired container ctr_app_9ace87471d (bidirectional stop/start verified) + Agent-assisted ragflow install -> fapp_8bd7d9c84e"
+    },
+    {
+      "id": "M3-MULTI-AGENT-SKILL-MCP-PLUGIN-MATRIX",
+      "status": "PASS",
+      "detail": "Mounted & verified skill_md, mcp_stdio, mcp_http, and agent_plugin across claude-code, codex, gemini-cli, and cursor (native files + merged mcpServers JSON)"
+    },
+    {
+      "id": "M4-PROJECT-LIFECYCLE-TO-APP-AND-CONTAINER",
+      "status": "PASS",
+      "detail": "Spec frozen + docs + test container (ctr_82f0e132bb51) + 3 Worktree ADE tasks merged -> Release v1.2.0 -> App fapp_c722db74bc HTTP 200 + paired container ctr_app_4038b88407"
+    },
+    {
+      "id": "M5-ADE-STATELESS-BUSINESS-FOLLOWUP-AND-UNIFIED-PROTOCOL",
+      "status": "PASS",
+      "detail": "Verified 4-round stateless business follow-up (ade_35daab8491 -> ftsk_ade_35daab8491: nominal -> follow-up -> stop anomaly -> restart recovery -> pause -> resolve), container ADE ops (ade_0bf9e81c40), and uninstall container cleanup"
+    }
+  ]
+}

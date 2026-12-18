@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
@@ -57,7 +57,29 @@ import CliView from "./views/CliView";
 import AccountView from "./views/AccountView";
 import SettingsView, { type SettingsTab } from "./views/SettingsView";
 import ProjectViews from "./views/ProjectViews";
-import { joinOsPath } from "./utils/paths";
+import FadeAppsCenterView from "./views/FadeAppsCenterView";
+import FadeOrgAdminView from "./views/FadeOrgAdminView";
+import FadeTasksCenterView from "./views/FadeTasksCenterView";
+import {
+  PERSONAL_WORKSPACE_ID,
+  WorkspaceEpochTracker,
+  connectFadeOrgWorkspace,
+  createDefaultPersonalWorkspace,
+  disconnectFadeWorkspace,
+  fetchFadeTasks,
+  fetchFadeWorkspaces,
+  filterAlertsForWorkspace,
+  filterProjectsForWorkspace,
+  filterSearchHitsForWorkspace,
+  resolveWorkspaceStatusBannerKey,
+  switchFadeWorkspace,
+  syncFadeRevocation,
+  type FadeAssetEnvelopeDto,
+  type FadeOrgMemberGrantDto,
+  type FadeWorkspaceAlertDto,
+  type FadeWorkspaceDto,
+} from "./controllers/fadeWorkspaceController";
+import { joinOsPath, normalizeProjectPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
   "hw.doctor",
@@ -118,6 +140,10 @@ const PURE_READ_COMMAND_IDS = new Set([
   "tunnel.route.list",
   "backup.list",
   "ade.task.list",
+  "fade.workspace.list",
+  "fade.app.list",
+  "fade.template.catalog",
+  "fade.task.list",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -141,7 +167,8 @@ export function shouldRefreshOnBusEvent(evt: BusEvent): boolean {
   if (
     evt.event === "operation.completed" ||
     evt.event === "operation.failed" ||
-    evt.event === "operation.cancelled"
+    evt.event === "operation.cancelled" ||
+    evt.event === "operation.unknown"
   ) {
     const detailObj =
       evt.detail && typeof evt.detail === "object" && !Array.isArray(evt.detail)
@@ -151,10 +178,11 @@ export function shouldRefreshOnBusEvent(evt: BusEvent): boolean {
       detailObj && typeof detailObj.command_id === "string"
         ? detailObj.command_id.trim()
         : "";
-    if (commandId && PURE_READ_COMMAND_IDS.has(commandId)) {
+    // Project refresh loads environment status again. Its terminal event must not feed that loop.
+    if (commandId === "env.control" && detailObj?.env_action === "status") {
       return false;
     }
-    return true;
+    return evt.event === "operation.unknown" || !PURE_READ_COMMAND_IDS.has(commandId);
   }
   return true;
 }
@@ -190,11 +218,6 @@ export function handleBusEvent(
 }
 
 export type ViewId = ProjectViewId;
-
-function normalizeProjectPath(raw: string): string {
-  const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  return /^[A-Za-z]:\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
-}
 
 export function DiagnosticsExportSummary({
   report,
@@ -257,6 +280,11 @@ export default function App() {
   const [mirrorProbing, setMirrorProbing] = useState(false);
   const [machineTab, setMachineTab] = useState<MachineSubTab>("hardware");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("localEnv");
+  const [installTask, setInstallTask] = useState<{
+    repository?: string;
+    projectDir?: string;
+    serviceId?: string;
+  }>({});
   const [projects, setProjects] = useState<IndexedProjectDto[]>([]);
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -288,13 +316,57 @@ export default function App() {
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const epochTrackerRef = useRef(new WorkspaceEpochTracker());
+  const workspaceRequest = useRef(0);
+  const currentWorkspaces = useRef<FadeWorkspaceDto[]>([]);
+  const projectRequest = useRef(0);
+  const [fadeWorkspaces, setFadeWorkspaces] = useState<FadeWorkspaceDto[]>(() => [
+    createDefaultPersonalWorkspace(),
+  ]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(PERSONAL_WORKSPACE_ID);
+  const [fadeMemberGrants, setFadeMemberGrants] = useState<Record<string, FadeOrgMemberGrantDto>>(
+    {}
+  );
+  const [fadeAssetEnvelopes, setFadeAssetEnvelopes] = useState<FadeAssetEnvelopeDto[]>([]);
+  const [fadeWorkspaceAlerts, setFadeWorkspaceAlerts] = useState<FadeWorkspaceAlertDto[]>([]);
+  const [fadeWorkspaceTaskCount, setFadeWorkspaceTaskCount] = useState<number>(0);
+  const [connectOrgModalOpen, setConnectOrgModalOpen] = useState(false);
+  const [connectOrgUrl, setConnectOrgUrl] = useState("http://127.0.0.1:9890");
+  const [connectOrgLogin, setConnectOrgLogin] = useState("");
+  const [connectOrgPassword, setConnectOrgPassword] = useState("");
+  const [connectOrgBusy, setConnectOrgBusy] = useState(false);
+  const [connectOrgError, setConnectOrgError] = useState<string | null>(null);
+  const [appsPrefillTemplateId, setAppsPrefillTemplateId] = useState<string | null>(null);
 
   void reindexing;
   void loading;
 
+  const activeFadeWorkspace =
+    fadeWorkspaces.find((w) => w.workspace_id === activeWorkspaceId) ??
+    fadeWorkspaces[0] ??
+    createDefaultPersonalWorkspace();
+  const isOrgWorkspace = activeFadeWorkspace.workspace_type === "organization";
+  const activeMemberGrant = fadeMemberGrants[activeFadeWorkspace.workspace_id] ?? null;
+  const workspaceProjects = activeFadeWorkspace.workspace_id === activeWorkspaceId &&
+    ["active_online", "offline_lease_valid"].includes(activeFadeWorkspace.connection_state)
+    ? filterProjectsForWorkspace(
+    projects,
+    activeFadeWorkspace.workspace_id,
+    fadeAssetEnvelopes
+  ) : [];
+  const workspaceSearchHits = searchHits
+    ? filterSearchHitsForWorkspace(searchHits, workspaceProjects)
+    : null;
+  const workspaceAlerts = filterAlertsForWorkspace(
+    fadeWorkspaceAlerts,
+    activeFadeWorkspace.workspace_id
+  );
+  const workspaceStatusBannerKey = resolveWorkspaceStatusBannerKey(activeFadeWorkspace);
+
   const normalizedProjectDir = normalizeProjectPath(projectDir);
   const activeProject = normalizedProjectDir
-    ? projects.find((p) => normalizeProjectPath(p.root_path) === normalizedProjectDir) ?? null
+    ? workspaceProjects.find((p) => normalizeProjectPath(p.root_path) === normalizedProjectDir) ??
+      null
     : null;
   const projectToDelete = deleteTarget ?? activeProject;
 
@@ -397,30 +469,13 @@ export default function App() {
   };
 
   const navigateSetupAction = (action: string) => {
-    if (action === "machine:docker") {
-      setSettingsTab("localEnv");
-      setMachineTab("docker");
-      setLocation({ kind: "global", view: "settings" });
-      return;
-    }
-    if (action === "machine:catalog") {
-      setSettingsTab("localEnv");
-      setMachineTab("catalog");
-      setLocation({ kind: "global", view: "settings" });
-      return;
-    }
-    if (action === "machine:runtimes") {
-      setSettingsTab("localEnv");
-      setMachineTab("runtimes");
-      setLocation({ kind: "global", view: "settings" });
-      return;
-    }
     if (action === "agents") {
       setLocation({ kind: "global", view: "agents" });
       return;
     }
+    const tab = action.split(":")[1];
     setSettingsTab("localEnv");
-    setMachineTab("hardware");
+    setMachineTab(tab === "docker" || tab === "catalog" || tab === "runtimes" ? tab : "hardware");
     setLocation({ kind: "global", view: "settings" });
   };
 
@@ -442,15 +497,141 @@ export default function App() {
     }
   };
 
-  const loadProjects = async () => {
-    const res = await dispatch(null, { command: "project_list" });
-    if (res.ok && res.data && typeof res.data === "object" && "projects" in res.data) {
-      setProjects((res.data as { projects: IndexedProjectDto[] }).projects);
+  const clearWorkspaceProjects = () => {
+    projectRequest.current += 1;
+    setProjects([]);
+    setRunningServices([]);
+    setFadeAssetEnvelopes([]);
+    setSearchQuery("");
+    setSearchHits(null);
+    setSearchAttempted(false);
+    setProjectDir("");
+    setDeleteTarget(null);
+    setDeleteModalOpen(false);
+    setFadeWorkspaceTaskCount(0);
+  };
+
+  const loadFadeWorkspaceState = async () => {
+    const request = ++workspaceRequest.current;
+    const initial = epochTrackerRef.current.capture();
+    const current = () => request === workspaceRequest.current && epochTrackerRef.current.accepts(initial);
+    try {
+      const rep = await fetchFadeWorkspaces();
+      if (!current()) return;
+      if (!rep?.active_workspace_id || !rep.workspaces?.some((w) => w.workspace_id === rep.active_workspace_id)) {
+        clearWorkspaceProjects();
+        return;
+      }
+      if (initial.workspaceId !== rep.active_workspace_id) {
+        clearWorkspaceProjects();
+        epochTrackerRef.current.switchTo(rep.active_workspace_id);
+        setLocation((prev) => prev.kind === "project" ? { kind: "global", view: "projects" } : prev);
+      }
+      setFadeWorkspaces(rep.workspaces);
+      currentWorkspaces.current = rep.workspaces;
+      setActiveWorkspaceId(rep.active_workspace_id);
+      setFadeMemberGrants(rep.member_grants ?? {});
+      setFadeAssetEnvelopes(rep.assets ?? []);
+      const tok = epochTrackerRef.current.capture();
+      const [tasks] = await Promise.all([
+        fetchFadeTasks(tok.workspaceId).catch(() => []),
+        loadProjects(rep.assets ?? []),
+        loadRunningServices(),
+      ]);
+      if (request === workspaceRequest.current && epochTrackerRef.current.accepts(tok)) {
+        setFadeWorkspaceTaskCount(tasks.length);
+      }
+    } catch {
+      if (current()) clearWorkspaceProjects();
     }
   };
 
+  const handleSwitchFadeWorkspace = async (nextWorkspaceId: string) => {
+    const tok = epochTrackerRef.current.switchTo(nextWorkspaceId);
+    setActiveWorkspaceId(tok.workspaceId);
+    clearWorkspaceProjects();
+    const targetWs = fadeWorkspaces.find((w) => w.workspace_id === tok.workspaceId);
+    if (
+      (!targetWs || targetWs.workspace_type !== "organization") &&
+      location.kind === "global" &&
+      location.view === "org_admin"
+    ) {
+      setLocation({ kind: "global", view: "home" });
+    } else if (location.kind === "project") {
+      setLocation({ kind: "global", view: "projects" });
+    }
+    await switchFadeWorkspace(tok.workspaceId).catch(() => null);
+    if (!epochTrackerRef.current.accepts(tok)) return;
+    await loadFadeWorkspaceState();
+    setRefreshToken((n) => n + 1);
+  };
+
+  const handleConnectOrgSubmit = async () => {
+    if (!connectOrgUrl.trim() || !connectOrgLogin.trim() || !connectOrgPassword) {
+      setConnectOrgError("INVALID_PARAMS: org server URL, login handle, and password are required");
+      return;
+    }
+    setConnectOrgBusy(true);
+    setConnectOrgError(null);
+    try {
+      const res = await connectFadeOrgWorkspace({
+        orgServerUrl: connectOrgUrl,
+        loginHandle: connectOrgLogin,
+        password: connectOrgPassword,
+      });
+      if (!res.ok) {
+        setConnectOrgError(`${res.error?.code ?? "ORG_AUTH_DENIED"}: ${res.error?.message ?? ""}`);
+        return;
+      }
+      setConnectOrgPassword("");
+      setConnectOrgModalOpen(false);
+      await loadFadeWorkspaceState();
+      setRefreshToken((n) => n + 1);
+    } finally {
+      setConnectOrgBusy(false);
+    }
+  };
+
+  const handleDisconnectOrgWorkspace = async (
+    workspaceId: string,
+    mode: "disconnect" | "leave_org"
+  ) => {
+    const res = await disconnectFadeWorkspace(workspaceId, mode);
+    if (res.ok) {
+      setFadeWorkspaceAlerts((prev) => [
+        ...prev,
+        {
+          alert_id: `alert_${Date.now()}`,
+          workspace_id: PERSONAL_WORKSPACE_ID,
+          severity: "info",
+          message: `${mode}: ${workspaceId}`,
+          created_at: new Date().toISOString(),
+        },
+      ]);
+      await handleSwitchFadeWorkspace(PERSONAL_WORKSPACE_ID);
+    } else {
+      setDiagMessage(`${res.error?.code ?? "DISCONNECT_FAILED"}: ${res.error?.message ?? ""}`);
+    }
+  };
+
+  const loadProjects = async (knownAssets?: FadeAssetEnvelopeDto[]) => {
+    const request = ++projectRequest.current;
+    const tok = epochTrackerRef.current.capture();
+    const [res, report] = await Promise.all([
+      dispatch(null, { command: "project_list" }).catch(() => null),
+      knownAssets ? null : fetchFadeWorkspaces().catch(() => null),
+    ]);
+    if (request !== projectRequest.current || !epochTrackerRef.current.accepts(tok)) return;
+    const assets = knownAssets ?? (report?.active_workspace_id === tok.workspaceId ? report.assets : null);
+    const list = res?.ok ? (res.data as { projects?: IndexedProjectDto[] } | null)?.projects : null;
+    setFadeAssetEnvelopes(assets ?? []);
+    setProjects(Array.isArray(list) && assets ? filterProjectsForWorkspace(list, tok.workspaceId, assets) : []);
+  };
+
   const loadRunningServices = async () => {
+    const tok = epochTrackerRef.current.capture();
     const res = await dispatch(null, { command: "running_services_list" });
+    if (!epochTrackerRef.current.accepts(tok)) return;
     if (res.ok && res.data && typeof res.data === "object" && "services" in res.data) {
       const list = (res.data as { services: RunningServiceSummaryDto[] }).services;
       setRunningServices(Array.isArray(list) ? list : []);
@@ -493,9 +674,8 @@ export default function App() {
         getOwnerStatus(),
         runHardwareDoctor(),
         getOwnerHandshake(),
-        loadProjects(),
-        loadRunningServices(),
         loadSetupCheck(false),
+        loadFadeWorkspaceState(),
       ]);
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
@@ -503,9 +683,7 @@ export default function App() {
       if (ownerStatusRes.status === "fulfilled") {
         setOwnerStatus(ownerStatusRes.value);
       }
-      if (hwRes.status === "fulfilled" && hwRes.value) {
-        setHwReport(hwRes.value);
-      }
+      setHwReport(hwRes.status === "fulfilled" ? hwRes.value : null);
       if (handshakeRes.status === "fulfilled") {
         setOwnerError(null);
       } else {
@@ -595,6 +773,19 @@ export default function App() {
     });
 
     void syncMirrorPresetFromBackend();
+    const refreshOnReconnect = async () => {
+      const spaces = currentWorkspaces.current.filter((ws) => ws.workspace_type === "organization");
+      for (const ws of spaces) {
+        await syncFadeRevocation(ws.workspace_id).catch(() => null);
+      }
+      await loadFadeWorkspaceState();
+    };
+    window.addEventListener("online", refreshOnReconnect);
+    const policyTimer = window.setInterval(() => {
+      if (currentWorkspaces.current.some((ws) => ws.workspace_type === "organization")) {
+        void loadFadeWorkspaceState();
+      }
+    }, 30000);
     const bgSyncTimer = window.setTimeout(() => {
       void syncOfficialRegistry(null, false)
         .then((res) => {
@@ -611,6 +802,10 @@ export default function App() {
 
     return () => {
       window.clearTimeout(bgSyncTimer);
+      window.clearInterval(policyTimer);
+      window.removeEventListener("online", refreshOnReconnect);
+      workspaceRequest.current += 1;
+      projectRequest.current += 1;
       if (unlistenBus) unlistenBus();
       if (unlistenDeep) unlistenDeep();
       if (unlistenCloudCb) unlistenCloudCb();
@@ -773,7 +968,7 @@ export default function App() {
   const handleReindexProjects = async (targetDirOverride?: string) => {
     const targetDir = (targetDirOverride ?? projectDir).trim();
     const targetProj = targetDir
-      ? projects.find((p) => normalizeProjectPath(p.root_path) === normalizeProjectPath(targetDir)) ?? activeProject
+      ? workspaceProjects.find((p) => normalizeProjectPath(p.root_path) === normalizeProjectPath(targetDir)) ?? activeProject
       : activeProject;
     setReindexing(true);
     try {
@@ -881,11 +1076,15 @@ export default function App() {
       setSearchAttempted(false);
       return;
     }
+    const tok = epochTrackerRef.current.capture();
     setSearchAttempted(true);
     const res = await dispatch(projectDir.trim() || null, {
       command: "project_search",
       params: { query: q },
     });
+    if (!epochTrackerRef.current.accepts(tok)) {
+      return;
+    }
     if (res.ok && res.data && typeof res.data === "object" && "hits" in res.data) {
       setSearchHits((res.data as { hits: SearchHitDto[] }).hits);
     } else {
@@ -930,6 +1129,7 @@ export default function App() {
       <AppChrome
         activeGlobal={location.kind === "global" ? location.view : null}
         inProjectWorkspace={location.kind === "project"}
+        isOrgWorkspace={isOrgWorkspace}
         l3PendingCount={l3PendingCount}
         openIssuesCount={openIssuesCount}
         cloudLoggedIn={cloudLoggedIn}
@@ -952,7 +1152,7 @@ export default function App() {
           location.kind === "global" ? (
             <GlobalSidePanel
               activeGlobal={location.view}
-              projects={projects}
+              projects={workspaceProjects}
               activeProjectDir={projectDir}
               onSelectProject={(dir) => openProjectDir(dir, "overview")}
               onOpenWizard={() => setWizardOpen(true)}
@@ -965,7 +1165,7 @@ export default function App() {
             <ProjectMenuRail
               activeProject={activeProject}
               projectDir={projectDir}
-              projects={projects}
+              projects={workspaceProjects}
               activeView={location.view}
               openIssuesCount={openIssuesCount}
               l3PendingCount={projectL3PendingCount}
@@ -1002,10 +1202,31 @@ export default function App() {
             onOpenWizard={() => setWizardOpen(true)}
             onRefreshDoctor={() => void loadDiagnostics()}
             onOpenPalette={() => setPaletteOpen(true)}
+            workspaces={fadeWorkspaces}
+            activeWorkspace={activeFadeWorkspace}
+            workspaceAlerts={workspaceAlerts}
+            workspaceTaskCount={fadeWorkspaceTaskCount}
+            onSwitchWorkspace={(wsId) => void handleSwitchFadeWorkspace(wsId)}
+            onOpenConnectOrgModal={() => {
+              setConnectOrgError(null);
+              setConnectOrgModalOpen(true);
+            }}
+            onDisconnectWorkspace={(wsId, mode) => void handleDisconnectOrgWorkspace(wsId, mode)}
+            onOpenTasksCenter={() => setLocation({ kind: "global", view: "tasks" })}
+            onOpenAccountView={() => setLocation({ kind: "global", view: "account" })}
           />
         }
         topBanners={
           <>
+        {workspaceStatusBannerKey && (
+          <div
+            data-testid="fade-workspace-status-banner"
+            className="flex items-center gap-2 border-b border-amber-300 bg-amber-50 px-6 py-2 text-xs font-medium text-amber-950"
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
+            <span>{t(workspaceStatusBannerKey)}</span>
+          </div>
+        )}
 
         {/* A5: Owner Supervisor Banner (error / recovering / safe_mode / ownerError) */}
         {(ownerError ||
@@ -1129,11 +1350,13 @@ export default function App() {
       >
         {location.kind === "global" ? (
           <>
-            {location.view === "home" && (
+            {(location.view === "home" || location.view === "projects") && (
               <HomeView
-                projects={projects}
+                mode={location.view === "projects" ? "projects" : "workbench"}
+                activeWorkspace={activeFadeWorkspace}
+                projects={workspaceProjects}
                 hasActiveProject={Boolean(projectDir.trim())}
-                searchHits={searchHits ?? []}
+                searchHits={workspaceSearchHits ?? []}
                 searchAttempted={searchAttempted}
                 setupCheck={setupCheck}
                 setupCheckLoading={setupCheckLoading}
@@ -1153,10 +1376,47 @@ export default function App() {
               />
             )}
 
+            {location.view === "apps" && (
+              <FadeAppsCenterView
+                key={activeFadeWorkspace.workspace_id}
+                activeWorkspace={activeFadeWorkspace}
+                refreshToken={refreshToken}
+                prefillTemplateId={appsPrefillTemplateId}
+                onClearPrefillTemplate={() => setAppsPrefillTemplateId(null)}
+                onProjectsChanged={() => void loadProjects()}
+                onOpenProjectDir={(dir) => openProjectDir(dir, "overview")}
+              />
+            )}
+
+            {location.view === "org_admin" && (
+              <FadeOrgAdminView
+                key={activeFadeWorkspace.workspace_id}
+                activeWorkspace={activeFadeWorkspace}
+                memberGrant={activeMemberGrant}
+                onWorkspaceChanged={() => void loadFadeWorkspaceState()}
+              />
+            )}
+
+            {location.view === "tasks" && (
+              <FadeTasksCenterView
+                key={activeFadeWorkspace.workspace_id}
+                activeWorkspace={activeFadeWorkspace}
+                refreshToken={refreshToken}
+                projects={workspaceProjects}
+                installTaskPrefill={installTask}
+                onOpenBoard={(dir) => openProjectDir(dir, "board")}
+              />
+            )}
+
             {location.view === "templates" && (
               <TemplatesView
+                activeWorkspace={activeFadeWorkspace}
+                onInstallTemplateToApps={(tplId) => {
+                  setAppsPrefillTemplateId(tplId);
+                  setLocation({ kind: "global", view: "apps" });
+                }}
                 projectDir={projectDir}
-                projects={projects}
+                projects={workspaceProjects}
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
@@ -1169,6 +1429,10 @@ export default function App() {
                   setWizardPrefill(prefill);
                   setWizardOpen(true);
                 }}
+                onUseGitHubRepository={(gitUrl) => {
+                  setWizardPrefill({ mode: "git", gitUrl, openEnvironment: true });
+                  setWizardOpen(true);
+                }}
                 onNavigateToSafety={() => {
                   if (projectDir.trim()) {
                     setLocation({ kind: "project", view: "safety" });
@@ -1179,8 +1443,15 @@ export default function App() {
 
             {location.view === "containers" && (
               <ContainersView
-                projects={projects}
+                projects={workspaceProjects}
                 refreshToken={refreshToken}
+                dockerStatus={hwReport?.docker_status ?? null}
+                onCreateProject={() => {
+                  setWizardPrefill({ mode: "none", openEnvironment: true });
+                  setWizardOpen(true);
+                }}
+                onOpenEngineSettings={() => navigateSetupAction("machine:docker")}
+                onOpenServers={() => setLocation({ kind: "global", view: "servers" })}
                 onGoServers={() => setLocation({ kind: "global", view: "servers" })}
                 runningServices={runningServices}
                 stoppingServices={stoppingAllServices}
@@ -1200,7 +1471,13 @@ export default function App() {
             )}
 
             {location.view === "agents" && (
-              <AgentsView projectDir={projectDir} refreshToken={refreshToken} />
+              <AgentsView
+                projectDir={projectDir}
+                refreshToken={refreshToken}
+                tools={hwReport?.tools ?? []}
+                probingTools={loading}
+                onProbeTools={() => void loadDiagnostics()}
+              />
             )}
 
             {location.view === "account" && (
@@ -1263,12 +1540,17 @@ export default function App() {
             onNavigateView={(view) => setLocation({ kind: "project", view })}
             onGoMachine={() => {
               setSettingsTab("localEnv");
+              setMachineTab("hardware");
               setLocation({ kind: "global", view: "settings" });
             }}
             onGoGlobal={(view) => setLocation({ kind: "global", view })}
             onOpenWizard={() => setWizardOpen(true)}
             onOpenTrustModal={() => setTrustModalOpen(true)}
             onBackToHome={() => setLocation({ kind: "global", view: "home" })}
+            onRequestInstallTask={(dir, serviceId) => {
+              setInstallTask({ projectDir: dir, serviceId });
+              setLocation({ kind: "global", view: "tasks" });
+            }}
           />
         )}
       </AppChrome>
@@ -1276,7 +1558,8 @@ export default function App() {
       <CommandPalette
         open={paletteOpen}
         hasActiveProject={Boolean(projectDir.trim())}
-        projects={projects.map((p) => ({ root_path: p.root_path, name: p.name }))}
+        isOrgWorkspace={isOrgWorkspace}
+        projects={workspaceProjects.map((p) => ({ root_path: p.root_path, name: p.name }))}
         onClose={() => setPaletteOpen(false)}
         onExecute={handleExecutePaletteItem}
       />
@@ -1320,10 +1603,16 @@ export default function App() {
                 profileInfo={profileInfo}
                 hwReport={hwReport}
                 wizardPrefill={wizardPrefill}
+                onRequestInstallTask={(repository) => {
+                  setInstallTask({ repository });
+                  setLocation({ kind: "global", view: "tasks" });
+                  setWizardOpen(false);
+                  setWizardPrefill(null);
+                }}
                 onSelectProjectDir={(dir) => {
                   setWizardOpen(false);
                   setWizardPrefill(null);
-                  openProjectDir(dir, "overview");
+                  openProjectDir(dir, wizardPrefill?.openEnvironment ? "environment" : "overview");
                 }}
                 onProjectsChanged={() => void loadProjects()}
                 onProfileChanged={() => void refreshProfileInfo()}
@@ -1401,7 +1690,7 @@ export default function App() {
             </label>
 
             {deleteError && (
-              <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              <div data-testid="project-delete-error" className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
                 {deleteError}
               </div>
             )}
@@ -1526,6 +1815,81 @@ export default function App() {
         onCancel={() => setTrustModalOpen(false)}
         onConfirm={() => void handleConfirmTrustProject()}
       />
+
+      {connectOrgModalOpen && (
+        <div
+          data-testid="connect-org-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-ink-200 bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-ink-900">{t("fadeWsConnectOrgBtn")}</h3>
+              <button
+                type="button"
+                onClick={() => setConnectOrgModalOpen(false)}
+                aria-label={t("close")}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2.5 text-xs">
+              <input
+                data-testid="connect-org-url-input"
+                type="text"
+                value={connectOrgUrl}
+                onChange={(e) => setConnectOrgUrl(e.target.value)}
+                placeholder={t("fadeWsOrgUrlPlaceholder")}
+                className="w-full rounded-lg border border-ink-200 px-3 py-2 font-mono text-xs"
+              />
+              <input
+                data-testid="connect-org-login-input"
+                type="text"
+                value={connectOrgLogin}
+                onChange={(e) => setConnectOrgLogin(e.target.value)}
+                placeholder={t("fadeWsLoginHandlePlaceholder")}
+                className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+              />
+              <input
+                data-testid="connect-org-password-input"
+                type="password"
+                value={connectOrgPassword}
+                onChange={(e) => setConnectOrgPassword(e.target.value)}
+                placeholder={t("fadeWsPasswordPlaceholder")}
+                className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+              />
+              {connectOrgError && (
+                <div
+                  data-testid="connect-org-error"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-mono text-[11px] text-rose-800"
+                >
+                  {connectOrgError}
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 pt-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setConnectOrgModalOpen(false)}
+                className="rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-medium text-ink-700 hover:bg-ink-50"
+              >
+                {t("close")}
+              </button>
+              <button
+                type="button"
+                data-testid="connect-org-submit-btn"
+                disabled={connectOrgBusy}
+                onClick={() => void handleConnectOrgSubmit()}
+                className="rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-white hover:bg-accent-strong disabled:opacity-50"
+              >
+                {connectOrgBusy ? "..." : t("fadeWsConnectSubmit")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

@@ -447,6 +447,8 @@ pub fn apply_trusted_image_digests_with_policy(
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ContainerRegistryMirrors {
     #[serde(default)]
+    pub ddn_mirror_prefixes_cn: Vec<String>,
+    #[serde(default)]
     pub registries_cn: Vec<String>,
     #[serde(default)]
     pub registries_official: Vec<String>,
@@ -2043,6 +2045,290 @@ fn collect_prefix_candidates(manifest: &MirrorsManifest) -> BTreeMap<String, Vec
             }
         }
     }
+    out
+}
+
+/// Candidate image pull reference resolved by the Mainland-first smart container mirror planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerImagePullCandidate {
+    /// Image reference to pass to `docker pull`.
+    pub pull_ref: String,
+    /// Mirror registry host key for EWMA health / circuit-breaker telemetry (`None` for direct upstream).
+    pub mirror_host: Option<String>,
+    /// True for path-prefixed cache mirrors (such as Huawei Cloud SWR `ddn-k8s`) where HTTP 404 /
+    /// `manifest unknown` denotes a tag cache miss rather than a degraded mirror node.
+    pub cache_miss_tolerated: bool,
+}
+
+/// Classify whether a failed `docker pull` output represents a missing tag/manifest (404 cache miss)
+/// rather than a network/timeout/rate-limit/server outage.
+pub fn classify_container_pull_failure_is_not_found(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    let looks_not_found = lower.contains("manifest unknown")
+        || lower.contains("not found")
+        || lower.contains("repository does not exist")
+        || lower.contains("name unknown");
+    if !looks_not_found {
+        return false;
+    }
+    const OUTAGE_MARKERS: &[&str] = &[
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "tls",
+        "502",
+        "503",
+        "504",
+        "429",
+        "toomanyrequests",
+        "temporary failure",
+        "no such host",
+        "could not resolve",
+    ];
+    !OUTAGE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn sanitize_ddn_mirror_prefix(raw: &str) -> Option<(String, String)> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('/');
+    if stripped.is_empty()
+        || stripped.contains("..")
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/' | b':'))
+    {
+        return None;
+    }
+    let host = stripped.split('/').next()?.trim();
+    if host.is_empty() || (!host.contains('.') && !host.contains(':')) {
+        return None;
+    }
+    Some((stripped.to_string(), host.to_ascii_lowercase()))
+}
+
+struct ParsedImageRef {
+    registry: String,
+    repo_path: String,
+    short_official_name: Option<String>,
+    mirror_suffix: String,
+}
+
+fn parse_container_image_ref(trimmed: &str) -> ParsedImageRef {
+    let (before_digest, digest_opt) = match trimmed.split_once('@') {
+        Some((a, b)) => (a, Some(format!("@{b}"))),
+        None => (trimmed, None),
+    };
+    let (name_part, tag_opt) = match before_digest.rsplit_once('/') {
+        Some((dir, last)) => match last.split_once(':') {
+            Some((n, t)) => (format!("{dir}/{n}"), Some(format!(":{t}"))),
+            None => (before_digest.to_string(), None),
+        },
+        None => match before_digest.split_once(':') {
+            Some((n, t)) => (n.to_string(), Some(format!(":{t}"))),
+            None => (before_digest.to_string(), None),
+        },
+    };
+    let mirror_suffix = match (&tag_opt, &digest_opt) {
+        (Some(t), Some(d)) => format!("{t}{d}"),
+        (Some(t), None) => t.clone(),
+        (None, Some(d)) => d.clone(),
+        (None, None) => ":latest".to_string(),
+    };
+
+    let (registry, repo_path, short_official_name) = match name_part.split_once('/') {
+        None => (
+            "docker.io".to_string(),
+            format!("library/{name_part}"),
+            Some(name_part),
+        ),
+        Some((first, rest)) => {
+            if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost") {
+                let first_lower = first.to_ascii_lowercase();
+                if matches!(
+                    first_lower.as_str(),
+                    "docker.io" | "index.docker.io" | "registry-1.docker.io"
+                ) {
+                    if !rest.contains('/') {
+                        (
+                            "docker.io".to_string(),
+                            format!("library/{rest}"),
+                            Some(rest.to_string()),
+                        )
+                    } else if let Some(short) = rest.strip_prefix("library/")
+                        && !short.contains('/')
+                    {
+                        (
+                            "docker.io".to_string(),
+                            rest.to_string(),
+                            Some(short.to_string()),
+                        )
+                    } else {
+                        ("docker.io".to_string(), rest.to_string(), None)
+                    }
+                } else {
+                    (first_lower, rest.to_string(), None)
+                }
+            } else {
+                ("docker.io".to_string(), name_part, None)
+            }
+        }
+    };
+
+    ParsedImageRef {
+        registry,
+        repo_path,
+        short_official_name,
+        mirror_suffix,
+    }
+}
+
+/// Build a health-ordered list of pull candidates for a container image.
+///
+/// When `effective_region == "china_mainland"` and `preset != "global"`, Mainland China DDN
+/// path-prefixed mirrors (e.g. Huawei Cloud SWR `ddn-k8s`) and registry proxy mirrors are
+/// prioritized ahead of the direct canonical upstream reference.
+pub fn resolve_container_image_pull_candidates(
+    image: &str,
+    effective_region: &str,
+    preset: &str,
+    manifest: &MirrorsManifest,
+    health: Option<&MirrorHealthState>,
+) -> Vec<ContainerImagePullCandidate> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let direct = ContainerImagePullCandidate {
+        pull_ref: trimmed.to_string(),
+        mirror_host: None,
+        cache_miss_tolerated: false,
+    };
+    if effective_region != "china_mainland" || normalize_mirror_preset(preset) == "global" {
+        return vec![direct];
+    }
+
+    let parsed = parse_container_image_ref(trimmed);
+    let now = current_unix_secs();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push_unique = |cand: ContainerImagePullCandidate| {
+        if seen.insert(cand.pull_ref.clone()) {
+            out.push(cand);
+        }
+    };
+
+    // 1. Mainland China DDN path-prefixed mirrors (e.g. Huawei Cloud SWR ddn-k8s)
+    if matches!(
+        parsed.registry.as_str(),
+        "docker.io"
+            | "ghcr.io"
+            | "quay.io"
+            | "registry.k8s.io"
+            | "gcr.io"
+            | "mcr.microsoft.com"
+    ) {
+        let mut ddn_entries: Vec<(String, String)> = Vec::new();
+        for raw in &manifest.layers.containers.ddn_mirror_prefixes_cn {
+            if let Some((prefix, host)) = sanitize_ddn_mirror_prefix(raw)
+                && !ddn_entries.iter().any(|(p, _)| p == &prefix)
+            {
+                ddn_entries.push((prefix, host));
+            }
+        }
+        let ddn_hosts: Vec<String> = ddn_entries.iter().map(|(_, h)| h.clone()).collect();
+        let ordered_hosts = if let Some(h) = health {
+            order_candidates_by_health(&ddn_hosts, h, now)
+        } else {
+            ddn_hosts
+        };
+        for host in ordered_hosts {
+            if health.is_some_and(|h| is_mirror_tripped(h, &host, now)) {
+                continue;
+            }
+            for (prefix, entry_host) in &ddn_entries {
+                if entry_host != &host {
+                    continue;
+                }
+                push_unique(ContainerImagePullCandidate {
+                    pull_ref: format!(
+                        "{prefix}/{}/{}{}",
+                        parsed.registry, parsed.repo_path, parsed.mirror_suffix
+                    ),
+                    mirror_host: Some(host.clone()),
+                    cache_miss_tolerated: true,
+                });
+                if parsed.registry == "docker.io"
+                    && let Some(short) = &parsed.short_official_name
+                {
+                    push_unique(ContainerImagePullCandidate {
+                        pull_ref: format!("{prefix}/docker.io/{short}{}", parsed.mirror_suffix),
+                        mirror_host: Some(host.clone()),
+                        cache_miss_tolerated: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Registry-specific Mainland China proxy mirrors
+    if parsed.registry == "docker.io" {
+        let mut public_proxies: Vec<String> = Vec::new();
+        let mut internal_proxies: Vec<String> = Vec::new();
+        for raw in &manifest.layers.containers.registries_cn {
+            if let Some(host) = normalize_registry_host(raw) {
+                if host.contains("tencentyun.com") {
+                    if !internal_proxies.contains(&host) {
+                        internal_proxies.push(host);
+                    }
+                } else if !public_proxies.contains(&host) {
+                    public_proxies.push(host);
+                }
+            }
+        }
+        let ordered_public = if let Some(h) = health {
+            order_candidates_by_health(&public_proxies, h, now)
+        } else {
+            public_proxies
+        };
+        let ordered_internal = if let Some(h) = health {
+            order_candidates_by_health(&internal_proxies, h, now)
+        } else {
+            internal_proxies
+        };
+        for proxy_host in ordered_public.into_iter().chain(ordered_internal) {
+            if health.is_some_and(|h| is_mirror_tripped(h, &proxy_host, now)) {
+                continue;
+            }
+            push_unique(ContainerImagePullCandidate {
+                pull_ref: format!("{proxy_host}/{}{}", parsed.repo_path, parsed.mirror_suffix),
+                mirror_host: Some(proxy_host),
+                cache_miss_tolerated: false,
+            });
+        }
+    } else if let Some(proxies) = collect_prefix_candidates(manifest).get(&parsed.registry) {
+        let ordered = if let Some(h) = health {
+            order_candidates_by_health(proxies, h, now)
+        } else {
+            proxies.clone()
+        };
+        for proxy_host in ordered {
+            if health.is_some_and(|h| is_mirror_tripped(h, &proxy_host, now)) {
+                continue;
+            }
+            push_unique(ContainerImagePullCandidate {
+                pull_ref: format!("{proxy_host}/{}{}", parsed.repo_path, parsed.mirror_suffix),
+                mirror_host: Some(proxy_host),
+                cache_miss_tolerated: false,
+            });
+        }
+    }
+
+    // 3. Direct canonical upstream fallback
+    push_unique(direct);
     out
 }
 
@@ -7009,5 +7295,159 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_container_image_pull_candidates_prioritizes_cn_mirrors_and_respects_breakers() {
+        let manifest = load_mirrors_manifest(None).unwrap();
+
+        // Official Docker Hub image in Mainland China: SWR ddn-k8s (library + short) -> CN proxies -> direct
+        let wp = resolve_container_image_pull_candidates(
+            "docker.io/library/wordpress:php8.3-apache",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            None,
+        );
+        assert!(wp.len() >= 4);
+        assert_eq!(
+            wp[0].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/wordpress:php8.3-apache"
+        );
+        assert_eq!(
+            wp[0].mirror_host.as_deref(),
+            Some("swr.cn-north-4.myhuaweicloud.com")
+        );
+        assert!(wp[0].cache_miss_tolerated);
+        assert_eq!(
+            wp[1].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/wordpress:php8.3-apache"
+        );
+        assert!(wp[1].cache_miss_tolerated);
+        assert!(wp.iter().any(|c| c.pull_ref == "docker.m.daocloud.io/library/wordpress:php8.3-apache"));
+        assert_eq!(
+            wp.last().unwrap().pull_ref,
+            "docker.io/library/wordpress:php8.3-apache"
+        );
+        assert!(wp.last().unwrap().mirror_host.is_none());
+
+        // Bare official image (redis:7-alpine) expands library/ + short name
+        let redis = resolve_container_image_pull_candidates(
+            "redis:7-alpine",
+            "china_mainland",
+            "auto",
+            &manifest,
+            None,
+        );
+        assert_eq!(
+            redis[0].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/redis:7-alpine"
+        );
+        assert_eq!(
+            redis[1].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/redis:7-alpine"
+        );
+        assert_eq!(redis.last().unwrap().pull_ref, "redis:7-alpine");
+
+        // Namespaced Docker Hub image (n8nio/n8n:1.72.1): only one ddn-k8s entry, no short official variant
+        let n8n = resolve_container_image_pull_candidates(
+            "docker.io/n8nio/n8n:1.72.1",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            None,
+        );
+        assert_eq!(
+            n8n[0].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/n8nio/n8n:1.72.1"
+        );
+        assert_eq!(
+            n8n.iter()
+                .filter(|c| c.mirror_host.as_deref() == Some("swr.cn-north-4.myhuaweicloud.com"))
+                .count(),
+            1
+        );
+        assert!(n8n.iter().any(|c| c.pull_ref == "docker.1ms.run/n8nio/n8n:1.72.1"));
+
+        // Non-DockerHub ghcr.io image gets ddn-k8s + ghcr prefix mirrors + direct
+        let ghcr = resolve_container_image_pull_candidates(
+            "ghcr.io/owner/app:1.0.0",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            None,
+        );
+        assert_eq!(
+            ghcr[0].pull_ref,
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/ghcr.io/owner/app:1.0.0"
+        );
+        assert!(ghcr.iter().any(|c| c.pull_ref == "ghcr.m.daocloud.io/owner/app:1.0.0"));
+        assert_eq!(ghcr.last().unwrap().pull_ref, "ghcr.io/owner/app:1.0.0");
+
+        // Digest-pinned image preserves digest suffix
+        let pinned = resolve_container_image_pull_candidates(
+            "postgres:16-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            None,
+        );
+        assert!(pinned[0].pull_ref.ends_with(
+            "/docker.io/library/postgres:16-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+
+        // Private localhost registry is NOT rewritten
+        let priv_reg = resolve_container_image_pull_candidates(
+            "localhost:5000/my/app:v1",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            None,
+        );
+        assert_eq!(priv_reg.len(), 1);
+        assert_eq!(priv_reg[0].pull_ref, "localhost:5000/my/app:v1");
+
+        // Global preset bypasses Mainland mirrors
+        let global = resolve_container_image_pull_candidates(
+            "docker.io/library/wordpress:php8.3-apache",
+            "china_mainland",
+            "global",
+            &manifest,
+            None,
+        );
+        assert_eq!(global.len(), 1);
+        assert!(global[0].mirror_host.is_none());
+
+        // Tripped mirror circuit breaker is skipped
+        let mut health = MirrorHealthState::default();
+        health.endpoints.insert(
+            canonical_mirror_health_key("docker.m.daocloud.io"),
+            MirrorEndpointHealth {
+                layer: "containers".into(),
+                region: "china_mainland".into(),
+                consecutive_failures: 5,
+                cooldown_until_unix: Some(current_unix_secs() + 600),
+                ..Default::default()
+            },
+        );
+        let filtered = resolve_container_image_pull_candidates(
+            "docker.io/n8nio/n8n:1.72.1",
+            "china_mainland",
+            "china_mainland",
+            &manifest,
+            Some(&health),
+        );
+        assert!(!filtered.iter().any(|c| c.mirror_host.as_deref() == Some("docker.m.daocloud.io")));
+
+        // 404 vs outage classifier
+        assert!(classify_container_pull_failure_is_not_found(
+            "Error response from daemon: manifest for swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/n8nio/n8n:1.72.1 not found: manifest unknown"
+        ));
+        assert!(!classify_container_pull_failure_is_not_found(
+            "failed to copy: dial tcp 104.21.24.221:443: i/o timeout"
+        ));
+        assert!(!classify_container_pull_failure_is_not_found(
+            "502 Bad Gateway: not found"
+        ));
     }
 }

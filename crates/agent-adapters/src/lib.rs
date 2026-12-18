@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 use wpmmcc_protocol::{AdapterChangePreview, AgentAdapterStatus};
 
@@ -880,7 +882,15 @@ fn inspect_entry_scoped(
         .for_current_os()
         .iter()
         .any(|d| expand_path_vars(d, home_dir).exists());
-    let installed_cli = entry.cli_names.iter().any(|c| binary_in_path(c));
+    let installed_cli = entry.cli_names.iter().any(|c| {
+        let Some(bin_path) = resolve_cli_binary_path(c, home_dir) else {
+            return false;
+        };
+        if entry.id == "cursor" && c == "cursor" && is_cursor_wrapper_shim(&bin_path) && !installed_desktop {
+            return false;
+        }
+        true
+    });
 
     // Check project-scoped MCP config first ONLY for adapters that actually support project scope.
     if let Some(pdir) = project_dir
@@ -2515,6 +2525,869 @@ fn binary_in_path(bin: &str) -> bool {
     false
 }
 
+/// Resolve an external CLI executable path across `PATH` and standard user-local bin dirs.
+pub fn resolve_cli_binary_path(bin: &str, home_dir: &Path) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    for rel in [".local/bin", ".cargo/bin", ".npm-global/bin", ".bun/bin", ".grok/bin"] {
+        let candidate = home_dir.join(rel);
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = PathBuf::from(sys);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for dir in dirs {
+        #[cfg(target_os = "windows")]
+        let p = dir.join(format!("{bin}.exe"));
+        #[cfg(not(target_os = "windows"))]
+        let p = dir.join(bin);
+        if p.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&p)
+                    && (meta.permissions().mode() & 0o111) == 0
+                {
+                    continue;
+                }
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Detect the 1.3 KB `~/.local/bin/cursor` shell wrapper shim that fails when Cursor IDE is absent.
+pub fn is_cursor_wrapper_shim(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 8192 {
+        return false;
+    }
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if f.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    text.starts_with("#!")
+        && (text.contains("No Cursor IDE installation found")
+            || (text.contains("find_cursor") && text.contains("cursor-agent")))
+}
+
+fn run_cli_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    home_dir: &Path,
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .env("HOME", home_dir)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 `{}` 失败: {e}", bin.display()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("读取 `{}` 输出失败: {e}", bin.display()))?;
+                return Ok((
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).to_string(),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("执行 `{}` 超时 ({}s)", bin.display(), timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("等待 `{}` 退出失败: {e}", bin.display())),
+        }
+    }
+}
+
+/// Separate binary discovery (`installed` / `version_check`) from non-interactive task execution readiness (`task_execution_supported`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExecutionPreflight {
+    pub agent_id: String,
+    pub installed: bool,
+    pub resolved_cli_name: Option<String>,
+    pub cli_path: Option<String>,
+    pub version_check: Option<String>,
+    pub is_wrapper_shim: bool,
+    pub auth_ok: bool,
+    pub task_execution_supported: bool,
+    /// `"ready"` | `"blocked"`
+    pub status: String,
+    pub blocked_reason: Option<String>,
+}
+
+fn first_nonempty_line(stdout: &str, stderr: &str) -> Option<String> {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(ToString::to_string)
+}
+
+fn cursor_ide_present(entry: &AdapterEntry, home_dir: &Path) -> bool {
+    let desktop_hit = entry
+        .desktop_paths
+        .for_current_os()
+        .iter()
+        .any(|d| expand_path_vars(d, home_dir).exists());
+    let mac_default = cfg!(target_os = "macos") && Path::new("/Applications/Cursor.app").exists();
+    desktop_hit || mac_default
+}
+
+/// Probe whether `agent_id` is installed, authenticated, and supports non-interactive task execution.
+pub fn probe_agent_execution_preflight(
+    agent_id: &str,
+    home_dir: &Path,
+    override_path: Option<&Path>,
+) -> AgentExecutionPreflight {
+    let registry = load_registry(override_path);
+    let Some(entry) = registry.into_iter().find(|a| a.id == agent_id) else {
+        return AgentExecutionPreflight {
+            agent_id: agent_id.to_string(),
+            installed: false,
+            resolved_cli_name: None,
+            cli_path: None,
+            version_check: None,
+            is_wrapper_shim: false,
+            auth_ok: false,
+            task_execution_supported: false,
+            status: "blocked".to_string(),
+            blocked_reason: Some(format!("未知的 Agent 适配器 `{agent_id}`")),
+        };
+    };
+
+    if entry.cli_names.is_empty() {
+        return AgentExecutionPreflight {
+            agent_id: entry.id,
+            installed: entry
+                .desktop_paths
+                .for_current_os()
+                .iter()
+                .any(|d| expand_path_vars(d, home_dir).exists()),
+            resolved_cli_name: None,
+            cli_path: None,
+            version_check: None,
+            is_wrapper_shim: false,
+            auth_ok: false,
+            task_execution_supported: false,
+            status: "blocked".to_string(),
+            blocked_reason: Some("该适配器无独立非交互 CLI 入口，不支持自动任务执行".to_string()),
+        };
+    }
+
+    let mut found: Option<(String, PathBuf)> = None;
+    for cli in &entry.cli_names {
+        if let Some(p) = resolve_cli_binary_path(cli, home_dir) {
+            found = Some((cli.clone(), p));
+            break;
+        }
+    }
+
+    let Some((cli_name, cli_path)) = found else {
+        return AgentExecutionPreflight {
+            agent_id: entry.id,
+            installed: false,
+            resolved_cli_name: None,
+            cli_path: None,
+            version_check: None,
+            is_wrapper_shim: false,
+            auth_ok: false,
+            task_execution_supported: false,
+            status: "blocked".to_string(),
+            blocked_reason: Some(format!(
+                "未安装外部 Agent CLI ({})",
+                entry.cli_names.join(" / ")
+            )),
+        };
+    };
+
+    let cli_path_str = cli_path.to_string_lossy().to_string();
+
+    if entry.id == "cursor" && is_cursor_wrapper_shim(&cli_path) && !cursor_ide_present(&entry, home_dir) {
+        return AgentExecutionPreflight {
+            agent_id: entry.id,
+            installed: false,
+            resolved_cli_name: Some(cli_name),
+            cli_path: Some(cli_path_str),
+            version_check: None,
+            is_wrapper_shim: true,
+            auth_ok: false,
+            task_execution_supported: false,
+            status: "blocked".to_string(),
+            blocked_reason: Some(
+                "检测到 cursor 为依赖 Cursor IDE 的 1.3KB 包装脚本，本机未安装 Cursor IDE，不能作为独立执行器".to_string(),
+            ),
+        };
+    }
+
+    let version_check = match run_cli_with_timeout(&cli_path, &["--version"], home_dir, Duration::from_secs(5)) {
+        Ok((true, out, err)) => first_nonempty_line(&out, &err),
+        Ok((false, out, err)) => first_nonempty_line(&out, &err),
+        Err(_) => None,
+    };
+
+    let (auth_ok, blocked_reason) = match entry.id.as_str() {
+        "antigravity" => {
+            let has_env_key = ["ANTIGRAVITY_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+                .iter()
+                .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+            let has_cli_state = home_dir.join(".gemini/antigravity-cli/settings.json").is_file()
+                && home_dir.join(".gemini/antigravity-cli/installation_id").is_file();
+            if version_check.is_some() && (has_env_key || has_cli_state) {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("Antigravity (agy) 未检测到有效登录态或 API 密钥".to_string()),
+                )
+            }
+        }
+        "factory-droid" => {
+            let has_env_key = std::env::var("FACTORY_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            let has_auth_file = home_dir.join(".factory/auth.json").is_file()
+                || home_dir.join(".factory/credentials.json").is_file();
+            let has_custom_models =
+                has_factory_custom_models(&home_dir.join(".factory/settings.json"));
+            if has_env_key || has_auth_file || has_custom_models {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("Factory Droid (droid) 未登录且未设置 FACTORY_API_KEY 或 ~/.factory/settings.json customModels，非交互执行受阻".to_string()),
+                )
+            }
+        }
+        "grok" => {
+            let has_env_key = std::env::var("XAI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("GROK_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+            if has_env_key {
+                (true, None)
+            } else {
+                match run_cli_with_timeout(&cli_path, &["whoami"], home_dir, Duration::from_secs(5)) {
+                    Ok((true, out, err))
+                        if !out.to_lowercase().contains("not logged in")
+                            && !err.to_lowercase().contains("not signed in")
+                            && !out.trim().is_empty() =>
+                    {
+                        (true, None)
+                    }
+                    _ => (
+                        false,
+                        Some("Grok CLI (grok) 未登录 (`grok whoami`: Not logged in)".to_string()),
+                    ),
+                }
+            }
+        }
+        "cursor" => {
+            let agent_bin = resolve_cli_binary_path("agent", home_dir);
+            if let Some(ab) = agent_bin {
+                match run_cli_with_timeout(&ab, &["whoami"], home_dir, Duration::from_secs(5)) {
+                    Ok((true, out, _))
+                        if !out.to_lowercase().contains("not logged in") && !out.trim().is_empty() =>
+                    {
+                        (true, None)
+                    }
+                    _ => (
+                        false,
+                        Some("Cursor Agent CLI 未登录或缺少有效 Cursor IDE 凭据".to_string()),
+                    ),
+                }
+            } else {
+                (
+                    false,
+                    Some("未检测到可用的 cursor-agent 认证凭据".to_string()),
+                )
+            }
+        }
+        "claude-code" => {
+            let has_auth = std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || home_dir.join(".claude/.credentials.json").is_file()
+                || has_claude_settings_auth(&home_dir.join(".claude/settings.json"));
+            if has_auth {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("Claude Code 未配置 ANTHROPIC_API_KEY、~/.claude/.credentials.json 或 ~/.claude/settings.json env/apiKeyHelper".to_string()),
+                )
+            }
+        }
+        "codex" => {
+            let has_auth = std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("CODEX_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || home_dir.join(".codex/auth.json").is_file()
+                || has_codex_custom_provider_auth(&home_dir.join(".codex/config.toml"));
+            if has_auth {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("Codex CLI 未配置 OPENAI_API_KEY、~/.codex/auth.json 或 ~/.codex/config.toml model_providers".to_string()),
+                )
+            }
+        }
+        "opencode" => {
+            let has_auth = std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("OPENROUTER_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || home_dir.join(".local/share/opencode/auth.json").is_file()
+                || has_opencode_provider_auth(&home_dir.join(".config/opencode/opencode.jsonc"))
+                || has_opencode_provider_auth(&home_dir.join(".config/opencode/opencode.json"));
+            if has_auth {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("OpenCode 未配置 provider (~/.config/opencode/opencode.jsonc|json)、~/.local/share/opencode/auth.json 或 API Key".to_string()),
+                )
+            }
+        }
+        _ => (
+            false,
+            Some(format!(
+                "适配器 `{}` 暂未开通非交互无头任务执行通道",
+                entry.id
+            )),
+        ),
+    };
+
+    let task_execution_supported = version_check.is_some() && auth_ok;
+    AgentExecutionPreflight {
+        agent_id: entry.id,
+        installed: true,
+        resolved_cli_name: Some(cli_name),
+        cli_path: Some(cli_path_str),
+        version_check,
+        is_wrapper_shim: false,
+        auth_ok,
+        task_execution_supported,
+        status: if task_execution_supported {
+            "ready".to_string()
+        } else {
+            "blocked".to_string()
+        },
+        blocked_reason,
+    }
+}
+
+/// Probe execution readiness for every adapter declared in `agent-adapters.json`.
+pub fn probe_all_agents_execution_preflight(
+    home_dir: &Path,
+    override_path: Option<&Path>,
+) -> Vec<AgentExecutionPreflight> {
+    load_registry(override_path)
+        .into_iter()
+        .map(|entry| probe_agent_execution_preflight(&entry.id, home_dir, override_path))
+        .collect()
+}
+
+fn has_factory_custom_models(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let clean = strip_json_comments(&raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) else {
+        return false;
+    };
+    val.get("customModels")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|entry| {
+                entry
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && entry
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+}
+
+fn has_claude_settings_auth(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let clean = strip_json_comments(&raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) else {
+        return false;
+    };
+    let has_env_token = val
+        .get("env")
+        .and_then(|v| v.as_object())
+        .is_some_and(|env_obj| {
+            env_obj
+                .get("ANTHROPIC_API_KEY")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+                || env_obj
+                    .get("ANTHROPIC_AUTH_TOKEN")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+        });
+    let has_helper = val
+        .get("apiKeyHelper")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    has_env_token || has_helper
+}
+
+fn has_codex_custom_provider_auth(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    doc.get("model_providers")
+        .and_then(|item| item.as_table_like())
+        .is_some_and(|tbl| !tbl.is_empty())
+}
+
+fn has_opencode_provider_auth(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let clean = strip_json_comments(&raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&clean) else {
+        return false;
+    };
+    val.get("provider")
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| !obj.is_empty())
+}
+
+fn sanitize_slug_segment(slug: &str) -> Result<String, String> {
+    let cleaned: String = slug
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        return Err("扩展标识符 (slug) 为空或包含非法字符".to_string());
+    }
+    Ok(cleaned)
+}
+
+fn resolve_agent_skill_target_path(
+    entry: &AdapterEntry,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    slug: &str,
+    scope: &str,
+) -> Result<(PathBuf, bool), String> {
+    let safe_slug = sanitize_slug_segment(slug)?;
+    let is_project = scope.trim().eq_ignore_ascii_case("project");
+    if is_project {
+        let pdir = project_dir.ok_or_else(|| "项目级扩展安装需要指定项目目录".to_string())?;
+        let p = match entry.id.as_str() {
+            "claude-code" => pdir.join(".claude/skills").join(&safe_slug).join("SKILL.md"),
+            "codex" => pdir.join(".codex/skills").join(&safe_slug).join("SKILL.md"),
+            "gemini-cli" => pdir.join(".gemini/skills").join(&safe_slug).join("SKILL.md"),
+            "antigravity" => pdir
+                .join(".agents/skills")
+                .join(&safe_slug)
+                .join("SKILL.md"),
+            "cursor" => pdir.join(".cursor/rules").join(format!("{safe_slug}.mdc")),
+            _ => pdir.join(".agents/skills").join(&safe_slug).join("SKILL.md"),
+        };
+        return Ok((p, true));
+    }
+
+    let base_dir = if let Some(raw_skills) = entry.skills_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = if raw_skills.starts_with("~/")
+            || raw_skills.starts_with('%')
+            || raw_skills.starts_with("$HOME")
+            || Path::new(raw_skills).is_absolute()
+        {
+            expand_path_vars(raw_skills, home_dir)
+        } else {
+            home_dir.join(raw_skills)
+        };
+        if resolved.file_name().and_then(|s| s.to_str()) == Some("wpmmcc-dev") {
+            resolved.parent().unwrap_or(&resolved).to_path_buf()
+        } else {
+            resolved
+        }
+    } else {
+        home_dir.join(".agents/skills")
+    };
+    Ok((base_dir.join(&safe_slug).join("SKILL.md"), false))
+}
+
+/// Atomically install or upgrade a verified `SKILL.md` (or `.mdc`) into a target Agent's real skills path.
+#[allow(clippy::too_many_arguments)]
+pub fn install_skill_for_agent(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    agent_id: &str,
+    slug: &str,
+    content: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let (target, is_project) =
+        resolve_agent_skill_target_path(&entry, home_dir, project_dir, slug, scope)?;
+    let resolved = if is_project {
+        let root = project_dir.ok_or_else(|| "缺少项目目录".to_string())?;
+        resolve_project_target(root, &target)?
+    } else {
+        resolve_global_write_target(&target)?
+    };
+    backup_if_exists(&resolved, backups_dir, agent_id)?;
+    let policy = match (is_project, project_dir) {
+        (true, Some(root)) => WritePolicy::Project { root },
+        _ => WritePolicy::GlobalAux,
+    };
+    atomic_write_with_policy(&target, content, policy)?;
+    Ok(target)
+}
+
+/// Cleanly uninstall a mounted `SKILL.md` (or `.mdc`) from a target Agent's path without affecting sibling skills.
+pub fn remove_skill_for_agent(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    agent_id: &str,
+    slug: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let (target, is_project) =
+        resolve_agent_skill_target_path(&entry, home_dir, project_dir, slug, scope)?;
+    let resolved = if is_project {
+        let root = project_dir.ok_or_else(|| "缺少项目目录".to_string())?;
+        resolve_project_target(root, &target)?
+    } else {
+        resolve_global_write_target(&target)?
+    };
+    if !resolved.is_file() {
+        return Ok(None);
+    }
+    backup_if_exists(&resolved, backups_dir, agent_id)?;
+    fs::remove_file(&resolved)
+        .map_err(|e| format!("删除 Agent Skill 文件失败 ({}): {e}", resolved.display()))?;
+    if resolved.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+        && let Some(parent) = resolved.parent()
+    {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(Some(resolved))
+}
+
+fn upsert_json_mcp_value(
+    existing: &str,
+    root_key: &str,
+    server_key: &str,
+    entry_val: &serde_json::Value,
+) -> Result<String, String> {
+    let mut root: serde_json::Value = if existing.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        let clean = strip_json_comments(existing);
+        serde_json::from_str(&clean).map_err(|e| format!("解析 JSON 配置失败: {e}"))?
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "配置根节点必须是 JSON 对象".to_string())?;
+    let servers = obj
+        .entry(root_key.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let servers_map = servers
+        .as_object_mut()
+        .ok_or_else(|| format!("节点 `{root_key}` 必须是 JSON 对象"))?;
+
+    if (existing.contains("//") || existing.contains("/*"))
+        && let Some(spliced) =
+            try_surgical_jsonc_upsert(existing, root_key, server_key, entry_val)
+    {
+        return Ok(spliced);
+    }
+
+    servers_map.insert(server_key.to_string(), entry_val.clone());
+    serde_json::to_string_pretty(&root)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| e.to_string())
+}
+
+fn upsert_toml_mcp_value(
+    existing: &str,
+    root_key: &str,
+    server_key: &str,
+    entry_val: &serde_json::Value,
+) -> Result<String, String> {
+    let mut doc = if existing.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        existing
+            .parse::<DocumentMut>()
+            .map_err(|e| format!("解析 TOML 配置失败: {e}"))?
+    };
+    if !doc.contains_key(root_key) {
+        doc[root_key] = Item::Table(Table::new());
+    }
+    let mut srv = Table::new();
+    if let Some(obj) = entry_val.as_object() {
+        if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
+            srv["command"] = toml_edit::value(cmd.to_string());
+        }
+        if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
+            let mut arr = Array::new();
+            for a in args {
+                if let Some(s) = a.as_str() {
+                    arr.push(s);
+                }
+            }
+            srv["args"] = Item::Value(TomlValue::Array(arr));
+        }
+        if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+            srv["url"] = toml_edit::value(url.to_string());
+        }
+        if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
+            srv["type"] = toml_edit::value(ty.to_string());
+        }
+    }
+    let root_tbl = doc[root_key]
+        .as_table_mut()
+        .ok_or_else(|| format!("TOML 节点 `{root_key}` 不是表"))?;
+    root_tbl.insert(server_key, Item::Table(srv));
+    Ok(doc.to_string())
+}
+
+fn resolve_agent_mcp_extension_target(
+    entry: &AdapterEntry,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    scope: &str,
+) -> Result<(PathBuf, PathBuf, bool), String> {
+    let is_project = scope.trim().eq_ignore_ascii_case("project");
+    if is_project {
+        if entry.mcp.scope.as_deref() == Some("global_only") {
+            return Err(format!(
+                "适配器 `{}` 仅支持全局安装 (global_only)",
+                entry.id
+            ));
+        }
+        let pdir = project_dir.ok_or_else(|| "项目级 MCP 扩展安装需要指定项目目录".to_string())?;
+        let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
+        let target = pdir.join(target_rel);
+        let safe = resolve_project_target(pdir, &target)?;
+        Ok((target, safe, true))
+    } else {
+        if entry.mcp.scope.as_deref() == Some("project") {
+            return Err(format!("适配器 `{}` 仅支持项目级安装 (project)", entry.id));
+        }
+        let target = resolve_global_mcp_path(entry, home_dir)
+            .ok_or_else(|| format!("`{}` 未声明全局 MCP 配置文件路径", entry.id))?;
+        let safe = resolve_global_write_target(&target)?;
+        Ok((target, safe, false))
+    }
+}
+
+/// Surgically install or upgrade an MCP extension entry into a target Agent's config without
+/// disturbing existing unrelated MCP servers or user settings.
+#[allow(clippy::too_many_arguments)]
+pub fn install_mcp_extension_for_agent(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    agent_id: &str,
+    server_key: &str,
+    server_spec: &serde_json::Value,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let safe_key = sanitize_slug_segment(server_key)?;
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let (target_path, safe_target, is_project) =
+        resolve_agent_mcp_extension_target(&entry, home_dir, project_dir, scope)?;
+
+    backup_if_exists(&safe_target, backups_dir, agent_id)?;
+    let existing = fs::read_to_string(&safe_target).unwrap_or_default();
+
+    let formatted_val = if entry.id == "opencode" {
+        if let Some(url) = server_spec.get("url").and_then(|v| v.as_str()) {
+            serde_json::json!({ "type": "remote", "url": url })
+        } else {
+            let mut cmd = Vec::new();
+            if let Some(c) = server_spec.get("command").and_then(|v| v.as_str()) {
+                cmd.push(c.to_string());
+            }
+            if let Some(args) = server_spec.get("args").and_then(|v| v.as_array()) {
+                for a in args {
+                    if let Some(s) = a.as_str() {
+                        cmd.push(s.to_string());
+                    }
+                }
+            }
+            serde_json::json!({ "type": "local", "command": cmd })
+        }
+    } else {
+        server_spec.clone()
+    };
+
+    let updated = match entry.mcp.format.as_str() {
+        "toml" => upsert_toml_mcp_value(&existing, &entry.mcp.root_key, &safe_key, &formatted_val)?,
+        _ => upsert_json_mcp_value(&existing, &entry.mcp.root_key, &safe_key, &formatted_val)?,
+    };
+
+    let policy = match (is_project, project_dir) {
+        (true, Some(root)) => WritePolicy::Project { root },
+        _ => WritePolicy::GlobalConfig,
+    };
+    atomic_write_with_policy(&target_path, &updated, policy)?;
+    Ok(target_path)
+}
+
+/// Surgically remove only `server_key` from a target Agent's MCP config, preserving all other entries.
+pub fn remove_mcp_extension_for_agent(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    agent_id: &str,
+    server_key: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let safe_key = sanitize_slug_segment(server_key)?;
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let (target_path, safe_target, is_project) =
+        resolve_agent_mcp_extension_target(&entry, home_dir, project_dir, scope)?;
+    if !safe_target.is_file() {
+        return Ok(None);
+    }
+
+    backup_if_exists(&safe_target, backups_dir, agent_id)?;
+    let existing = fs::read_to_string(&safe_target).map_err(|e| e.to_string())?;
+    let updated = match entry.mcp.format.as_str() {
+        "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, &safe_key)?,
+        _ => remove_json_mcp(
+            &existing,
+            &entry.mcp.root_key,
+            &safe_key,
+            entry.id == "opencode",
+        )?,
+    };
+    if updated == existing {
+        return Ok(None);
+    }
+    let policy = match (is_project, project_dir) {
+        (true, Some(root)) => WritePolicy::Project { root },
+        _ => WritePolicy::GlobalConfig,
+    };
+    atomic_write_with_policy(&target_path, &updated, policy)?;
+    Ok(Some(target_path))
+}
+
+/// Verify that the target Agent recognizes the installed skill/MCP/plugin without syntax errors.
+pub fn verify_agent_recognizes_extension(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    agent_id: &str,
+    kind: &str,
+    slug: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<String, String> {
+    let safe_slug = sanitize_slug_segment(slug)?;
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+
+    match kind {
+        "mcp_stdio" | "mcp_http" => {
+            let (target_path, safe_target, is_project) =
+                resolve_agent_mcp_extension_target(&entry, home_dir, project_dir, scope)?;
+            let content = fs::read_to_string(&safe_target).map_err(|e| {
+                format!("读取已写入 MCP 配置 `{}` 失败: {e}", target_path.display())
+            })?;
+            if !has_wpmmcc_entry(&content, &entry.mcp.format, &entry.mcp.root_key, &safe_slug) {
+                return Err(format!(
+                    "目标 Agent `{agent_id}` 配置 `{}` 中未找到扩展条目 `{safe_slug}`",
+                    target_path.display()
+                ));
+            }
+            if !is_project
+                && agent_id == "antigravity"
+                && let Some(agy_bin) = resolve_cli_binary_path("agy", home_dir)
+                && let Ok((true, out, _)) =
+                    run_cli_with_timeout(&agy_bin, &["mcp", "list"], home_dir, Duration::from_secs(5))
+                && out.contains(&safe_slug)
+            {
+                return Ok(format!("agy mcp list verified `{safe_slug}` in {}", target_path.display()));
+            }
+            Ok(format!(
+                "parsed {} config `{}` containing `{safe_slug}`",
+                entry.mcp.format,
+                target_path.display()
+            ))
+        }
+        _ => {
+            let (skill_path, _) =
+                resolve_agent_skill_target_path(&entry, home_dir, project_dir, &safe_slug, scope)?;
+            let raw = fs::read_to_string(&skill_path).map_err(|e| {
+                format!("读取已安装 Skill `{}` 失败: {e}", skill_path.display())
+            })?;
+            if raw.trim().is_empty() {
+                return Err(format!("已安装的 Skill `{}` 内容为空", skill_path.display()));
+            }
+            Ok(format!("verified skill file at {}", skill_path.display()))
+        }
+    }
+}
+
 fn strip_json_comments(input: &str) -> String {
     let mut no_comments = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -2730,8 +3603,10 @@ mod tests {
         // Corrupt override cleanly falls back to embedded adapters list
         fs::write(&override_path, "{broken json").unwrap();
         let fallback = scan_agents_with_override(&home, &mcp_bin, Some(&override_path));
-        assert_eq!(fallback.len(), 16);
+        assert_eq!(fallback.len(), 17);
         assert!(fallback.iter().any(|a| a.id == "antigravity"));
+        assert!(fallback.iter().any(|a| a.id == "factory-droid"));
+        assert!(fallback.iter().any(|a| a.id == "grok"));
         assert!(fallback.iter().any(|a| a.id == "claude-code"));
         assert!(fallback.iter().any(|a| a.id == "codex"));
         assert!(fallback.iter().any(|a| a.id == "trae"));
@@ -3138,11 +4013,11 @@ mod tests {
     }
 
     #[test]
-    fn p0_9_all_16_adapters_load_and_claude_desktop_resolves_os_specific_paths() {
-        let home = temp_dir("all-16");
+    fn p0_9_all_17_adapters_load_and_claude_desktop_resolves_os_specific_paths() {
+        let home = temp_dir("all-17");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
         let adapters = scan_agents(&home, &mcp_bin);
-        assert_eq!(adapters.len(), 16);
+        assert_eq!(adapters.len(), 17);
 
         for expected_id in [
             "codebuddy",
@@ -3153,6 +4028,7 @@ mod tests {
             "claude-code",
             "codex",
             "factory-droid",
+            "grok",
             "opencode",
             "cursor",
             "vscode",
@@ -4332,5 +5208,506 @@ mod tests {
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn r11_cursor_wrapper_shim_and_missing_cli_preflight_fail_closed_as_blocked() {
+        let home = temp_dir("r11-preflight");
+        let shim_dir = home.join(".local/bin");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let shim_cursor = shim_dir.join("cursor");
+        fs::write(
+            &shim_cursor,
+            "#!/bin/sh\necho \"Error: No Cursor IDE installation found.\" 1>&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim_cursor, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_cursor_wrapper_shim(&shim_cursor));
+
+        if !Path::new("/Applications/Cursor.app").exists() {
+            let cur_pf = probe_agent_execution_preflight("cursor", &home, None);
+            assert_eq!(cur_pf.status, "blocked");
+            assert!(!cur_pf.task_execution_supported);
+        }
+
+        let missing_claude = probe_agent_execution_preflight("claude-code", &home, None);
+        if missing_claude.cli_path.is_none() {
+            assert!(!missing_claude.installed);
+            assert!(!missing_claude.task_execution_supported);
+            assert_eq!(missing_claude.status, "blocked");
+        }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn r15_extension_install_upgrade_verify_and_uninstall_preserve_existing_mcp_servers() {
+        let home = temp_dir("r15-ext-home");
+        let project = temp_dir("r15-ext-proj");
+        let backups = home.join("backups");
+        let cfg_path = home.join(".gemini/config/mcp_config.json");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "user-existing": { "command": "uvx", "args": ["keep-me"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let installed = install_mcp_extension_for_agent(
+            &home,
+            Some(&project),
+            &backups,
+            "antigravity",
+            "mcp-server-filesystem",
+            &serde_json::json!({ "type": "stdio", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"] }),
+            "global",
+            None,
+        )
+        .unwrap();
+        assert_eq!(installed, cfg_path);
+        let ver = verify_agent_recognizes_extension(
+            &home,
+            Some(&project),
+            "antigravity",
+            "mcp_stdio",
+            "mcp-server-filesystem",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert!(ver.contains("mcp-server-filesystem"));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(parsed["mcpServers"]["user-existing"].is_object());
+        assert!(parsed["mcpServers"]["mcp-server-filesystem"].is_object());
+
+        let skill_p = install_skill_for_agent(
+            &home,
+            Some(&project),
+            &backups,
+            "antigravity",
+            "frontend-design",
+            "---\nname: frontend-design\n---\n# Frontend\n",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert!(skill_p.is_file());
+
+        let removed = remove_mcp_extension_for_agent(
+            &home,
+            Some(&project),
+            &backups,
+            "antigravity",
+            "mcp-server-filesystem",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert!(removed.is_some());
+        let after_rm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(after_rm["mcpServers"]["user-existing"].is_object());
+        assert!(after_rm["mcpServers"].get("mcp-server-filesystem").is_none());
+
+        remove_skill_for_agent(
+            &home,
+            Some(&project),
+            &backups,
+            "antigravity",
+            "frontend-design",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert!(!skill_p.exists());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn custom_provider_preflight_isolated_home_positive_and_negative() {
+        let home = temp_dir("preflight-custom-home");
+        let empty_home = temp_dir("preflight-empty-home");
+
+        // Negative checks on isolated empty HOME (skip assertions that depend on ambient env vars
+        // if an API key is set in the runner environment, otherwise verify blocked).
+        let droid_empty = probe_agent_execution_preflight("factory-droid", &empty_home, None);
+        if droid_empty.installed
+            && std::env::var("FACTORY_API_KEY").map_or(true, |v| v.trim().is_empty())
+        {
+            assert!(!droid_empty.auth_ok);
+            assert_eq!(droid_empty.status, "blocked");
+        }
+        let opencode_empty = probe_agent_execution_preflight("opencode", &empty_home, None);
+        if opencode_empty.installed
+            && std::env::var("OPENAI_API_KEY").map_or(true, |v| v.trim().is_empty())
+            && std::env::var("ANTHROPIC_API_KEY").map_or(true, |v| v.trim().is_empty())
+            && std::env::var("OPENROUTER_API_KEY").map_or(true, |v| v.trim().is_empty())
+        {
+            assert!(!opencode_empty.auth_ok);
+            assert_eq!(opencode_empty.status, "blocked");
+        }
+
+        // Invalid / empty customModels in ~/.factory/settings.json must stay false
+        fs::create_dir_all(empty_home.join(".factory")).unwrap();
+        fs::write(
+            empty_home.join(".factory/settings.json"),
+            r#"{"customModels":[{"baseUrl":"","model":"m"}]}"#,
+        )
+        .unwrap();
+        assert!(!has_factory_custom_models(
+            &empty_home.join(".factory/settings.json")
+        ));
+
+        // Positive helper & preflight checks in isolated temp HOME (no real $HOME touched)
+        fs::create_dir_all(home.join(".factory")).unwrap();
+        fs::write(
+            home.join(".factory/settings.json"),
+            serde_json::json!({
+                "customModels": [
+                    {
+                        "id": "custom:test-luna",
+                        "model": "gpt-6-luna",
+                        "baseUrl": "http://127.0.0.1:18080/v1",
+                        "apiKey": "dummy-local-key"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_factory_custom_models(
+            &home.join(".factory/settings.json")
+        ));
+
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:18080",
+                    "ANTHROPIC_AUTH_TOKEN": "dummy-local-token",
+                    "ANTHROPIC_MODEL": "gpt-6-luna"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(has_claude_settings_auth(&home.join(".claude/settings.json")));
+
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            r#"
+model = "gpt-6-luna"
+model_provider = "local_relay"
+
+[model_providers.local_relay]
+name = "Local Relay"
+base_url = "http://127.0.0.1:18080/v1"
+wire_api = "responses"
+"#,
+        )
+        .unwrap();
+        assert!(has_codex_custom_provider_auth(
+            &home.join(".codex/config.toml")
+        ));
+
+        fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        fs::write(
+            home.join(".config/opencode/opencode.jsonc"),
+            r#"{
+  // Local relay provider config
+  "$schema": "https://opencode.ai/config.json",
+  "model": "relay/gpt-6-luna",
+  "provider": {
+    "relay": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:18080/v1" },
+    },
+  },
+}"#,
+        )
+        .unwrap();
+        assert!(has_opencode_provider_auth(
+            &home.join(".config/opencode/opencode.jsonc")
+        ));
+
+        for agent_id in ["factory-droid", "claude-code", "codex", "opencode"] {
+            let probe = probe_agent_execution_preflight(agent_id, &home, None);
+            if probe.installed && probe.version_check.is_some() {
+                assert!(probe.auth_ok, "expected auth_ok for {agent_id}: {probe:?}");
+                assert!(
+                    probe.task_execution_supported,
+                    "expected task_execution_supported for {agent_id}: {probe:?}"
+                );
+                assert_eq!(probe.status, "ready");
+            }
+        }
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(empty_home);
+    }
+
+    #[test]
+    fn surgical_mcp_install_and_uninstall_preserve_custom_provider_configs() {
+        let home = temp_dir("surgical-custom-home");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        fs::create_dir_all(mcp_bin.parent().unwrap()).unwrap();
+        fs::write(&mcp_bin, "#!/bin/sh\necho ok\n").unwrap();
+
+        // 1. OpenCode JSONC with comments + provider + model/small_model
+        fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        let opencode_path = home.join(".config/opencode/opencode.jsonc");
+        fs::write(
+            &opencode_path,
+            r#"{
+  // Keep this comment and provider intact
+  "$schema": "https://opencode.ai/config.json",
+  "model": "relay/gpt-6-luna",
+  "small_model": "relay/gpt-5.6-terra",
+  "provider": {
+    "relay": {
+      "npm": "@ai-sdk/openai-compatible",
+      "models": { "gpt-6-luna": { "name": "gpt-6-luna" } }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], "opencode", "global", None)
+            .unwrap();
+        let after_install = fs::read_to_string(&opencode_path).unwrap();
+        assert!(after_install.contains("// Keep this comment and provider intact"));
+        assert!(after_install.contains("wpmmcc-dev-mcp"));
+        assert!(has_opencode_provider_auth(&opencode_path));
+
+        uninstall_adapter_scoped(&home, None, &backups, "opencode", "global", None).unwrap();
+        let after_uninstall = fs::read_to_string(&opencode_path).unwrap();
+        assert!(after_uninstall.contains("// Keep this comment and provider intact"));
+        assert!(!after_uninstall.contains("wpmmcc-dev-mcp"));
+        let parsed_oc: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&after_uninstall)).unwrap();
+        assert_eq!(parsed_oc["model"], "relay/gpt-6-luna");
+        assert_eq!(parsed_oc["small_model"], "relay/gpt-5.6-terra");
+        assert!(parsed_oc["provider"]["relay"].is_object());
+
+        // 2. Codex TOML with model_providers + existing user mcp_servers
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let codex_path = home.join(".codex/config.toml");
+        fs::write(
+            &codex_path,
+            r#"model = "gpt-6-luna"
+model_provider = "relay"
+
+[model_providers.relay]
+name = "Local Relay"
+base_url = "http://127.0.0.1:18080/v1"
+wire_api = "responses"
+
+[mcp_servers.user_keep]
+command = "npx"
+args = ["keep"]
+"#,
+        )
+        .unwrap();
+
+        install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], "codex", "global", None)
+            .unwrap();
+        let codex_installed = fs::read_to_string(&codex_path).unwrap();
+        assert!(codex_installed.contains("model_providers.relay"));
+        assert!(codex_installed.contains("wpmmcc-dev-mcp"));
+        assert!(codex_installed.contains("user_keep"));
+
+        uninstall_adapter_scoped(&home, None, &backups, "codex", "global", None).unwrap();
+        let codex_removed = fs::read_to_string(&codex_path).unwrap();
+        assert!(codex_removed.contains("model_providers.relay"));
+        assert!(codex_removed.contains("user_keep"));
+        assert!(!codex_removed.contains("wpmmcc-dev-mcp"));
+        assert!(has_codex_custom_provider_auth(&codex_path));
+
+        // 3. Claude Code (~/.claude.json) preserving hasCompletedOnboarding while ~/.claude/settings.json stays untouched
+        let claude_json = home.join(".claude.json");
+        fs::write(
+            &claude_json,
+            serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "mcpServers": {
+                    "user-mcp": { "command": "uvx", "args": ["stay"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install_adapter_scoped(
+            &home,
+            None,
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-code",
+            "global",
+            None,
+        )
+        .unwrap();
+        let claude_after_in: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(claude_after_in["hasCompletedOnboarding"], true);
+        assert!(claude_after_in["mcpServers"]["user-mcp"].is_object());
+        assert!(claude_after_in["mcpServers"]["wpmmcc-dev"].is_object());
+
+        uninstall_adapter_scoped(&home, None, &backups, "claude-code", "global", None).unwrap();
+        let claude_after_out: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(claude_after_out["hasCompletedOnboarding"], true);
+        assert!(claude_after_out["mcpServers"]["user-mcp"].is_object());
+        assert!(claude_after_out["mcpServers"].get("wpmmcc-dev").is_none());
+
+        // 4. Factory Droid (~/.factory/mcp.json) preserving existing MCP servers while ~/.factory/settings.json is untouched
+        fs::create_dir_all(home.join(".factory")).unwrap();
+        let droid_mcp = home.join(".factory/mcp.json");
+        fs::write(
+            &droid_mcp,
+            serde_json::json!({
+                "mcpServers": {
+                    "existing-droid-mcp": { "command": "npx", "args": ["keep"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install_adapter_scoped(
+            &home,
+            None,
+            &backups,
+            &mcp_bin,
+            &[],
+            "factory-droid",
+            "global",
+            None,
+        )
+        .unwrap();
+        let droid_after_in: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&droid_mcp).unwrap()).unwrap();
+        assert!(droid_after_in["mcpServers"]["wpmmcc-dev"].is_object());
+        uninstall_adapter_scoped(&home, None, &backups, "factory-droid", "global", None).unwrap();
+        let droid_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&droid_mcp).unwrap()).unwrap();
+        assert!(droid_after["mcpServers"]["existing-droid-mcp"].is_object());
+        assert!(droid_after["mcpServers"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    #[ignore = "Live verification against real $HOME (run only when backed up externally)"]
+    fn live_real_home_preflight_and_surgical_mcp_roundtrip() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .expect("real HOME must resolve");
+        let all = probe_all_agents_execution_preflight(&home, None);
+        for required in ["antigravity", "factory-droid", "codex", "claude-code", "opencode"] {
+            let entry = all
+                .iter()
+                .find(|p| p.agent_id == required)
+                .unwrap_or_else(|| panic!("missing adapter {required}"));
+            assert_eq!(
+                entry.status, "ready",
+                "expected {required} ready on real HOME, got: {entry:?}"
+            );
+        }
+
+        let tmp = temp_dir("live-mcp-bk");
+        let backups = tmp.join("backups");
+        let mcp_bin = tmp.join("wpmmcc-dev-mcp");
+        fs::write(&mcp_bin, "#!/bin/sh\necho ok\n").unwrap();
+
+        let factory_settings_before = fs::read(home.join(".factory/settings.json")).unwrap();
+        let claude_settings_before = fs::read(home.join(".claude/settings.json")).unwrap();
+        let codex_cfg_before: toml_edit::DocumentMut =
+            fs::read_to_string(home.join(".codex/config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        let opencode_before: serde_json::Value = serde_json::from_str(&strip_json_comments(
+            &fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap(),
+        ))
+        .unwrap();
+
+        for agent_id in ["factory-droid", "codex", "claude-code", "opencode"] {
+            install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], agent_id, "global", None)
+                .unwrap_or_else(|e| panic!("install {agent_id} failed: {e}"));
+        }
+
+        // Verify custom fields remain 100% intact immediately after MCP injection
+        assert_eq!(
+            fs::read(home.join(".factory/settings.json")).unwrap(),
+            factory_settings_before
+        );
+        assert_eq!(
+            fs::read(home.join(".claude/settings.json")).unwrap(),
+            claude_settings_before
+        );
+        let codex_mid: toml_edit::DocumentMut =
+            fs::read_to_string(home.join(".codex/config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            codex_mid.get("model_providers").map(|v| v.to_string()),
+            codex_cfg_before.get("model_providers").map(|v| v.to_string())
+        );
+        assert!(codex_mid["mcp_servers"]["wpmmcc-dev"].is_table_like());
+
+        let opencode_mid_raw =
+            fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap();
+        let opencode_mid: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&opencode_mid_raw)).unwrap();
+        assert_eq!(opencode_mid["provider"], opencode_before["provider"]);
+        assert_eq!(opencode_mid["model"], opencode_before["model"]);
+        assert!(opencode_mid["mcp"]["wpmmcc-dev"].is_object());
+
+        for agent_id in ["factory-droid", "codex", "claude-code", "opencode"] {
+            uninstall_adapter_scoped(&home, None, &backups, agent_id, "global", None)
+                .unwrap_or_else(|e| panic!("uninstall {agent_id} failed: {e}"));
+        }
+
+        let codex_after: toml_edit::DocumentMut =
+            fs::read_to_string(home.join(".codex/config.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            codex_after.get("model_providers").map(|v| v.to_string()),
+            codex_cfg_before.get("model_providers").map(|v| v.to_string())
+        );
+        assert!(codex_after
+            .get("mcp_servers")
+            .and_then(|t| t.as_table_like())
+            .is_none_or(|t| !t.contains_key("wpmmcc-dev")));
+
+        let opencode_after: serde_json::Value = serde_json::from_str(&strip_json_comments(
+            &fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(opencode_after["provider"], opencode_before["provider"]);
+        assert!(opencode_after["mcp"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(tmp);
     }
 }

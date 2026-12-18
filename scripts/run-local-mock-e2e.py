@@ -206,6 +206,7 @@ class LocalMockHarness:
 
         cloud_env = isolated_fixture_env(self.home_dir)
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
+        cloud_env["WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK"] = "1"
         cloud_env["WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64"] = public_key_b64(self.validation_keypair[2])
         cloud_cmd = [
             str(self.cloud_bin),
@@ -442,6 +443,9 @@ class LocalMockHarness:
             json_body={"sku": sku, "provider": provider},
         )
         self.assert_true(st == 200 and co.get("ok"), f"checkout failed: {st} {co}")
+        if provider == "sandbox":
+            self.assert_true(co.get("provider") == "sandbox" and not co.get("checkout_url")
+                             and not co.get("qr_code_url"), "Sandbox must not produce payment links")
         order_id = co["order_id"]
         wh_body = json.dumps({"order_id": order_id}).encode("utf-8")
         sig = sign_hmac_b64(BILLING_HMAC_SECRET, wh_body)

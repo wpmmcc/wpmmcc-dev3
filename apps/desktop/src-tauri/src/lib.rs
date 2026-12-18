@@ -2414,6 +2414,17 @@ fn write_ui_e2e_report(
     native_window_meta: Option<&serde_json::Value>,
 ) -> Result<bool, String> {
     let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    for field in ["checkpoint_restore_diagnostic", "project_delete_error"] {
+        if let Some(value) = payload.get_mut(field)
+            && let Some(message) = value.as_str()
+        {
+            *value = wpmmcc_env_providers::redact_secrets(message)
+                .chars()
+                .take(500)
+                .collect::<String>()
+                .into();
+        }
+    }
     if let Some(meta) = native_window_meta
         && let Some(obj) = payload.as_object_mut()
     {
@@ -4098,6 +4109,34 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     error: null,
   };
 
+  const waitForProjectIdle = async (projectDir, action) => {
+    const deadline = Date.now() + 25000;
+    const observed = new Set();
+    const seenIds = new Set();
+    let pending = [];
+    let idleSamples = 0;
+    const activity = report.project_drain_activity ??= {};
+    while (Date.now() < deadline) {
+      const ops = await invoke("list_operations", { projectDir, activeOnly: true });
+      const sampledAt = Date.now();
+      for (const op of ops) {
+        observed.add(`${op.command_id}:${op.state}`);
+        seenIds.add(op.operation_id);
+      }
+      pending = ops.slice(0, 20).map((op) => ({
+        command_id: op.command_id,
+        state: op.state,
+        age_ms: Number.isFinite(op.created_at_ms) ? Math.max(0, sampledAt - op.created_at_ms) : null,
+      }));
+      activity[action] = Array.from(observed).slice(0, 20);
+      idleSamples = ops.length === 0 ? idleSamples + 1 : 0;
+      if (idleSamples === 2) return;
+      await sleep(100);
+    }
+    report.project_drain_pending = { action, distinct_operations: seenIds.size, pending };
+    throw new Error(`Project did not become idle before ${action}: ${activity[action].join(", ")}`);
+  };
+
   try {
     if (!isTauriRuntime) {
       throw new Error("window.__TAURI_INTERNALS__.invoke is unavailable");
@@ -4238,16 +4277,18 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       langBtn.click();
       await sleep(150);
     }
-    const zhBefore = (document.body.innerText || "").includes("项目大厅");
+    const homeNavLabel = () =>
+      document.querySelector('[data-testid="activity-btn-home"]')?.getAttribute("aria-label") || "";
+    const zhBefore = homeNavLabel() === "项目";
     langBtn.click();
     const switchedToEn = await waitUntil(
-      () => (document.body.innerText || "").includes("Project Lobby"),
+      () => homeNavLabel() === "Projects",
       2000,
       80
     );
     langBtn.click();
     const switchedBackToZh = await waitUntil(
-      () => (document.body.innerText || "").includes("项目大厅"),
+      () => homeNavLabel() === "项目",
       2000,
       80
     );
@@ -4360,89 +4401,36 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     nextBtn2.click();
 
-    // Step 3: Instantiate official built-in Web template (official-web-vite-api)
-    // Catalog loads async (with retries in OverviewTab); nudge mode toggle if still empty.
-    const findCreateTplBtn = () => {
-      const byId = document.querySelector(
+    const normalizePath = (path) => path.replaceAll("\\", "/").replace(/\/+$/, "");
+    const create = await waitUntil(() => {
+      const button = document.querySelector(
         '[data-testid="wizard-use-builtin-official-web-vite-api"]'
       );
-      if (byId) return byId;
-      const scope = document.querySelector('[data-testid="wizard-step3-project-target"]')
-        ?.parentElement || wizardSection || document;
-      const btns = Array.from(scope.querySelectorAll("button")).filter((b) => {
-        const t = b.textContent || "";
-        return (
-          t.includes("立即基于模板创建（免登录）") ||
-          t.includes("Create From Template (No Login)")
-        );
-      });
-      if (btns.length === 0) return null;
-      const preferred = btns.find((b) => {
-        const ctx = b.closest("div")?.textContent || b.parentElement?.textContent || "";
-        return (
-          ctx.includes("现代前后端全栈 Web 起步包") ||
-          ctx.includes("official-web-vite-api")
-        );
-      });
-      return preferred || btns[0];
-    };
-    let createTplBtn = await waitUntil(findCreateTplBtn, 12000, 150);
-    if (!createTplBtn) {
-      // Toggle Official mode off/on to re-enter the panel while catalog retries fill in.
-      const modeBtns = Array.from(document.querySelectorAll("button"));
-      const noneMode = modeBtns.find((b) => (b.textContent || "").includes("不使用模板") || (b.textContent || "").includes("No Template"));
-      const officialMode = modeBtns.find((b) => (b.textContent || "").includes("官方免费") || (b.textContent || "").includes("Official Free"));
-      if (noneMode) {
-        noneMode.click();
-        await sleep(200);
-      }
-      if (officialMode) {
-        officialMode.click();
-        await sleep(200);
-      }
-      createTplBtn = await waitUntil(findCreateTplBtn, 20000, 150);
-    }
-    if (!createTplBtn) {
+      const destination = document.querySelector('[data-testid="wizard-step3-dir-input"]')
+        ?.value.trim();
+      const base = normalizePath(report.default_projects_dir || "");
+      return button && !button.disabled && destination && base &&
+        normalizePath(destination).startsWith(`${base}/`) ? { button, destination } : null;
+    }, 32000, 150);
+    if (!create) {
       const step3 = document.querySelector('[data-testid="wizard-step3-project-target"]');
       const diag = ((step3 && step3.parentElement) || wizardSection || document).innerText || "";
       throw new Error(
-        `Wizard Step 3 official Web template create button not found (diag=${diag.slice(0, 240)})`
+        `Wizard Step 3 official Web template or isolated destination not ready (diag=${diag.slice(0, 240)})`
       );
     }
-    createTplBtn.click();
-
-    // Intel macOS CI can be slow; retry the create click once if topbar stays empty.
-    let createdDir = await waitUntil(() => {
+    create.button.click();
+    const createdDir = await waitUntil(() => {
       const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
       const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
-      if (
-        val.length > 0 &&
-        (!report.default_projects_dir || val.startsWith(report.default_projects_dir))
-      ) {
-        return val;
-      }
-      return null;
-    }, 12000, 150);
-    if (!createdDir) {
-      createTplBtn.click();
-      createdDir = await waitUntil(() => {
-        const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
-        const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
-        if (
-          val.length > 0 &&
-          (!report.default_projects_dir || val.startsWith(report.default_projects_dir))
-        ) {
-          return val;
-        }
-        return null;
-      }, 20000, 150);
-    }
+      return normalizePath(val) === normalizePath(create.destination) ? val : null;
+    }, 40000, 150);
     report.wizard_project_created = Boolean(createdDir);
     report.created_project_dir = createdDir || null;
     if (!createdDir) {
-      const diag = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
+      const diag = (wizardSection.innerText || "").slice(-240);
       throw new Error(
-        `Wizard template create did not populate topbar projectDir within 32s (diag=${diag.slice(0, 180)})`
+        `Wizard did not select the created project within 40s (diag=${diag})`
       );
     }
 
@@ -4487,16 +4475,17 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
 
-    for (const gid of ["templates", "machine", "account", "settings"]) {
+    for (const gid of ["templates", "containers", "servers", "agents", "account", "settings", "cli"]) {
       const gBtn = document.querySelector(`[data-testid="activity-btn-${gid}"]`);
       if (!gBtn) {
         throw new Error(`Global activity button not found: ${gid}`);
       }
       gBtn.click();
-      await sleep(160);
-      const mainEl = document.querySelector("main > div");
-      const gLen = mainEl ? mainEl.innerText.trim().length : 0;
-      if (gLen <= 20) {
+      const globalContent = await waitUntil(() => {
+        const mainEl = document.querySelector("main");
+        return mainEl && mainEl.innerText.trim().length > 20 ? mainEl : null;
+      }, 4000, 100);
+      if (!globalContent) {
         throw new Error(`Global view rendered empty content: ${gid}`);
       }
     }
@@ -4638,7 +4627,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     createIssueBtn.click();
     const issueNoticeShown = await waitUntil(
-      () => (document.querySelector("main")?.innerText || "").includes("一键生成 Issue"),
+      () => (document.querySelector("main")?.innerText || "").includes("已携带脱敏现场日志一键生成 Issue"),
       5000,
       100
     );
@@ -4648,9 +4637,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     const stopProxyBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
       (b.textContent || "").includes("停止代理")
     );
-    if (stopProxyBtn) {
-      stopProxyBtn.click();
-      await sleep(120);
+    if (!stopProxyBtn) {
+      throw new Error("TestingTab stop preview proxy button not found");
+    }
+    stopProxyBtn.click();
+    const proxyStopped = await waitUntil(() =>
+      Array.from(previewSection.querySelectorAll("button")).some((b) =>
+        (b.textContent || "").includes("启动本地反代")
+      ), 10000);
+    if (!proxyStopped) {
+      throw new Error("Preview proxy did not stop");
     }
 
     // 8. Deep Interactive Flow #2: WorkspaceSafetyTab Checkpoint + ConfirmL3Modal Cancel & Confirm
@@ -4663,6 +4659,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (!cpSection) {
       throw new Error("WorkspaceSafetyTab checkpoint section did not render");
     }
+    const checkpointNote = `Native E2E ${Date.now()}`;
+    const checkpointInput = cpSection.querySelector('[data-testid="checkpoint-note"]');
+    if (!checkpointInput) {
+      throw new Error("WorkspaceSafetyTab checkpoint note input not found");
+    }
+    setReactInputValue(checkpointInput, checkpointNote);
     const createCpBtn = Array.from(cpSection.querySelectorAll("button")).find((b) =>
       (b.textContent || "").includes("立即打快照")
     );
@@ -4671,16 +4673,22 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     createCpBtn.click();
 
-    const restoreBtn1 = await waitUntil(
-      () =>
-        Array.from(cpSection.querySelectorAll("button")).find((b) =>
-          (b.textContent || "").includes("恢复（需人工确认）")
-        ),
-      6000,
-      120
-    );
+    const checkpointFeedback = () =>
+      document.querySelector('[data-testid="checkpoint-feedback"]')?.textContent.trim() || "";
+    const createdCheckpoint = await waitUntil(() =>
+      Array.from(document.querySelectorAll("[data-checkpoint-id]")).find(
+        (row) => (row.textContent || "").includes(checkpointNote)
+      ), 10000, 120);
+    if (!createdCheckpoint) {
+      report.checkpoint_restore_diagnostic = checkpointFeedback();
+      throw new Error("Newly created checkpoint row did not appear");
+    }
+    const checkpointId = createdCheckpoint.dataset.checkpointId;
+    const restoreButton = () =>
+      document.querySelector(`[data-checkpoint-id="${CSS.escape(checkpointId)}"] [data-testid="checkpoint-restore"]`);
+    const restoreBtn1 = restoreButton();
     if (!restoreBtn1) {
-      throw new Error("Checkpoint row with restore button did not appear");
+      throw new Error("Restore button for the newly created checkpoint not found");
     }
     restoreBtn1.click();
 
@@ -4703,12 +4711,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       2500,
       80
     );
-    const notRestoredYet = !(cpSection.innerText || "").includes("已恢复");
+    const notRestoredYet = !checkpointFeedback().includes("已恢复");
     report.l3_cancel_worked = Boolean(l3ClosedAfterCancel && notRestoredYet);
 
-    const restoreBtn2 = Array.from(cpSection.querySelectorAll("button")).find((b) =>
-      (b.textContent || "").includes("恢复（需人工确认）")
-    );
+    const restoreBtn2 = restoreButton();
     if (!restoreBtn2) {
       throw new Error("Checkpoint restore button disappeared after L3 cancel");
     }
@@ -4726,15 +4732,18 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (!confirmL3Btn) {
       throw new Error("ConfirmL3Modal confirm button not found");
     }
+    await waitForProjectIdle(createdDir, "checkpoint restore");
     confirmL3Btn.click();
-    const restoredOk = await waitUntil(
-      () =>
-        !document.querySelector('[role="dialog"]') &&
-        (cpSection.innerText || "").includes("已恢复"),
-      8000,
-      120
-    );
-    report.checkpoint_restored = Boolean(restoredOk);
+    const restoredFeedback = await waitUntil(() => {
+      if (document.querySelector('[role="dialog"]')) return null;
+      const feedback = checkpointFeedback();
+      return feedback.includes(`已恢复 ${checkpointId}`) || feedback.includes("回滚失败") ? feedback : null;
+    }, 12000, 120);
+    report.checkpoint_restored = Boolean(restoredFeedback?.includes(`已恢复 ${checkpointId}`));
+    if (!report.checkpoint_restored) {
+      report.checkpoint_restore_diagnostic =
+        `${l3Dialog2.isConnected ? "confirmation still open" : "confirmation closed"}: ${checkpointFeedback() || "no checkpoint feedback"}`;
+    }
 
     const safetyScopeOk = await waitUntil(() => {
       const gitBox = document.querySelector('[data-testid="safety-git-remote-box"]');
@@ -4833,11 +4842,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       report.exported_tarball_path = (m1 && m1[1]) || (m2 && m2[1]) || null;
     }
 
-    // Track-B Signed Registry Hot-Update via MachineView UI
+    // Track-B Signed Registry Hot-Update via Settings > MachineView UI
     if (!registryPubkey) {
       throw new Error("WPMMCC_E2E_REGISTRY_PUBKEY missing from window.__WPMMCC_E2E_CONFIG__");
     }
-    for (const railId of ["home", "templates", "containers", "servers", "agents", "account", "settings", "cli"]) {
+    for (const railId of ["home", "projects", "apps", "templates", "agents", "containers", "servers", "tasks", "settings"]) {
       if (!document.querySelector(`[data-testid="activity-btn-${railId}"]`)) {
         throw new Error(`Missing left-rail activity button: activity-btn-${railId}`);
       }
@@ -4962,9 +4971,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (!deleteConfirmBtn) {
       throw new Error("project-delete-confirm-btn not found");
     }
+    await waitForProjectIdle(createdDir, "safe project removal");
     deleteConfirmBtn.click();
 
-    const deletedSafeOk = await waitUntil(() => {
+    const deleteState = () => {
       const modalGone = !document.querySelector('[data-testid="project-delete-modal"]');
       const topbarInp = document.querySelector('[data-testid="topbar-project-dir"]');
       const dirCleared = !topbarInp || (topbarInp.value || "").trim() === "";
@@ -4972,9 +4982,15 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       const removedFromList = asideTxt.includes("暂无索引项目");
       const diagTxt = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
       const hasDoneMsg = diagTxt.includes("已移除项目");
-      return modalGone && dirCleared && removedFromList && hasDoneMsg;
-    }, 6000, 120);
+      return { modalGone, dirCleared, removedFromList, hasDoneMsg };
+    };
+    const deletedSafeOk = await waitUntil(() =>
+      Object.values(deleteState()).every(Boolean), 6000, 120);
     report.project_deleted_safe = Boolean(purgeDefaultUnchecked && deletedSafeOk);
+    if (!report.project_deleted_safe) {
+      report.project_delete_state = { purgeDefaultUnchecked, ...deleteState() };
+      report.project_delete_error = document.querySelector('[data-testid="project-delete-error"]')?.textContent.trim() || null;
+    }
 
     const templatesGlobalBtn = document.querySelector('[data-testid="activity-btn-templates"]');
     if (templatesGlobalBtn) {
@@ -4989,7 +5005,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       projTplSubBtn.click();
     }
     // Prefer testids over TipBanner copy — dismissed tips hide Chinese hint text.
-    const templatesGlobalOk = await waitUntil(() => {
+    const templatesState = () => {
       const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
       const tip = document.querySelector('[data-testid="tip-banner-templates-project-hint"]');
       const txt = document.body.innerText || "";
@@ -5000,8 +5016,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       const noProjectPackUi = !document.querySelector(
         '[data-testid="template-pack-primary-category"]'
       );
-      return Boolean(l1Ai) && hintVisible && noProjectPackUi;
-    }, 8000, 100);
+      return { aiFilterVisible: Boolean(l1Ai), hintVisible, noProjectPackUi };
+    };
+    const templatesGlobalOk = await waitUntil(() =>
+      Object.values(templatesState()).every(Boolean), 8000, 100);
     let twoTierAndHandoffOk = false;
     if (templatesGlobalOk) {
       const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
@@ -5030,6 +5048,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       }
     }
     report.templates_global_scoped = Boolean(templatesGlobalOk && twoTierAndHandoffOk);
+    if (!report.templates_global_scoped) {
+      report.templates_global_state = { ...templatesState(), twoTierAndHandoffOk };
+    }
 
     report.ok = Boolean(
       report.is_tauri_runtime &&
@@ -5385,11 +5406,11 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                     }
                 }
 
-                // Hard 120s watchdog — arm64 CI VMs (3-core) need headroom beyond 55s.
+                // Leave time for a slow WebView boot and the real template transaction.
                 let watchdog_path = report_path.clone();
                 let watchdog_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(160)).await;
                     if !watchdog_path.exists() {
                         let meta = watchdog_app
                             .state::<AppState>()
@@ -5399,14 +5420,14 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             .and_then(|g| g.clone());
                         let timeout_payload = serde_json::json!({
                             "ok": false,
-                            "error": "native WKWebView E2E timeout (120s)"
+                            "error": "native WebView E2E timeout (160s)"
                         });
                         let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
                         exit_ui_e2e_with_fallback(&watchdog_app, 1);
                     }
                 });
 
-                // Native WKWebView E2E driver task
+                // Native WebView E2E driver task
                 let driver_app = app.handle().clone();
                 let driver_path = report_path;
                 tauri::async_runtime::spawn(async move {

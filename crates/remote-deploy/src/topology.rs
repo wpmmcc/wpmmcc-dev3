@@ -259,6 +259,7 @@ mod tests {
             arch: Some("amd64".into()),
             capabilities: vec![],
             labels: vec![],
+            public_port_map: BTreeMap::new(),
             ssh_config: None,
             panel_config: None,
         };

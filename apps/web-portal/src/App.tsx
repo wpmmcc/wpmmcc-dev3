@@ -331,7 +331,7 @@ export default function App() {
                 wpmmcc-dev 官方门户与控制中心
               </h1>
               <p className="text-[11px] text-slate-500">
-                免费端永久免登录 · $0 免费组织容器 · 按项目席位与 5 权限按需定制 · P2P 优先与 1GB 起独立流量充值
+                个人免费免登录 · 组织后台按实例授权 · 成员使用组织独立账号
               </p>
             </div>
           </div>
@@ -435,7 +435,7 @@ export default function App() {
               <span className="truncate font-medium">
                 {notice
                   ? notice.message
-                  : "公告：本地免费端永久免登录可用；商业支付支持 Stripe / 支付宝 / 微信支付，全部开源依赖严守零 OpenSSL 合规红线。"}
+                  : "公告：个人本地使用和自有主机部署无需登录官网。组织实例正式销售尚未开放。"}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -482,10 +482,10 @@ export default function App() {
                     { id: "all", label: "全部工作台" },
                     { id: "account", label: "账号与设备会话" },
                     { id: "billing", label: "按需项目计费与流量充值" },
-                    { id: "organizations", label: "组织容器" },
+                    { id: "organizations", label: "旧版组织记录" },
                     { id: "templates", label: "模板市场与万级 ACL" },
                     { id: "ecosystem", label: "镜像源与能力目录" },
-                    { id: "shared", label: "组织共享项目" },
+                    { id: "shared", label: "旧版共享项目" },
                   ] as const
                 ).map((sec) => (
                   <button
@@ -511,6 +511,7 @@ export default function App() {
               <AccountPanel
                 apiBase={apiBase}
                 token={token}
+                getSessionSignal={getSessionSignal}
                 me={me}
                 desktopConnect={desktopConnect}
                 onClearDesktopConnect={() => setDesktopConnect(null)}
@@ -527,7 +528,7 @@ export default function App() {
               <BillingPanel
                 apiBase={apiBase}
                 token={token}
-                sharedProjects={sharedProjects}
+                getSessionSignal={getSessionSignal}
                 onRefreshPortal={async (): Promise<boolean | void> =>
                   refreshPortal(token, apiBase)
                 }
@@ -539,7 +540,6 @@ export default function App() {
               <OrganizationsPanel
                 apiBase={apiBase}
                 token={token}
-                onNotify={notify}
               />
             )}
 

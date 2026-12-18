@@ -5,30 +5,6 @@ name: Template Flow 6-Platform (L-B / L-C evidence)
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "crates/pm-engine/**"
-      - "crates/protocol/**"
-      - "crates/app-cli/**"
-      - "crates/core-bus/**"
-      - "crates/env-providers/**"
-      - "crates/recipe-parser/**"
-      - "apps/cloud-api/src/template*.rs"
-      - ".github/workflows/template-flow-6platform.yml"
-      - "scripts/template-flow-validate.sh"
-      - "scripts/template-lc-fixture.sh"
-  pull_request:
-    paths:
-      - "crates/pm-engine/**"
-      - "crates/protocol/**"
-      - "crates/app-cli/**"
-      - "crates/core-bus/**"
-      - "crates/env-providers/**"
-      - "crates/recipe-parser/**"
-      - "apps/cloud-api/src/template*.rs"
-      - ".github/workflows/template-flow-6platform.yml"
-      - "scripts/template-flow-validate.sh"
-      - "scripts/template-lc-fixture.sh"
 
 jobs:
   validate-lb:

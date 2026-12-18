@@ -19,9 +19,13 @@ use std::fs;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use wpmmcc_agent_adapters::{probe_agent_execution_preflight, resolve_cli_binary_path};
+use wpmmcc_env_providers::process_mgr::sanitize_child_env;
+use wpmmcc_env_providers::redact_secrets;
 
 use axum::{
     Json, Router,
@@ -947,6 +951,57 @@ if args.mode == "install":
     print(f"[mock-agent:{acct}] Synthesized non-privileged compose.synthesized.yaml and verified healthcheck.")
     sys.exit(0)
 
+if args.mode in ("stateless_business", "container_ops"):
+    import json
+    ctx_file = wt / "stateless_input.json"
+    ctx = {}
+    if ctx_file.is_file():
+        ctx = json.loads(ctx_file.read_text(encoding="utf-8"))
+    round_no = int(ctx.get("round", 1))
+    health_snap = ctx.get("health_snapshot", "unknown")
+    scope_kind = ctx.get("scope_kind", "application")
+    target_id = ctx.get("target_id", args.item_id)
+    skills = ctx.get("mounted_skills", [])
+    verdict = "healthy_nominal" if ("200" in health_snap or "running" in health_snap) else "anomaly_alert"
+    checkpoint = {
+        "protocol": "wpmmcc.ade.stateless_checkpoint.v2",
+        "round": round_no,
+        "account": acct,
+        "scope_kind": scope_kind,
+        "target_id": target_id,
+        "item_id": args.item_id,
+        "title": args.title,
+        "observed_health": health_snap,
+        "verdict": verdict,
+        "skills_active": skills,
+        "recommended_action": "continue_stateless_watch" if verdict == "healthy_nominal" else "trigger_restart_or_oncall_escalation",
+        "checked_at": now,
+    }
+    (wt / f"round_{round_no}_checkpoint.json").write_text(
+        json.dumps(checkpoint, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(f"[mock-agent:{acct}] Stateless {scope_kind} round #{round_no} on {target_id}: verdict={verdict} ({health_snap})")
+    sys.exit(0)
+
+if args.mode == "doc_spec":
+    docs_dir = wt / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    safe_fn = "".join(ch if ch.isalnum() else "_" for ch in args.item_id).lower()
+    doc_file = docs_dir / f"ade_{safe_fn}_spec.md"
+    rev_note = f"\n## Review Revision\nAddressed: {feedback_summary.splitlines()[-1][:90]}\n" if feedback_summary else ""
+    doc_file.write_text(
+        f"# Specification & Test Environment Plan: {args.title} ({args.item_id})\n\n"
+        f"- Author Agent Account: `{acct}`\n"
+        f"- Updated At: `{now}`\n\n"
+        "## 1. Architecture & Acceptance Matrix\n"
+        "- Verified against frozen baseline spec and test environment container binding.\n"
+        f"{rev_note}",
+        encoding="utf-8",
+    )
+    print(f"[mock-agent:{acct}] Authored project specification & test-env plan in {doc_file.name}.")
+    sys.exit(0)
+
 # ADE mode: modify an existing code file (or create src/ade_patch.ts) + regression test so `git diff` is concrete & reviewable!
 candidates = [
     wt / "src" / "index.ts",
@@ -1040,7 +1095,7 @@ fn count_mock_objects_and_tunnels(storage_root: &Path) -> (usize, usize) {
 }
 
 pub fn redact_sensitive_log(raw: &str, extra_secrets: &[String]) -> String {
-    let mut out = raw.to_string();
+    let mut out = redact_secrets(raw);
     for sec in extra_secrets {
         let trimmed = sec.trim();
         if trimmed.len() >= 6 {
@@ -1059,6 +1114,182 @@ pub fn redact_sensitive_log(raw: &str, extra_secrets: &[String]) -> String {
         }
     }
     out
+}
+
+fn truncate_redacted_64k(redacted: &str) -> String {
+    const MAX_BYTES: usize = 64 * 1024;
+    if redacted.len() <= MAX_BYTES {
+        return redacted.to_string();
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...[TRUNCATED_AFTER_64KB_REDACTION]", &redacted[..end])
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorktreeTestOutcome {
+    command: Option<String>,
+    executed: bool,
+    passed: bool,
+    exit_code: Option<i32>,
+    output: String,
+}
+
+fn is_read_only_ade_task(item_kind: &str, mode: &str, rules: &str) -> bool {
+    if matches!(mode, "stateless_business" | "container_ops") {
+        return true;
+    }
+    let lower = rules.to_ascii_lowercase();
+    lower.contains("read_only")
+        || lower.contains("read-only")
+        || lower.contains("只读")
+        || lower.contains("without mutating")
+        || (item_kind == "doc_spec" && lower.contains("audit only"))
+}
+
+fn discover_worktree_test_command(dir: &Path) -> Option<(String, Vec<String>, String)> {
+    // 1. Declarative `run.json` target (`smoke_command` or `id == "test"`)
+    let run_json_path = dir.join("run.json");
+    if run_json_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&run_json_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(targets) = val.get("targets").and_then(|v| v.as_array())
+    {
+        for t in targets {
+            if let Some(smoke) = t.get("smoke_command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(("sh".into(), vec!["-c".into(), smoke.to_string()], smoke.to_string()));
+            }
+            if t.get("id").and_then(|v| v.as_str()) == Some("test")
+                && let Some(cmd) = t.get("command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            {
+                return Some(("sh".into(), vec!["-c".into(), cmd.to_string()], cmd.to_string()));
+            }
+        }
+    }
+
+    // 2. Node `.test.mjs` regression tests under `tests/`
+    let tests_dir = dir.join("tests");
+    if tests_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&tests_dir)
+    {
+        let mut test_files: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("mjs") {
+                    p.strip_prefix(dir).ok().map(|r| r.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        test_files.sort();
+        if !test_files.is_empty() && resolve_cli_binary_path("node", &dirs::home_dir().unwrap_or_default()).is_some() {
+            let mut args = vec!["--test".to_string()];
+            args.extend(test_files.clone());
+            let label = format!("node --test {}", test_files.join(" "));
+            return Some(("node".into(), args, label));
+        }
+    }
+
+    // 3. `package.json` `scripts.test` when `node_modules` or standalone runner exists
+    let pkg_json = dir.join("package.json");
+    if pkg_json.is_file()
+        && let Ok(raw) = fs::read_to_string(&pkg_json)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(test_script) = val
+            .get("scripts")
+            .and_then(|s| s.get("test"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("no test specified"))
+    {
+        return Some(("sh".into(), vec!["-c".into(), test_script.to_string()], test_script.to_string()));
+    }
+
+    // 4. `Cargo.toml`
+    if dir.join("Cargo.toml").is_file() {
+        return Some(("cargo".into(), vec!["test".into()], "cargo test".into()));
+    }
+
+    // 5. Python `tests/test_*.py`
+    if tests_dir.is_dir()
+        && fs::read_dir(&tests_dir).ok().is_some_and(|mut it| {
+            it.any(|e| {
+                e.ok().is_some_and(|ent| {
+                    let n = ent.file_name().to_string_lossy().to_string();
+                    n.starts_with("test_") && n.ends_with(".py")
+                })
+            })
+        })
+    {
+        return Some((
+            "python3".into(),
+            vec!["-m".into(), "unittest".into(), "discover".into(), "-s".into(), "tests".into()],
+            "python3 -m unittest discover -s tests".into(),
+        ));
+    }
+
+    None
+}
+
+async fn run_worktree_verification_tests(
+    dir: &Path,
+    extra_secrets: &[String],
+) -> WorktreeTestOutcome {
+    let Some((bin, args, label)) = discover_worktree_test_command(dir) else {
+        return WorktreeTestOutcome {
+            command: None,
+            executed: false,
+            passed: true,
+            exit_code: None,
+            output: "未检测到 run.json smoke_command 或标准测试套件，跳过自动化测试".to_string(),
+        };
+    };
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    sanitize_child_env(&mut cmd, &BTreeMap::new());
+    cmd.args(&args)
+        .current_dir(dir)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let timeout = Duration::from_secs(60);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let redacted = truncate_redacted_64k(&redact_sensitive_log(&combined, extra_secrets));
+            WorktreeTestOutcome {
+                command: Some(label),
+                executed: true,
+                passed: out.status.success(),
+                exit_code: out.status.code(),
+                output: redacted.trim().to_string(),
+            }
+        }
+        Ok(Err(e)) => WorktreeTestOutcome {
+            command: Some(label),
+            executed: true,
+            passed: false,
+            exit_code: None,
+            output: format!("启动测试命令失败: {e}"),
+        },
+        Err(_) => WorktreeTestOutcome {
+            command: Some(label),
+            executed: true,
+            passed: false,
+            exit_code: None,
+            output: "Worktree 验证测试执行超时 (60s)".to_string(),
+        },
+    }
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<(bool, String, String), CommandError> {
@@ -1126,14 +1357,22 @@ fn prepare_isolated_ade_worktree(
     }
     // Exclude `.agents/` internal prompt/skill scratch files from polluting the code review diff
     let info_dir = wt_dir.join(".git").join("info");
-    let _ = fs::create_dir_all(&info_dir);
-    let _ = fs::write(info_dir.join("exclude"), ".agents/\n");
+    fs::create_dir_all(&info_dir)
+        .map_err(|e| io_err(format!("创建 Worktree .git/info 目录失败: {e}")))?;
+    atomic_write_bytes(&info_dir.join("exclude"), b".agents/\n")
+        .map_err(|e| io_err(format!("写入 Worktree .git/info/exclude 失败: {e}")))?;
 
-    let _ = run_git(&wt_dir, &["add", "-A"])?;
-    let _ = run_git(
+    let (ok_add, _, err_add) = run_git(&wt_dir, &["add", "-A"])?;
+    if !ok_add {
+        return Err(io_err(format!("暂存隔离 Worktree 基线文件失败: {err_add}")));
+    }
+    let (ok_commit, _, err_commit) = run_git(
         &wt_dir,
         &["commit", "-q", "--allow-empty", "-m", "ade-baseline"],
     )?;
+    if !ok_commit {
+        return Err(io_err(format!("提交隔离 Worktree 基线失败: {err_commit}")));
+    }
     Ok(wt_dir)
 }
 
@@ -1208,13 +1447,13 @@ impl CommandBus {
     }
 
     fn mock_state_file(&self) -> Result<PathBuf, CommandError> {
-        Ok(self.v2_store_dir_pub()?.join("mock-services-state.json"))
+        let dir = self.profile.data_dir.join("v2-state");
+        fs::create_dir_all(&dir).map_err(|e| io_err(format!("创建 v2 状态目录失败: {e}")))?;
+        Ok(dir.join("mock-services-state.json"))
     }
 
     pub(crate) fn v2_store_dir_pub(&self) -> Result<PathBuf, CommandError> {
-        let dir = self.profile.data_dir.join("v2-state");
-        fs::create_dir_all(&dir).map_err(|e| io_err(format!("创建 v2 状态目录失败: {e}")))?;
-        Ok(dir)
+        self.v2_workspace_store_dir()
     }
 
     /// Ensure the in-process Mock Third-Party HTTP server is running if `mock-services-state.json`
@@ -2053,11 +2292,43 @@ impl CommandBus {
     }
 
     // ========================================================================
-    // Wave 6: Kanban & ADE Isolated Worktree Execution, Failover & Diff Review
+    // Wave 6 + R11/R12: Real External Agent Worktree Execution, Failover & Diff Review
     // ========================================================================
 
+    fn merge_private_no_proxy(existing_upper: Option<&str>, existing_lower: Option<&str>) -> String {
+        const PRIVATE_NO_PROXY_ENTRIES: &[&str] = &[
+            "127.0.0.1",
+            "localhost",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ];
+        let mut merged: Vec<String> = Vec::new();
+        for raw in [existing_upper, existing_lower].into_iter().flatten() {
+            for part in raw.split(',') {
+                let item = part.trim();
+                if !item.is_empty() && !merged.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+                    merged.push(item.to_string());
+                }
+            }
+        }
+        for req in PRIVATE_NO_PROXY_ENTRIES {
+            if !merged.iter().any(|x| x.eq_ignore_ascii_case(req)) {
+                merged.push((*req).to_string());
+            }
+        }
+        merged.join(",")
+    }
+
+    fn apply_private_no_proxy(cmd: &mut tokio::process::Command) {
+        let upper = std::env::var("NO_PROXY").ok();
+        let lower = std::env::var("no_proxy").ok();
+        let merged = Self::merge_private_no_proxy(upper.as_deref(), lower.as_deref());
+        cmd.env("NO_PROXY", &merged).env("no_proxy", &merged);
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_agent_with_quota_failover(
+    async fn run_agent_with_quota_failover(
         &self,
         agent_id: &str,
         accounts: &[String],
@@ -2066,42 +2337,337 @@ impl CommandBus {
         item_id: &str,
         title: &str,
         task_doc_path: &str,
+        execution_rules: &str,
         extra_secrets: &[String],
     ) -> Result<(String, Vec<String>), CommandError> {
-        let mock_bin = materialize_mock_headless_agent_bin(&self.profile.data_dir)?;
         let candidate_accounts: Vec<String> = if accounts.is_empty() {
             vec!["default-primary".to_string()]
         } else {
             accounts.to_vec()
         };
 
+        // R12: `wpmmcc-mock-agent` is strictly gated under `cfg!(test)` ONLY and NEVER allowed in formal builds!
+        if agent_id == "wpmmcc-mock-agent" {
+            if !cfg!(test) {
+                return Err(CommandError {
+                    code: ErrorCode::EnvUnavailable,
+                    message: "[BLOCKED] 正式路径禁止使用 wpmmcc-mock-agent 模拟执行器".to_string(),
+                    hint: "请指派本机已安装的真实外部 Agent CLI（例如 antigravity）。".to_string(),
+                    retryable: false,
+                });
+            }
+            let mock_bin = materialize_mock_headless_agent_bin(&self.profile.data_dir)?;
+            let mut logs = Vec::new();
+            let mut chosen_account = String::new();
+            let mut succeeded = false;
+
+            for (idx, acct) in candidate_accounts.iter().enumerate() {
+                let mut cmd = tokio::process::Command::new(&mock_bin);
+                sanitize_child_env(&mut cmd, &BTreeMap::new());
+                cmd.arg("--worktree")
+                    .arg(worktree.as_os_str())
+                    .arg("--mode")
+                    .arg(mode)
+                    .arg("--item-id")
+                    .arg(item_id)
+                    .arg("--title")
+                    .arg(title)
+                    .arg("--account")
+                    .arg(acct)
+                    .arg("--task-doc")
+                    .arg(task_doc_path)
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let out = cmd
+                    .output()
+                    .await
+                    .map_err(|e| io_err(format!("启动 Mock Test Agent `{agent_id}` 失败: {e}")))?;
+
+                let stdout_clean = truncate_redacted_64k(&redact_sensitive_log(
+                    &String::from_utf8_lossy(&out.stdout),
+                    extra_secrets,
+                ));
+                let stderr_clean = truncate_redacted_64k(&redact_sensitive_log(
+                    &String::from_utf8_lossy(&out.stderr),
+                    extra_secrets,
+                ));
+
+                if out.status.success() {
+                    for l in stdout_clean.lines().filter(|s| !s.trim().is_empty()) {
+                        logs.push(l.trim().to_string());
+                    }
+                    chosen_account = acct.clone();
+                    succeeded = true;
+                    break;
+                }
+
+                let is_quota_err = out.status.code() == Some(42)
+                    || stderr_clean.contains("429")
+                    || stderr_clean.to_lowercase().contains("quota");
+                if is_quota_err && idx + 1 < candidate_accounts.len() {
+                    let next_acct = &candidate_accounts[idx + 1];
+                    logs.push(format!(
+                        "[QUOTA-FAILOVER] 账号 `{acct}` 触发 5 小时额度上限 ({})，已自动无缝切换至备用账号 `{next_acct}` 继续执行",
+                        stderr_clean.lines().next().unwrap_or("HTTP 429")
+                    ));
+                    continue;
+                }
+
+                return Err(io_err(format!(
+                    "Mock Test Agent `{agent_id}` (账号 `{acct}`) 执行失败: {}",
+                    if stderr_clean.trim().is_empty() {
+                        stdout_clean
+                    } else {
+                        stderr_clean
+                    }
+                )));
+            }
+
+            if !succeeded {
+                return Err(io_err("所有配置的测试 Agent 账号均已耗尽配额或执行失败"));
+            }
+            return Ok((chosen_account, logs));
+        }
+
+        // Real external Agent preflight & fail-closed gate (R11 / R12)
+        let home_dir = dirs::home_dir().unwrap_or_else(|| self.profile.data_dir.clone());
+        let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+        let override_opt = adapters_override
+            .is_file()
+            .then_some(adapters_override.as_path());
+        let preflight = probe_agent_execution_preflight(agent_id, &home_dir, override_opt);
+        if !preflight.task_execution_supported {
+            let reason = preflight
+                .blocked_reason
+                .unwrap_or_else(|| format!("外部 Agent `{agent_id}` 不支持非交互无头执行"));
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("[BLOCKED] 外部 Agent `{agent_id}` 执行受阻: {reason}"),
+                hint: "请安装并登录认证受支持的真实外部 Agent CLI（绝不静默回退到模拟执行）。".to_string(),
+                retryable: false,
+            });
+        }
+        let bin_path = preflight
+            .cli_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("[BLOCKED] 未解析到外部 Agent `{agent_id}` 可执行文件路径"),
+                hint: "请检查 PATH 后重试。".to_string(),
+                retryable: false,
+            })?;
+
+        let canonical_wt = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let read_only = is_read_only_ade_task(item_id, mode, execution_rules);
+        let wt_agents = canonical_wt.join(".agents");
+        fs::create_dir_all(&wt_agents)
+            .map_err(|e| io_err(format!("创建 Worktree .agents 目录失败: {e}")))?;
+
+        let task_prompt_raw = fs::read_to_string(wt_agents.join("TASK_PROMPT.md")).unwrap_or_default();
+        let review_fb_raw = fs::read_to_string(wt_agents.join("REVIEW_FEEDBACK.md")).unwrap_or_default();
+        let stateless_raw = if matches!(mode, "stateless_business" | "container_ops") {
+            fs::read_to_string(canonical_wt.join("stateless_input.json")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mode_instruction = match mode {
+            "stateless_business" | "container_ops" => {
+                "Read-only observation task: inspect stateless_input.json and summarize health/status concisely without modifying source files."
+            }
+            "doc_spec" => {
+                "Author or update the specification markdown under docs/ inside the isolated worktree. Do not run destructive commands."
+            }
+            "install" => {
+                "Synthesize a non-privileged compose.synthesized.yaml inside the working directory based on the requirements."
+            }
+            _ if read_only => {
+                "Read-only task: analyze the workspace and print your findings to stdout without modifying repository files."
+            }
+            _ => {
+                "Implement the requested changes strictly inside the isolated worktree directory using local file edits, address any REVIEW_FEEDBACK.md comments, and do not wait on external MCP servers."
+            }
+        };
+
+        let mut prompt_text = format!(
+            "Working directory (isolated worktree): {}\nTask ID: {} — {}\nMode: {}\nInstruction: {}\n\n{}\n",
+            canonical_wt.display(),
+            item_id,
+            title,
+            mode,
+            mode_instruction,
+            task_prompt_raw.trim(),
+        );
+        if !review_fb_raw.trim().is_empty() {
+            prompt_text.push_str("\n## Reviewer Feedback to Address\n");
+            prompt_text.push_str(review_fb_raw.trim());
+            prompt_text.push('\n');
+        }
+        if !stateless_raw.trim().is_empty() {
+            prompt_text.push_str("\n## Stateless Context\n");
+            prompt_text.push_str(stateless_raw.trim());
+            prompt_text.push('\n');
+        }
+        let exec_prompt_file = wt_agents.join("EXEC_PROMPT.md");
+        atomic_write_bytes(&exec_prompt_file, prompt_text.as_bytes())
+            .map_err(|e| io_err(format!("写入 EXEC_PROMPT.md 失败: {e}")))?;
+
+        let timeout_secs: u64 = std::env::var("WPMMCC_ADE_AGENT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(150)
+            .clamp(10, 600);
+        let model_override = std::env::var("WPMMCC_ADE_MODEL_OVERRIDE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let mut logs = Vec::new();
         let mut chosen_account = String::new();
         let mut succeeded = false;
 
         for (idx, acct) in candidate_accounts.iter().enumerate() {
-            let out = Command::new(&mock_bin)
-                .arg("--worktree")
-                .arg(worktree.as_os_str())
-                .arg("--mode")
-                .arg(mode)
-                .arg("--item-id")
-                .arg(item_id)
-                .arg("--title")
-                .arg(title)
-                .arg("--account")
-                .arg(acct)
-                .arg("--task-doc")
-                .arg(task_doc_path)
-                .output()
-                .map_err(|e| io_err(format!("启动 Headless Agent `{agent_id}` 执行器失败: {e}")))?;
+            let mut cmd = tokio::process::Command::new(&bin_path);
+            sanitize_child_env(&mut cmd, &BTreeMap::new());
+            Self::apply_private_no_proxy(&mut cmd);
+            cmd.current_dir(&canonical_wt)
+                .env("HOME", &home_dir)
+                .env("NO_COLOR", "1")
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-            let stdout_clean =
-                redact_sensitive_log(&String::from_utf8_lossy(&out.stdout), extra_secrets);
-            let stderr_clean =
-                redact_sensitive_log(&String::from_utf8_lossy(&out.stderr), extra_secrets);
+            match agent_id {
+                "antigravity" => {
+                    let agy_mode = if read_only { "plan" } else { "auto" };
+                    cmd.arg("--no-server")
+                        .arg("--disable-slash-commands")
+                        .arg("--mode")
+                        .arg(agy_mode);
+                    if !read_only {
+                        cmd.arg("--dangerously-skip-permissions");
+                    }
+                    cmd.arg("--add-dir")
+                        .arg(canonical_wt.as_os_str())
+                        .arg("-p")
+                        .arg(&prompt_text)
+                        .arg("--output-format")
+                        .arg("text")
+                        .arg("--print-timeout")
+                        .arg(format!("{timeout_secs}s"));
+                }
+                "factory-droid" => {
+                    let auto_lvl = if read_only { "low" } else { "medium" };
+                    cmd.arg("exec")
+                        .arg("--auto")
+                        .arg(auto_lvl)
+                        .arg("--trust-folder");
+                    if let Some(ref model) = model_override {
+                        cmd.arg("--model").arg(model);
+                    }
+                    cmd.arg("--cwd")
+                        .arg(canonical_wt.as_os_str())
+                        .arg("-f")
+                        .arg(exec_prompt_file.as_os_str());
+                }
+                "grok" => {
+                    cmd.arg("-p")
+                        .arg("--output-format")
+                        .arg("plain");
+                    if !read_only {
+                        cmd.arg("--always-approve");
+                    }
+                    cmd.arg("--cwd")
+                        .arg(canonical_wt.as_os_str())
+                        .arg("--prompt-file")
+                        .arg(exec_prompt_file.as_os_str());
+                }
+                "claude-code" => {
+                    cmd.arg("-p")
+                        .arg(&prompt_text)
+                        .arg("--output-format")
+                        .arg("text")
+                        .arg("--permission-mode")
+                        .arg(if read_only { "plan" } else { "acceptEdits" })
+                        .arg("--add-dir")
+                        .arg(canonical_wt.as_os_str());
+                    if let Some(ref model) = model_override {
+                        cmd.arg("--model").arg(model);
+                    }
+                }
+                "codex" => {
+                    cmd.arg("exec")
+                        .arg("-s")
+                        .arg(if read_only { "read-only" } else { "workspace-write" })
+                        .arg("--skip-git-repo-check");
+                    if !read_only {
+                        cmd.arg("--trust");
+                    }
+                    if let Some(ref model) = model_override {
+                        cmd.arg("-m").arg(model);
+                    }
+                    cmd.arg("-C").arg(canonical_wt.as_os_str()).arg(&prompt_text);
+                }
+                "opencode" => {
+                    cmd.arg("run");
+                    if !read_only {
+                        cmd.arg("--auto");
+                    }
+                    cmd.arg("--dir").arg(canonical_wt.as_os_str());
+                    if let Some(ref model) = model_override {
+                        cmd.arg("-m").arg(model);
+                    }
+                    cmd.arg(&prompt_text);
+                }
+                "cursor" => {
+                    cmd.arg("-p")
+                        .arg("--output-format")
+                        .arg("plain");
+                    if !read_only {
+                        cmd.arg("--always-approve");
+                    }
+                    cmd.arg("--workspace")
+                        .arg(canonical_wt.as_os_str())
+                        .arg("--prompt-file")
+                        .arg(exec_prompt_file.as_os_str());
+                }
+                other => {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: format!("[BLOCKED] 外部 Agent `{other}` 暂不支持非交互执行参数映射"),
+                        hint: "请使用已适配的真实 Agent CLI。".to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+
+            let out = tokio::time::timeout(Duration::from_secs(timeout_secs + 5), cmd.output())
+                .await
+                .map_err(|_| {
+                    io_err(format!(
+                        "外部 Agent `{agent_id}` 执行超时 (>{timeout_secs}s)"
+                    ))
+                })?
+                .map_err(|e| io_err(format!("启动外部 Agent `{agent_id}` 失败: {e}")))?;
+
+            let stdout_clean = truncate_redacted_64k(&redact_sensitive_log(
+                &String::from_utf8_lossy(&out.stdout),
+                extra_secrets,
+            ));
+            let stderr_clean = truncate_redacted_64k(&redact_sensitive_log(
+                &String::from_utf8_lossy(&out.stderr),
+                extra_secrets,
+            ));
 
             if out.status.success() {
+                logs.push(format!(
+                    "[REAL-AGENT:{agent_id}] binary={} account={acct} exit=0",
+                    bin_path.display()
+                ));
                 for l in stdout_clean.lines().filter(|s| !s.trim().is_empty()) {
                     logs.push(l.trim().to_string());
                 }
@@ -2110,30 +2676,38 @@ impl CommandBus {
                 break;
             }
 
+            let lower_err = stderr_clean.to_lowercase();
             let is_quota_err = out.status.code() == Some(42)
-                || stderr_clean.contains("429")
-                || stderr_clean.to_lowercase().contains("quota");
+                || lower_err.contains("429")
+                || lower_err.contains("rate_limit")
+                || lower_err.contains("quota");
             if is_quota_err && idx + 1 < candidate_accounts.len() {
                 let next_acct = &candidate_accounts[idx + 1];
                 logs.push(format!(
-                    "[QUOTA-FAILOVER] 账号 `{acct}` 触发 5 小时额度上限 ({})，已自动无缝切换至备用账号 `{next_acct}` 继续执行",
+                    "[QUOTA-FAILOVER] 账号 `{acct}` 触发额度上限 ({})，切换至 `{next_acct}`",
                     stderr_clean.lines().next().unwrap_or("HTTP 429")
                 ));
                 continue;
             }
 
-            return Err(io_err(format!(
-                "Agent `{agent_id}` (账号 `{acct}`) 执行失败: {}",
-                if stderr_clean.trim().is_empty() {
-                    stdout_clean
-                } else {
-                    stderr_clean
-                }
-            )));
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!(
+                    "外部 Agent `{agent_id}` (账号 `{acct}`, exit={:?}) 执行失败: {}",
+                    out.status.code(),
+                    if stderr_clean.trim().is_empty() {
+                        stdout_clean
+                    } else {
+                        stderr_clean
+                    }
+                ),
+                hint: "请检查外部 Agent 认证状态、配额或提示词后重试。".to_string(),
+                retryable: true,
+            });
         }
 
         if !succeeded {
-            return Err(io_err("所有配置的 Agent 账号均已耗尽配额或执行失败"));
+            return Err(io_err("所有配置的外部 Agent 账号均已耗尽配额或执行失败"));
         }
         Ok((chosen_account, logs))
     }
@@ -2159,6 +2733,264 @@ impl CommandBus {
             .iter()
             .position(|a| a.assignment_id == assignment_id.trim())
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
+
+        let is_stateless_or_runtime = assignments[idx].scope_kind != "project"
+            || assignments[idx].lifecycle_mode == "stateless_followup"
+            || assignments[idx].lifecycle_mode == "one_shot_ops";
+
+        if is_stateless_or_runtime {
+            let agent_id = assignments[idx].assigned_agent_id.clone();
+            let agent_configs: Vec<AgentExtendedConfig> = if agent_cfg_file.is_file() {
+                serde_json::from_str(&fs::read_to_string(&agent_cfg_file).unwrap_or_default())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let agent_cfg = agent_configs.iter().find(|c| c.agent_id == agent_id);
+
+            let mut skills_to_mount: Vec<String> = bound_skill_ids
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| assignments[idx].bound_skills.clone());
+            if let Some(cfg) = agent_cfg {
+                for pl in &cfg.enabled_plugins {
+                    if !skills_to_mount.contains(pl) {
+                        skills_to_mount.push(pl.clone());
+                    }
+                }
+            }
+
+            // Ephemeral / stateless execution context directory (NO Git worktree required!)
+            let ctx_dir = store_dir
+                .join("ade-stateless-contexts")
+                .join(&assignments[idx].assignment_id);
+            fs::create_dir_all(ctx_dir.join(".agents").join("skills"))
+                .map_err(|e| io_err(format!("创建无状态任务执行上下文目录失败: {e}")))?;
+
+            // Copy real mounted skills & MCP config for this agent into the stateless runtime context
+            let ws_reg = self.load_fade_registry()?;
+            let active_ws = ws_reg
+                .workspaces
+                .iter()
+                .find(|w| w.workspace_id == ws_reg.active_workspace_id);
+            let mounted_root = if active_ws
+                .is_some_and(|w| w.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization)
+            {
+                store_dir.join("mounted-skills")
+            } else {
+                self.membership_plugins_dir().join("mounted-skills")
+            };
+            for sk in &skills_to_mount {
+                let safe_sk: String = sk
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if safe_sk.is_empty() {
+                    continue;
+                }
+                let src_sk = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
+                let dst_sk = ctx_dir
+                    .join(".agents")
+                    .join("skills")
+                    .join(&safe_sk)
+                    .join("SKILL.md");
+                if let Some(p) = dst_sk.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let content = if src_sk.is_file() {
+                    fs::read(&src_sk).unwrap_or_default()
+                } else {
+                    format!(
+                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nActive for stateless ADE task `{}`.\n",
+                        assignments[idx].assignment_id
+                    )
+                    .into_bytes()
+                };
+                let _ = atomic_write_bytes(&dst_sk, &content);
+            }
+            let src_mcp = mounted_root.join(&agent_id).join("mcp_servers.json");
+            if src_mcp.is_file()
+                && let Ok(mcp_bytes) = fs::read(&src_mcp)
+            {
+                let _ = atomic_write_bytes(&ctx_dir.join(".agents").join("mcp_servers.json"), &mcp_bytes);
+            }
+
+            // Live probe target Application HTTP `/health` AND/OR target Container status!
+            let mut health_snapshot = "unknown".to_string();
+            if assignments[idx].scope_kind == "application" {
+                let part = self.load_workspace_partition(&ws_reg.active_workspace_id)?;
+                if let Some(aid) = assignments[idx].app_id.as_deref().or(Some(assignments[idx].target_id.as_str())) {
+                    let dep_opt = part.deployments.iter().find(|d| {
+                        assignments[idx]
+                            .deployment_id
+                            .as_deref()
+                            .is_some_and(|did| d.deployment_id == did)
+                            || d.app_id == aid
+                    });
+                    if let Some(dep) = dep_opt {
+                        let (http_ok, http_line) =
+                            crate::fade_runtime::probe_local_http_health_pub(dep.host_port);
+                        health_snapshot = format!(
+                            "app={} dep={} port={} runtime={} http_ok={} ({})",
+                            aid,
+                            dep.deployment_id,
+                            dep.host_port,
+                            dep.runtime_state,
+                            http_ok,
+                            http_line
+                        );
+                    } else {
+                        health_snapshot = format!("app={aid} no_active_deployment");
+                    }
+                }
+            } else if assignments[idx].scope_kind == "container" {
+                let containers_file = store_dir.join("containers.json");
+                let ctrs: Vec<ManagedContainerRecord> = if containers_file.is_file() {
+                    serde_json::from_str(&fs::read_to_string(&containers_file).unwrap_or_default())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let cid_lookup = assignments[idx]
+                    .container_id
+                    .as_deref()
+                    .unwrap_or(assignments[idx].target_id.as_str());
+                if let Some(c) = ctrs.iter().find(|c| c.container_id == cid_lookup) {
+                    let (tcp_ok, tcp_line) =
+                        crate::fade_runtime::probe_local_http_health_pub(c.host_port);
+                    health_snapshot = format!(
+                        "container={} binding={} status={} port={} http_probe={} ({})",
+                        c.container_id, c.binding_kind, c.status, c.host_port, tcp_ok, tcp_line
+                    );
+                } else {
+                    health_snapshot = format!("container={cid_lookup} not_found");
+                }
+            }
+
+            let next_round = assignments[idx].followup_rounds.saturating_add(1);
+            atomic_write_json(
+                &ctx_dir.join("stateless_input.json"),
+                &json!({
+                    "assignment_id": assignments[idx].assignment_id,
+                    "scope_kind": assignments[idx].scope_kind,
+                    "target_id": assignments[idx].target_id,
+                    "lifecycle_mode": assignments[idx].lifecycle_mode,
+                    "round": next_round,
+                    "health_snapshot": health_snapshot,
+                    "execution_rules": assignments[idx].execution_rules,
+                    "recent_interactions": assignments[idx].interactions,
+                    "mounted_skills": skills_to_mount,
+                }),
+            )
+            .map_err(|e| io_err(format!("写入无状态执行上下文失败: {e}")))?;
+
+            let mut accounts: Vec<String> = agent_cfg
+                .map(|c| c.quota_failover_accounts.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec![format!("{agent_id}-primary"), format!("{agent_id}-backup-02")]);
+            if simulate_quota_failover && cfg!(test) {
+                accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
+            }
+
+            let int_store = self.load_integrations_store_pub(&integrations_file)?;
+            let extra_secrets = vec![
+                int_store.oss_secret_key,
+                int_store.r2_secret_key,
+                int_store.cf_tunnel_token,
+            ];
+
+            let run_mode = if assignments[idx].scope_kind == "container" {
+                "container_ops"
+            } else {
+                "stateless_business"
+            };
+            let item_id = assignments[idx].item_id.clone();
+            let title = assignments[idx].title.clone();
+            let rules_copy = assignments[idx].execution_rules.clone();
+            let (account_used, run_logs) = self
+                .run_agent_with_quota_failover(
+                    &agent_id,
+                    &accounts,
+                    &ctx_dir,
+                    run_mode,
+                    &item_id,
+                    &title,
+                    &assignments[idx].task_doc_path,
+                    &rules_copy,
+                    &extra_secrets,
+                )
+                .await?;
+
+            let cp_file = ctx_dir.join(format!("round_{next_round}_checkpoint.json"));
+            let cp_val: Value = if cp_file.is_file() {
+                serde_json::from_str(&fs::read_to_string(&cp_file).unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}))
+            } else {
+                let verdict = if health_snapshot.contains("http_ok=true")
+                    || health_snapshot.contains("http_probe=true")
+                {
+                    "healthy_nominal"
+                } else {
+                    "anomaly_alert"
+                };
+                let synthesized = json!({
+                    "protocol": "wpmmcc.ade.stateless_checkpoint.v2",
+                    "round": next_round,
+                    "account": account_used,
+                    "agent_id": agent_id,
+                    "scope_kind": assignments[idx].scope_kind,
+                    "target_id": assignments[idx].target_id,
+                    "item_id": item_id,
+                    "title": title,
+                    "observed_health": health_snapshot,
+                    "verdict": verdict,
+                    "read_only": true,
+                    "agent_output_lines": run_logs,
+                    "checked_at": Utc::now().to_rfc3339(),
+                });
+                atomic_write_json(&cp_file, &synthesized)
+                    .map_err(|e| io_err(format!("写入无状态检查点失败: {e}")))?;
+                synthesized
+            };
+
+            let now = Utc::now().to_rfc3339();
+            assignments[idx].followup_rounds = next_round;
+            assignments[idx].last_health_snapshot = Some(health_snapshot.clone());
+            assignments[idx].active_account_used = Some(account_used.clone());
+            assignments[idx].bound_skills = skills_to_mount;
+            assignments[idx].last_run_logs = run_logs.clone();
+            assignments[idx].worktree_path = Some(ctx_dir.to_string_lossy().to_string());
+            assignments[idx].status = if assignments[idx].lifecycle_mode == "one_shot_ops" {
+                "resolved".to_string()
+            } else {
+                "following_up".to_string()
+            };
+            assignments[idx].interactions.push(format!(
+                "[{now}] [Round #{next_round}] 无状态 Agent `{agent_id}` (`{account_used}`) 完成巡检跟进: {health_snapshot}"
+            ));
+            for l in &run_logs {
+                if l.contains("[QUOTA-FAILOVER]") {
+                    assignments[idx].interactions.push(format!("[{now}] {l}"));
+                }
+            }
+            assignments[idx].updated_at = now;
+
+            if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+                assignments[idx].linked_fade_task_id = Some(ftid);
+            }
+
+            let updated = assignments[idx].clone();
+            self.rewrite_ade_task_markdown(&updated)?;
+            atomic_write_json(&ade_tasks_file, &assignments)
+                .map_err(|e| io_err(format!("保存无状态 ADE 任务跟进结果失败: {e}")))?;
+
+            return Ok(json!({
+                "assignment": updated,
+                "account_used": account_used,
+                "round": next_round,
+                "checkpoint": cp_val,
+                "logs": run_logs,
+            }));
+        }
 
         let pdir = PathBuf::from(&assignments[idx].project_dir);
         if !pdir.is_dir() {
@@ -2255,6 +3087,8 @@ impl CommandBus {
         let wt_agents_dir = wt_dir.join(".agents");
         fs::create_dir_all(wt_agents_dir.join("skills"))
             .map_err(|e| io_err(format!("创建 Worktree .agents/skills 失败: {e}")))?;
+        let mounted_root = self.membership_plugins_dir().join("mounted-skills");
+        let ws_mounted_root = store_dir.join("mounted-skills");
         for sk in &skills_to_mount {
             let safe_sk: String = sk
                 .chars()
@@ -2268,10 +3102,20 @@ impl CommandBus {
                 if let Some(p) = sk_path.parent() {
                     let _ = fs::create_dir_all(p);
                 }
-                let _ = atomic_write_bytes(
-                    &sk_path,
-                    format!("---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nMounted for ADE task `{}`.\n", assignments[idx].assignment_id).as_bytes(),
-                );
+                let ws_candidate = ws_mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
+                let user_candidate = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
+                let sk_bytes = if ws_candidate.is_file() {
+                    fs::read(&ws_candidate).unwrap_or_default()
+                } else if user_candidate.is_file() {
+                    fs::read(&user_candidate).unwrap_or_default()
+                } else {
+                    format!(
+                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nMounted for ADE task `{}`.\n",
+                        assignments[idx].assignment_id
+                    )
+                    .into_bytes()
+                };
+                let _ = atomic_write_bytes(&sk_path, &sk_bytes);
             }
         }
 
@@ -2283,14 +3127,15 @@ impl CommandBus {
             title,
             assignments[idx].execution_rules
         );
-        let _ = atomic_write_bytes(&wt_agents_dir.join("TASK_PROMPT.md"), prompt_md.as_bytes());
+        atomic_write_bytes(&wt_agents_dir.join("TASK_PROMPT.md"), prompt_md.as_bytes())
+            .map_err(|e| io_err(format!("写入 TASK_PROMPT.md 失败: {e}")))?;
 
         // 3. Build quota failover account chain
         let mut accounts: Vec<String> = agent_cfg
             .map(|c| c.quota_failover_accounts.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![format!("{agent_id}-primary"), format!("{agent_id}-backup-02")]);
-        if simulate_quota_failover {
+        if simulate_quota_failover && cfg!(test) {
             accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
         }
 
@@ -2301,18 +3146,48 @@ impl CommandBus {
             int_store.cf_tunnel_token,
         ];
 
-        // 4. Execute headless Agent & collect real Git unified diff
-        let (account_used, run_logs) = self.run_agent_with_quota_failover(
-            &agent_id,
-            &accounts,
-            &wt_dir,
-            "ade",
-            &item_id,
-            &title,
-            &assignments[idx].task_doc_path,
-            &extra_secrets,
-        )?;
+        // 4. Execute headless Agent & collect real Git unified diff + run worktree tests
+        let exec_mode = if item_kind == "doc_spec" { "doc_spec" } else { "ade" };
+        let rules_copy = assignments[idx].execution_rules.clone();
+        let (account_used, mut run_logs) = self
+            .run_agent_with_quota_failover(
+                &agent_id,
+                &accounts,
+                &wt_dir,
+                exec_mode,
+                &item_id,
+                &title,
+                &assignments[idx].task_doc_path,
+                &rules_copy,
+                &extra_secrets,
+            )
+            .await?;
         let (changed_files, diff_patch) = collect_worktree_diff(&wt_dir)?;
+        let read_only = is_read_only_ade_task(&item_kind, exec_mode, &rules_copy);
+
+        if !read_only && changed_files.is_empty() {
+            return Err(CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: format!(
+                    "外部 Agent `{agent_id}` 执行完成但未在隔离 Worktree 产出任何代码或文档变更 (empty diff)"
+                ),
+                hint: "请补充更具体的修改规则后重试，严禁空变更通过验收。".to_string(),
+                retryable: true,
+            });
+        }
+
+        let test_outcome = run_worktree_verification_tests(&wt_dir, &extra_secrets).await;
+        if test_outcome.executed {
+            run_logs.push(format!(
+                "[WORKTREE-TEST] cmd=`{}` exit={:?} passed={}",
+                test_outcome.command.as_deref().unwrap_or(""),
+                test_outcome.exit_code,
+                test_outcome.passed
+            ));
+            if !test_outcome.output.trim().is_empty() {
+                run_logs.push(test_outcome.output.clone());
+            }
+        }
 
         let now = Utc::now().to_rfc3339();
         assignments[idx].worktree_path = Some(wt_dir.to_string_lossy().to_string());
@@ -2321,9 +3196,51 @@ impl CommandBus {
         assignments[idx].active_account_used = Some(account_used.clone());
         assignments[idx].bound_skills = skills_to_mount;
         assignments[idx].last_run_logs = run_logs.clone();
+        assignments[idx].followup_rounds = assignments[idx].followup_rounds.saturating_add(1);
+        assignments[idx].updated_at = now.clone();
+
+        if test_outcome.executed && !test_outcome.passed {
+            assignments[idx].status = "changes_requested".to_string();
+            assignments[idx].interactions.push(format!(
+                "[{now}] Agent `{agent_id}` 产出 {} 个变更文件，但 Worktree 测试 `{}` 失败 (exit={:?})，阻止进入待审查状态",
+                changed_files.len(),
+                test_outcome.command.as_deref().unwrap_or("test"),
+                test_outcome.exit_code
+            ));
+            let fb = format!(
+                "# Automated Worktree Test Failure ({now})\n\nCommand: `{}`\nExit Code: {:?}\n\n```\n{}\n```\n",
+                test_outcome.command.as_deref().unwrap_or("test"),
+                test_outcome.exit_code,
+                test_outcome.output
+            );
+            atomic_write_bytes(&wt_agents_dir.join("REVIEW_FEEDBACK.md"), fb.as_bytes())
+                .map_err(|e| io_err(format!("写入测试失败反馈 REVIEW_FEEDBACK.md 失败: {e}")))?;
+            let updated = assignments[idx].clone();
+            self.rewrite_ade_task_markdown(&updated)?;
+            atomic_write_json(&ade_tasks_file, &assignments)
+                .map_err(|e| io_err(format!("保存 ADE 测试失败状态失败: {e}")))?;
+            return Err(CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: format!(
+                    "Worktree 验证测试 `{}` 失败 (exit={:?})，已阻止流转到 review_needed",
+                    test_outcome.command.as_deref().unwrap_or("test"),
+                    test_outcome.exit_code
+                ),
+                hint: "已将失败日志写入 REVIEW_FEEDBACK.md，请重新执行或调整代码。".to_string(),
+                retryable: true,
+            });
+        }
+
         assignments[idx].status = "review_needed".to_string();
         assignments[idx].interactions.push(format!(
-            "[{now}] Agent `{agent_id}` (账号 `{account_used}`) 在隔离 Worktree 完成开发与自测，产出 {} 个变更文件，等待人工 Diff 审查",
+            "[{now}] Agent `{agent_id}` (账号 `{account_used}`) 在隔离 Worktree 完成{}，产出 {} 个变更文件，等待人工 Diff 审查",
+            if test_outcome.executed {
+                format!("开发与真实测试 (`{}` exit={:?})", test_outcome.command.as_deref().unwrap_or("test"), test_outcome.exit_code)
+            } else if read_only {
+                "只读核查".to_string()
+            } else {
+                "开发变更".to_string()
+            },
             changed_files.len()
         ));
         for l in &run_logs {
@@ -2331,7 +3248,9 @@ impl CommandBus {
                 assignments[idx].interactions.push(format!("[{now}] {l}"));
             }
         }
-        assignments[idx].updated_at = now;
+        if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+            assignments[idx].linked_fade_task_id = Some(ftid);
+        }
 
         // Sync Kanban board to `Testing` ("待我测试") or Issue to `ReadyForRetest`
         if pdir.join("wpmmcc.json").is_file() {
@@ -2379,6 +3298,7 @@ impl CommandBus {
             "assignment": updated,
             "account_used": account_used,
             "logs": run_logs,
+            "worktree_test": test_outcome,
         }))
     }
 
@@ -2448,7 +3368,8 @@ impl CommandBus {
                             c.file_path, c.line_number, c.comment
                         ));
                     }
-                    let _ = atomic_write_bytes(&wt_agents.join("REVIEW_FEEDBACK.md"), fb.as_bytes());
+                    atomic_write_bytes(&wt_agents.join("REVIEW_FEEDBACK.md"), fb.as_bytes())
+                        .map_err(|e| io_err(format!("写入 REVIEW_FEEDBACK.md 失败: {e}")))?;
                 }
                 assignments[idx].status = "changes_requested".to_string();
                 assignments[idx].interactions.push(format!(
@@ -2534,14 +3455,52 @@ impl CommandBus {
 
                 assignments[idx].safety_checkpoint_path =
                     Some(cp_path.to_string_lossy().to_string());
+
+                // 2b. Post-merge verification inside live workspace root
+                let post_merge_test = run_worktree_verification_tests(&pdir, &[]).await;
+                if post_merge_test.executed && !post_merge_test.passed {
+                    assignments[idx].status = "changes_requested".to_string();
+                    assignments[idx].interactions.push(format!(
+                        "[{now}] 合并 {} 个文件后主工作区验证测试 `{}` 失败 (exit={:?})，请使用安全快照 `{}` 回滚或修复",
+                        merged_files.len(),
+                        post_merge_test.command.as_deref().unwrap_or("test"),
+                        post_merge_test.exit_code,
+                        cp_path.display()
+                    ));
+                    assignments[idx].updated_at = now.clone();
+                    let updated = assignments[idx].clone();
+                    self.rewrite_ade_task_markdown(&updated)?;
+                    atomic_write_json(&ade_tasks_file, &assignments)
+                        .map_err(|e| io_err(format!("保存合并后测试失败状态失败: {e}")))?;
+                    return Err(CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!(
+                            "合并后主工作区验证测试 `{}` 失败 (exit={:?})；安全快照已保存于 {}",
+                            post_merge_test.command.as_deref().unwrap_or("test"),
+                            post_merge_test.exit_code,
+                            cp_path.display()
+                        ),
+                        hint: "可通过预合并安全快照回滚或继续打回修改。".to_string(),
+                        retryable: true,
+                    });
+                }
+
                 assignments[idx].status = "resolved".to_string();
                 assignments[idx].interactions.push(format!(
-                    "[{now}] 人工审查通过并合并 {} 个变更文件至主工作区 (安全快照: {}){}",
+                    "[{now}] 人工审查通过并合并 {} 个变更文件至主工作区 (安全快照: {}){}{}",
                     merged_files.len(),
                     cp_path
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("checkpoint.tar.zst"),
+                    if post_merge_test.executed {
+                        format!(
+                            " [合并后测试 `{}` 通过]",
+                            post_merge_test.command.as_deref().unwrap_or("test")
+                        )
+                    } else {
+                        String::new()
+                    },
                     if note_s.is_empty() {
                         String::new()
                     } else {
@@ -2599,11 +3558,41 @@ impl CommandBus {
                     }
                 }
             }
+            "pause_followup" => {
+                let rounds_now = assignments[idx].followup_rounds;
+                assignments[idx].status = "paused".to_string();
+                assignments[idx].interactions.push(format!(
+                    "[{now}] 已暂停无状态持续跟进任务 (累计跟进 {rounds_now} 轮){}", 
+                    if note_s.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {note_s}")
+                    }
+                ));
+                assignments[idx].updated_at = now;
+            }
+            "resolve_followup" => {
+                let rounds_now = assignments[idx].followup_rounds;
+                assignments[idx].status = "resolved".to_string();
+                assignments[idx].interactions.push(format!(
+                    "[{now}] 已结单归档无状态持续跟进任务 (累计跟进 {rounds_now} 轮){}", 
+                    if note_s.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {note_s}")
+                    }
+                ));
+                assignments[idx].updated_at = now;
+            }
             other => {
                 return Err(bad_req(format!(
-                    "不支持的审查决策 `{other}`（支持 approve_merge / request_changes）"
+                    "不支持的审查决策 `{other}`（支持 approve_merge / request_changes / pause_followup / resolve_followup）"
                 )));
             }
+        }
+
+        if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+            assignments[idx].linked_fade_task_id = Some(ftid);
         }
 
         let updated = assignments[idx].clone();
@@ -2634,8 +3623,12 @@ impl CommandBus {
                 .join("\n")
         };
         let md = format!(
-            "# ADE Agent 协同任务单 ({})\n\n- **类型**: `{}`\n- **关联条目**: `{}` — {}\n- **负责 Agent**: `{}` (执行账号: `{}`)\n- **隔离 Worktree**: `{}`\n- **运行容器 / 环境**: `{}` (`{}`)\n- **当前状态**: `{}`\n\n## 执行规则与验收要求\n{}\n\n## 行级 Diff 审查批注\n{}\n\n## 人机协同互动记录\n{}\n",
+            "# ADE 统一任务协议单 ({})\n\n- **协议版本**: `wpmmcc.ade.task.v2`\n- **作用域 (`scope_kind`)**: `{}` (Target: `{}`)\n- **生命周期 (`lifecycle_mode`)**: `{}` (已跟进轮次: `{}`)\n- **类型 (`item_kind`)**: `{}`\n- **关联条目**: `{}` — {}\n- **负责 Agent**: `{}` (执行账号: `{}`)\n- **执行上下文 / Worktree**: `{}`\n- **运行容器 / 环境**: `{}` (`{}`)\n- **关联 FADE 任务 ID**: `{}`\n- **最新健康快照**: `{}`\n- **当前状态**: `{}`\n\n## 执行规则与业务跟进策略\n{}\n\n## 行级 Diff 审查批注\n{}\n\n## 人机协同与持续跟进账本\n{}\n",
             rec.assignment_id,
+            rec.scope_kind,
+            rec.target_id,
+            rec.lifecycle_mode,
+            rec.followup_rounds,
             rec.item_kind,
             rec.item_id,
             rec.title,
@@ -2644,6 +3637,8 @@ impl CommandBus {
             rec.worktree_path.as_deref().unwrap_or("not-created"),
             rec.container_id.as_deref().unwrap_or("local-workspace"),
             rec.env_stage.as_deref().unwrap_or("dev"),
+            rec.linked_fade_task_id.as_deref().unwrap_or("unlinked"),
+            rec.last_health_snapshot.as_deref().unwrap_or("n/a"),
             rec.status,
             rec.execution_rules,
             comments_md,
@@ -2655,6 +3650,16 @@ impl CommandBus {
         );
         atomic_write_bytes(doc_path, md.as_bytes())
             .map_err(|e| io_err(format!("更新 ADE 任务单 Markdown 失败: {e}")))?;
+        if let Some(p) = doc_path.parent() {
+            let proto_json = p.join(format!("{}.protocol.json", rec.assignment_id));
+            let _ = atomic_write_json(
+                &proto_json,
+                &json!({
+                    "protocol": "wpmmcc.ade.task.v2",
+                    "assignment": rec,
+                }),
+            );
+        }
         Ok(())
     }
 
@@ -2665,7 +3670,6 @@ impl CommandBus {
     ) -> Result<Value, CommandError> {
         let store_dir = self.v2_store_dir_pub()?;
         let tpl_tasks_file = store_dir.join("template-install-tasks.json");
-        let containers_file = store_dir.join("containers.json");
         let agent_cfg_file = store_dir.join("agent-configs.json");
 
         let mut tasks: Vec<TemplateInstallTask> = if tpl_tasks_file.is_file() {
@@ -2702,19 +3706,26 @@ impl CommandBus {
             accounts.insert(0, format!("{agent_id}-install-quota-exhausted"));
         }
 
-        let (account_used, logs) = self.run_agent_with_quota_failover(
-            &agent_id,
-            &accounts,
-            &ws_dir,
-            "install",
-            &tasks[idx].task_id,
-            &tasks[idx].repo_name,
-            &tasks[idx].task_doc_path,
-            &[],
-        )?;
+        let rules_copy = tasks[idx].rules_text.clone();
+        let (account_used, logs) = self
+            .run_agent_with_quota_failover(
+                &agent_id,
+                &accounts,
+                &ws_dir,
+                "install",
+                &tasks[idx].task_id,
+                &tasks[idx].repo_name,
+                &tasks[idx].task_doc_path,
+                &rules_copy,
+                &[],
+            )
+            .await?;
 
         let compose_path = ws_dir.join("compose.synthesized.yaml");
-        let compose_raw = fs::read_to_string(&compose_path).unwrap_or_default();
+        let compose_raw = fs::read_to_string(&compose_path).map_err(|_| bad_req("缺少合成的 Compose 蓝图"))?;
+        if compose_raw.trim().is_empty() {
+            return Err(bad_req("合成的 Compose 蓝图为空"));
+        }
         let (sec_ok, findings, _) = crate::v2_hub::audit_container_blueprint(&compose_raw, None);
         if !sec_ok {
             return Err(bad_req(format!(
@@ -2728,24 +3739,13 @@ impl CommandBus {
             tasks[idx].progress_logs.push(format!("[{now}] {l}"));
         }
         tasks[idx].progress_logs.push(format!(
-            "[{now}] Agent `{agent_id}` (账号 `{account_used}`) 已完成蓝图合成与 SEC-001~006 预检，容器安装就绪"
+            "[{now}] Agent `{agent_id}` 已生成待审核蓝图，未执行安装"
         ));
-        tasks[idx].status = "completed".to_string();
+        tasks[idx].status = "blueprint_ready".to_string();
         tasks[idx].workspace_path = Some(ws_dir.to_string_lossy().to_string());
         tasks[idx].synthesized_compose_path = Some(compose_path.to_string_lossy().to_string());
         tasks[idx].active_account_used = Some(account_used.clone());
         tasks[idx].updated_at = now.clone();
-
-        if let Some(ref cid) = tasks[idx].container_id
-            && containers_file.is_file()
-            && let Ok(raw) = fs::read_to_string(&containers_file)
-            && let Ok(mut containers) = serde_json::from_str::<Vec<ManagedContainerRecord>>(&raw)
-            && let Some(ctr) = containers.iter_mut().find(|c| &c.container_id == cid)
-        {
-            ctr.status = "running".to_string();
-            ctr.updated_at = now;
-            let _ = atomic_write_json(&containers_file, &containers);
-        }
 
         let updated = tasks[idx].clone();
         atomic_write_json(&tpl_tasks_file, &tasks)
@@ -2947,11 +3947,15 @@ mod tests {
                 &CallerContext::HumanUi,
                 Some(&proj_dir),
                 CommandRequest::AdeTaskAssign {
+                    scope_kind: None,
                     target_project_dir: None,
+                    app_id: None,
+                    deployment_id: None,
+                    lifecycle_mode: None,
                     item_kind: "board_task".into(),
                     item_id: "TASK-88".into(),
                     title: "Implement precision currency rounding".into(),
-                    assigned_agent_id: "claude-code".into(),
+                    assigned_agent_id: "wpmmcc-mock-agent".into(),
                     container_id: None,
                     env_stage: Some("dev".into()),
                     execution_rules: "Keep live workspace untouched until human diff approval.".into(),
@@ -3071,5 +4075,421 @@ mod tests {
         assert_eq!(board_card.column, BoardColumn::Done);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r11_r12_missing_and_unauth_agents_fail_closed_without_mock_fallback() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-r11-block-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&tmp, Some("r11block"));
+        let bus = CommandBus::new(prof);
+        let proj_dir = tmp.join("proj");
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "R11 Fail Closed".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: true,
+                },
+            )
+            .await;
+
+        let assign_missing = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskAssign {
+                    scope_kind: Some("project".into()),
+                    target_project_dir: None,
+                    app_id: None,
+                    deployment_id: None,
+                    lifecycle_mode: None,
+                    item_kind: "board_task".into(),
+                    item_id: "TASK-BLOCK".into(),
+                    title: "Missing agent must fail closed".into(),
+                    assigned_agent_id: "claude-code".into(),
+                    container_id: None,
+                    env_stage: None,
+                    execution_rules: "Must fail closed if claude CLI absent or unauth".into(),
+                    status: None,
+                    follow_up_message: None,
+                },
+            )
+            .await;
+        assert!(assign_missing.ok);
+        let aid = assign_missing.data.unwrap()["assignment"]["assignment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        if resolve_cli_binary_path("claude", &dirs::home_dir().unwrap_or_default()).is_none() {
+            let exec_missing = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj_dir),
+                    CommandRequest::AdeTaskExecute {
+                        assignment_id: aid,
+                        simulate_quota_failover: Some(false),
+                        bound_skill_ids: None,
+                    },
+                )
+                .await;
+            assert!(!exec_missing.ok, "absent claude CLI MUST fail closed");
+            let err_msg = exec_missing.error.unwrap().message;
+            assert!(err_msg.contains("[BLOCKED]"), "expected [BLOCKED] in {err_msg}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r11_real_agy_worktree_execute_test_and_merge_when_ready() {
+        let home = dirs::home_dir().unwrap_or_default();
+        let pf = probe_agent_execution_preflight("antigravity", &home, None);
+        if !pf.task_execution_supported {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-r11-agy-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&tmp, Some("r11agy"));
+        let bus = CommandBus::new(prof);
+        let proj_dir = tmp.join("proj");
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "R11 Real Agy".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: true,
+                },
+            )
+            .await;
+        fs::create_dir_all(proj_dir.join("src")).unwrap();
+        fs::create_dir_all(proj_dir.join("tests")).unwrap();
+        fs::write(
+            proj_dir.join("src/calc.mjs"),
+            "export function sum(a, b) { return a - b; }\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("tests/calc.test.mjs"),
+            "import assert from 'node:assert/strict';\nimport { sum } from '../src/calc.mjs';\nassert.equal(sum(2, 3), 5);\n",
+        )
+        .unwrap();
+
+        let assign_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskAssign {
+                    scope_kind: Some("project".into()),
+                    target_project_dir: None,
+                    app_id: None,
+                    deployment_id: None,
+                    lifecycle_mode: Some("stateful_worktree".into()),
+                    item_kind: "board_task".into(),
+                    item_id: "TASK-AGY-1".into(),
+                    title: "Fix sum(a, b) in src/calc.mjs to return a + b".into(),
+                    assigned_agent_id: "antigravity".into(),
+                    container_id: None,
+                    env_stage: Some("dev".into()),
+                    execution_rules: "Edit src/calc.mjs so sum(a, b) returns a + b. Do not modify tests/calc.test.mjs.".into(),
+                    status: None,
+                    follow_up_message: None,
+                },
+            )
+            .await;
+        assert!(assign_res.ok, "assign failed: {:?}", assign_res.error);
+        let aid = assign_res.data.unwrap()["assignment"]["assignment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let exec_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskExecute {
+                    assignment_id: aid.clone(),
+                    simulate_quota_failover: Some(false),
+                    bound_skill_ids: None,
+                },
+            )
+            .await;
+        assert!(exec_res.ok, "real agy ade execute failed: {:?}", exec_res.error);
+        let exec_data = exec_res.data.unwrap();
+        assert_eq!(exec_data["assignment"]["status"], "review_needed");
+        assert!(exec_data["assignment"]["diff_patch"].as_str().unwrap().contains("a + b"));
+        assert_eq!(exec_data["worktree_test"]["executed"], true);
+        assert_eq!(exec_data["worktree_test"]["passed"], true);
+
+        let approve_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskReview {
+                    assignment_id: aid,
+                    decision: "approve_merge".into(),
+                    reviewer_note: Some("Verified real agy diff and node --test".into()),
+                    line_comments: vec![],
+                },
+            )
+            .await;
+        assert!(approve_res.ok, "approve_merge failed: {:?}", approve_res.error);
+        let merged_src = fs::read_to_string(proj_dir.join("src/calc.mjs")).unwrap();
+        assert!(merged_src.contains("a + b"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_private_no_proxy_preserves_existing_and_adds_rfc1918_ranges() {
+        let merged = CommandBus::merge_private_no_proxy(
+            Some("corp.internal,127.0.0.1"),
+            Some("LOCALHOST,.svc.cluster.local"),
+        );
+        let items: Vec<&str> = merged.split(',').collect();
+        assert!(items.contains(&"corp.internal"));
+        assert!(items.contains(&".svc.cluster.local"));
+        assert!(items.contains(&"127.0.0.1"));
+        assert!(items.iter().any(|x| x.eq_ignore_ascii_case("localhost")));
+        assert!(items.contains(&"10.0.0.0/8"));
+        assert!(items.contains(&"172.16.0.0/12"));
+        assert!(items.contains(&"192.168.0.0/16"));
+        // Deduplicated localhost & 127.0.0.1
+        assert_eq!(items.iter().filter(|x| **x == "127.0.0.1").count(), 1);
+        assert_eq!(
+            items.iter().filter(|x| x.eq_ignore_ascii_case("localhost")).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfigured_or_unknown_external_agent_always_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-r11-unk-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&tmp, Some("r11unk"));
+        let bus = CommandBus::new(prof);
+        let proj_dir = tmp.join("proj");
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "R11 Unknown Agent".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: true,
+                },
+            )
+            .await;
+
+        let assign_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskAssign {
+                    scope_kind: Some("project".into()),
+                    target_project_dir: None,
+                    app_id: None,
+                    deployment_id: None,
+                    lifecycle_mode: None,
+                    item_kind: "board_task".into(),
+                    item_id: "TASK-UNK-1".into(),
+                    title: "Unknown agent fail closed".into(),
+                    assigned_agent_id: "nonexistent-cli-agent".into(),
+                    container_id: None,
+                    env_stage: None,
+                    execution_rules: "Must fail closed without fallback".into(),
+                    status: None,
+                    follow_up_message: None,
+                },
+            )
+            .await;
+        assert!(assign_res.ok);
+        let aid = assign_res.data.unwrap()["assignment"]["assignment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let exec_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskExecute {
+                    assignment_id: aid,
+                    simulate_quota_failover: Some(false),
+                    bound_skill_ids: None,
+                },
+            )
+            .await;
+        assert!(!exec_res.ok);
+        assert!(exec_res.error.unwrap().message.contains("[BLOCKED]"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live configured local external CLIs (droid, codex, claude, opencode); run explicitly for R11/R12 live verification"]
+    async fn r11_real_multi_cli_ade_worktree_execute_review_and_merge() {
+        let home = dirs::home_dir().unwrap_or_default();
+        let all_agents = ["factory-droid", "codex", "claude-code", "opencode"];
+        let selected: Vec<String> = std::env::var("WPMMCC_LIVE_AGENTS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| all_agents.iter().map(|s| (*s).to_string()).collect());
+
+        for (idx, agent_id) in selected.iter().enumerate() {
+            let agent_id = agent_id.as_str();
+            eprintln!("[live-r11] starting {agent_id} ...");
+            let pf = probe_agent_execution_preflight(agent_id, &home, None);
+            assert!(
+                pf.task_execution_supported,
+                "expected {agent_id} ready for live R11/R12 verification, got: {pf:?}"
+            );
+
+            let tmp = std::env::temp_dir().join(format!(
+                "wpmmcc-r11-live-{}-{}",
+                agent_id,
+                Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&tmp).unwrap();
+            let prof = ProfileConfig::resolve_with_home(&tmp, Some("r11live"));
+            let bus = CommandBus::new(prof);
+            let proj_dir = tmp.join("proj");
+            let init_res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: proj_dir.to_string_lossy().to_string(),
+                        name: format!("R11 Live {agent_id}"),
+                        profile: ProjectProfile::Web,
+                        overwrite: true,
+                    },
+                )
+                .await;
+            assert!(init_res.ok, "init failed for {agent_id}: {:?}", init_res.error);
+
+            fs::create_dir_all(proj_dir.join("src")).unwrap();
+            fs::create_dir_all(proj_dir.join("tests")).unwrap();
+            fs::write(
+                proj_dir.join("src/calc.mjs"),
+                "export function sum(a, b) { return a - b; }\n",
+            )
+            .unwrap();
+            fs::write(
+                proj_dir.join("tests/calc.test.mjs"),
+                "import assert from 'node:assert/strict';\nimport { sum } from '../src/calc.mjs';\nassert.equal(sum(2, 3), 5);\n",
+            )
+            .unwrap();
+
+            let assign_res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj_dir),
+                    CommandRequest::AdeTaskAssign {
+                        scope_kind: Some("project".into()),
+                        target_project_dir: None,
+                        app_id: None,
+                        deployment_id: None,
+                        lifecycle_mode: Some("stateful_worktree".into()),
+                        item_kind: "board_task".into(),
+                        item_id: format!("TASK-LIVE-{}", idx + 1),
+                        title: "Fix sum(a, b) in src/calc.mjs to return a + b".into(),
+                        assigned_agent_id: agent_id.to_string(),
+                        container_id: None,
+                        env_stage: Some("dev".into()),
+                        execution_rules: "Edit ONLY src/calc.mjs so sum(a, b) returns a + b. Do not modify tests/calc.test.mjs.".into(),
+                        status: None,
+                        follow_up_message: None,
+                    },
+                )
+                .await;
+            assert!(assign_res.ok, "assign failed for {agent_id}: {:?}", assign_res.error);
+            let aid = assign_res.data.unwrap()["assignment"]["assignment_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let exec1 = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj_dir),
+                    CommandRequest::AdeTaskExecute {
+                        assignment_id: aid.clone(),
+                        simulate_quota_failover: Some(false),
+                        bound_skill_ids: None,
+                    },
+                )
+                .await;
+            assert!(exec1.ok, "round1 execute failed for {agent_id}: {:?}", exec1.error);
+            let exec1_data = exec1.data.unwrap();
+            assert_eq!(exec1_data["assignment"]["status"], "review_needed");
+            assert_eq!(exec1_data["worktree_test"]["executed"], true);
+            assert_eq!(exec1_data["worktree_test"]["passed"], true);
+            assert!(exec1_data["assignment"]["diff_patch"]
+                .as_str()
+                .unwrap_or("")
+                .contains("a + b"));
+
+            // Exercise REVIEW_FEEDBACK.md round-trip on factory-droid
+            if agent_id == "factory-droid" {
+                let req_res = bus
+                    .dispatch(
+                        &CallerContext::HumanUi,
+                        Some(&proj_dir),
+                        CommandRequest::AdeTaskReview {
+                            assignment_id: aid.clone(),
+                            decision: "request_changes".into(),
+                            reviewer_note: Some("Add a brief comment `// sum returns a + b` above return a + b.".into()),
+                            line_comments: vec![],
+                        },
+                    )
+                    .await;
+                assert!(req_res.ok, "request_changes failed: {:?}", req_res.error);
+                let exec2 = bus
+                    .dispatch(
+                        &CallerContext::HumanUi,
+                        Some(&proj_dir),
+                        CommandRequest::AdeTaskExecute {
+                            assignment_id: aid.clone(),
+                            simulate_quota_failover: Some(false),
+                            bound_skill_ids: None,
+                        },
+                    )
+                    .await;
+                assert!(exec2.ok, "round2 execute failed for {agent_id}: {:?}", exec2.error);
+            }
+
+            let approve_res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj_dir),
+                    CommandRequest::AdeTaskReview {
+                        assignment_id: aid,
+                        decision: "approve_merge".into(),
+                        reviewer_note: Some(format!("Verified real {agent_id} diff and node --test")),
+                        line_comments: vec![],
+                    },
+                )
+                .await;
+            assert!(approve_res.ok, "approve_merge failed for {agent_id}: {:?}", approve_res.error);
+            let merged_src = fs::read_to_string(proj_dir.join("src/calc.mjs")).unwrap();
+            assert!(merged_src.contains("a + b"));
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }

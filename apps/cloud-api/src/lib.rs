@@ -3,6 +3,8 @@
 pub mod admin;
 pub mod auth;
 pub mod billing;
+pub mod fade_commercial;
+pub mod official_catalog;
 pub mod modular_billing;
 pub mod collab;
 pub mod orgs;
@@ -1059,6 +1061,26 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/account", delete(auth::delete_account))
         // Commercial Billing, Receipts & Relay Metering
         .route("/v1/billing/quote", post(modular_billing::quote_modular_billing))
+        .route("/v1/billing/legacy-reconciliation", get(fade_commercial::get_legacy_billing_reconciliation))
+        .route("/v1/billing/orders/{id}/invoice", get(fade_commercial::get_order_invoice))
+        .route("/v1/fade/org-instances", get(fade_commercial::list_buyer_org_instances))
+        .route("/v1/fade/org-instances/checkout", post(fade_commercial::checkout_org_instance_license))
+        .route("/v1/fade/org-instances/orders/{id}/settle", post(fade_commercial::settle_org_instance_order))
+        .route("/v1/fade/org-instances/orders/{id}/refund", post(fade_commercial::refund_org_instance_order))
+        .route("/v1/fade/org-instances/activate", post(fade_commercial::record_org_instance_activation))
+        .route("/v1/fade/org-instances/refund-status", post(fade_commercial::refund_status))
+        .route("/v1/fade/releases/catalog", get(fade_commercial::get_release_distribution_catalog))
+        .route("/v1/meta/catalog/snapshot", get(official_catalog::get_signed_catalog_snapshot))
+        .route("/v1/catalog/oss", get(official_catalog::search_public_oss_catalog))
+        .route("/v1/catalog/skills", get(official_catalog::search_public_skill_catalog))
+        .route("/v1/admin/catalog/oss", get(official_catalog::admin_list_oss_catalog).post(official_catalog::admin_upsert_oss_item))
+        .route("/v1/admin/catalog/oss/{id}/status", post(official_catalog::admin_update_oss_status))
+        .route("/v1/admin/catalog/oss/{id}", delete(official_catalog::admin_delete_oss_item))
+        .route("/v1/admin/catalog/skills", get(official_catalog::admin_list_skill_catalog).post(official_catalog::admin_upsert_skill_item))
+        .route("/v1/admin/catalog/skills/{id}/status", post(official_catalog::admin_update_skill_status))
+        .route("/v1/admin/catalog/skills/{id}", delete(official_catalog::admin_delete_skill_item))
+        .route("/v1/org-templates/public-submissions", get(fade_commercial::list_approved_public_org_templates).post(fade_commercial::submit_org_template_for_public_review))
+        .route("/v1/admin/org-templates/public-submissions/{id}/decide", post(fade_commercial::admin_decide_public_template_submission))
         .route("/v1/billing/checkout", post(billing::checkout))
         .route("/v1/billing/orders", get(billing::list_orders))
         .route(
@@ -4666,7 +4688,8 @@ mod tests {
             "admin_sec".into(),
         )
         .unwrap()
-        .with_admin_totp_secret(Some(totp_secret.into()));
+        .with_admin_totp_secret(Some(totp_secret.into()))
+        .with_allow_mock_checkout_fallback(true);
         let (base, handle) = spawn_cloud_with_state(state).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -7040,7 +7063,8 @@ mod tests {
             Some(MERCHANT_PKCS8_PRIV.into()),
             Some(PLATFORM_SPKI_PUB.into()),
             None,
-        );
+        )
+        .with_allow_mock_checkout_fallback(true);
         let (base, handle) = spawn_cloud_with_state(state).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -9509,9 +9533,26 @@ mod tests {
             &state_check,
             "sandbox"
         ));
-        let sb_resp = client
+        // FADE-R18: sandbox checkout fails closed with 403 unless allow_mock_checkout_fallback is explicitly enabled.
+        let sb_blocked = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "sku": "membership_annual_15usd",
+                "provider": "sandbox"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sb_blocked.status(), StatusCode::FORBIDDEN);
+        handle.abort();
+
+        let (sb_base, sb_handle) =
+            spawn_cloud_with_state(state_check.with_allow_mock_checkout_fallback(true)).await;
+        let (_sb_uid, sb_tok) = register_and_pay(&client, &sb_base, "sbchk@p03.test", false).await;
+        let sb_resp = client
+            .post(format!("{sb_base}/v1/billing/checkout"))
+            .bearer_auth(&sb_tok)
             .json(&serde_json::json!({
                 "sku": "membership_annual_15usd",
                 "provider": "sandbox"
@@ -9522,9 +9563,9 @@ mod tests {
         assert_eq!(sb_resp.status(), StatusCode::OK);
         let sb_json: serde_json::Value = sb_resp.json().await.unwrap();
         assert_eq!(sb_json["provider"], "sandbox");
-        assert!(sb_json["checkout_url"].is_string());
+        assert!(sb_json["order_id"].is_string());
 
-        handle.abort();
+        sb_handle.abort();
     }
 
     #[tokio::test]
@@ -17731,8 +17772,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 97, "expected 97 Axum route paths");
-        assert_eq!(router_ops.len(), 107, "expected 107 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 117, "expected 117 Axum route paths");
+        assert_eq!(router_ops.len(), 130, "expected 130 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")

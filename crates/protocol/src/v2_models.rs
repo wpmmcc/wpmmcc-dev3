@@ -65,7 +65,7 @@ pub struct ManagedContainerRecord {
     pub server_name: Option<String>,
     pub base_preset: String,
     pub image: String,
-    /// `git_repo` | `project_env`
+    /// `git_repo` | `project_env` | `app_deployment`
     pub binding_kind: String,
     #[serde(default)]
     pub git_url: Option<String>,
@@ -73,6 +73,10 @@ pub struct ManagedContainerRecord {
     pub project_id: Option<String>,
     #[serde(default)]
     pub project_dir: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     /// `dev` | `test` | `prod`
     #[serde(default)]
     pub env_stage: Option<String>,
@@ -92,8 +96,16 @@ pub struct ManagedContainerRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OssCatalogItem {
     pub id: u64,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
+    pub subcategory: String,
     pub cat: String,
     pub sub: String,
+    #[serde(default)]
+    pub delivery_form: String,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -112,6 +124,14 @@ pub struct OssCatalogItem {
     pub desc: String,
     #[serde(default)]
     pub tier: String,
+    #[serde(default)]
+    pub recommended_preset: String,
+    #[serde(default)]
+    pub default_port: u16,
+    #[serde(default)]
+    pub health_path: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -121,6 +141,15 @@ pub struct OssCatalogPage {
     pub page_size: u32,
     pub categories: Vec<String>,
     pub items: Vec<OssCatalogItem>,
+    #[serde(default)]
+    pub catalog_version: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub synced_at: Option<String>,
+    #[serde(default)]
+    pub sync_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -169,12 +198,18 @@ pub struct SkillCatalogItem {
     pub name: String,
     pub kind: String,
     pub source_tier: String,
+    #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
+    pub subcategory: String,
     pub category_id: String,
     pub category_name: String,
     pub publisher: String,
     pub url: String,
     pub description: String,
     pub install_cmd: String,
+    #[serde(default)]
+    pub skill_markdown: String,
     #[serde(default)]
     pub compatible_agents: Vec<String>,
     #[serde(default)]
@@ -192,6 +227,15 @@ pub struct SkillCatalogPage {
     pub page_size: u32,
     pub categories: Vec<String>,
     pub items: Vec<SkillCatalogItem>,
+    #[serde(default)]
+    pub catalog_version: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub synced_at: Option<String>,
+    #[serde(default)]
+    pub sync_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -203,6 +247,10 @@ pub struct SkillGateVerdict {
     pub gates_passed: Vec<String>,
     pub gate_failures: Vec<String>,
     pub mounted_paths: Vec<String>,
+    #[serde(default)]
+    pub mounted_kind: String,
+    #[serde(default)]
+    pub agent_configs_updated: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -230,12 +278,32 @@ pub struct AdeDiffLineComment {
     pub created_at: String,
 }
 
+fn default_ade_scope_kind() -> String {
+    "project".to_string()
+}
+
+fn default_ade_lifecycle_mode() -> String {
+    "stateful_worktree".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct AdeTaskAssignment {
     pub assignment_id: String,
+    /// `project` | `application` | `container`
+    #[serde(default = "default_ade_scope_kind")]
+    pub scope_kind: String,
+    #[serde(default)]
+    pub target_id: String,
     pub project_id: String,
     pub project_dir: String,
-    /// `board_task` | `test_bug`
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    /// `stateful_worktree` | `stateless_followup` | `one_shot_ops`
+    #[serde(default = "default_ade_lifecycle_mode")]
+    pub lifecycle_mode: String,
+    /// `board_task` | `test_bug` | `doc_spec` | `app_business_monitor` | `app_business_ops` | `container_ops`
     pub item_kind: String,
     pub item_id: String,
     pub title: String,
@@ -245,7 +313,7 @@ pub struct AdeTaskAssignment {
     #[serde(default)]
     pub env_stage: Option<String>,
     pub execution_rules: String,
-    /// `assigned` | `running` | `review_needed` | `changes_requested` | `resolved`
+    /// `assigned` | `running` | `review_needed` | `changes_requested` | `following_up` | `paused` | `resolved`
     pub status: String,
     pub task_doc_path: String,
     pub interactions: Vec<String>,
@@ -265,6 +333,12 @@ pub struct AdeTaskAssignment {
     pub bound_skills: Vec<String>,
     #[serde(default)]
     pub last_run_logs: Vec<String>,
+    #[serde(default)]
+    pub followup_rounds: u32,
+    #[serde(default)]
+    pub last_health_snapshot: Option<String>,
+    #[serde(default)]
+    pub linked_fade_task_id: Option<String>,
     pub updated_at: String,
 }
 

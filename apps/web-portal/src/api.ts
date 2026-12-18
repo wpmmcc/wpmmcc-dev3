@@ -418,6 +418,13 @@ export interface RemoveSharedProjectMemberResp {
   user_id?: string;
 }
 
+interface SharedProjectAccessChange {
+  ok: boolean;
+  shared_project_id: string;
+  key_rotation_required: boolean;
+  key_epoch: number;
+}
+
 export type SharedProjectInvitationStatus =
   | "pending"
   | "accepted"
@@ -1094,7 +1101,8 @@ export async function publishTemplateVersion(
 export async function fetchSharedProjectMembers(
   apiBase: string,
   token: string,
-  sharedProjectId: string
+  sharedProjectId: string,
+  signal?: AbortSignal
 ): Promise<SharedProjectMembersResp> {
   if (!token || !token.trim()) {
     throw new Error("请先登录账号后再查看共享项目成员");
@@ -1112,7 +1120,7 @@ export async function fetchSharedProjectMembers(
     apiBase,
     `/v1/shared-projects/${encodeURIComponent(cleanId)}/members`,
     token,
-    { method: "GET" }
+    { method: "GET", signal }
   );
   const members = Array.isArray(resp.members)
     ? resp.members
@@ -1130,7 +1138,8 @@ export async function removeSharedProjectMember(
   apiBase: string,
   token: string,
   sharedProjectId: string,
-  userId: string
+  userId: string,
+  signal?: AbortSignal
 ): Promise<RemoveSharedProjectMemberResp> {
   if (!token || !token.trim()) {
     throw new Error("请先登录账号后再管理共享项目成员");
@@ -1146,7 +1155,38 @@ export async function removeSharedProjectMember(
       cleanProjectId
     )}/members/${encodeURIComponent(cleanUserId)}`,
     token,
-    { method: "DELETE" }
+    { method: "DELETE", signal }
+  );
+}
+
+export function transferSharedProjectOwnership(
+  apiBase: string,
+  token: string,
+  projectId: string,
+  newOwnerUserId: string,
+  signal?: AbortSignal
+) {
+  return apiRequest<SharedProjectAccessChange & {
+    previous_owner_user_id: string;
+    new_owner_user_id: string;
+  }>(apiBase, `/v1/shared-projects/${encodeURIComponent(projectId)}/transfer-ownership`, token, {
+    method: "POST",
+    body: JSON.stringify({ new_owner_user_id: newOwnerUserId }),
+    signal,
+  });
+}
+
+export function leaveSharedProject(
+  apiBase: string,
+  token: string,
+  projectId: string,
+  signal?: AbortSignal
+) {
+  return apiRequest<SharedProjectAccessChange & { left_user_id: string }>(
+    apiBase,
+    `/v1/shared-projects/${encodeURIComponent(projectId)}/leave`,
+    token,
+    { method: "POST", signal }
   );
 }
 
@@ -1528,7 +1568,8 @@ export async function fetchMyInvitations(
 export async function fetchProjectInvitations(
   apiBase: string,
   token: string,
-  sharedProjectId: string
+  sharedProjectId: string,
+  signal?: AbortSignal
 ): Promise<SharedProjectInvitationItem[]> {
   if (!token || !token.trim()) {
     return [];
@@ -1542,7 +1583,7 @@ export async function fetchProjectInvitations(
     apiBase,
     `/v1/shared-projects/${encodeURIComponent(cleanId)}/invitations`,
     token,
-    { method: "GET" }
+    { method: "GET", signal }
   );
   return Array.isArray(resp.invitations) ? resp.invitations : [];
 }
@@ -1867,5 +1908,486 @@ export async function updateSharedProjectMemberPermissions(
       method: "PUT",
       body: JSON.stringify({ permissions }),
     }
+  );
+}
+
+
+// FADE (F08-01 ~ F08-05): Per-Instance Organization Server Licensing & Release Distribution
+export interface FadeOrgInstanceCheckoutResp {
+  ok: boolean;
+  order_id: string;
+  org_instance_id: string;
+  sku: string;
+  amount_cents: number;
+  currency: BillingCurrency;
+  provider: string;
+  buyer_grants_org_admin: boolean;
+}
+
+export interface FadeOrgInstanceSettleResp {
+  ok: boolean;
+  idempotent_duplicate: boolean;
+  license_id: string;
+  org_instance_id: string;
+  renewed_count: number;
+  expires_at?: string;
+  signed_license: Record<string, unknown>;
+  org_member_created: boolean;
+}
+
+export interface FadeOrgInstanceRecord {
+  license_id: string;
+  order_id: string;
+  org_instance_id: string;
+  status: string;
+  activated_at?: string | null;
+  expires_at: string;
+  renewed_count: number;
+  buyer_has_org_login: boolean;
+  signed_license: Record<string, unknown> | null;
+}
+
+export interface FadeReleaseCatalogItem {
+  component: "desktop_client" | "org_server";
+  version: string;
+  platform_os: string;
+  arch: string;
+  min_compatible_protocol: string;
+  min_compatible_counterpart: string;
+  rollback_to_version: string;
+  signed_installer_available: boolean;
+  depends_on_org_private_data: boolean;
+}
+
+export async function checkoutFadeOrgInstance(
+  apiBase: string,
+  token: string,
+  orgInstanceId: string,
+  provider: PaymentProvider = "sandbox"
+): Promise<FadeOrgInstanceCheckoutResp> {
+  return apiRequest<FadeOrgInstanceCheckoutResp>(
+    apiBase,
+    "/v1/fade/org-instances/checkout",
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        org_instance_id: orgInstanceId,
+        sku: "org_instance_annual",
+        provider,
+      }),
+    }
+  );
+}
+
+export async function settleFadeOrgInstanceOrder(
+  apiBase: string,
+  token: string,
+  orderId: string,
+  notificationId: string
+): Promise<FadeOrgInstanceSettleResp> {
+  return apiRequest<FadeOrgInstanceSettleResp>(
+    apiBase,
+    `/v1/fade/org-instances/orders/${encodeURIComponent(orderId)}/settle`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({ notification_id: notificationId }),
+    }
+  );
+}
+
+export async function confirmFadeActivation(
+  apiBase: string,
+  token: string,
+  instance: Pick<FadeOrgInstanceRecord, "license_id" | "org_instance_id">,
+  publicKey: string,
+  signature: string
+) {
+  return apiRequest<{ ok: boolean; status: string; activated_at: string }>(
+    apiBase, "/v1/fade/org-instances/activate", token, {
+      method: "POST",
+      body: JSON.stringify({
+        license_id: instance.license_id,
+        org_instance_id: instance.org_instance_id,
+        org_public_key_b64: publicKey.trim(),
+        activation_signature_b64: signature.trim(),
+      }),
+    }
+  );
+}
+
+export async function listFadeOrgInstances(
+  apiBase: string,
+  token: string
+): Promise<{ ok: boolean; instances: FadeOrgInstanceRecord[] }> {
+  return apiRequest<{ ok: boolean; instances: FadeOrgInstanceRecord[] }>(
+    apiBase,
+    "/v1/fade/org-instances",
+    token
+  );
+}
+
+export async function fetchFadeReleaseCatalog(
+  apiBase: string,
+  component?: "desktop_client" | "org_server"
+): Promise<{ ok: boolean; releases: FadeReleaseCatalogItem[] }> {
+  const qs = component ? `?component=${encodeURIComponent(component)}` : "";
+  return apiRequest<{ ok: boolean; releases: FadeReleaseCatalogItem[] }>(
+    apiBase,
+    `/v1/fade/releases/catalog${qs}`,
+    null
+  );
+}
+
+export type ReconciledOrder = Pick<BillingOrderItem,
+  "order_id" | "sku" | "amount_cents" | "currency" | "refunded_amount_cents" | "status" | "created_at"
+> & { net_cents: number };
+
+export function billingOrderGroup(sku: string) {
+  switch (sku.split(":", 1)[0]) {
+    case "org_instance_annual": return "instances";
+    case "traffic_topup":
+    case "traffic_topup_gb":
+    case "relay_topup_1tb_3usd": return "traffic";
+    case "project_modular":
+    case "membership_annual_15usd":
+    case "app_host":
+    case "seat": return "legacy";
+    default: return "unknown";
+  }
+}
+
+export async function fetchLegacyBillingReconciliation(
+  apiBase: string,
+  token: string
+): Promise<{
+  ok: boolean;
+  historical_records_preserved: boolean;
+  legacy_seat_or_module_orders: ReconciledOrder[];
+  fade_org_instance_orders: ReconciledOrder[];
+  traffic_orders: ReconciledOrder[];
+  unclassified_orders: ReconciledOrder[];
+}> {
+  return apiRequest(apiBase, "/v1/billing/legacy-reconciliation", token);
+}
+
+export async function fetchOrderInvoice(
+  apiBase: string,
+  token: string,
+  orderId: string
+): Promise<{
+  ok: boolean;
+  invoice_number: string;
+  order_id: string;
+  amount_cents: number;
+  refunded_amount_cents: number;
+  net_cents: number;
+  currency: BillingCurrency;
+  status: string;
+}> {
+  return apiRequest(
+    apiBase,
+    `/v1/billing/orders/${encodeURIComponent(orderId)}/invoice`,
+    token
+  );
+}
+
+export interface FadeOrgInstanceRefundResp {
+  ok: boolean;
+  order_id: string;
+  status: string;
+  instance_license_status: string;
+}
+
+export interface FadePublicOrgTemplateItem {
+  public_template_id: string | null;
+  name: string;
+  resource_kind: string;
+  version: string;
+  visibility: string;
+  published_at: string;
+}
+
+export async function refundFadeOrgInstanceOrder(
+  apiBase: string,
+  token: string,
+  orderId: string
+): Promise<FadeOrgInstanceRefundResp> {
+  return apiRequest<FadeOrgInstanceRefundResp>(
+    apiBase,
+    `/v1/fade/org-instances/orders/${encodeURIComponent(orderId)}/refund`,
+    token,
+    {
+      method: "POST",
+    }
+  );
+}
+
+export async function fetchApprovedPublicOrgTemplates(
+  apiBase: string
+): Promise<{ ok: boolean; public_templates: FadePublicOrgTemplateItem[] }> {
+  return apiRequest<{ ok: boolean; public_templates: FadePublicOrgTemplateItem[] }>(
+    apiBase,
+    "/v1/org-templates/public-submissions",
+    null
+  );
+}
+
+
+export const OFFICIAL_CATALOG_PRIMARY_CATEGORIES = [
+  { id: "ai-agents", label: "AI 与智能体工程" },
+  { id: "web-content", label: "建站、内容与电商" },
+  { id: "app-backend", label: "企业应用与全栈后端" },
+  { id: "data-bi", label: "数据库、存储与商业智能" },
+  { id: "automation-ops", label: "云原生、自动化与安全运维" },
+  { id: "collab-office", label: "团队协同与文档生产力" },
+  { id: "client-apps", label: "跨端桌面与移动工程" },
+  { id: "hardware-iot", label: "物联网与嵌入式系统" },
+] as const;
+
+export const OFFICIAL_OSS_DELIVERY_FORMS = [
+  { id: "deployable_service", label: "可部署服务容器 (deployable_service)" },
+  { id: "dev_framework_starter", label: "研发框架与脚手架 (dev_framework_starter)" },
+  { id: "cli_desktop_tool", label: "CLI 与桌面客户端工具 (cli_desktop_tool)" },
+] as const;
+
+export const OFFICIAL_SKILL_KINDS = [
+  { id: "skill_md", label: "标准 SKILL.md 能力包 (skill_md)" },
+  { id: "mcp_stdio", label: "本地 Stdio MCP Server (mcp_stdio)" },
+  { id: "mcp_http", label: "远端 HTTPS MCP 网关 (mcp_http)" },
+  { id: "agent_plugin", label: "Agent 工作流插件 (agent_plugin)" },
+] as const;
+
+export interface OfficialCatalogOssItem {
+  id: number;
+  slug: string;
+  name: string;
+  url: string;
+  homepage: string;
+  primary_category: string;
+  subcategory: string;
+  cat: string;
+  sub: string;
+  delivery_form: string;
+  tier: string;
+  recommended_preset: string;
+  default_port: number;
+  health_path: string;
+  license: string;
+  lang: string;
+  stars: number;
+  tags: string;
+  desc: string;
+  status: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface OfficialCatalogSkillItem {
+  id: string;
+  slug: string;
+  name: string;
+  kind: string;
+  source_tier: string;
+  primary_category: string;
+  subcategory: string;
+  category_id: string;
+  category_name: string;
+  publisher: string;
+  url: string;
+  description: string;
+  install_cmd: string;
+  skill_markdown?: string;
+  compatible_agents: string[];
+  content_sha256: string;
+  lifecycle_state: string;
+  can_publish: boolean;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+function resolveAdminAuthArgs(auth: AdminCredentials | string): {
+  bearer: string | null;
+  extraHeaders?: Record<string, string>;
+} {
+  if (typeof auth === "string") {
+    return { bearer: auth.trim() || null };
+  }
+  return { bearer: null, extraHeaders: buildAdminHeaders(auth) };
+}
+
+export async function fetchPublicCatalogSnapshot(apiBase: string): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  oss_sha256: string;
+  skills_sha256: string;
+  public_key_b64: string;
+  signature_b64: string;
+  oss_items: OfficialCatalogOssItem[];
+  skill_items: OfficialCatalogSkillItem[];
+}> {
+  return apiRequest(apiBase, "/v1/meta/catalog/snapshot", null);
+}
+
+export async function adminListOfficialOssCatalog(
+  apiBase: string,
+  auth: AdminCredentials | string
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  updated_at: string;
+  items: OfficialCatalogOssItem[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(apiBase, "/v1/admin/catalog/oss", bearer, { method: "GET" }, extraHeaders);
+}
+
+export async function adminUpsertOfficialOssItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    id?: number;
+    name: string;
+    url: string;
+    homepage?: string;
+    primary_category: string;
+    subcategory?: string;
+    subcategory_label?: string;
+    delivery_form: string;
+    tier?: string;
+    recommended_preset?: string;
+    default_port?: number;
+    health_path?: string;
+    license?: string;
+    lang?: string;
+    stars?: number;
+    tags?: string;
+    description: string;
+    status?: string;
+  }
+): Promise<{ ok: boolean; id: number; status: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/catalog/oss",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminUpdateOfficialOssStatus(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: number,
+  status: "active" | "delisted"
+): Promise<{ ok: boolean; id: number; status: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/oss/${encodeURIComponent(String(id))}/status`,
+    bearer,
+    { method: "POST", body: JSON.stringify({ status }) },
+    extraHeaders
+  );
+}
+
+export async function adminDeleteOfficialOssItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: number
+): Promise<{ ok: boolean; deleted_id: number; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/oss/${encodeURIComponent(String(id))}`,
+    bearer,
+    { method: "DELETE" },
+    extraHeaders
+  );
+}
+
+export async function adminListOfficialSkillCatalog(
+  apiBase: string,
+  auth: AdminCredentials | string
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  updated_at: string;
+  items: OfficialCatalogSkillItem[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(apiBase, "/v1/admin/catalog/skills", bearer, { method: "GET" }, extraHeaders);
+}
+
+export async function adminUpsertOfficialSkillItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    id?: string;
+    slug: string;
+    name: string;
+    kind: string;
+    source_tier?: string;
+    primary_category: string;
+    subcategory?: string;
+    publisher: string;
+    url: string;
+    description: string;
+    install_cmd: string;
+    skill_markdown?: string;
+    compatible_agents?: string[];
+    lifecycle_state?: string;
+  }
+): Promise<{
+  ok: boolean;
+  id: string;
+  content_sha256: string;
+  can_publish: boolean;
+  lifecycle_state: string;
+  sequence: number;
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/catalog/skills",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminUpdateOfficialSkillStatus(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: string,
+  status: "active" | "deprecated" | "quarantined_security"
+): Promise<{ ok: boolean; id: string; lifecycle_state: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/skills/${encodeURIComponent(id)}/status`,
+    bearer,
+    { method: "POST", body: JSON.stringify({ status }) },
+    extraHeaders
+  );
+}
+
+export async function adminDeleteOfficialSkillItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: string
+): Promise<{ ok: boolean; deleted_id: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/skills/${encodeURIComponent(id)}`,
+    bearer,
+    { method: "DELETE" },
+    extraHeaders
   );
 }

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { FolderOpen, FolderPlus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { IndexedProjectDto } from "../services/bridge";
+import { normalizeProjectPath } from "../utils/paths";
 import { projectProfileLabelKey } from "./navigation";
 
 interface Props {
@@ -39,8 +40,9 @@ export default function ProjectRail({
 
   const localProjects = filtered.filter((p) => p.origin !== "p2p_sync");
   const sharedProjects = filtered.filter((p) => p.origin === "p2p_sync");
-  const selectedForAction =
-    projects.find((p) => p.root_path === activeProjectDir) ?? projects[0] ?? null;
+  const activePath = normalizeProjectPath(activeProjectDir);
+  const isActive = (p: IndexedProjectDto) => normalizeProjectPath(p.root_path) === activePath;
+  const selectedForAction = projects.find(isActive) ?? projects[0] ?? null;
 
   const renderGroup = (title: string, items: readonly IndexedProjectDto[]) => {
     if (items.length === 0) return null;
@@ -50,7 +52,7 @@ export default function ProjectRail({
           {title}
         </div>
         {items.map((p) => {
-          const active = p.root_path === activeProjectDir;
+          const active = isActive(p);
           return (
             <div
               key={p.project_id}

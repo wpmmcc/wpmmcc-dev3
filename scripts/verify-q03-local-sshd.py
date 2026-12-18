@@ -1,32 +1,28 @@
 #!/usr/bin/env python3
-"""Q03 / T11 first slice: local SSH host-key trust gates.
+"""Q03 / T11 local SSH host-key trust gates.
 
-Current slice (library + CI stub):
-  - Runs `cargo test -p wpmmcc-remote-deploy` host-key cases that use the in-process
-    russh mock server (random Ed25519 host keys; no system sshd required).
-  - Asserts: unpinned fingerprint → no authentication; mismatch → REMOTE_HOST_KEY_MISMATCH.
-  - Writes a redaction-safe evidence manifest under
-    docs/modular-workspace-evolution/evidence/.
-
-Full CI job (not yet wired — document only):
-  1. Start ephemeral sshd on the runner (dedicated user + key, fixed host key).
-  2. Invoke this script with `--mode system-sshd` (future) for:
-       unpinned refuse-auth, host-key rotate → REMOTE_HOST_KEY_MISMATCH,
-       v1 → v2 → rollback, bad password, no Docker ACL.
-  3. Collect evidence with:
-       python3 scripts/verify-q03-local-sshd.py --write-evidence
+The default CI mode uses an in-process russh server. System mode runs the
+installed OpenSSH under a non-root account with generated fixture keys and
+read-only SFTP instead of a login shell. Its listener is loopback-only. Neither mode deploys
+services, modifies system sshd settings, or records a human approval.
 
 Usage:
   python3 scripts/verify-q03-local-sshd.py
   python3 scripts/verify-q03-local-sshd.py --write-evidence
-  python3 scripts/verify-q03-local-sshd.py --mode library  # default
+  python3 scripts/verify-q03-local-sshd.py --mode system-sshd
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import shutil
+import socketserver
 import subprocess
 import sys
+import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -70,6 +66,95 @@ def run_library_tests() -> int:
     return rc
 
 
+def run_system_sshd() -> int:
+    sshd = Path("/usr/sbin/sshd")
+    keygen = shutil.which("ssh-keygen")
+    if sys.platform not in ("darwin", "linux") or os.geteuid() == 0 or not sshd.is_file() or not keygen:
+        print("System mode needs a non-root macOS/Linux account, /usr/sbin/sshd and ssh-keygen.", file=sys.stderr)
+        return 2
+    username = subprocess.check_output(["id", "-un"], text=True).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        print("The system fixture requires a simple local username.", file=sys.stderr)
+        return 2
+    # inetd mode gets only an already-connected loopback socket and cannot expose a listener.
+    with tempfile.TemporaryDirectory(prefix="wpmmcc-q03-", dir="/tmp") as tmp:
+        fixture = Path(tmp)
+        for name in ("host", "wrong-host", "client", "wrong-client"):
+            subprocess.run(
+                [keygen, "-q", "-t", "ed25519", "-N", "", "-f", str(fixture / name)],
+                check=True,
+            )
+        for key, output in (("host", "fingerprint"), ("wrong-host", "wrong-fingerprint")):
+            result = subprocess.check_output([keygen, "-lf", str(fixture / f"{key}.pub")], text=True)
+            (fixture / output).write_text(result.split()[1], encoding="utf-8")
+        (fixture / "username").write_text(username, encoding="utf-8")
+        (fixture / "marker").write_text("wpmmcc-q03-fixture\n", encoding="utf-8")
+        config = fixture / "sshd_config"
+        # The private 0700 directory lives under /tmp, which StrictModes would reject.
+        config.write_text(
+            f"""HostKey {fixture}/host
+PidFile none
+AuthorizedKeysFile {fixture}/client.pub
+AllowUsers {username}
+PermitRootLogin no
+StrictModes no
+UsePAM no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+DisableForwarding yes
+PermitTTY no
+PermitUserRC no
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp -R -d {fixture}
+LogLevel VERBOSE
+""",
+            encoding="utf-8",
+        )
+        daemon = [str(sshd), "-i", "-e", "-f", str(config)]
+        daemon_env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        reports: list[str] = []
+
+        class HandleFixture(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                with subprocess.Popen(
+                    daemon, stdin=self.request, stdout=self.request,
+                    stderr=subprocess.PIPE, cwd=tmp, env=daemon_env, text=True,
+                ) as child:
+                    try:
+                        _, stderr = child.communicate(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        _, stderr = child.communicate()
+                        reports.append("Fixture connection timed out.")
+                    reports.append(stderr)
+
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), HandleFixture) as server:
+            (fixture / "port").write_text(str(server.server_address[1]), encoding="utf-8")
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                run = subprocess.run(
+                    ["cargo", "test", "-p", "wpmmcc-remote-deploy", "--lib",
+                     "q03_system_sshd_handshake_and_brokered_auth", "--", "--ignored"],
+                    cwd=ROOT, env={**os.environ, "WPMMCC_Q03_FIXTURE": tmp},
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+        if run.returncode != 0:
+            print(f"OpenSSH fixture diagnostics:\n{''.join(reports)}", file=sys.stderr)
+            return run.returncode
+        accepted = sum(report.count("Accepted publickey") for report in reports)
+        attempted = sum("Failed publickey" in report or "Accepted publickey" in report for report in reports)
+        if len(reports) != 4 or accepted != 1 or attempted != 2:
+            print(f"Expected four sessions and two authentication attempts, one accepted; got "
+                  f"sessions={len(reports)}, attempted={attempted}, accepted={accepted}.", file=sys.stderr)
+            return 1
+        print("OpenSSH: unknown/mismatched keys refused before auth; incorrect client key rejected; pinned broker key read the SFTP fixture, and SFTP writes were refused.")
+        return 0
+
+
 def write_evidence(*, result: str, notes: list[str], limits: list[str]) -> Path:
     now = utc_now()
     manifest = build_manifest(
@@ -97,7 +182,7 @@ def main() -> int:
         "--mode",
         choices=("library", "system-sshd"),
         default="library",
-        help="library = russh mock (default); system-sshd = future real sshd job",
+        help="library = russh mock (default); system-sshd = isolated local OpenSSH",
     )
     p.add_argument(
         "--write-evidence",
@@ -112,24 +197,9 @@ def main() -> int:
     args = p.parse_args()
 
     if args.mode == "system-sshd":
-        print(
-            "system-sshd mode not implemented in this slice.\n"
-            "CI plan: ephemeral sshd + dedicated user/key + fixed fingerprint;\n"
-            "then assert unpinned refuse-auth, mismatch→REMOTE_HOST_KEY_MISMATCH,\n"
-            "v1→v2→rollback, bad password, no Docker ACL (see 09 § Q03).",
-            file=sys.stderr,
-        )
-        if args.write_evidence:
-            path = write_evidence(
-                result="blocked",
-                notes=["system-sshd harness stub only; library path is the first slice"],
-                limits=[
-                    "Does not start real sshd",
-                    "Does not prove deploy/rollback or Docker ACL cases",
-                ],
-            )
-            print(path)
-        return 2
+        if args.write_evidence or args.skip_test:
+            p.error("the existing evidence manifest applies only to library mode")
+        return run_system_sshd()
 
     rc = 0
     if not args.skip_test:

@@ -81,6 +81,10 @@ pub const PG_MIGRATION_0019: &str =
 pub const PG_MIGRATION_0020: &str = include_str!("../migrations/0020_organizations.sql");
 pub const PG_MIGRATION_0021: &str =
     include_str!("../migrations/0021_v2_project_modular_entitlements.sql");
+pub const PG_MIGRATION_0022: &str =
+    include_str!("../migrations/0022_fade_org_instance_licensing.sql");
+pub const PG_MIGRATION_0023: &str =
+    include_str!("../migrations/0023_official_curated_catalog_and_license_pin.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -104,6 +108,8 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0019", PG_MIGRATION_0019),
     ("0020", PG_MIGRATION_0020),
     ("0021", PG_MIGRATION_0021),
+    ("0022", PG_MIGRATION_0022),
+    ("0023", PG_MIGRATION_0023),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -152,6 +158,13 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "shared_project_invitations",
     "shared_project_entitlements",
     "modular_orders_meta",
+    "fade_org_instance_licenses",
+    "fade_org_instance_audit_events",
+    "fade_payment_notification_nonces",
+    "fade_public_template_submissions",
+    "official_catalog_meta",
+    "official_oss_catalog",
+    "official_skill_catalog",
 ];
 
 #[derive(Clone)]
@@ -1387,6 +1400,17 @@ impl PgMirrorStore {
         Ok(())
     }
 
+    pub(crate) async fn list_buyer_licenses(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::fade_commercial::BuyerLicenseRow>, CloudError> {
+        sqlx::query_as(crate::fade_commercial::BUYER_LICENSES_SQL)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询购买者实例授权失败", e))
+    }
+
     pub async fn list_user_orders(&self, user_id: &str) -> Result<Vec<OrderRecord>, CloudError> {
         let rows = sqlx::query(
             "SELECT order_id, user_id, sku, amount_cents::BIGINT, currency, refunded_amount_cents::BIGINT,
@@ -1397,7 +1421,7 @@ impl PgMirrorStore {
                     provider_trade_no, refund_request_id, refund_channel_status, refund_provider_id
              FROM billing_orders
              WHERE user_id = $1
-             ORDER BY created_at DESC",
+             ORDER BY created_at DESC, order_id DESC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -1820,6 +1844,7 @@ impl PgMirrorStore {
         let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
         let amount_cents = r.try_get::<i64, _>(3).map_err(map_row_err)?;
         let currency = r.try_get::<String, _>(4).map_err(map_row_err)?;
+        crate::billing::require_generic_order(&sku)?;
 
         if let Some(amt) = expected_amount_cents
             && amt != amount_cents
@@ -1968,7 +1993,7 @@ impl PgMirrorStore {
 
         let mut tx = self.begin_tx().await?;
         let row = sqlx::query(
-            "SELECT amount_cents::BIGINT, status
+            "SELECT amount_cents::BIGINT, status, sku
              FROM billing_orders WHERE order_id = $1 FOR UPDATE",
         )
         .bind(order_id)
@@ -1981,6 +2006,7 @@ impl PgMirrorStore {
         };
         let amount_cents = r.try_get::<i64, _>(0).map_err(map_row_err)?;
         let status = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        crate::billing::require_generic_order(&r.try_get::<String, _>(2).map_err(map_row_err)?)?;
 
         if status == "refunded" {
             return Ok("already_refunded");
@@ -2152,6 +2178,7 @@ impl PgMirrorStore {
         let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
         let sku = r.try_get::<String, _>(1).map_err(map_row_err)?;
         let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
+        crate::billing::require_generic_order(&sku)?;
 
         Self::lock_user_ledger_tx(tx, &user_id).await?;
 
@@ -8773,6 +8800,9 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    if !PG_MIGRATION_0023.contains("ADD COLUMN IF NOT EXISTS activated_org_pubkey_b64 TEXT") {
+        return Err("0023 PostgreSQL 迁移缺少实例公钥绑定列".into());
+    }
     Ok(found)
 }
 
@@ -8801,7 +8831,14 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 21);
+        assert_eq!(MIGRATIONS.len(), 23);
+        for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
+            assert_eq!(*id, format!("{:04}", index + 1));
+        }
+        for sql in [PG_MIGRATION_0021, PG_MIGRATION_0022] {
+            assert!(sql.contains("'org_instance_annual'"));
+            assert!(sql.contains("'org_instance_annual:%'"));
+        }
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

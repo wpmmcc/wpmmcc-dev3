@@ -26,10 +26,12 @@ CREATE TABLE IF NOT EXISTS modular_orders_meta (
 CREATE INDEX IF NOT EXISTS idx_modular_orders_meta_project
     ON modular_orders_meta (shared_project_id, plan_type);
 
+-- Startup replays this constraint before 0022, including on databases with instance orders.
 ALTER TABLE billing_orders DROP CONSTRAINT IF EXISTS billing_orders_sku_check;
 ALTER TABLE billing_orders ADD CONSTRAINT billing_orders_sku_check
     CHECK (
-        sku IN ('membership_annual_15usd', 'relay_topup_1tb_3usd', 'project_modular')
+        sku IN ('org_instance_annual', 'membership_annual_15usd', 'relay_topup_1tb_3usd', 'project_modular')
+        OR sku LIKE 'org_instance_annual:%'
         OR sku LIKE 'project_modular:%'
         OR sku LIKE 'traffic_topup_gb:%'
     );

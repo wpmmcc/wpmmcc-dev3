@@ -33,6 +33,7 @@ import {
   type WorktreeInfoDto,
 } from "../services/bridge";
 import ConfirmL3Modal from "./ConfirmL3Modal";
+import { visibleBoardNote } from "../utils/installTaskNotes";
 
 interface Props {
   projectDir: string;
@@ -267,6 +268,8 @@ export default function BoardTab({
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
   const [pendingCompleteCard, setPendingCompleteCard] = useState<BoardCardDto | null>(null);
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
+  const [manualPrompt, setManualPrompt] = useState<{ cardId: string; text: string } | null>(null);
+  const promptRequest = useRef(0);
   const [pendingCompleteForce, setPendingCompleteForce] = useState(false);
   const [forceCompleteChecked, setForceCompleteChecked] = useState(false);
   const [completeBusy, setCompleteBusy] = useState(false);
@@ -377,6 +380,9 @@ export default function BoardTab({
     setCards([]);
     setAgentRuns([]);
     setWorktrees([]);
+    promptRequest.current += 1;
+    setCopiedCardId(null);
+    setManualPrompt(null);
     setPendingCompleteCard(null);
     setPendingCompleteForce(false);
     setForceCompleteChecked(false);
@@ -670,6 +676,40 @@ export default function BoardTab({
     }
   };
 
+  const copyCollabPrompt = async (card: BoardCardDto) => {
+    const request = ++promptRequest.current;
+    const targetDir = projectDir;
+    const matchedWt = worktrees.find((worktree) => worktree.card_id === card.card_id && worktree.exists_on_disk);
+    const prompt = buildCollabAgentPrompt({
+      projectId: projectId || targetDir.split(/[\\/]/).filter(Boolean).pop(),
+      card: { ...card, note: card.note ? visibleBoardNote(card.note) : null },
+      worktreeId: matchedWt?.card_id,
+      instructionText: [
+        matchedWt
+          ? t("boardCopyCollabPromptWorktree", { path: `.wpmmcc-dev/worktrees/${matchedWt.card_id}` })
+          : t("boardCopyCollabPromptNoWorktree"),
+        t("boardCopyCollabPromptInstruction"),
+      ].join("\n"),
+    });
+    const current = () => request === promptRequest.current && activeProjectRef.current === targetDir;
+    setCopiedCardId(null);
+    setManualPrompt(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        if (current()) setManualPrompt({ cardId: card.card_id, text: prompt });
+        return;
+      }
+      await navigator.clipboard.writeText(prompt);
+      if (!current()) return;
+      setCopiedCardId(card.card_id);
+      window.setTimeout(() => {
+        if (current()) setCopiedCardId(null);
+      }, 2000);
+    } catch {
+      if (current()) setManualPrompt({ cardId: card.card_id, text: prompt });
+    }
+  };
+
   const handleRemoveWorktree = (wt: WorktreeInfoDto) => {
     setPendingWtRemove({ cardId: wt.card_id, force: wt.dirty, path: wt.path });
   };
@@ -858,7 +898,7 @@ export default function BoardTab({
                           )}
                         </div>
                       )}
-                      {card.note && <p className="mt-1 text-[11px] text-slate-500">{card.note}</p>}
+                      {card.note && <p className="mt-1 whitespace-pre-wrap text-[11px] text-slate-500">{visibleBoardNote(card.note)}</p>}
 
                       {hasActiveLease && (
                         <div className="mt-2">
@@ -1087,22 +1127,7 @@ export default function BoardTab({
                         <button
                           type="button"
                           data-testid={`copy-collab-prompt-btn-${card.card_id}`}
-                          onClick={() => {
-                            const matchedWt = worktrees.find((w) => w.card_id === card.card_id);
-                            const prompt = buildCollabAgentPrompt({
-                              projectId: projectId || projectDir.split(/[\\/]/).filter(Boolean).pop(),
-                              card,
-                              worktreeId: matchedWt ? matchedWt.card_id : null,
-                              instructionText: t("boardCopyCollabPromptInstruction"),
-                            });
-                            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                              void navigator.clipboard.writeText(prompt);
-                            }
-                            setCopiedCardId(card.card_id);
-                            window.setTimeout(() => {
-                              setCopiedCardId((cur) => (cur === card.card_id ? null : cur));
-                            }, 2000);
-                          }}
+                          onClick={() => void copyCollabPrompt(card)}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100"
                         >
                           {copiedCardId === card.card_id ? (
@@ -1118,6 +1143,18 @@ export default function BoardTab({
                           )}
                         </button>
                       </div>
+
+                      {manualPrompt?.cardId === card.card_id && (
+                        <label className="mt-2 block text-xs">
+                          {t("boardCopyCollabPromptManual")}
+                          <textarea
+                            readOnly
+                            value={manualPrompt.text}
+                            rows={6}
+                            className="mt-1 w-full rounded border border-slate-200 p-2 font-mono"
+                          />
+                        </label>
+                      )}
 
                       {col.key === "testing" && (
                         <div className="mt-2 space-y-1.5">

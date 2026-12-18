@@ -41,6 +41,15 @@ interface Props {
   refreshToken?: number;
   controller?: TestingController;
   sections?: readonly TestingSection[];
+  onRequestInstallTask?: (projectDir: string, serviceId?: string) => void;
+  requireProjectTrust?: boolean;
+  gitHubInstall?: {
+    repository: string;
+    trusted: boolean;
+    missingCompose?: boolean;
+    runningServices: readonly string[];
+    onReviewTrust?: () => void;
+  } | null;
 }
 
 const defaultTestingBridge: TestingBridge = {
@@ -57,6 +66,9 @@ export default function TestingTab({
   refreshToken,
   controller: externalController,
   sections,
+  onRequestInstallTask,
+  requireProjectTrust = false,
+  gitHubInstall,
 }: Props) {
   const { t } = useI18n();
   const show = (sec: TestingSection) => !sections || sections.includes(sec);
@@ -91,14 +103,18 @@ export default function TestingTab({
   }, [controller, t]);
 
   useEffect(() => {
-    controller.syncProps(projectDir, refreshToken);
-  }, [controller, projectDir, refreshToken]);
+    controller.syncProps(projectDir, refreshToken, showEnv);
+  }, [controller, projectDir, refreshToken, showEnv]);
 
   const scopedKey = buildScopedPreviewKey(state.projectDir, state.activeServiceTab);
   const currentUpstream = state.upstreamMap[scopedKey] ?? "http://127.0.0.1:5173";
   const currentProxy = state.proxyMap[scopedKey] ?? DEFAULT_PROXY;
   const currentTelemetry = state.telemetryMap[scopedKey] ?? [];
   const activeTarget = state.targets.find((tg) => tg.id === state.selectedTarget);
+  const failedEnvStart = state.projectDir === projectDir ? state.failedEnvStart : null;
+  const startBlocked = state.envBusyId !== null || requireProjectTrust || gitHubInstall?.trusted === false;
+  const gitHubComposeTarget = (provider: string) =>
+    Boolean(gitHubInstall) && ["docker-compose", "compose", "podman-compose"].includes(provider.trim().toLowerCase());
 
   // B6: Renew scoped preview-proxy lease every 20s while iframe preview is active.
   useEffect(() => {
@@ -118,7 +134,7 @@ export default function TestingTab({
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Multi-Engine Environment Container Control & Logs */}
-      {showEnv && (
+      {showEnv && state.projectDir === projectDir && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -134,7 +150,7 @@ export default function TestingTab({
                 <button
                   type="button"
                   data-testid="env-start-all-btn"
-                  disabled={state.envBusyId !== null}
+                  disabled={startBlocked}
                   onClick={() => void controller.handleEnvAction("all", "up")}
                   className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
@@ -161,6 +177,33 @@ export default function TestingTab({
           </div>
         </div>
 
+        {gitHubInstall && (
+          <div className="space-y-2 rounded-lg border border-ink-200 p-3 text-xs" data-testid="managed-github-install">
+            <h3 className="font-semibold">{t("envGitHubInstallTitle")}</h3>
+            <p className="break-all font-mono">{gitHubInstall.repository}</p>
+            <p>{t("envGitHubInstallHint")}</p>
+            {gitHubInstall.missingCompose ? (
+              <div className="space-y-1">
+                <p>{t("envGitHubInstallNoCompose")}</p>
+                {onRequestInstallTask && (
+                  <button type="button" className="rounded border px-2 py-1 font-medium" onClick={() => onRequestInstallTask(projectDir)}>
+                    {t("templatesInstallTaskSave")}
+                  </button>
+                )}
+              </div>
+            ) : !gitHubInstall.trusted && (
+              <div className="space-y-1">
+                <p>{t("envGitHubInstallTrustHint")}</p>
+                {gitHubInstall.onReviewTrust && (
+                  <button type="button" className="rounded border px-2 py-1 font-medium" onClick={gitHubInstall.onReviewTrust}>
+                    {t("trustProjectBtn")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {state.envFeedback && (
           <div
             className={`rounded-lg p-2.5 text-xs ${
@@ -171,6 +214,17 @@ export default function TestingTab({
           >
             {state.envFeedback}
           </div>
+        )}
+
+        {onRequestInstallTask && failedEnvStart && !gitHubInstall?.missingCompose
+          && !state.envBusyId && !state.missingSecretsPrompt && (
+          <button
+            type="button"
+            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
+            onClick={() => onRequestInstallTask(projectDir, failedEnvStart)}
+          >
+            {t("templatesInstallTaskSave")}
+          </button>
         )}
 
         {state.envAdvisories.length > 0 && (
@@ -304,17 +358,20 @@ export default function TestingTab({
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "prepare")}
-                    disabled={state.envBusyId !== null}
+                    disabled={startBlocked}
                     className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50"
                   >
                     <Wrench className="h-3 w-3" /> {t("envActionPrepare")}
                   </button>
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "up")}
-                    disabled={state.envBusyId !== null}
+                    data-testid={gitHubComposeTarget(svc.provider) ? `managed-github-up-${svc.service_id}` : undefined}
+                    disabled={startBlocked}
                     className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    <Play className="h-3 w-3" /> {t("envActionStart")}
+                    <Play className="h-3 w-3" /> {t(gitHubComposeTarget(svc.provider)
+                      ? gitHubInstall?.runningServices.includes(svc.service_id) ? "envGitHubInstallReuse" : "envGitHubInstallStart"
+                      : "envActionStart")}
                   </button>
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "down")}

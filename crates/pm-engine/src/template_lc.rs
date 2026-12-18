@@ -64,12 +64,33 @@ pub(super) fn detect_container_engine_summary() -> Option<(String, String)> {
 }
 
 fn docker_endpoint_is_local() -> bool {
-    let context = std::env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-    if context.is_none()
-        && let Some(host) = std::env::var_os("DOCKER_HOST").filter(|value| !value.is_empty())
-    {
-        return host.to_str().is_some_and(local_socket_endpoint);
+    let context = std::env::var("DOCKER_CONTEXT")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(ctx) = context.as_deref() {
+        return inspect_docker_context_endpoint(Some(ctx)).is_some();
     }
+    if let Some(host) = std::env::var("DOCKER_HOST")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return pinned_local_docker_host(None, Some(&host)).is_some();
+    }
+    inspect_docker_context_endpoint(None).is_some()
+}
+
+fn pinned_local_docker_host(context: Option<&str>, host: Option<&str>) -> Option<String> {
+    if context.is_some_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+    let trimmed = host?.trim();
+    (!trimmed.is_empty()
+        && !trimmed.chars().any(char::is_control)
+        && local_socket_endpoint(trimmed))
+    .then(|| trimmed.to_string())
+}
+
+fn inspect_docker_context_endpoint(context: Option<&str>) -> Option<String> {
     let mut command = Command::new("docker");
     command.args([
         "context",
@@ -80,13 +101,33 @@ fn docker_endpoint_is_local() -> bool {
     if let Some(context) = context {
         command.arg("--").arg(context);
     }
-    let Ok(output) = run_bounded(command, ENGINE_COMMAND_TIMEOUT, 16 * 1024) else {
-        return false;
-    };
-    output.status.success()
-        && !output.timed_out
-        && !output.truncated
-        && local_socket_endpoint(String::from_utf8_lossy(&output.stdout).trim())
+    let output = run_bounded_unpinned(command, ENGINE_COMMAND_TIMEOUT, 16 * 1024).ok()?;
+    if !output.status.success() || output.timed_out || output.truncated {
+        return None;
+    }
+    let endpoint = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!endpoint.is_empty()
+        && !endpoint.chars().any(char::is_control)
+        && local_socket_endpoint(&endpoint))
+    .then_some(endpoint)
+}
+
+fn local_docker_host_override() -> Option<String> {
+    let context = std::env::var("DOCKER_CONTEXT")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(ctx) = context.as_deref() {
+        return inspect_docker_context_endpoint(Some(ctx));
+    }
+    let host = std::env::var("DOCKER_HOST").ok();
+    pinned_local_docker_host(None, host.as_deref())
+}
+
+fn pin_local_docker_host(command: &mut Command) {
+    if let Some(host) = local_docker_host_override() {
+        command.env_remove("DOCKER_CONTEXT");
+        command.env("DOCKER_HOST", host);
+    }
 }
 
 fn local_socket_endpoint(host: &str) -> bool {
@@ -384,6 +425,7 @@ fn compose_command(
         .arg(project)
         .current_dir(workdir);
     sanitize_std_child_env(&mut command, &compose_scoped_env(svc));
+    pin_local_docker_host(&mut command);
     command
 }
 
@@ -405,6 +447,7 @@ fn compose_command_for_stdin(
         .arg(project)
         .current_dir(workdir);
     sanitize_std_child_env(&mut command, &compose_scoped_env(svc));
+    pin_local_docker_host(&mut command);
     command
 }
 
@@ -819,12 +862,22 @@ fn ensure_success(action: &str, output: &BoundedOutput) -> Result<(), String> {
     ))
 }
 
+fn run_bounded_unpinned(
+    mut command: Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<BoundedOutput, String> {
+    sanitize_std_child_env(&mut command, &BTreeMap::new());
+    run_scoped_bounded(command, timeout, output_limit)
+}
+
 fn run_bounded(
     mut command: Command,
     timeout: Duration,
     output_limit: usize,
 ) -> Result<BoundedOutput, String> {
     sanitize_std_child_env(&mut command, &BTreeMap::new());
+    pin_local_docker_host(&mut command);
     run_scoped_bounded(command, timeout, output_limit)
 }
 
@@ -1031,5 +1084,23 @@ mod tests {
             !args.iter().any(|a| a.contains("docker-compose.yml")),
             "must not re-pass on-disk compose path after validate, got {args:?}"
         );
+    }
+
+    #[test]
+    fn pinned_local_docker_host_accepts_only_local_socket_without_context() {
+        #[cfg(unix)]
+        let valid_local = "unix:///tmp/x.sock";
+        #[cfg(windows)]
+        let valid_local = "npipe:////./pipe/docker_engine";
+
+        assert_eq!(
+            pinned_local_docker_host(None, Some(valid_local)).as_deref(),
+            Some(valid_local)
+        );
+        assert_eq!(pinned_local_docker_host(None, Some("tcp://10.0.0.5:2376")), None);
+        assert_eq!(pinned_local_docker_host(Some("remote"), Some(valid_local)), None);
+        assert_eq!(pinned_local_docker_host(None, Some("")), None);
+        assert_eq!(pinned_local_docker_host(None, Some("   ")), None);
+        assert_eq!(pinned_local_docker_host(None, Some("unix:///tmp/x\n.sock")), None);
     }
 }

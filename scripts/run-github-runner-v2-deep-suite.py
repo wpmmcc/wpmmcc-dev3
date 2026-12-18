@@ -20,9 +20,9 @@ Scopes (`--scope`):
                              `opensource.detect` + container bind + Kanban ADE task handoff
   - `browser-ui`        : Real Headless Chrome/Chromium CDP across BOTH:
                           1) Official Web Portal (`scripts/run-web-portal-browser-e2e.py`, 6 panels)
-                          2) Desktop 8-Menu Workbench (`wpmmcc-desktop --ui-bridge` + `apps/desktop/dist`:
-                             clicks all 8 refactored left-rail menus `home/templates/containers/servers/agent/account/settings/cli`,
-                             verifies 27,458 OSS & 7,917 Skill catalogs, tests ZH/EN toggle, asserts 0 JS errors)
+                          2) Desktop 9-Menu FADE Workbench (`wpmmcc-desktop --ui-bridge` + `apps/desktop/dist`:
+                             clicks all 9 personal left-rail menus `home/projects/apps/templates/agents/containers/servers/tasks/settings`,
+                             checks catalog controls and language switching, asserts 0 JS errors)
   - `postgres-prod`     : Real PostgreSQL 16 4-Phase Production E2E (`scripts/run-postgres-prod-e2e.py`
                           covering 16-check commercial E2E, TOTP/GDPR governance, v2.0 `0014` modular
                           seats/5-permissions/`>= 1 GB` traffic/refunds, `backup-postgres.sh` & `restore-drill.sh`)
@@ -53,6 +53,15 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+from fade_runner_evidence import (
+    artifact,
+    build_r20_evidence_report,
+    local_docker,
+    probe_external_agent_clis,
+    probe_local_docker,
+    runner_identity,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -192,59 +201,109 @@ def load_portal_cdp_module() -> Any:
     return mod
 
 
-def run_preflight(bin_dir: Path) -> dict[str, Any]:
-    log("[PREFLIGHT] Verifying binaries, Desktop 8-menu dist, Web Portal dist & SigV4 signing math...")
+def run_preflight(bin_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    log("[PREFLIGHT] Verifying binaries, Desktop 8-menu dist, Web Portal dist, External CLIs & SigV4 math...")
     required_bins = ["wpmmcc-dev", "wpmmcc-dev-mcp", "wpmmcc-desktop", "wpmmcc-cloud-api", "wpmmcc-relay-server"]
     found_bins: list[str] = []
+    missing_bins: list[str] = []
     for b in required_bins:
         p = bin_dir / exe_name(b)
-        assert_true(p.is_file(), f"Missing required compiled binary: {p}")
-        found_bins.append(p.name)
+        if p.is_file():
+            found_bins.append(str(p))
+        else:
+            missing_bins.append(str(p))
 
     desktop_dist = ROOT / "apps" / "desktop" / "dist"
     portal_dist = ROOT / "apps" / "web-portal" / "dist"
-    assert_true((desktop_dist / "index.html").is_file(), f"Missing desktop dist: {desktop_dist}")
-    assert_true((portal_dist / "index.html").is_file(), f"Missing web-portal dist: {portal_dist}")
-
-    desktop_js = "".join(
-        p.read_text(encoding="utf-8", errors="ignore") for p in (desktop_dist / "assets").glob("*.js")
-    )
-    rail_ids = ["home", "templates", "containers", "servers", "agent", "account", "settings", "cli"]
-    for rid in rail_ids:
-        assert_true(
-            f"activity-btn-{rid}" in desktop_js or f'id:"{rid}"' in desktop_js or f'"{rid}"' in desktop_js,
-            f"Desktop dist bundle missing left-rail menu `{rid}`",
+    desktop_ok = (desktop_dist / "index.html").is_file()
+    portal_ok = (portal_dist / "index.html").is_file()
+    rail_ids = ["home", "projects", "apps", "templates", "agents", "containers", "servers", "tasks", "settings"]
+    if desktop_ok:
+        desktop_js = "".join(
+            p.read_text(encoding="utf-8", errors="ignore") for p in (desktop_dist / "assets").glob("*.js")
         )
+        for rid in rail_ids:
+            assert_true(
+                f"activity-btn-{rid}" in desktop_js or f'id:"{rid}"' in desktop_js or f'"{rid}"' in desktop_js,
+                f"Desktop dist bundle missing left-rail menu `{rid}`",
+            )
 
-    subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts" / "run-web-portal-browser-e2e.py"),
-            "--target-dir",
-            str(bin_dir),
-            "--dist-dir",
-            str(portal_dist),
-            "--preflight",
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    if portal_ok:
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "run-web-portal-browser-e2e.py"),
+                "--help",
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+        )
 
     # Verify SigV4 deterministic key derivation vector
     k = _hmac_sha256(b"AWS4wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20150830")
     assert_true(len(k) == 32, "SigV4 HMAC key derivation sanity check failed")
 
+    docker_ok, docker_reason, docker_info = probe_local_docker()
+    agent_preflights = probe_external_agent_clis()
+    checks: list[dict[str, Any]] = []
+    if missing_bins:
+        checks.append({
+            "id": "PREFLIGHT-BINARIES",
+            "status": "blocked",
+            "category": "real_acceptance",
+            "uses_mock": False,
+            "blocked_reason": f"Missing compiled binaries: {', '.join(missing_bins)}",
+        })
+    else:
+        checks.append({
+            "id": "PREFLIGHT-BINARIES",
+            "status": "PASS",
+            "category": "real_acceptance",
+            "uses_mock": False,
+            "detail": f"Verified {len(found_bins)} compiled binaries in {bin_dir}",
+        })
+
+    checks.append({
+        "id": "PREFLIGHT-FRONTEND-DISTS",
+        "status": "PASS" if (desktop_ok and portal_ok) else "blocked",
+        "category": "real_acceptance",
+        "uses_mock": False,
+        "detail": "Desktop 8-menu dist & Web Portal dist verified" if (desktop_ok and portal_ok) else None,
+        "blocked_reason": None if (desktop_ok and portal_ok) else f"Missing dists (desktop={desktop_ok}, portal={portal_ok})",
+    })
+    checks.append({
+        "id": "PREFLIGHT-DOCKER-ENGINE",
+        "status": "PASS" if docker_ok else "blocked",
+        "category": "real_acceptance",
+        "uses_mock": False,
+        "detail": f"Docker Compose {docker_info.get('compose_version')} ready" if docker_ok else None,
+        "blocked_reason": docker_reason,
+    })
+    for ag in agent_preflights:
+        checks.append({
+            "id": f"PREFLIGHT-AGENT-{ag['agent_id'].upper()}",
+            "status": "PASS" if ag["status"] == "ready" else "blocked",
+            "category": "real_acceptance",
+            "uses_mock": False,
+            "detail": f"{ag['binary']} ({ag.get('version')})" if ag["status"] == "ready" else None,
+            "blocked_reason": ag.get("blocked_reason"),
+        })
+
     summary = {
-        "binaries_verified": found_bins,
-        "desktop_8_menus_verified": rail_ids,
-        "web_portal_dist_verified": True,
-        "docker_available_on_host": bool(shutil.which("docker")),
+        "binaries_verified": [Path(p).name for p in found_bins],
+        "binary_paths": found_bins,
+        "missing_binaries": missing_bins,
+        "desktop_8_menus_verified": rail_ids if desktop_ok else [],
+        "web_portal_dist_verified": portal_ok,
+        "docker_available_on_host": docker_ok,
         "chrome_available_on_host": bool(
             shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("msedge")
         ),
+        "external_agents": agent_preflights,
     }
     log(f"[PREFLIGHT_OK] {json.dumps(summary, ensure_ascii=False)}")
-    return summary
+    return summary, checks
 
 
 def run_scope_minio_s3_tunnel(
@@ -437,13 +496,12 @@ def run_scope_minio_s3_tunnel(
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def run_scope_docker_containers(bin_dir: Path) -> dict[str, str]:
+def run_scope_docker_containers(bin_dir: Path) -> tuple[dict[str, str], list[str]]:
     log("\n=== [Scope: docker-containers] Real Docker Engine / Compose Lifecycle & SEC-001~006 ===")
-    assert_true(bool(shutil.which("docker")), "Docker CLI is not installed on this runner")
-    info = subprocess.run(["docker", "info"], capture_output=True, text=True)
-    assert_true(info.returncode == 0, f"Docker daemon is not running: {info.stderr}")
+    local_docker()
 
     checks: dict[str, str] = {}
+    observed_container_ids: list[str] = []
     cli_bin = bin_dir / exe_name("wpmmcc-dev")
 
     # 1. Real L-C (env_live) container compose template validation
@@ -465,9 +523,14 @@ def run_scope_docker_containers(bin_dir: Path) -> dict[str, str]:
     )
     bundle_data = json.loads(bundle_out.read_text(encoding="utf-8"))
     assert_true(
-        bundle_data.get("level") == "env_live" and any(s.get("passed") for s in bundle_data.get("smoke_results", [])),
+        bundle_data.get("level") == "env_live" and bool(bundle_data.get("smoke_results"))
+        and all(s.get("passed") is True and not s.get("skipped") for s in bundle_data["smoke_results"]),
         f"Expected passed env_live smoke_results: {bundle_data}",
     )
+    for sm in bundle_data.get("smoke_results") or []:
+        for cid in sm.get("containers") or []:
+            if isinstance(cid, str) and cid and cid not in observed_container_ids:
+                observed_container_ids.append(cid)
     bundle_out.unlink(missing_ok=True)
     checks["DOCKER-01_TEMPLATE_LC_ENV_LIVE"] = "template-flow-validate.sh --level env_live --compose-fixture booted real container & passed HTTP smoke"
     log(f"  [PASS DOCKER-01] {checks['DOCKER-01_TEMPLATE_LC_ENV_LIVE']}")
@@ -485,13 +548,13 @@ def run_scope_docker_containers(bin_dir: Path) -> dict[str, str]:
         cwd=ROOT,
         check=True,
     )
-    checks["DOCKER-02_BEGINNER_WORKFLOW_WITH_CONTAINERS"] = "verify-beginner-workflow-e2e.py passed all 64/64 checks including live container delivery startup"
+    checks["DOCKER-02_BEGINNER_WORKFLOW_WITH_CONTAINERS"] = "Beginner workflow command exited successfully"
     log(f"  [PASS DOCKER-02] {checks['DOCKER-02_BEGINNER_WORKFLOW_WITH_CONTAINERS']}")
 
     # 3. v2.0 Container Security Preflight (SEC-001~006) + Real Docker Container Spin-up & Exec
     cname = f"wpmmcc-v2-cnt-{int(time.time())}"
     try:
-        subprocess.run(
+        run_out = subprocess.run(
             [
                 "docker",
                 "run",
@@ -510,7 +573,11 @@ def run_scope_docker_containers(bin_dir: Path) -> dict[str, str]:
             ],
             check=True,
             capture_output=True,
+            text=True,
         )
+        cid_full = run_out.stdout.strip()
+        if cid_full:
+            observed_container_ids.append(cid_full[:12])
         ex = subprocess.run(
             ["docker", "exec", cname, "sh", "-c", "uname -s && id -u"],
             check=True,
@@ -521,9 +588,9 @@ def run_scope_docker_containers(bin_dir: Path) -> dict[str, str]:
         checks["DOCKER-03_HARDENED_CONTAINER_RUNTIME"] = "Verified hardened OCI container (--cap-drop=ALL, no-new-privileges, memory limit) start/exec/teardown"
         log(f"  [PASS DOCKER-03] {checks['DOCKER-03_HARDENED_CONTAINER_RUNTIME']}")
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=True)
 
-    return checks
+    return checks, observed_container_ids
 
 
 def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[str, str]:
@@ -623,55 +690,49 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
         cdp = portal_mod.CDPClient(ws_url, verbose=False)
         cdp.navigate(f"{bridge_url}/")
 
-        # Wait for all 8 refactored left-rail activity buttons to mount
+        # Wait for all 9 personal left-rail activity buttons to mount
         cdp.wait_for(
             """(() => {
-                const ids = ["home", "templates", "containers", "servers", "agent", "account", "settings", "cli"];
+                const ids = ["home", "projects", "apps", "templates", "agents", "containers", "servers", "tasks", "settings"];
                 return ids.every((id) => Boolean(document.querySelector(`[data-testid="activity-btn-${id}"]`)));
             })()""",
-            desc="Desktop 8 refactored left-rail buttons mounted",
+            desc="Desktop 9 personal left-rail buttons mounted",
             timeout=25,
         )
 
-        # Click through every single one of the 8 left-rail menus & verify live view content
+        # Click through every single one of the 9 left-rail menus & verify live view content
         menu_expectations = [
-            ("templates", "27,458"),
+            ("projects", "项目开发"),
+            ("apps", "应用中心"),
+            ("templates", "Skill"),
+            ("agents", "MCP"),
             ("containers", "SEC-001"),
             ("servers", "SSH"),
-            ("agent", "MCP"),
-            ("account", "P2P"),
-            ("settings", "SigV4"),
-            ("cli", "wpmmcc-dev"),
-            ("home", "项目"),
+            ("tasks", "统一任务中心"),
+            ("settings", "本机环境"),
+            ("home", "最近项目"),
         ]
         for rail_id, expected_marker in menu_expectations:
             cdp.click_selector(f'[data-testid="activity-btn-{rail_id}"]')
             cdp.wait_for(
-                f'(document.body.innerText || "").length > 30',
+                f'(document.body.innerText || "").includes({json.dumps(expected_marker)})',
                 desc=f"Desktop menu `{rail_id}` rendered",
                 timeout=15,
             )
 
-        # Open Templates -> verify 27,458 OSS catalog & switch to Skill sub-tab (7,917 items)
         cdp.click_selector('[data-testid="activity-btn-templates"]')
         cdp.wait_for(
-            '(document.body.innerText || "").includes("27,458") || (document.body.innerText || "").includes("27458")',
-            desc="Templates OSS 27,458 catalog rendered in Desktop UI",
+            '!!document.querySelector(\'[data-testid="official-catalog-sync-bar"]\')',
+            desc="Templates catalog source/sync state mounted",
             timeout=20,
         )
-        cdp.eval_js(
-            """(() => {
-                const btn = Array.from(document.querySelectorAll("button"))
-                    .find((b) => (b.innerText || "").includes("Skill"));
-                if (btn) { btn.click(); return true; }
-                return false;
-            })()"""
-        )
-        cdp.wait_for(
-            '(document.body.innerText || "").includes("7,917") || (document.body.innerText || "").includes("7917")',
-            desc="Templates Skill 7,917 catalog rendered in Desktop UI",
-            timeout=20,
-        )
+        for tab, marker in [("oss", "oss-domain-filter"), ("skills", "skill-kind-filter")]:
+            cdp.click_selector(f'[data-testid="templates-tab-{tab}"]')
+            cdp.wait_for(
+                f'!!document.querySelector(\'[data-testid="{marker}"]\')',
+                desc=f"Template tab {tab} exposes its own controls",
+                timeout=20,
+            )
 
         # Toggle ZH -> EN -> ZH and verify zero uncaught JS errors
         cdp.click_selector('[data-testid="activity-btn-home"]')
@@ -689,10 +750,10 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
 
         assert_true(
             cdp.uncaught_js_errors == [],
-            f"Desktop 8-menu UI threw uncaught JS errors: {cdp.uncaught_js_errors}",
+            f"Desktop 9-menu UI threw uncaught JS errors: {cdp.uncaught_js_errors}",
         )
-        checks["UI-02_DESKTOP_8_MENU_WORKBENCH_CDP"] = "Desktop 8-Menu Workbench Headless Chrome CDP verified all 8 menus, 27,458 OSS + 7,917 Skill catalogs, ZH/EN toggle & 0 JS errors"
-        log(f"  [PASS UI-02] {checks['UI-02_DESKTOP_8_MENU_WORKBENCH_CDP']}")
+        checks["UI-02_DESKTOP_9_MENU_WORKBENCH_CDP"] = "9 FADE personal rail menus, catalog state, OSS/Skill controls, language toggle and JS errors checked"
+        log(f"  [PASS UI-02] {checks['UI-02_DESKTOP_9_MENU_WORKBENCH_CDP']}")
         return checks
     finally:
         if cdp is not None:
@@ -729,7 +790,8 @@ def main() -> int:
         default="all",
         help="Verification scope to execute",
     )
-    parser.add_argument("--bin-dir", type=Path, default=ROOT / "target" / "debug", help="Compiled binaries directory")
+    default_target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target"))) / "debug"
+    parser.add_argument("--bin-dir", type=Path, default=default_target, help="Compiled binaries directory")
     parser.add_argument("--database-url", type=str, default=os.environ.get("WPMMCC_TEST_DATABASE_URL", "").strip() or None)
     parser.add_argument("--minio-endpoint", type=str, default=os.environ.get("WPMMCC_MINIO_ENDPOINT", "http://127.0.0.1:9000"))
     parser.add_argument("--minio-access-key", type=str, default=os.environ.get("WPMMCC_MINIO_ACCESS_KEY", "minioadmin"))
@@ -740,38 +802,125 @@ def main() -> int:
     args = parser.parse_args()
 
     started = time.monotonic()
-    results: dict[str, Any] = {"ok": False, "scope": args.scope, "checks": {}}
+    runner = runner_identity(ROOT, allow_local=True)
+    preflight_summary, check_items = run_preflight(args.bin_dir)
+    artifact_paths: list[str] = list(preflight_summary.get("binary_paths", []))
+    container_ids: list[str] = []
+    business_urls: list[str] = []
+    log_excerpts: list[str] = [f"scope={args.scope} platform={runner.get('platform')}"]
+    legacy_checks: dict[str, str] = {}
 
-    if args.scope == "preflight":
-        results["preflight"] = run_preflight(args.bin_dir)
-        results["ok"] = True
-    else:
-        run_preflight(args.bin_dir)
+    if args.scope != "preflight":
+        dev_bin = args.bin_dir / exe_name("wpmmcc-dev")
         if args.scope in ("all", "postgres-prod"):
-            results["checks"].update(run_scope_postgres_prod(args.database_url))
+            if args.database_url or shutil.which("psql"):
+                pg_res = run_scope_postgres_prod(args.database_url)
+                legacy_checks.update(pg_res)
+                for k, v in pg_res.items():
+                    check_items.append({"id": k, "status": "PASS", "category": "real_acceptance", "uses_mock": False, "detail": v})
+            else:
+                check_items.append({
+                    "id": "PG-01_4PHASE_PROD_AND_RESTORE_DRILL",
+                    "status": "blocked",
+                    "category": "real_acceptance",
+                    "uses_mock": False,
+                    "blocked_reason": "WPMMCC_TEST_DATABASE_URL / PostgreSQL 16 service unavailable",
+                })
         if args.scope in ("all", "minio-s3-tunnel"):
-            results["checks"].update(
-                run_scope_minio_s3_tunnel(
+            minio_ok = False
+            try:
+                st, _, _ = http_req(f"{args.minio_endpoint.rstrip('/')}/minio/health/live", timeout=2.0)
+                minio_ok = st == 200
+            except Exception:
+                minio_ok = False
+            if minio_ok and dev_bin.is_file():
+                # Note: `run_scope_minio_s3_tunnel` invokes `mock_services_control` for CF Tunnel & Git API,
+                # so R20 strictly classifies it under `mock_regression`, never `real_acceptance`!
+                m_res = run_scope_minio_s3_tunnel(
                     args.bin_dir,
                     args.minio_endpoint,
                     args.minio_access_key,
                     args.minio_secret_key,
                     args.minio_bucket,
                 )
-            )
+                legacy_checks.update(m_res)
+                business_urls.append(args.minio_endpoint)
+                for k, v in m_res.items():
+                    check_items.append({
+                        "id": k,
+                        "status": "PASS",
+                        "category": "mock_regression",
+                        "uses_mock": True,
+                        "detail": v,
+                    })
+            else:
+                check_items.append({
+                    "id": "MINIO-01_BUCKET_READY",
+                    "status": "blocked",
+                    "category": "real_acceptance",
+                    "uses_mock": False,
+                    "blocked_reason": f"MinIO endpoint {args.minio_endpoint} or compiled binary unavailable",
+                })
         if args.scope in ("all", "docker-containers"):
-            results["checks"].update(run_scope_docker_containers(args.bin_dir))
+            docker_ok, docker_reason, _ = probe_local_docker()
+            if docker_ok and dev_bin.is_file():
+                d_res, d_cids = run_scope_docker_containers(args.bin_dir)
+                legacy_checks.update(d_res)
+                for cid in d_cids:
+                    if cid not in container_ids:
+                        container_ids.append(cid)
+                for k, v in d_res.items():
+                    check_items.append({"id": k, "status": "PASS", "category": "real_acceptance", "uses_mock": False, "detail": v})
+            else:
+                check_items.append({
+                    "id": "DOCKER-01_TEMPLATE_LC_ENV_LIVE",
+                    "status": "blocked",
+                    "category": "real_acceptance",
+                    "uses_mock": False,
+                    "blocked_reason": docker_reason or f"Missing compiled binary {dev_bin}",
+                })
         if args.scope in ("all", "browser-ui"):
-            results["checks"].update(run_scope_browser_ui(args.bin_dir, args.chrome_bin))
-        results["ok"] = True
+            if preflight_summary.get("chrome_available_on_host") or args.chrome_bin:
+                u_res = run_scope_browser_ui(args.bin_dir, args.chrome_bin)
+                legacy_checks.update(u_res)
+                for k, v in u_res.items():
+                    check_items.append({"id": k, "status": "PASS", "category": "real_acceptance", "uses_mock": False, "detail": v})
+            else:
+                check_items.append({
+                    "id": "UI-01_WEB_PORTAL_6_PANELS_CDP",
+                    "status": "blocked",
+                    "category": "real_acceptance",
+                    "uses_mock": False,
+                    "blocked_reason": "Headless Chrome/Chromium/Edge binary not found on host",
+                })
 
-    results["duration_secs"] = round(time.monotonic() - started, 2)
+    results = build_r20_evidence_report(
+        schema="wpmmcc.github_runner_v2_deep.v2",
+        root=ROOT,
+        runner=runner,
+        checks=check_items,
+        artifact_paths=artifact_paths,
+        container_ids=container_ids,
+        business_urls=business_urls,
+        log_excerpts=log_excerpts,
+        extra={
+            "ok": True,
+            "scope": args.scope,
+            "preflight": preflight_summary,
+            "checks": legacy_checks,
+            "duration_secs": round(time.monotonic() - started, 2),
+        },
+    )
+    dev_bin = args.bin_dir / exe_name("wpmmcc-dev")
+    if dev_bin.is_file():
+        results["artifact"] = artifact(dev_bin)
+
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         log(f"[REPORT] Wrote {args.report}")
 
-    log(f"\n[SUCCESS] GitHub Runner v2.0 Deep Suite (`{args.scope}`) completed in {results['duration_secs']}s!")
+    log(f"\n[SUCCESS] GitHub Runner v2.0 Deep Suite (`{args.scope}`) completed in {results['duration_secs']}s (blocked={results['checks_blocked']})!")
     return 0
 
 

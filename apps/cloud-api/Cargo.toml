@@ -24,6 +24,7 @@ futures = { workspace = true }
 rusqlite = { workspace = true }
 sqlx = { workspace = true }
 tar = { workspace = true }
+flate2 = { workspace = true }
 zstd = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }

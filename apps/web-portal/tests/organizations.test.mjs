@@ -22,38 +22,22 @@ test("App wires OrganizationsPanel under organizations section", () => {
   assert.match(src, /<OrganizationsPanel/);
 });
 
-test("OrganizationsPanel contracts: endpoints, seat copy, and testid", () => {
+test("R17: historical organization lookup is opt-in, read-only and scoped to the website session", () => {
   const src = orgPanelSrc();
   assert.match(src, /data-testid="organizations-panel"/);
   assert.match(src, /\/v1\/organizations"/);
-  assert.match(src, /\/v1\/organizations\/invitations"/);
-  assert.match(src, /\/v1\/organizations\/invitations\/accept"/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/invitations/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/members/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/skills/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/env-bindings/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/remote-targets/);
-  assert.match(src, /\/v1\/organizations\/\$\{[^}]+\}\/p2p-expose/);
-  assert.match(src, /按单个项目维度/);
-  assert.match(src, /组织本身 \$0/);
-  assert.match(src, /expires_in_hours:\s*2/);
-  assert.match(src, /keyring_key_names/);
-  assert.match(src, /package_b64/);
+  assert.match(src, /lookup\.apiBase === apiBase && lookup\.token === token/);
+  assert.match(src, /旧版官网组织记录（只读）/);
+  assert.match(src, /不会自动绑定同名账号/);
+  assert.doesNotMatch(src, /\/v1\/organizations\/|\/v1\/org\/|method:|package_b64|keyring_key_names/);
+  assert.doesNotMatch(appSrc(), /按项目席位|免费组织容器/);
 });
 
-test("TemplateMarketPanel supports visibility=org + org_id publish", () => {
-  const src = marketSrc();
-  assert.match(src, /visibility.*org|["']org["']/);
-  assert.match(src, /tplOrgId/);
-  assert.match(src, /org_id:\s*tplVisibility === "org"/);
-  assert.match(src, /org_id（发布到组织私有库/);
-});
-
-test("SharedProjectsPanel can attach shared project to org_id", () => {
-  const src = sharedSrc();
-  assert.match(src, /org_id/);
-  assert.match(src, /createOrgId/);
-  assert.match(src, /placeholder="org_id（推荐）"/);
+test("R17: website publication and shared project creation cannot bind an organization by typed ID", () => {
+  assert.doesNotMatch(marketSrc(), /tplOrgId|org_id:\s*tplVisibility/);
+  assert.match(marketSrc(), /旧版组织私有/);
+  assert.doesNotMatch(sharedSrc(), /createOrgId|placeholder="org_id/);
+  assert.match(sharedSrc(), /旧版官网共享项目/);
 });
 
 test("uploadBinaryTemplate sends X-Template-Org-Id when org_id set", async () => {

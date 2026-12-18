@@ -14,10 +14,12 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -62,14 +64,15 @@ class GapsHarness:
         if not ok:
             raise AssertionError(f"{check_id}: {detail}")
 
-    def run_cli(self, args: list[str], timeout: float = 60.0) -> tuple[int, dict[str, Any], str]:
-        cmd = [str(self.cli), "--json", "--profile", self.profile, *args]
+    def cli_env(self) -> dict[str, str]:
         env = os.environ.copy()
-        # Isolation comes from --profile (paths under real home). Do NOT rewrite
-        # USERPROFILE/HOME on Windows — that hangs wpmmcc-dev.exe on GH runners.
         if os.name != "nt":
             env["HOME"] = str(self.home)
-        env.setdefault("WPMMCC_SECRET_BACKEND", "file")
+        env["WPMMCC_SECRET_BACKEND"] = "file"
+        return env
+
+    def run_cli(self, args: list[str], timeout: float = 60.0) -> tuple[int, dict[str, Any], str]:
+        cmd = [str(self.cli), "--json", "--profile", self.profile, *args]
         log(f"  $ {' '.join(cmd)}")
         # Windows: never use PIPE (deadlocks when the CLI hangs); write to temp files
         # and hard-kill the process group on timeout.
@@ -78,7 +81,7 @@ class GapsHarness:
             err_path = Path(td) / "stderr.txt"
             popen_kwargs: dict[str, Any] = {
                 "args": cmd,
-                "env": env,
+                "env": self.cli_env(),
                 "stdin": subprocess.DEVNULL,
             }
             if os.name == "nt":
@@ -146,7 +149,8 @@ class GapsHarness:
 
         # Saved override must change Effective without clobbering Recommended.
         prev_max = int(data.get("max_concurrent_stacks") or 1)
-        new_max = 2 if prev_max != 2 else 3
+        # Recommendations are capped at 8, while explicit overrides can reach 64.
+        new_max = 9 if prev_max != 9 else 10
         rc_s, env_s, _ = self.run_cli(
             ["hw", "fit-policy-set", "--max-concurrent-stacks", str(new_max)]
         )
@@ -159,11 +163,22 @@ class GapsHarness:
             and (sdata.get("overrides") or {}).get("max_concurrent_stacks") == new_max,
             f"effective={sdata.get('max_concurrent_stacks')} overrides={sdata.get('overrides')}",
         )
-        rec_after = (sdata.get("recommended") or {}).get("max_concurrent_stacks")
+        # Available RAM is sampled on every call, including the save. Check each
+        # recommendation against its own budget, not a stale free-memory sample.
+        def valid_recommendation(rec: dict) -> bool:
+            budget = rec.get("workload_budget_mib")
+            return (type(budget) is int and budget >= 0
+                    and rec.get("median_stack_mib") == 1536
+                    and rec.get("max_concurrent_stacks") == min(8, max(1, budget // 1536)))
+
+        rec_after = sdata.get("recommended") or {}
+        stable_fields = ("memory_reserve_mib", "heavy_start_parallel", "strict_mode", "auto_hibernate_idle")
         self.mark(
             "fit.recommended.unchanged_by_save",
-            rec_after == recommended.get("max_concurrent_stacks"),
-            f"recommended_max={rec_after}",
+            all(valid_recommendation(rec) for rec in (recommended, policy.get("recommended") or {}, rec_after))
+            and all(k in recommended and recommended[k] == rec_after.get(k) for k in stable_fields)
+            and rec_after.get("max_concurrent_stacks") != new_max,
+            f"recommended_max={rec_after.get('max_concurrent_stacks')} override={new_max}",
         )
 
         rc_d, env_d, _ = self.run_cli(
@@ -211,32 +226,60 @@ class GapsHarness:
             f"count={len(skills)} err={env.get('error') or err[:80]}",
         )
         skill_id = skills[0].get("id") if skills else None
-        self.mark("skills.catalog.first_id", bool(skill_id), f"id={skill_id}")
+        self.mark(
+            "skills.catalog.first_id", isinstance(skill_id, str) and bool(skill_id), f"id={skill_id}"
+        )
+        assert isinstance(skill_id, str)
 
-        rc_bad, env_bad, _ = self.run_cli(
-            ["skill", "import", "--skill-id", "not-an-official-skill-xyz", "--scope", "user"]
+        # Windows resolves the user profile independently of HOME.
+        project = self.home / "skill-fixture"
+        rc_init, env_init, stderr_init = self.run_cli(
+            ["init", "--dir", str(project), "--name", "Skill fixture", "--project-type", "script"]
+        )
+        self.mark(
+            "skills.project_fixture",
+            rc_init == 0 and env_init.get("ok") is True,
+            f"path={project} rc={rc_init} error={env_init.get('error')} stderr={stderr_init[:500]!r}",
+        )
+        target = ["--project-dir", str(project), "skill", "import"]
+        unofficial_id = "not-an-official-skill-xyz"
+        rc_bad, env_bad, stderr_bad = self.run_cli(
+            [*target, "--skill-id", unofficial_id, "--scope", "project"]
         )
         err_bad = env_bad.get("error") or {}
+        message = err_bad.get("message")
         self.mark(
             "skills.import.unofficial_denied",
             rc_bad != 0
-            and not env_bad.get("ok")
-            and err_bad.get("code") in ("VALIDATION_FAILED", "NOT_FOUND", "FORBIDDEN"),
-            f"code={err_bad.get('code')} msg={err_bad.get('message', '')[:100]}",
+            and env_bad.get("ok") is False
+            and env_bad.get("command_id") == "skill.import"
+            and err_bad.get("code") == "VALIDATION_FAILED"
+            and isinstance(message, str)
+            and unofficial_id in message
+            and not (project / ".agents" / "skills" / unofficial_id).exists(),
+            f"rc={rc_bad} code={err_bad.get('code')} msg={message!r} stderr={stderr_bad[:500]!r}",
         )
 
-        assert skill_id
-        rc_ok, env_ok, _ = self.run_cli(
-            ["skill", "import", "--skill-id", str(skill_id), "--scope", "user"]
+        rc_ok, env_ok, stderr_ok = self.run_cli(
+            [*target, "--skill-id", skill_id, "--scope", "project"]
         )
         data_ok = env_ok.get("data") or {}
+        reported = data_ok.get("target_path")
+        expected = project / ".agents" / "skills" / skill_id / "SKILL.md"
         self.mark(
             "skills.import.official_ok",
             rc_ok == 0
-            and bool(env_ok.get("ok"))
+            and env_ok.get("ok") is True
+            and env_ok.get("command_id") == "skill.import"
             and data_ok.get("skill_id") == skill_id
-            and bool(data_ok.get("target_path")),
-            f"target={data_ok.get('target_path')}",
+            and data_ok.get("scope") == "project"
+            and isinstance(reported, str)
+            and bool(reported)
+            and Path(reported).resolve() == expected.resolve()
+            and expected.is_file()
+            and f"Official skill `{skill_id}`@" in expected.read_text(encoding="utf-8"),
+            f"rc={rc_ok} target={reported} expected={expected} "
+            f"error={env_ok.get('error')} stderr={stderr_ok[:500]!r}",
         )
 
     def check_recovery_classifier(self) -> None:
@@ -341,18 +384,29 @@ def main() -> int:
         return 2
 
     home = Path(tempfile.mkdtemp(prefix="wpmmcc-gaps-"))
-    profile = "core-product-gaps"
-    # Best-effort cleanup of prior profile dirs under the real home (Windows-safe isolation).
-    real_home = Path.home()
+    profile = f"core-product-gaps-{secrets.token_hex(4)}"
+    profile_home = Path.home() if os.name == "nt" else home
     profile_dirs = [
-        real_home / f".wpmmcc-dev-{profile}",
-        real_home / f"wpmmcc-projects-{profile}",
+        profile_home / f".wpmmcc-dev-{profile}",
+        profile_home / f"wpmmcc-projects-{profile}",
     ]
-    for d in profile_dirs:
-        shutil.rmtree(d, ignore_errors=True)
+    owner = None
     try:
         h = GapsHarness(cli, home, profile=profile)
         log(f"verify-core-product-gaps-e2e home={home} cli={cli} profile={profile}")
+        # Start the real Owner with independent handles before probing hardware.
+        # This keeps detached Windows children out of Python's CLI capture handles.
+        with (home / "owner.log").open("wb") as owner_log:
+            owner = subprocess.Popen(
+                [str(cli.resolve()), "--profile", profile, "__owner"],
+                env=h.cli_env(), stdin=subprocess.DEVNULL,
+                stdout=owner_log, stderr=subprocess.STDOUT,
+            )
+        deadline = time.monotonic() + 30
+        while not (profile_dirs[0] / "daemon.json").is_file():
+            if owner.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError(f"CLI Owner is not ready (exit={owner.poll()})")
+            time.sleep(0.1)
         h.check_fit_tri_state()
         h.check_skills()
         if not args.skip_cargo:
@@ -372,6 +426,13 @@ def main() -> int:
         print(f"FAIL: CLI timed out: {e}", file=sys.stderr)
         return 1
     finally:
+        if owner is not None and owner.poll() is None:
+            owner.terminate()
+            try:
+                owner.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.wait(timeout=5)
         shutil.rmtree(home, ignore_errors=True)
         for d in profile_dirs:
             shutil.rmtree(d, ignore_errors=True)

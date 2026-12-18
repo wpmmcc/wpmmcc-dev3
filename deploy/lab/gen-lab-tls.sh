@@ -11,7 +11,7 @@ if [[ ! -f "$TLS_DIR/cert.pem" || ! -f "$TLS_DIR/key.pem" ]]; then
   openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
     -keyout "$TLS_DIR/key.pem" -out "$TLS_DIR/cert.pem" -days 825 \
     -subj "/CN=wpmmcc-lab-portal" \
-    -addext "subjectAltName=DNS:localhost,DNS:wpmmcc-lab-c,IP:127.0.0.1"
+    -addext "subjectAltName=DNS:localhost,DNS:wpmmcc-lab-c,DNS:registry.wanyu.cc,DNS:site.wanyu.cc,DNS:api.wanyu.cc,IP:127.0.0.1"
   chmod 600 "$TLS_DIR/key.pem"
   chmod 644 "$TLS_DIR/cert.pem"
 fi

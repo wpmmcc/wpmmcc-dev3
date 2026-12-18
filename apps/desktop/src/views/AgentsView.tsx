@@ -8,6 +8,7 @@ import {
   TerminalSquare,
   Wrench,
 } from "lucide-react";
+import type { HardwareReport_Serialize } from "../bindings";
 import IssuesAgentsTab from "../components/IssuesAgentsTab";
 import { useI18n } from "../i18n";
 import { dispatch } from "../services/bridge";
@@ -47,9 +48,18 @@ interface AgentConfigDto {
 interface Props {
   projectDir?: string;
   refreshToken: number;
+  tools?: readonly HardwareReport_Serialize["tools"][number][];
+  probingTools?: boolean;
+  onProbeTools?: () => void;
 }
 
-export default function AgentsView({ projectDir = "", refreshToken }: Props) {
+export default function AgentsView({
+  projectDir = "",
+  refreshToken,
+  tools = [],
+  probingTools = false,
+  onProbeTools,
+}: Props) {
   const { t } = useI18n();
   const [adapters, setAdapters] = useState<AgentAdapterItem[]>([]);
   const [cliTools, setCliTools] = useState<CliToolItem[]>([]);
@@ -328,6 +338,38 @@ export default function AgentsView({ projectDir = "", refreshToken }: Props) {
           </div>
         )}
       </Panel>
+
+      {tools.length > 0 && (
+        <Panel>
+          <PanelHeader
+            title={t("agentsToolsTitle")}
+            desc={t("agentsToolsDesc")}
+            action={
+              onProbeTools ? (
+                <Button size="sm" variant="secondary" disabled={probingTools} onClick={onProbeTools}>
+                  {t("agentsToolsRefresh")}
+                </Button>
+              ) : undefined
+            }
+          />
+          <div className="p-4 text-xs" aria-live="polite" aria-busy={probingTools}>
+            {probingTools ? (
+              <p>{t("agentsToolsProbing")}</p>
+            ) : (
+              <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {tools.map(({ name, installed }) => (
+                  <li key={name} className="flex items-center justify-between rounded border border-ink-100 px-2 py-1">
+                    <code>{name}</code>
+                    <Badge tone={installed ? "good" : "neutral"}>
+                      {t(installed ? "agentsToolsPresent" : "agentsToolsMissing")}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </Panel>
+      )}
 
       <IssuesAgentsTab
         projectDir={projectDir}

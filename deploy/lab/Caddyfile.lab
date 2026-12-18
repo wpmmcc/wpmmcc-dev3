@@ -2,14 +2,30 @@
 # Cert/key are host-local (not in git); see checklist Q05 #3 trust notes.
 (lab_portal) {
 	encode zstd gzip
-	root * /srv/www/portal
-	@assets path /assets/*
-	header @assets Cache-Control "public, max-age=31536000, immutable"
-	try_files {path} /index.html
-	file_server
 
 	handle_path /api/* {
 		reverse_proxy cloud-api:8787
+	}
+
+	handle /v1/registry/bundle {
+		rewrite * /v1/meta/registry/bundle
+		reverse_proxy cloud-api:8787
+	}
+
+	handle /v1/* {
+		reverse_proxy cloud-api:8787
+	}
+
+	handle /health {
+		reverse_proxy cloud-api:8787
+	}
+
+	handle {
+		root * /srv/www/portal
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
 	}
 }
 

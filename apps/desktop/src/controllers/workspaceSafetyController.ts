@@ -104,7 +104,8 @@ export interface WorkspaceSafetyState {
   packPrimaryCategory: string;
   packCategory: string;
   packWizardFields: PackWizardFieldDraft[];
-  packCleanSkeleton: boolean;
+  packIncludeDocsConfig: boolean;
+  packIncludeTaskData: boolean;
   packExtraManagedPaths: string;
   packMigrationsJson: string;
   templateLock: TemplateLockSummaryDto | null;
@@ -257,7 +258,8 @@ export function createWorkspaceSafetyController(
     packPrimaryCategory: "app-backend",
     packCategory: "fullstack",
     packWizardFields: [],
-    packCleanSkeleton: true,
+    packIncludeDocsConfig: true,
+    packIncludeTaskData: false,
     packExtraManagedPaths: "",
     packMigrationsJson: "",
     templateLock: null,
@@ -553,6 +555,8 @@ export function createWorkspaceSafetyController(
       previewSeq += 1;
       updateState({
         projectDir: nextProjectDir,
+        packIncludeDocsConfig: true,
+        packIncludeTaskData: false,
         checkpoints: [],
         secretKeys: [],
         cpFeedback: null,
@@ -1005,7 +1009,10 @@ export function createWorkspaceSafetyController(
           name: state.packName.trim(),
           version: state.packVersion.trim(),
           description: state.packDescription.trim() || tr("safetyCtrlPackDesc"),
-          clean_skeleton: state.packCleanSkeleton,
+          content: {
+            include_docs_config: state.packIncludeDocsConfig,
+            include_task_data: state.packIncludeTaskData,
+          },
           extra_managed_paths: extraManaged,
           migrations: parsedMigrations,
           primary_category: primaryCat,
@@ -1912,7 +1919,8 @@ export function createWorkspaceSafetyController(
       updateState({ packCategory: v });
     },
     setPackWizardFields: (fields: PackWizardFieldDraft[]) => updateState({ packWizardFields: fields }),
-    setPackCleanSkeleton: (v: boolean) => updateState({ packCleanSkeleton: v }),
+    setPackIncludeDocsConfig: (v: boolean) => updateState({ packIncludeDocsConfig: v }),
+    setPackIncludeTaskData: (v: boolean) => updateState({ packIncludeTaskData: v }),
     setPackExtraManagedPaths: (v: string) => updateState({ packExtraManagedPaths: v }),
     setPackMigrationsJson: (v: string) => updateState({ packMigrationsJson: v }),
     setPackOutput: (v: string) => {

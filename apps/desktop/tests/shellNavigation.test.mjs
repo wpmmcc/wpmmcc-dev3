@@ -14,10 +14,20 @@ const {
   primaryCtaFor,
   projectModeLabelKey,
   projectProfileLabelKey,
+  visibleGlobalViewsForWorkspace,
 } = await import("../src/shell/navigation.ts");
 const { default: ProjectMenuRail } = await import("../src/shell/ProjectMenuRail.tsx");
 const { default: AppChrome } = await import("../src/shell/AppChrome.tsx");
 const { default: EnvironmentView } = await import("../src/views/EnvironmentView.tsx");
+const { normalizeGitHubRepository } = await import("../src/utils/githubRepository.ts");
+const { normalizeProjectPath } = await import("../src/utils/paths.ts");
+
+test("project selection matches Windows indexed verbatim paths without collapsing distinct roots", () => {
+  assert.equal(normalizeProjectPath("\\\\?\\C:\\Users\\Runner\\Project"), normalizeProjectPath("c:/users/runner/project/"));
+  assert.equal(normalizeProjectPath("\\\\?\\UNC\\Server\\Share\\Project"), normalizeProjectPath("\\\\server\\share\\project"));
+  assert.notEqual(normalizeProjectPath("\\\\?\\D:\\Users\\Runner\\Project"), normalizeProjectPath("c:/users/runner/project"));
+  assert.notEqual(normalizeProjectPath("/home/runner/Project"), normalizeProjectPath("/home/runner/project"));
+});
 
 function renderWithLocale(locale, element) {
   return renderToStaticMarkup(
@@ -25,19 +35,39 @@ function renderWithLocale(locale, element) {
   );
 }
 
-test("GLOBAL_VIEWS has 8 items and PROJECT_VIEWS has 9 items in exact canonical order", () => {
+test("GLOBAL_VIEWS has 10 FADE primary items (9 in Personal, 10 in Org) and PROJECT_VIEWS has 9 items in canonical order", () => {
   assert.deepEqual(
     GLOBAL_VIEWS.map((v) => v.id),
     [
       "home",
+      "projects",
+      "apps",
       "templates",
+      "agents",
       "containers",
       "servers",
-      "agents",
-      "account",
+      "org_admin",
+      "tasks",
       "settings",
-      "cli",
     ]
+  );
+  assert.deepEqual(
+    visibleGlobalViewsForWorkspace(false).map((v) => v.id),
+    [
+      "home",
+      "projects",
+      "apps",
+      "templates",
+      "agents",
+      "containers",
+      "servers",
+      "tasks",
+      "settings",
+    ]
+  );
+  assert.deepEqual(
+    visibleGlobalViewsForWorkspace(true).map((v) => v.id),
+    GLOBAL_VIEWS.map((v) => v.id)
   );
   assert.deepEqual(
     PROJECT_VIEWS.map((v) => v.id),
@@ -53,6 +83,21 @@ test("GLOBAL_VIEWS has 8 items and PROJECT_VIEWS has 9 items in exact canonical 
       "delivery",
     ]
   );
+});
+
+test("open-source import accepts repository HTTPS URLs without accepting deep links or credentials", () => {
+  assert.equal(normalizeGitHubRepository(" https://github.com/owner/repo/ "), "https://github.com/owner/repo.git");
+  assert.equal(normalizeGitHubRepository("https://github.com/owner/repo.git"), "https://github.com/owner/repo.git");
+  for (const value of [
+    "http://github.com/owner/repo",
+    "https://github.com/owner/../",
+    "https://github.com/owner/repo/tree/main",
+    "https://github.com/owner/repo?ref=main",
+    "https://github.com@other.test/owner/repo",
+    "https://name@github.com/owner/repo",
+  ]) {
+    assert.equal(normalizeGitHubRepository(value), null, value);
+  }
 });
 
 test("projectProfileLabelKey, projectModeLabelKey, and primaryCtaFor map profiles/modes/views cleanly", () => {
@@ -72,26 +117,42 @@ test("projectProfileLabelKey, projectModeLabelKey, and primaryCtaFor map profile
     primaryCtaFor({ kind: "global", view: "home" }, null),
     { kind: "open_wizard", labelKey: "shellCtaNewProject" }
   );
+  assert.deepEqual(
+    primaryCtaFor({ kind: "global", view: "projects" }, null),
+    { kind: "open_wizard", labelKey: "shellCtaNewProject" }
+  );
   assert.equal(primaryCtaFor({ kind: "global", view: "settings" }, null), null);
 });
 
-test("buildPaletteItems and filterPaletteItems support project menus and direct path lookup", () => {
+test("buildPaletteItems and filterPaletteItems support project menus, org filtering, and direct path lookup", () => {
   const t = (key, vars) => translate("en", key, vars);
-  const items = buildPaletteItems({
+  const personalItems = buildPaletteItems({
     t,
     hasActiveProject: true,
+    isOrgWorkspace: false,
     projects: [{ root_path: "/p/a", name: "Alpha" }],
   });
 
-  const projViewItems = items.filter((item) => item.id.startsWith("proj-view:"));
+  const projViewItems = personalItems.filter((item) => item.id.startsWith("proj-view:"));
   assert.equal(projViewItems.length, 9);
-  assert.ok(items.some((item) => item.id === "global:containers"));
-  assert.ok(items.some((item) => item.id === "global:servers"));
-  assert.ok(items.some((item) => item.id === "global:agents"));
-  assert.ok(items.some((item) => item.id === "proj-view:resources"));
-  assert.ok(items.some((item) => item.id === "project:/p/a"));
+  assert.ok(personalItems.some((item) => item.id === "global:apps"));
+  assert.ok(personalItems.some((item) => item.id === "global:tasks"));
+  assert.ok(personalItems.some((item) => item.id === "global:containers"));
+  assert.ok(personalItems.some((item) => item.id === "global:servers"));
+  assert.ok(personalItems.some((item) => item.id === "global:agents"));
+  assert.equal(personalItems.some((item) => item.id === "global:org_admin"), false);
+  assert.ok(personalItems.some((item) => item.id === "proj-view:resources"));
+  assert.ok(personalItems.some((item) => item.id === "project:/p/a"));
 
-  const matched = filterPaletteItems(items, "/p/a");
+  const orgItems = buildPaletteItems({
+    t,
+    hasActiveProject: false,
+    isOrgWorkspace: true,
+    projects: [],
+  });
+  assert.ok(orgItems.some((item) => item.id === "global:org_admin"));
+
+  const matched = filterPaletteItems(personalItems, "/p/a");
   assert.equal(matched.length, 1);
   assert.equal(matched[0].id, "project:/p/a");
 });
@@ -137,13 +198,13 @@ test("SSR ProjectMenuRail renders all 9 project-nav-* items and active reindex b
   }
   assert.ok(zhHtml.includes('data-testid="project-reindex-btn"'));
   assert.ok(zhHtml.includes('data-testid="project-delete-btn"'));
-  // safety shows project-scoped L3; environment/preview show running count
   assert.ok(zhHtml.includes(">1<") || zhHtml.includes(">1</span>"));
 });
 
-test("SSR AppChrome puts L3 badge on home (not machine), shows short labels, highlights home in project mode", () => {
+test("SSR AppChrome gates org_admin by workspace, puts L3 badge on home, and highlights projects in project mode", () => {
   const baseProps = {
     activeGlobal: "home",
+    isOrgWorkspace: false,
     l3PendingCount: 2,
     openIssuesCount: 0,
     cloudLoggedIn: true,
@@ -160,29 +221,41 @@ test("SSR AppChrome puts L3 badge on home (not machine), shows short labels, hig
     children: createElement("div", null, "Body"),
   };
 
-  const zhHtml = renderWithLocale("zh", createElement(AppChrome, baseProps));
-  for (const id of GLOBAL_VIEWS.map((v) => v.id)) {
+  const zhPersonalHtml = renderWithLocale("zh", createElement(AppChrome, baseProps));
+  for (const id of visibleGlobalViewsForWorkspace(false).map((v) => v.id)) {
     assert.ok(
-      zhHtml.includes(`data-testid="activity-btn-${id}"`),
+      zhPersonalHtml.includes(`data-testid="activity-btn-${id}"`),
       `Missing activity-btn-${id}`
     );
     assert.ok(
-      zhHtml.includes(`data-testid="activity-label-${id}"`),
+      zhPersonalHtml.includes(`data-testid="activity-label-${id}"`),
       `Missing activity-label-${id}`
     );
   }
-  assert.ok(zhHtml.includes('data-testid="activity-l3-badge"'));
-  // L3 badge must not be attached only via machine — home button contains it.
-  const homeIdx = zhHtml.indexOf('data-testid="activity-btn-home"');
-  const templatesIdx = zhHtml.indexOf('data-testid="activity-btn-templates"');
-  const l3Idx = zhHtml.indexOf('data-testid="activity-l3-badge"');
-  assert.ok(homeIdx >= 0 && templatesIdx >= 0 && l3Idx >= 0);
-  assert.ok(l3Idx > homeIdx && l3Idx < templatesIdx, "L3 badge should sit inside home activity button");
+  assert.equal(zhPersonalHtml.includes('data-testid="activity-btn-org_admin"'), false);
 
-  assert.ok(zhHtml.includes('title="Switch ZH / EN"'));
-  assert.ok(zhHtml.includes(">EN<"));
-  assert.ok(zhHtml.includes('data-testid="status-last-bus-event"'));
-  assert.ok(zhHtml.includes('data-testid="status-l3-pending"'));
+  const zhOrgHtml = renderWithLocale(
+    "zh",
+    createElement(AppChrome, { ...baseProps, isOrgWorkspace: true })
+  );
+  for (const id of GLOBAL_VIEWS.map((v) => v.id)) {
+    assert.ok(zhOrgHtml.includes(`data-testid="activity-btn-${id}"`), `Missing org ${id}`);
+  }
+
+  assert.ok(zhPersonalHtml.includes('data-testid="activity-l3-badge"'));
+  const homeIdx = zhPersonalHtml.indexOf('data-testid="activity-btn-home"');
+  const projectsIdx = zhPersonalHtml.indexOf('data-testid="activity-btn-projects"');
+  const l3Idx = zhPersonalHtml.indexOf('data-testid="activity-l3-badge"');
+  assert.ok(homeIdx >= 0 && projectsIdx >= 0 && l3Idx >= 0);
+  assert.ok(
+    l3Idx > homeIdx && l3Idx < projectsIdx,
+    "L3 badge should sit inside home activity button"
+  );
+
+  assert.ok(zhPersonalHtml.includes('title="Switch ZH / EN"'));
+  assert.ok(zhPersonalHtml.includes(">EN<"));
+  assert.ok(zhPersonalHtml.includes('data-testid="status-last-bus-event"'));
+  assert.ok(zhPersonalHtml.includes('data-testid="status-l3-pending"'));
 
   const projectModeHtml = renderWithLocale(
     "zh",
@@ -194,14 +267,16 @@ test("SSR AppChrome puts L3 badge on home (not machine), shows short labels, hig
       l3PendingCount: 0,
     })
   );
-  assert.ok(projectModeHtml.includes('data-testid="activity-btn-home"'));
+  assert.ok(projectModeHtml.includes('data-testid="activity-btn-projects"'));
   assert.ok(projectModeHtml.includes('aria-current="page"'));
   assert.ok(projectModeHtml.includes('data-testid="status-open-issues"'));
 
-  const enHtml = renderWithLocale("en", createElement(AppChrome, baseProps));
+  const enHtml = renderWithLocale(
+    "en",
+    createElement(AppChrome, { ...baseProps, isOrgWorkspace: true })
+  );
   assert.ok(enHtml.includes(">中文<"));
   const enWithoutToggleLabel = enHtml.replace(">中文<", "><");
-  // Short EN activity labels are ASCII; strip status/bus noise that may include CJK from zh leftovers — EN locale should not emit CJK strings except locale toggle.
   assert.equal(/[\u4E00-\u9FFF]/.test(enWithoutToggleLabel), false);
 });
 
@@ -243,7 +318,6 @@ test("SSR EnvironmentView mounts summary + services catalog and wires existing T
 
   assert.ok(zhHtml.includes('data-testid="environment-view"'));
   assert.ok(zhHtml.includes("项目环境") || zhHtml.includes("服务") || zhHtml.includes("运行"));
-  // TestingTab env controls remain available via existing bridge surface
   assert.ok(
     zhHtml.includes('data-testid="env-start-all-btn"') ||
       zhHtml.includes("启动") ||

@@ -7855,6 +7855,7 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
+ "flate2",
  "futures",
  "http-body-util",
  "regex",
@@ -7979,6 +7980,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "sysinfo",
  "thiserror 2.0.21",
@@ -7996,6 +7998,29 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "sysinfo",
+ "wpmmcc-protocol",
+]
+
+[[package]]
+name = "wpmmcc-org-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "wpmmcc-protocol",
 ]
 
@@ -8077,6 +8102,9 @@ dependencies = [
 name = "wpmmcc-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "ring",
  "schemars 1.2.3",
  "serde",
  "serde_json",
