@@ -187,7 +187,7 @@ pub fn sanitize_child_env(
     }
 }
 
-const LOCAL_DOCKER_OVERRIDE_ENV_KEYS: [&str; 7] = [
+pub(crate) const LOCAL_DOCKER_OVERRIDE_ENV_KEYS: [&str; 7] = [
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
     "DOCKER_TLS",
@@ -196,6 +196,12 @@ const LOCAL_DOCKER_OVERRIDE_ENV_KEYS: [&str; 7] = [
     "CONTAINER_HOST",
     "PODMAN_HOST",
 ];
+
+pub(crate) fn is_local_docker_override_env_key(key: &str) -> bool {
+    LOCAL_DOCKER_OVERRIDE_ENV_KEYS
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+}
 
 /// Return a validated local-only Docker daemon endpoint (`unix:///...` or `npipe:////./pipe/...`)
 /// with no control characters so Colima/OrbStack/Docker Desktop sockets work after stripping
@@ -234,10 +240,7 @@ pub fn sanitize_local_docker_child_env(
         cmd.env_remove(k);
     }
     for (k, v) in project_process_env(scoped_env) {
-        if LOCAL_DOCKER_OVERRIDE_ENV_KEYS
-            .iter()
-            .any(|blocked| k.eq_ignore_ascii_case(blocked))
-        {
+        if is_local_docker_override_env_key(&k) {
             continue;
         }
         cmd.env(k, v);

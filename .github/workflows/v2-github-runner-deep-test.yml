@@ -25,6 +25,10 @@ concurrency:
   group: v2-deep-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   # ===========================================================================
   # Job 1: Real PostgreSQL 16 4-Phase Production E2E, Modular Billing & Restore

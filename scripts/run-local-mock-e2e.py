@@ -1066,8 +1066,8 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
         },
     )
     h.assert_true(
-        st == 403 and "付费会员发布云端模板" in str(unpaid_upload),
-        f"expected membership denial for a valid unpaid upload, got {st} {unpaid_upload}",
+        st == 403 and "project_template（项目模板）权限模块" in str(unpaid_upload),
+        f"expected template publish quota denial for a valid unpaid upload, got {st} {unpaid_upload}",
     )
     st, _ = http_json(f"{h.cloud_url}/v1/templates/{paid1_id}/acquire", method="POST", token=free_tok)
     h.assert_true(st == 403, f"expected 403 for unpaid designated_paid acquire, got {st}")

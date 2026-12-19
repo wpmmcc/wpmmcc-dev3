@@ -66,11 +66,16 @@ def which_chrome() -> str | None:
 
 def run(cmd: list[str], *, env: dict[str, str] | None = None, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     log("RUN " + " ".join(cmd))
+    child_env = dict(env or os.environ)
+    child_env.setdefault("PYTHONUTF8", "1")
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
     return subprocess.run(
         cmd,
         cwd=str(ROOT),
-        env=env or os.environ.copy(),
+        env=child_env,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout,
     )
@@ -137,8 +142,11 @@ def main() -> int:
     def streamed(step_id: str, script: str, args: list[str], timeout: int, detail: str = "") -> None:
         cmd = [sys.executable, str(ROOT / "scripts" / script), *args]
         log("RUN " + " ".join(cmd))
+        child_env = os.environ.copy()
+        child_env.setdefault("PYTHONUTF8", "1")
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
         try:
-            result = subprocess.run(cmd, cwd=ROOT, timeout=timeout)
+            result = subprocess.run(cmd, cwd=ROOT, env=child_env, timeout=timeout)
             add(step_id, "PASS" if result.returncode == 0 else "FAIL", f"rc={result.returncode} {detail}")
         except (OSError, subprocess.TimeoutExpired) as exc:
             add(step_id, "FAIL", str(exc))
@@ -159,7 +167,7 @@ def main() -> int:
                 [str(desk), "--profile", f"6os-deep-{args.platform}", "--smoke-test"],
                 timeout=120,
             )
-            body = json.loads(smoke.stdout.strip().splitlines()[-1])
+            body = json.loads((smoke.stdout or "").strip().splitlines()[-1])
             ok = smoke.returncode == 0 and body.get("ok") is True
             add("desktop.smoke", "PASS" if ok else "FAIL", f"rc={smoke.returncode} body={body}")
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:

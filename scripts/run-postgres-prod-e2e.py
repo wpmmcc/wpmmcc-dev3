@@ -1084,8 +1084,14 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     )
     assert_true(st_ref == 200 and ref_resp.get("action") == "refunded", f"Stripe topup refund failed: {st_ref} {ref_resp}")
     ledger_status, ledger = http_json(f"{cloud_url}/v1/billing/legacy-reconciliation", token=creator_tok)
-    assert_true(ledger_status == 200 and [o["order_id"] for o in ledger["legacy_seat_or_module_orders"]] == [order_id],
-                "Traffic and instance orders must not count as legacy membership")
+    legacy_ids = [o["order_id"] for o in ledger["legacy_seat_or_module_orders"]]
+    assert_true(
+        ledger_status == 200
+        and set(legacy_ids) == {order_id, "fixture_legacy"}
+        and topup_ord not in legacy_ids
+        and "fixture_instance" not in legacy_ids,
+        f"Traffic and instance orders must not count as legacy membership: {ledger}",
+    )
     assert_true([(o["order_id"], o["net_cents"]) for o in ledger["traffic_orders"]] == [(topup_ord, 0)],
                 "Refunded traffic ledger mismatch")
     st_me_post_ref, me_post_ref = http_json(f"{cloud_url}/v1/me", token=creator_tok)

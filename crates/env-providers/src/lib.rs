@@ -2026,12 +2026,19 @@ fn apply_compose_env<C: ComposeCmdEnv>(
     for key in process_mgr::inherited_internal_env_keys_to_strip() {
         cmd.remove_env(&key.to_string_lossy());
     }
+    for key in process_mgr::LOCAL_DOCKER_OVERRIDE_ENV_KEYS {
+        cmd.remove_env(key);
+    }
     let already_scoped = ctx
         .scoped_env
         .get("WPMMCC_SERVICE_ID")
         .map(String::as_str)
         == Some(spec.id.as_str());
     let mut projected = project_process_env(&ctx.scoped_env);
+    projected.retain(|k, _| !process_mgr::is_local_docker_override_env_key(k));
+    if let Some(host) = process_mgr::resolve_verified_local_docker_host(&ctx.scoped_env) {
+        projected.insert("DOCKER_HOST".into(), host);
+    }
     projected.insert("WPMMCC_SERVICE_ID".into(), spec.id.clone());
     if port.is_none() {
         for key in ["PORT", "WPMMCC_PORT", "APP_PORT"] {
