@@ -295,6 +295,342 @@ fn probe_local_http_health(port: u16) -> (bool, String) {
     (healthy, first_line)
 }
 
+/// Structured, location-pinned deployment/container health observation (`F04`).
+/// Ensures remote targets NEVER silently fall back to probing local `127.0.0.1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DeploymentHealthProbeEvidence {
+    /// `"healthy"` | `"unhealthy"` | `"unknown"`
+    pub health_status: String,
+    /// `"local:127.0.0.1:<port>"` | `"remote:<host_id>"`
+    pub probe_location: String,
+    pub probe_reachable: bool,
+    pub host_id: String,
+    pub deployment_id: Option<String>,
+    pub observed_at: String,
+    pub detail: String,
+    pub channel: String,
+}
+
+/// Strictly distinguish local bindings from remote hosts (`F04`).
+/// Only returns `true` when the deployment/container is genuinely local.
+pub(crate) fn is_local_host_binding(host_id: &str, driver_or_target_kind: Option<&str>) -> bool {
+    let kind = driver_or_target_kind.map(str::trim).unwrap_or("");
+    if matches!(kind, "remote" | "remote_ssh_compose" | "org_bastion") {
+        return false;
+    }
+    let clean_host = host_id.trim();
+    if clean_host == "local" {
+        return true;
+    }
+    clean_host.is_empty() && matches!(kind, "local" | "docker_compose" | "local_http_process")
+}
+
+impl CommandBus {
+    /// Infer the environment tier of a deployment from its pinned remote target config,
+    /// managed container record, or host/deployment naming instead of hardcoding `"prod"` (`F04`).
+    pub(crate) fn infer_deployment_env_tier(&self, dep: &FadeDeployment) -> String {
+        let host = dep.target_host_id.trim();
+        if !host.is_empty()
+            && host != "local"
+            && let Ok(store) = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            && let Some(target) = store.targets.iter().find(|t| t.target_id == host)
+        {
+            let tier = target.env_tier.trim();
+            if !tier.is_empty() {
+                return tier.to_string();
+            }
+        }
+        if let Ok(v2_dir) = self.v2_store_dir_pub() {
+            let containers_file = v2_dir.join("containers.json");
+            if containers_file.is_file()
+                && let Ok(raw) = fs::read_to_string(&containers_file)
+                && let Ok(ctrs) = serde_json::from_str::<Vec<wpmmcc_protocol::ManagedContainerRecord>>(&raw)
+                && let Some(c) = ctrs.iter().find(|c| {
+                    dep.container_id
+                        .as_deref()
+                        .is_some_and(|cid| c.container_id == cid)
+                        || c.deployment_id.as_deref() == Some(dep.deployment_id.as_str())
+                })
+                && let Some(stage) = c.env_stage.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                return stage.to_string();
+            }
+        }
+        if host == "local" {
+            return "local".to_string();
+        }
+        let lower_host = host.to_ascii_lowercase();
+        let lower_dep = dep.deployment_id.to_ascii_lowercase();
+        if lower_host.contains("staging")
+            || lower_host.contains("stage")
+            || lower_host.contains("test")
+            || lower_dep.contains("staging")
+            || lower_dep.contains("stage")
+            || lower_dep.contains("test")
+        {
+            "staging".to_string()
+        } else if lower_host.contains("prod") || lower_dep.contains("prod") {
+            "production".to_string()
+        } else if lower_host.contains("dev") || lower_dep.contains("dev") {
+            "dev".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    }
+
+    /// Execute a location-aware health probe (`F04`):
+    /// - Genuinely local bindings probe `127.0.0.1:<port>`.
+    /// - Remote bindings NEVER probe local `127.0.0.1`; they attempt an authorized
+    ///   Org Bastion or pinned SSH remote probe, and fail honestly to `health_status: "unknown"`
+    ///   when no authorized remote probe channel is reachable.
+    pub(crate) async fn probe_target_health_authorized(
+        &self,
+        host_id: &str,
+        driver_or_target_kind: Option<&str>,
+        port: u16,
+        deployment_id: Option<&str>,
+        container_id: Option<&str>,
+    ) -> DeploymentHealthProbeEvidence {
+        let observed_at = Utc::now().to_rfc3339();
+        if is_local_host_binding(host_id, driver_or_target_kind) {
+            let (ok, detail) = tokio::task::spawn_blocking(move || probe_local_http_health(port))
+                .await
+                .unwrap_or_else(|e| (false, format!("probe_task_join_error: {e}")));
+            let reachable = ok
+                || (!detail.is_empty()
+                    && detail != "tcp_unreachable"
+                    && detail != "invalid socket addr");
+            return DeploymentHealthProbeEvidence {
+                health_status: if ok { "healthy" } else { "unhealthy" }.to_string(),
+                probe_location: format!("local:127.0.0.1:{port}"),
+                probe_reachable: reachable,
+                host_id: "local".to_string(),
+                deployment_id: deployment_id.map(str::to_string),
+                observed_at,
+                detail,
+                channel: "local_loopback_http".to_string(),
+            };
+        }
+
+        let clean_host = if host_id.trim().is_empty() {
+            "unknown"
+        } else {
+            host_id.trim()
+        };
+        let probe_location = format!("remote:{clean_host}");
+
+        let reg = match self.load_fade_registry() {
+            Ok(r) => r,
+            Err(err) => {
+                return DeploymentHealthProbeEvidence {
+                    health_status: "unknown".to_string(),
+                    probe_location,
+                    probe_reachable: false,
+                    host_id: clean_host.to_string(),
+                    deployment_id: deployment_id.map(str::to_string),
+                    observed_at,
+                    detail: format!("workspace registry unavailable for remote probe: {}", err.message),
+                    channel: "remote_probe_unavailable".to_string(),
+                };
+            }
+        };
+
+        let is_org_ws = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == reg.active_workspace_id)
+            .is_some_and(|w| w.workspace_type == FadeWorkspaceType::Organization);
+
+        if is_org_ws {
+            // Organization workspace MUST route exclusively via authorized Org Bastion (never local SSH keys or 127.0.0.1).
+            if let Err(err) = self.enforce_v2_active_workspace_auth(
+                &CallerContext::HumanUi,
+                FadeAction::BastionUse,
+                Some(clean_host),
+            ) {
+                return DeploymentHealthProbeEvidence {
+                    health_status: "unknown".to_string(),
+                    probe_location,
+                    probe_reachable: false,
+                    host_id: clean_host.to_string(),
+                    deployment_id: deployment_id.map(str::to_string),
+                    observed_at,
+                    detail: format!("org bastion probe unauthorized or revoked: {}", err.message),
+                    channel: "org_bastion_denied".to_string(),
+                };
+            }
+            let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                host_id: clean_host.to_string(),
+                action: "probe".to_string(),
+                container_id: container_id.map(str::to_string),
+                compose_action: None,
+                compose_yaml: None,
+                service_name: deployment_id.map(str::to_string),
+                tail_lines: None,
+            };
+            return match Box::pin(self.call_org_bastion(
+                &CallerContext::HumanUi,
+                "probe",
+                &bastion_req,
+            ))
+            .await
+            {
+                Ok(Some(resp)) => {
+                    if resp.ok && resp.exit_code == Some(0) {
+                        DeploymentHealthProbeEvidence {
+                            health_status: "healthy".to_string(),
+                            probe_location,
+                            probe_reachable: true,
+                            host_id: clean_host.to_string(),
+                            deployment_id: deployment_id.map(str::to_string),
+                            observed_at,
+                            detail: resp.stdout_redacted.trim().to_string(),
+                            channel: "org_bastion".to_string(),
+                        }
+                    } else if resp.exit_code.is_some() {
+                        DeploymentHealthProbeEvidence {
+                            health_status: "unhealthy".to_string(),
+                            probe_location,
+                            probe_reachable: true,
+                            host_id: clean_host.to_string(),
+                            deployment_id: deployment_id.map(str::to_string),
+                            observed_at,
+                            detail: format!(
+                                "bastion_exit={:?} {}",
+                                resp.exit_code,
+                                resp.stderr_redacted.trim()
+                            ),
+                            channel: "org_bastion".to_string(),
+                        }
+                    } else {
+                        DeploymentHealthProbeEvidence {
+                            health_status: "unknown".to_string(),
+                            probe_location,
+                            probe_reachable: false,
+                            host_id: clean_host.to_string(),
+                            deployment_id: deployment_id.map(str::to_string),
+                            observed_at,
+                            detail: format!("bastion probe failed: {}", resp.stderr_redacted.trim()),
+                            channel: "org_bastion".to_string(),
+                        }
+                    }
+                }
+                Ok(None) => DeploymentHealthProbeEvidence {
+                    health_status: "unknown".to_string(),
+                    probe_location,
+                    probe_reachable: false,
+                    host_id: clean_host.to_string(),
+                    deployment_id: deployment_id.map(str::to_string),
+                    observed_at,
+                    detail: "org bastion endpoint not configured for remote probe".to_string(),
+                    channel: "org_bastion_unavailable".to_string(),
+                },
+                Err(err) => DeploymentHealthProbeEvidence {
+                    health_status: "unknown".to_string(),
+                    probe_location,
+                    probe_reachable: false,
+                    host_id: clean_host.to_string(),
+                    deployment_id: deployment_id.map(str::to_string),
+                    observed_at,
+                    detail: format!("org bastion probe unreachable: {}", err.message),
+                    channel: "org_bastion_unavailable".to_string(),
+                },
+            };
+        }
+
+        // Personal workspace remote host: attempt authorized probe via pinned SSH target only.
+        if let Err(err) = self.require_remote_app_host(
+            &reg,
+            &reg.active_workspace_id,
+            clean_host,
+            &CallerContext::HumanUi,
+        ) {
+            return DeploymentHealthProbeEvidence {
+                health_status: "unknown".to_string(),
+                probe_location,
+                probe_reachable: false,
+                host_id: clean_host.to_string(),
+                deployment_id: deployment_id.map(str::to_string),
+                observed_at,
+                detail: format!("authorized remote SSH probe unavailable: {}", err.message),
+                channel: "remote_ssh_unavailable".to_string(),
+            };
+        }
+
+        match Box::pin(self.connect_remote(clean_host)).await {
+            Err(err) => DeploymentHealthProbeEvidence {
+                health_status: "unknown".to_string(),
+                probe_location,
+                probe_reachable: false,
+                host_id: clean_host.to_string(),
+                deployment_id: deployment_id.map(str::to_string),
+                observed_at,
+                detail: format!("remote SSH probe unreachable: {}", err.message),
+                channel: "remote_ssh_unreachable".to_string(),
+            },
+            Ok((target, mut session)) => {
+                let probe_cmd = format!(
+                    "if command -v curl >/dev/null 2>&1; then curl -sS --max-time 3 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/health; elif command -v wget >/dev/null 2>&1; then wget -q -T 3 -O /dev/null -S http://127.0.0.1:{port}/health 2>&1 | head -n 1; else echo NO_HTTP_PROBE_TOOL; fi"
+                );
+                match session.exec_redacted(&probe_cmd, Some(&target.auth)).await {
+                    Ok(out) => {
+                        let text = out.stdout.trim().to_string();
+                        if text == "NO_HTTP_PROBE_TOOL" {
+                            DeploymentHealthProbeEvidence {
+                                health_status: "unknown".to_string(),
+                                probe_location,
+                                probe_reachable: true,
+                                host_id: clean_host.to_string(),
+                                deployment_id: deployment_id.map(str::to_string),
+                                observed_at,
+                                detail: "remote host reachable via SSH but lacks curl/wget for HTTP health probe".to_string(),
+                                channel: "remote_ssh_pinned".to_string(),
+                            }
+                        } else if out.exit_code == 0 && (text == "200" || text.contains(" 200 ")) {
+                            DeploymentHealthProbeEvidence {
+                                health_status: "healthy".to_string(),
+                                probe_location,
+                                probe_reachable: true,
+                                host_id: clean_host.to_string(),
+                                deployment_id: deployment_id.map(str::to_string),
+                                observed_at,
+                                detail: format!("remote_http_status={text}"),
+                                channel: "remote_ssh_pinned".to_string(),
+                            }
+                        } else {
+                            DeploymentHealthProbeEvidence {
+                                health_status: "unhealthy".to_string(),
+                                probe_location,
+                                probe_reachable: true,
+                                host_id: clean_host.to_string(),
+                                deployment_id: deployment_id.map(str::to_string),
+                                observed_at,
+                                detail: format!(
+                                    "remote_http_exit={} stdout={} stderr={}",
+                                    out.exit_code,
+                                    text,
+                                    out.stderr.trim()
+                                ),
+                                channel: "remote_ssh_pinned".to_string(),
+                            }
+                        }
+                    }
+                    Err(e) => DeploymentHealthProbeEvidence {
+                        health_status: "unknown".to_string(),
+                        probe_location,
+                        probe_reachable: false,
+                        host_id: clean_host.to_string(),
+                        deployment_id: deployment_id.map(str::to_string),
+                        observed_at,
+                        detail: format!("remote SSH exec failed: {e}"),
+                        channel: "remote_ssh_exec_error".to_string(),
+                    },
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(test))]
 fn spawn_real_local_http_app(
     _: &str, _: &Path, _: u16, _: &str, _: bool,

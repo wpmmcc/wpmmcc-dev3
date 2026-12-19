@@ -4712,6 +4712,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     pr_title,
                     pr_description,
                     worktree_card_id,
+                    ..Default::default()
                 },
             },
             GitSub::DeployGitea {

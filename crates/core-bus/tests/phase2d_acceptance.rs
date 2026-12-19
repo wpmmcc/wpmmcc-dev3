@@ -1051,6 +1051,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
                     pr_title: None,
                     pr_description: None,
                     worktree_card_id: None,
+                    ..Default::default()
                 },
             },
         )
@@ -1194,7 +1195,9 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
             .json()
             .await
             .unwrap();
-        assert_eq!(owner_approve["merge_request"]["status"], "merged");
+        assert_eq!(owner_approve["merge_request"]["status"], "approved");
+        assert_eq!(owner_approve["merged_verified"], false);
+        assert_eq!(owner_approve["merge_request"]["upstream_merge_verified"], false);
 
         // GitOrgGiteaDeploy rejects unpinned :latest image tag through CommandBus
         let conn_owner = bus

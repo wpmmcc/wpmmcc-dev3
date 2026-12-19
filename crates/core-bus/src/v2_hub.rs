@@ -3669,92 +3669,177 @@ impl CommandBus {
                     })
                     .to_string();
 
-                let (pdir_str, pid, target_id, task_docs_dir, resolved_cid) =
-                    if resolved_scope == "project" {
-                        let pdir = if let Some(d) =
-                            target_project_dir.as_deref().filter(|s| !s.trim().is_empty())
-                        {
-                            PathBuf::from(d)
-                        } else if let Some(pd) = project_dir {
-                            pd.to_path_buf()
-                        } else {
-                            return Err(bad_req(
-                                "请先选择或指定项目目录再分配项目研发任务给 Agent",
-                            ));
-                        };
-                        let mut proj_id = "proj_local".to_string();
-                        if let Ok(raw) = fs::read_to_string(pdir.join("wpmmcc.json"))
-                            && let Ok(m) = serde_json::from_str::<WpmmccProject>(&raw)
-                        {
-                            proj_id = m.project_id;
-                        }
-                        let docs_dir = pdir.join(".agents").join("ade-tasks");
-                        (
-                            pdir.to_string_lossy().to_string(),
-                            proj_id.clone(),
-                            proj_id,
-                            docs_dir,
-                            container_id.clone(),
-                        )
-                    } else if resolved_scope == "application" {
-                        let aid_req = app_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| bad_req("应用级 Agent 任务必须指定 app_id"))?
-                            .to_string();
-                        let ws_id = self
-                            .load_fade_registry()
-                            .map(|r| r.active_workspace_id)
-                            .unwrap_or_else(|_| "personal".into());
-                        let part = self.load_workspace_partition(&ws_id)?;
-                        if !part.applications.iter().any(|a| a.app_id == aid_req) {
-                            return Err(bad_req(format!(
-                                "当前工作空间不存在应用 `{aid_req}`"
-                            )));
-                        }
-                        let matched_dep = part
-                            .deployments
-                            .iter()
-                            .find(|d| {
-                                deployment_id
-                                    .as_deref()
-                                    .is_some_and(|did| d.deployment_id == did.trim())
-                                    || d.app_id == aid_req
-                            });
-                        let auto_cid = container_id
-                            .clone()
-                            .or_else(|| matched_dep.and_then(|d| d.container_id.clone()));
-                        let docs_dir = store.join("ade-runtime-tasks").join("applications").join(&aid_req);
-                        (
-                            String::new(),
-                            format!("app:{aid_req}"),
-                            aid_req,
-                            docs_dir,
-                            auto_cid,
-                        )
+                let (
+                    pdir_str,
+                    pid,
+                    target_id,
+                    task_docs_dir,
+                    resolved_cid,
+                    resolved_dep_id,
+                    resolved_env_tier,
+                ) = if resolved_scope == "project" {
+                    let pdir = if let Some(d) =
+                        target_project_dir.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        PathBuf::from(d)
+                    } else if let Some(pd) = project_dir {
+                        pd.to_path_buf()
                     } else {
-                        let cid_req = container_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| bad_req("容器级 Agent 任务必须指定 container_id"))?
-                            .to_string();
-                        let ctrs: Vec<ManagedContainerRecord> = read_json_vec(&containers_file)?;
-                        if !ctrs.iter().any(|c| c.container_id == cid_req) {
-                            return Err(bad_req(format!(
-                                "当前工作空间不存在容器 `{cid_req}`"
-                            )));
-                        }
-                        let docs_dir = store.join("ade-runtime-tasks").join("containers").join(&cid_req);
-                        (
-                            String::new(),
-                            format!("ctr:{cid_req}"),
-                            cid_req.clone(),
-                            docs_dir,
-                            Some(cid_req),
-                        )
+                        return Err(bad_req(
+                            "请先选择或指定项目目录再分配项目研发任务给 Agent",
+                        ));
                     };
+                    let mut proj_id = "proj_local".to_string();
+                    if let Ok(raw) = fs::read_to_string(pdir.join("wpmmcc.json"))
+                        && let Ok(m) = serde_json::from_str::<WpmmccProject>(&raw)
+                    {
+                        proj_id = m.project_id;
+                    }
+                    let docs_dir = pdir.join(".agents").join("ade-tasks");
+                    (
+                        pdir.to_string_lossy().to_string(),
+                        proj_id.clone(),
+                        proj_id,
+                        docs_dir,
+                        container_id.clone(),
+                        deployment_id.clone(),
+                        None,
+                    )
+                } else if resolved_scope == "application" {
+                    let aid_req = app_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| bad_req("应用级 Agent 任务必须指定 app_id"))?
+                        .to_string();
+                    let ws_id = self
+                        .load_fade_registry()
+                        .map(|r| r.active_workspace_id)
+                        .unwrap_or_else(|_| "personal".into());
+                    let part = self.load_workspace_partition(&ws_id)?;
+                    if !part.applications.iter().any(|a| a.app_id == aid_req) {
+                        return Err(bad_req(format!(
+                            "当前工作空间不存在应用 `{aid_req}`"
+                        )));
+                    }
+                    let app_deployments: Vec<&wpmmcc_protocol::FadeDeployment> = part
+                        .deployments
+                        .iter()
+                        .filter(|d| d.app_id == aid_req)
+                        .collect();
+                    let requested_dep_id = deployment_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let matched_dep = if let Some(did) = requested_dep_id {
+                        app_deployments
+                            .iter()
+                            .copied()
+                            .find(|d| d.deployment_id == did && d.app_id == aid_req)
+                            .ok_or_else(|| CommandError {
+                                code: ErrorCode::InvalidParams,
+                                message: format!(
+                                    "DEPLOYMENT_NOT_FOUND: 当前工作空间 `{ws_id}` 应用 `{aid_req}` 不存在部署实例 `{did}`"
+                                ),
+                                hint: "请核对 deployment_id 是否属于目标应用且处于已部署状态。"
+                                    .to_string(),
+                                retryable: false,
+                            })?
+                    } else if app_deployments.len() == 1 {
+                        app_deployments[0]
+                    } else if app_deployments.len() > 1 {
+                        let choices: Vec<Value> = app_deployments
+                            .iter()
+                            .map(|d| {
+                                json!({
+                                    "deployment_id": d.deployment_id,
+                                    "host_id": d.target_host_id,
+                                    "env_tier": self.infer_deployment_env_tier(d),
+                                    "host_port": d.host_port,
+                                })
+                            })
+                            .collect();
+                        return Err(CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "AMBIGUOUS_DEPLOYMENT: 应用 `{aid_req}` 存在 {} 个部署实例，必须显式指定 deployment_id; choices={}",
+                                app_deployments.len(),
+                                serde_json::to_string(&choices)
+                                    .unwrap_or_else(|_| "[]".to_string())
+                            ),
+                            hint: "请从可用部署列表中明确选择一个 deployment_id 再发起巡检。"
+                                .to_string(),
+                            retryable: false,
+                        });
+                    } else {
+                        return Err(CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "DEPLOYMENT_NOT_FOUND: 应用 `{aid_req}` 在工作空间 `{ws_id}` 中尚无部署实例"
+                            ),
+                            hint: "请先完成应用部署后再分配应用级巡检任务。".to_string(),
+                            retryable: false,
+                        });
+                    };
+
+                    let dep_id = matched_dep.deployment_id.clone();
+                    let dep_env_tier = self.infer_deployment_env_tier(matched_dep);
+                    let auto_cid = container_id
+                        .clone()
+                        .or_else(|| matched_dep.container_id.clone());
+                    let docs_dir = store
+                        .join("ade-runtime-tasks")
+                        .join("applications")
+                        .join(&aid_req)
+                        .join(&dep_id);
+                    let scoped_key = format!("app:{aid_req}:dep:{dep_id}");
+                    (
+                        String::new(),
+                        scoped_key.clone(),
+                        scoped_key,
+                        docs_dir,
+                        auto_cid,
+                        Some(dep_id),
+                        Some(dep_env_tier),
+                    )
+                } else {
+                    let cid_req = container_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| bad_req("容器级 Agent 任务必须指定 container_id"))?
+                        .to_string();
+                    let ctrs: Vec<ManagedContainerRecord> = read_json_vec(&containers_file)?;
+                    let matched_ctr = ctrs
+                        .iter()
+                        .find(|c| c.container_id == cid_req)
+                        .ok_or_else(|| {
+                            bad_req(format!("当前工作空间不存在容器 `{cid_req}`"))
+                        })?;
+                    let ctr_env = matched_ctr.env_stage.clone().or_else(|| {
+                        if matched_ctr.target_kind == "local" {
+                            Some("local".into())
+                        } else {
+                            None
+                        }
+                    });
+                    let docs_dir = store
+                        .join("ade-runtime-tasks")
+                        .join("containers")
+                        .join(&cid_req);
+                    (
+                        String::new(),
+                        format!("ctr:{cid_req}"),
+                        cid_req.clone(),
+                        docs_dir,
+                        Some(cid_req),
+                        matched_ctr
+                            .deployment_id
+                            .clone()
+                            .or_else(|| deployment_id.clone()),
+                        ctr_env,
+                    )
+                };
 
                 let mut items: Vec<AdeTaskAssignment> = read_json_vec(&ade_tasks_file)?;
                 let key_kind = match item_kind.trim() {
@@ -3771,6 +3856,7 @@ impl CommandBus {
                 let existing_idx = items.iter().position(|a| {
                     a.scope_kind == resolved_scope
                         && a.target_id == target_id
+                        && a.deployment_id == resolved_dep_id
                         && a.item_kind == key_kind
                         && a.item_id == item_id.trim()
                 });
@@ -3819,7 +3905,7 @@ impl CommandBus {
                     app_id: app_id
                         .clone()
                         .or_else(|| prev.as_ref().and_then(|p| p.app_id.clone())),
-                    deployment_id: deployment_id
+                    deployment_id: resolved_dep_id
                         .clone()
                         .or_else(|| prev.as_ref().and_then(|p| p.deployment_id.clone())),
                     lifecycle_mode: resolved_lifecycle.clone(),
@@ -3829,13 +3915,11 @@ impl CommandBus {
                     title: title.trim().to_string(),
                     assigned_agent_id: assigned_agent_id.trim().to_string(),
                     container_id: resolved_cid,
-                    env_stage: env_stage.clone().or_else(|| {
-                        if resolved_scope == "application" {
-                            Some("prod".into())
-                        } else {
-                            Some("dev".into())
-                        }
-                    }),
+                    env_stage: env_stage
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or(resolved_env_tier)
+                        .or_else(|| Some("dev".into())),
                     execution_rules: execution_rules.clone(),
                     status: resolved_status,
                     task_doc_path: doc_path.to_string_lossy().to_string(),

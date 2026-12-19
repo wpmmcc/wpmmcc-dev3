@@ -821,7 +821,7 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
             .status(),
         StatusCode::FORBIDDEN
     );
-    let merged: Value = client
+    let approved_resp: Value = client
         .post(format!("{base}/v1/org/git/merge-requests/{mr_id}/approve"))
         .bearer_auth(&owner_tok)
         .json(&json!({"approve": true, "execute_merge": true}))
@@ -831,7 +831,12 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
         .json()
         .await
         .unwrap();
-    assert_eq!(merged["merge_request"]["status"], "merged");
+    // F02 honest state machine: without a real upstream PR/executor, NEVER fake "merged"
+    assert_eq!(approved_resp["status"], "approved");
+    assert_eq!(approved_resp["merged_verified"], false);
+    assert_eq!(approved_resp["merge_request"]["status"], "approved");
+    assert_eq!(approved_resp["merge_request"]["upstream_merge_verified"], false);
+    assert!(approved_resp["merge_request"]["merged_at"].is_null());
 
     // One-click Gitea deploy rejects :latest and generates pinned MIT gitea/gitea:1.22.6 compose
     assert_eq!(

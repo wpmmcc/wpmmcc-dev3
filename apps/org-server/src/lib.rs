@@ -50,6 +50,14 @@ mod refund_sync;
 mod snapshot;
 mod vault;
 
+pub use org_templates_stream::{
+    TemplateIntegrityMismatch, TemplateIntegrityReport, verify_org_template_artifacts,
+};
+pub use snapshot::{
+    RestoreSetArtifactEntry, RestoreSetBundle, RestoreSetIsolatedOptions, RestoreSetManifest,
+    RestoreSetMissingArtifact, RestoreSetVerificationReport,
+};
+
 #[derive(Clone)]
 pub struct OrgServerState {
     pub data_dir: PathBuf,
@@ -555,6 +563,83 @@ impl OrgServerState {
                 .map_err(|e| format!("failed to commit org db v3->v4 migration: {e}"))?;
         }
 
+        // Phase 3 additive columns & tables (idempotent on v4 without breaking user_version=4 invariants)
+        {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed to start phase3 additive schema tx: {e}"))?;
+            fn ensure_col(
+                tx: &rusqlite::Transaction<'_>,
+                table: &str,
+                col: &str,
+                col_def: &str,
+            ) -> Result<(), String> {
+                let mut stmt = tx
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(|e| format!("failed to inspect {table}: {e}"))?;
+                let exists = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("failed to read columns of {table}: {e}"))?
+                    .filter_map(Result::ok)
+                    .any(|name| name == col);
+                drop(stmt);
+                if !exists {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def};"))
+                        .map_err(|e| format!("failed to add column {table}.{col}: {e}"))?;
+                }
+                Ok(())
+            }
+            ensure_col(&tx, "org_templates", "published_version", "TEXT")?;
+            ensure_col(&tx, "org_templates", "published_sha256", "TEXT")?;
+            ensure_col(&tx, "org_templates", "published_storage_location", "TEXT")?;
+            ensure_col(&tx, "org_templates", "published_size_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_col(&tx, "org_templates", "published_signature_b64", "TEXT")?;
+            ensure_col(&tx, "org_templates", "published_signer_public_key_b64", "TEXT")?;
+            ensure_col(&tx, "org_templates", "metadata_revision", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_col(&tx, "org_templates", "filename", "TEXT")?;
+
+            tx.execute_batch(
+                "UPDATE org_templates
+                 SET published_version = latest_version,
+                     published_sha256 = archive_sha256,
+                     published_storage_location = storage_location,
+                     published_size_bytes = size_bytes,
+                     published_signature_b64 = signature_b64,
+                     published_signer_public_key_b64 = signer_public_key_b64
+                 WHERE approved_internal = 1 AND published_version IS NULL;
+
+                 CREATE TABLE IF NOT EXISTS org_template_upload_sessions (
+                     upload_id TEXT PRIMARY KEY,
+                     template_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     resource_kind TEXT NOT NULL,
+                     version TEXT NOT NULL,
+                     filename TEXT,
+                     visibility_mode TEXT NOT NULL,
+                     visible_department_ids_json TEXT NOT NULL DEFAULT '[]',
+                     visible_member_ids_json TEXT NOT NULL DEFAULT '[]',
+                     expected_sha256 TEXT,
+                     created_by TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'pending',
+                     created_at TEXT NOT NULL,
+                     expires_at TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS org_restore_sets (
+                     set_id TEXT PRIMARY KEY,
+                     created_by TEXT NOT NULL,
+                     note TEXT NOT NULL DEFAULT '',
+                     bundle_dir TEXT NOT NULL,
+                     manifest_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL
+                 );",
+            )
+            .map_err(|e| format!("failed to apply phase3 additive schema: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("failed to commit phase3 additive schema: {e}"))?;
+        }
+
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT org_instance_id, signing_pkcs8_b64 FROM org_singleton WHERE singleton_id = 1",
@@ -767,9 +852,26 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
                 .layer(DefaultBodyLimit::disable()),
         )
         .route(
+            "/v1/org/templates/uploads",
+            post(org_templates_stream::init_org_template_upload),
+        )
+        .route(
+            "/v1/org/templates/uploads/{upload_id}/content",
+            put(org_templates_stream::upload_org_template_session_content)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
             "/v1/org/templates/policy",
             get(org_templates_stream::get_template_policy)
                 .put(org_templates_stream::update_template_policy),
+        )
+        .route(
+            "/v1/org/templates/integrity",
+            get(org_templates_stream::check_org_template_integrity),
+        )
+        .route(
+            "/v1/org/templates/{template_id}",
+            get(org_templates_stream::get_org_template_detail),
         )
         .route("/v1/org/templates/{template_id}/approve", post(org_templates_stream::review_org_template))
         .route("/v1/org/templates/{template_id}/review", post(org_templates_stream::review_org_template))
@@ -785,6 +887,14 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/revocations/{revocation_id}/handoff/download", get(handoff::download_handoff_asset))
         .route("/v1/org/backups", get(list_org_backups).post(create_org_backup))
         .route("/v1/org/backups/{id}/restore-isolated", post(restore_org_backup))
+        .route(
+            "/v1/org/backups/restore-sets",
+            get(list_org_restore_sets).post(create_org_restore_set),
+        )
+        .route(
+            "/v1/org/backups/restore-sets/{set_id}/restore-isolated",
+            post(restore_org_restore_set_isolated),
+        )
         .route(
             "/v1/org/backups/ledger",
             get(backup_escrow::list_backup_ledger).post(backup_escrow::record_backup_ledger),
@@ -898,7 +1008,15 @@ async fn restore_org_backup(
     ), Ok(1)) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "RESTORE_AUDIT", "隔离副本已生成，但审计失败，请人工核对");
     }
-    ok_json(json!({"ok":true, "directory":destination, "switched":false}))
+    ok_json(json!({
+        "ok": true,
+        "directory": destination,
+        "switched": false,
+        "backup_kind": "database_snapshot",
+        "includes_template_artifacts": false,
+        "includes_vault_unseal_material": false,
+        "disaster_recovery_complete": false,
+    }))
 }
 
 pub(crate) struct AuthedOrgCaller {
@@ -2988,36 +3106,64 @@ async fn list_org_assets(
     let can_see_templates = caller.member.has_action(FadeAction::TemplateUseOrgPrivate)
         || caller.member.has_action(FadeAction::TemplateAuthorInternal)
         || caller.member.has_action(FadeAction::TemplateApproveInternal);
-    let can_see_unapproved = caller.member.has_action(FadeAction::TemplateAuthorInternal)
-        || caller.member.has_action(FadeAction::TemplateApproveInternal);
     let templates: Vec<Value> = if can_see_templates {
         let mut tpl_stmt = match conn.prepare(
-            "SELECT template_id, name, resource_kind, visibility, latest_version, approved_internal, created_by, updated_at
+            "SELECT template_id, name, resource_kind, visibility, latest_version, approved_internal,
+                    created_by, updated_at, visible_department_ids_json, visible_member_ids_json,
+                    published_version
              FROM org_templates ORDER BY updated_at DESC",
         ) {
             Ok(s) => s,
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", e.to_string()),
         };
+        let is_gov = org_templates_stream::caller_is_template_governance(&caller);
         match tpl_stmt.query_map([], |r| {
             let approved: i64 = r.get(5)?;
+            let vis_raw: String = r.get(3)?;
+            let created_by: String = r.get(6)?;
+            let depts_raw: String = r.get(8)?;
+            let members_raw: String = r.get(9)?;
+            let pub_ver: Option<String> = r.get(10)?;
+            let depts: Vec<String> = serde_json::from_str(&depts_raw).unwrap_or_default();
+            let members: Vec<String> = serde_json::from_str(&members_raw).unwrap_or_default();
+            let norm_vis = org_templates_stream::normalize_visibility_mode(Some(&vis_raw))
+                .unwrap_or_else(|_| "all_members".to_string());
+            let is_approved = pub_ver.is_some() || approved != 0;
+            let visible = org_templates_stream::caller_can_view_template(
+                &caller,
+                is_approved,
+                &norm_vis,
+                &depts,
+                &members,
+                &created_by,
+            );
+            let latest_ver: String = r.get(4)?;
+            let eff_ver = if is_gov || created_by == caller.member.member_id {
+                latest_ver
+            } else {
+                pub_ver.clone().unwrap_or(latest_ver)
+            };
             Ok((
-                approved != 0,
+                visible,
                 json!({
                     "template_id": r.get::<_, String>(0)?,
                     "organization_id": caller.organization_id,
                     "name": r.get::<_, String>(1)?,
                     "resource_kind": r.get::<_, String>(2)?,
-                    "visibility": r.get::<_, String>(3)?,
-                    "latest_version": r.get::<_, String>(4)?,
-                    "approved_internal": approved != 0,
-                    "created_by": r.get::<_, String>(6)?,
+                    "visibility": norm_vis,
+                    "audience_scope": norm_vis,
+                    "external_public": false,
+                    "latest_version": eff_ver,
+                    "published_version": pub_ver,
+                    "approved_internal": is_approved,
+                    "created_by": created_by,
                     "updated_at": r.get::<_, String>(7)?,
                 }),
             ))
         }) {
             Ok(rows) => rows
                 .filter_map(Result::ok)
-                .filter(|(approved, _)| *approved || can_see_unapproved)
+                .filter(|(visible, _)| *visible)
                 .map(|(_, v)| v)
                 .collect(),
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", e.to_string()),
@@ -3233,6 +3379,10 @@ pub struct UpsertOrgTemplateReq {
     pub visible_department_ids: Vec<String>,
     #[serde(default)]
     pub visible_member_ids: Vec<String>,
+    #[serde(default)]
+    pub metadata_only: bool,
+    #[serde(default)]
+    pub reuse_artifact_sha256: Option<String>,
 }
 
 async fn list_org_templates(
@@ -3250,34 +3400,89 @@ async fn list_org_templates(
     {
         return err_json(StatusCode::FORBIDDEN, "ORG_TEMPLATE_READ_DENIED", "无权浏览组织私有模板库");
     }
+    let is_gov = org_templates_stream::caller_is_template_governance(&caller);
     let mut stmt = conn
         .prepare(
             "SELECT template_id, name, resource_kind, visibility, latest_version, approved_internal,
                     revisions_json, created_by, updated_at, review_status, visible_department_ids_json,
                     visible_member_ids_json, archive_sha256, size_bytes, storage_backend, signature_b64,
-                    signer_public_key_b64, summary
+                    signer_public_key_b64, summary, published_version, published_sha256,
+                    published_size_bytes, published_signature_b64, published_signer_public_key_b64,
+                    metadata_revision, filename
              FROM org_templates ORDER BY updated_at DESC",
         )
         .unwrap();
     let list: Vec<Value> = stmt
         .query_map([], |r| {
             let approved: i64 = r.get(5)?;
-            let revs: String = r.get(6)?;
-            let vis: String = r.get(3)?;
+            let revs_raw: String = r.get(6)?;
+            let vis_raw: String = r.get(3)?;
             let created_by: String = r.get(7)?;
             let review_status: String = r.get(9)?;
             let depts_raw: String = r.get(10)?;
             let members_raw: String = r.get(11)?;
+            let archive_sha: Option<String> = r.get(12)?;
+            let size_bytes: i64 = r.get(13)?;
+            let storage_backend: String = r.get(14)?;
+            let signature_b64: Option<String> = r.get(15)?;
+            let signer_pk_b64: Option<String> = r.get(16)?;
+            let summary: String = r.get(17)?;
+            let published_ver: Option<String> = r.get(18)?;
+            let published_sha: Option<String> = r.get(19)?;
+            let published_size: i64 = r.get(20)?;
+            let published_sig: Option<String> = r.get(21)?;
+            let published_pk: Option<String> = r.get(22)?;
+            let metadata_revision: i64 = r.get(23)?;
+            let filename: Option<String> = r.get(24)?;
+            let latest_version: String = r.get(4)?;
+
             let depts: Vec<String> = serde_json::from_str(&depts_raw).unwrap_or_default();
             let members: Vec<String> = serde_json::from_str(&members_raw).unwrap_or_default();
+            let norm_vis = org_templates_stream::normalize_visibility_mode(Some(&vis_raw))
+                .unwrap_or_else(|_| "all_members".to_string());
+            let is_approved = published_ver.is_some() || approved != 0;
             let visible = org_templates_stream::caller_can_view_template(
                 &caller,
-                approved != 0,
-                &vis,
+                is_approved,
+                &norm_vis,
                 &depts,
                 &members,
                 &created_by,
             );
+            let is_privileged = is_gov || created_by == caller.member.member_id;
+            let all_revs: Vec<Value> = serde_json::from_str(&revs_raw).unwrap_or_default();
+            let visible_revs: Vec<Value> = if is_privileged {
+                all_revs
+            } else {
+                all_revs
+                    .into_iter()
+                    .filter(|rv| {
+                        rv.get("review_status").and_then(Value::as_str) == Some("approved")
+                            || published_ver
+                                .as_deref()
+                                .is_some_and(|pv| rv.get("version").and_then(Value::as_str) == Some(pv))
+                    })
+                    .collect()
+            };
+            let (eff_ver, eff_sha, eff_size, eff_sig, eff_pk, eff_status) = if is_privileged {
+                (
+                    latest_version,
+                    archive_sha,
+                    size_bytes,
+                    signature_b64,
+                    signer_pk_b64,
+                    review_status,
+                )
+            } else {
+                (
+                    published_ver.clone().unwrap_or(latest_version),
+                    published_sha.clone().or(archive_sha),
+                    if published_ver.is_some() { published_size } else { size_bytes },
+                    published_sig.clone().or(signature_b64),
+                    published_pk.clone().or(signer_pk_b64),
+                    "approved".to_string(),
+                )
+            };
             Ok((
                 visible,
                 json!({
@@ -3286,19 +3491,29 @@ async fn list_org_templates(
                     "source_scope": "this_org",
                     "name": r.get::<_, String>(1)?,
                     "resource_kind": r.get::<_, String>(2)?,
-                    "visibility": vis,
-                    "latest_version": r.get::<_, String>(4)?,
-                    "approved_internal": approved != 0,
-                    "review_status": review_status,
+                    "visibility": norm_vis,
+                    "audience_scope": norm_vis,
+                    "external_public": false,
+                    "latest_version": eff_ver,
+                    "published_version": published_ver,
+                    "published_sha256": published_sha,
+                    "published_size_bytes": published_size,
+                    "published_signature_b64": published_sig,
+                    "published_signer_public_key_b64": published_pk,
+                    "metadata_revision": metadata_revision,
+                    "filename": filename,
+                    "approved_internal": is_approved,
+                    "review_status": eff_status,
                     "visible_department_ids": depts,
                     "visible_member_ids": members,
-                    "archive_sha256": r.get::<_, Option<String>>(12)?,
-                    "size_bytes": r.get::<_, i64>(13)?,
-                    "storage_backend": r.get::<_, String>(14)?,
-                    "signature_b64": r.get::<_, Option<String>>(15)?,
-                    "signer_public_key_b64": r.get::<_, Option<String>>(16)?,
-                    "summary": r.get::<_, String>(17)?,
-                    "revisions": serde_json::from_str::<Value>(&revs).unwrap_or_else(|_| json!([])),
+                    "archive_sha256": eff_sha,
+                    "size_bytes": eff_size,
+                    "storage_backend": storage_backend,
+                    "signature_b64": eff_sig,
+                    "signer_public_key_b64": eff_pk,
+                    "summary": summary,
+                    "description": summary,
+                    "revisions": visible_revs,
                     "created_by": created_by,
                     "updated_at": r.get::<_, String>(8)?,
                 }),
@@ -3317,7 +3532,14 @@ async fn upsert_org_template(
     headers: HeaderMap,
     Json(req): Json<UpsertOrgTemplateReq>,
 ) -> impl IntoResponse {
-    let conn = state.conn.lock().expect("db");
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TEMPLATE_STORAGE",
+            "无法开启模板更新事务",
+        );
+    };
     let caller = match authenticate_caller(&state, &conn, &headers) {
         Ok(c) => c,
         Err(r) => return r,
@@ -3331,76 +3553,414 @@ async fn upsert_org_template(
     ) {
         return r;
     }
-    let tid = req
+
+    let clean_name = req.name.trim();
+    let clean_kind = req.resource_kind.trim();
+    let clean_summary = req.summary.trim();
+    let clean_ver = match org_templates_stream::validate_safe_slug(&req.version, "version") {
+        Ok(v) => v,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_TEMPLATE_VERSION", msg),
+    };
+    if clean_name.is_empty() {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TEMPLATE_META",
+            "模板名称不能为空",
+        );
+    }
+
+    let tid = match req
         .template_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("otpl_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    let now = state.now_rfc3339();
-    let existing_revs: Option<String> = conn
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match org_templates_stream::validate_safe_slug(&raw, "template_id") {
+            Ok(id) => id,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_TEMPLATE_ID", msg),
+        },
+        None => format!("otpl_{}", &Uuid::new_v4().simple().to_string()[..10]),
+    };
+
+    // T03: Reject empty department/member audiences on create/update!
+    let explicit_audience = if req.visibility_mode.is_some() {
+        match org_templates_stream::validate_visibility_and_audience(
+            req.visibility_mode.as_deref(),
+            &req.visible_department_ids,
+            &req.visible_member_ids,
+        ) {
+            Ok(v) => Some(v),
+            Err((st, code, msg)) => return err_json(st, code, msg),
+        }
+    } else {
+        None
+    };
+
+    struct ExistingMetaRow {
+        revisions_json: String,
+        latest_version: String,
+        visibility: String,
+        visible_department_ids_json: String,
+        visible_member_ids_json: String,
+        archive_sha256: Option<String>,
+        size_bytes: i64,
+        storage_backend: String,
+        storage_location: Option<String>,
+        approved_internal: i64,
+        review_status: String,
+        published_version: Option<String>,
+        published_sha256: Option<String>,
+        published_storage_location: Option<String>,
+        published_size_bytes: i64,
+        metadata_revision: i64,
+    }
+    let existing: Option<ExistingMetaRow> = conn
         .query_row(
-            "SELECT revisions_json FROM org_templates WHERE template_id = ?1",
+            "SELECT revisions_json, latest_version, visibility, visible_department_ids_json,
+                    visible_member_ids_json, archive_sha256, size_bytes, storage_backend,
+                    storage_location, approved_internal, review_status, published_version,
+                    published_sha256, published_storage_location, published_size_bytes,
+                    metadata_revision
+             FROM org_templates WHERE template_id = ?1",
             params![tid],
-            |r| r.get(0),
+            |r| {
+                Ok(ExistingMetaRow {
+                    revisions_json: r.get(0)?,
+                    latest_version: r.get(1)?,
+                    visibility: r.get(2)?,
+                    visible_department_ids_json: r.get(3)?,
+                    visible_member_ids_json: r.get(4)?,
+                    archive_sha256: r.get(5)?,
+                    size_bytes: r.get(6)?,
+                    storage_backend: r.get(7)?,
+                    storage_location: r.get(8)?,
+                    approved_internal: r.get(9)?,
+                    review_status: r.get(10)?,
+                    published_version: r.get(11)?,
+                    published_sha256: r.get(12)?,
+                    published_storage_location: r.get(13)?,
+                    published_size_bytes: r.get(14)?,
+                    metadata_revision: r.get(15)?,
+                })
+            },
         )
         .optional()
-        .unwrap();
-    let mut revs: Vec<Value> = existing_revs
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if revs
-        .iter()
-        .any(|v| v.get("version").and_then(Value::as_str) == Some(req.version.trim()))
-    {
-        return err_json(StatusCode::CONFLICT, "VERSION_EXISTS", "组织模板版本号已存在");
+        .unwrap_or(None);
+
+    let now = state.now_rfc3339();
+
+    if let Some(ex) = existing {
+        // T07: Metadata-only edit (same version OR explicit `metadata_only: true`) bumps `metadata_revision`
+        // WITHOUT altering `published_version`, `latest_version`, or artifact bytes!
+        if req.metadata_only || clean_ver == ex.latest_version {
+            let next_meta_rev = ex.metadata_revision.max(1) + 1;
+            let norm_vis = org_templates_stream::normalize_visibility_mode(Some(&ex.visibility))
+                .unwrap_or_else(|_| "all_members".to_string());
+            if let Err(e) = conn.execute(
+                "UPDATE org_templates
+                 SET name = ?1,
+                     summary = ?2,
+                     metadata_revision = ?3,
+                     updated_at = ?4
+                 WHERE template_id = ?5",
+                params![clean_name, clean_summary, next_meta_rev, now, tid],
+            ) {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "TEMPLATE_STORAGE",
+                    e.to_string(),
+                );
+            }
+            if let Err(r) = state.write_audit_checked(
+                &conn,
+                &caller.member.member_id,
+                "template.metadata_update",
+                &tid,
+                "allow",
+                format!(
+                    "Updated metadata of org template `{clean_name}` (metadata_revision={next_meta_rev}, published_version={:?})",
+                    ex.published_version
+                ),
+            ) {
+                return r;
+            }
+            if conn.commit().is_err() {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "TEMPLATE_STORAGE",
+                    "提交模板元数据更新事务失败",
+                );
+            }
+            return ok_json(json!({
+                "ok": true,
+                "template_id": tid,
+                "visibility": norm_vis,
+                "audience_scope": norm_vis,
+                "external_public": false,
+                "review_status": ex.review_status,
+                "latest_version": ex.latest_version,
+                "published_version": ex.published_version,
+                "metadata_revision": next_meta_rev,
+                "metadata_only_updated": true,
+                "source_scope": "this_org",
+            }));
+        }
+
+        // Bumping to a new version on an existing template
+        let mut revs: Vec<Value> = serde_json::from_str(&ex.revisions_json).unwrap_or_default();
+        if revs
+            .iter()
+            .any(|v| v.get("version").and_then(Value::as_str) == Some(clean_ver.as_str()))
+        {
+            return err_json(StatusCode::CONFLICT, "VERSION_EXISTS", "组织模板版本号已存在");
+        }
+
+        // T07: If template already has an uploaded artifact (`archive_sha256 IS NOT NULL`),
+        // reject bumping `latest_version` without a new artifact UNLESS caller explicitly passes
+        // `reuse_artifact_sha256` matching the existing `archive_sha256`!
+        let existing_artifact_sha = ex
+            .archive_sha256
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ex.published_sha256
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let (bound_sha, bound_size, bound_loc) = if let Some(ex_sha) = existing_artifact_sha {
+            let reuse = req
+                .reuse_artifact_sha256
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if reuse.as_deref() != Some(ex_sha) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "ARTIFACT_REQUIRED_FOR_NEW_VERSION",
+                        "error": "该模板已有制品包，推进新版本必须上传新制品或显式提供与现有制品一致的 reuse_artifact_sha256",
+                        "template_id": tid,
+                        "existing_sha256": ex_sha,
+                        "requested_version": clean_ver,
+                    })),
+                );
+            }
+            let loc = ex
+                .storage_location
+                .clone()
+                .or_else(|| ex.published_storage_location.clone());
+            let sz = if ex.size_bytes > 0 {
+                ex.size_bytes
+            } else {
+                ex.published_size_bytes
+            };
+            (Some(ex_sha.to_string()), sz, loc)
+        } else {
+            (None, 0i64, None)
+        };
+
+        let (rev_vis, rev_depts, rev_members) = if let Some(v) = explicit_audience {
+            v
+        } else {
+            let norm_vis = org_templates_stream::normalize_visibility_mode(Some(&ex.visibility))
+                .unwrap_or_else(|_| "all_members".to_string());
+            let d: Vec<String> =
+                serde_json::from_str(&ex.visible_department_ids_json).unwrap_or_default();
+            let m: Vec<String> =
+                serde_json::from_str(&ex.visible_member_ids_json).unwrap_or_default();
+            (norm_vis, d, m)
+        };
+
+        let revision_id = format!("rev_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        revs.push(json!({
+            "revision_id": revision_id,
+            "version": clean_ver,
+            "summary": clean_summary,
+            "description": clean_summary,
+            "sha256": bound_sha,
+            "size_bytes": bound_size,
+            "storage_backend": ex.storage_backend,
+            "storage_location": bound_loc,
+            "reused_artifact_sha256": bound_sha,
+            "author": caller.member.login_handle,
+            "created_at": now,
+            "review_status": "pending_review",
+            "visibility": rev_vis,
+            "visible_department_ids": rev_depts,
+            "visible_member_ids": rev_members,
+            "metadata_revision": ex.metadata_revision.max(1),
+        }));
+
+        // Preserve published pointer & published audience if already published
+        let has_published = ex.published_version.is_some() || ex.approved_internal != 0;
+        let (row_approved, row_vis, row_depts_json, row_members_json) = if has_published {
+            (
+                1i64,
+                ex.visibility.clone(),
+                ex.visible_department_ids_json.clone(),
+                ex.visible_member_ids_json.clone(),
+            )
+        } else {
+            (
+                0i64,
+                rev_vis.clone(),
+                serde_json::to_string(&rev_depts).unwrap(),
+                serde_json::to_string(&rev_members).unwrap(),
+            )
+        };
+
+        if let Err(e) = conn.execute(
+            "UPDATE org_templates
+             SET name = ?1,
+                 resource_kind = ?2,
+                 visibility = ?3,
+                 latest_version = ?4,
+                 approved_internal = ?5,
+                 review_status = 'pending_review',
+                 revisions_json = ?6,
+                 visible_department_ids_json = ?7,
+                 visible_member_ids_json = ?8,
+                 archive_sha256 = ?9,
+                 size_bytes = ?10,
+                 storage_location = ?11,
+                 summary = ?12,
+                 signature_b64 = NULL,
+                 signer_public_key_b64 = NULL,
+                 review_note = NULL,
+                 updated_at = ?13
+             WHERE template_id = ?14",
+            params![
+                clean_name,
+                clean_kind,
+                row_vis,
+                clean_ver,
+                row_approved,
+                serde_json::to_string(&revs).unwrap(),
+                row_depts_json,
+                row_members_json,
+                bound_sha,
+                bound_size,
+                bound_loc,
+                clean_summary,
+                now,
+                tid,
+            ],
+        ) {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TEMPLATE_STORAGE",
+                e.to_string(),
+            );
+        }
+
+        if let Err(r) = state.write_audit_checked(
+            &conn,
+            &caller.member.member_id,
+            "template.upsert_private",
+            &tid,
+            "allow",
+            format!("Saved private org template `{clean_name}` v{clean_ver}"),
+        ) {
+            return r;
+        }
+        if conn.commit().is_err() {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TEMPLATE_STORAGE",
+                "提交模板版本更新事务失败",
+            );
+        }
+        return ok_json(json!({
+            "ok": true,
+            "template_id": tid,
+            "revision_id": revision_id,
+            "visibility": rev_vis,
+            "audience_scope": rev_vis,
+            "external_public": false,
+            "review_status": "pending_review",
+            "latest_version": clean_ver,
+            "published_version": ex.published_version,
+            "metadata_revision": ex.metadata_revision.max(1),
+            "revisions_count": revs.len(),
+            "source_scope": "this_org",
+        }));
     }
-    revs.push(json!({
-        "version": req.version.trim(),
-        "summary": req.summary.trim(),
+
+    // Brand new metadata-only template
+    let (vis, vis_depts, vis_members) = explicit_audience
+        .unwrap_or_else(|| ("all_members".to_string(), Vec::new(), Vec::new()));
+    let revision_id = format!("rev_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let revs = vec![json!({
+        "revision_id": revision_id,
+        "version": clean_ver,
+        "summary": clean_summary,
+        "description": clean_summary,
+        "sha256": null,
+        "size_bytes": 0,
         "author": caller.member.login_handle,
         "created_at": now,
-    }));
-    let vis = match req.visibility_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some("departments") => "departments",
-        Some("members") => "members",
-        Some("all_members") => "all_members",
-        _ => "private",
-    };
-    let vis_depts_json = serde_json::to_string(&req.visible_department_ids).unwrap();
-    let vis_members_json = serde_json::to_string(&req.visible_member_ids).unwrap();
+        "review_status": "pending_review",
+        "visibility": vis,
+        "visible_department_ids": vis_depts,
+        "visible_member_ids": vis_members,
+        "metadata_revision": 1,
+    })];
+    let vis_depts_json = serde_json::to_string(&vis_depts).unwrap();
+    let vis_members_json = serde_json::to_string(&vis_members).unwrap();
     // `Q07`: Org templates ALWAYS stay inside `org-server`!
-    conn.execute(
-        "INSERT INTO org_templates (template_id, name, resource_kind, visibility, latest_version, approved_internal, revisions_json, created_by, updated_at, review_status, visible_department_ids_json, visible_member_ids_json, summary)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'pending_review', ?9, ?10, ?11)
-         ON CONFLICT(template_id) DO UPDATE SET name = excluded.name, visibility = excluded.visibility, latest_version = excluded.latest_version, approved_internal = 0, review_status = 'pending_review', revisions_json = excluded.revisions_json, visible_department_ids_json = excluded.visible_department_ids_json, visible_member_ids_json = excluded.visible_member_ids_json, summary = excluded.summary, updated_at = excluded.updated_at",
+    if let Err(e) = conn.execute(
+        "INSERT INTO org_templates
+            (template_id, name, resource_kind, visibility, latest_version, approved_internal,
+             revisions_json, created_by, updated_at, review_status, visible_department_ids_json,
+             visible_member_ids_json, summary, metadata_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'pending_review', ?9, ?10, ?11, 1)",
         params![
             tid,
-            req.name.trim(),
-            req.resource_kind.trim(),
+            clean_name,
+            clean_kind,
             vis,
-            req.version.trim(),
+            clean_ver,
             serde_json::to_string(&revs).unwrap(),
             caller.member.member_id,
             now,
             vis_depts_json,
             vis_members_json,
-            req.summary.trim(),
+            clean_summary,
         ],
-    )
-    .unwrap();
-    state.write_audit(
+    ) {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TEMPLATE_STORAGE",
+            e.to_string(),
+        );
+    }
+    if let Err(r) = state.write_audit_checked(
         &conn,
         &caller.member.member_id,
         "template.upsert_private",
         &tid,
         "allow",
-        format!("Saved private org template `{}` v{}", req.name.trim(), req.version.trim()),
-    );
+        format!("Saved private org template `{clean_name}` v{clean_ver}"),
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TEMPLATE_STORAGE",
+            "提交模板保存事务失败",
+        );
+    }
     ok_json(json!({
         "ok": true,
         "template_id": tid,
+        "revision_id": revision_id,
         "visibility": vis,
+        "audience_scope": vis,
+        "external_public": false,
         "review_status": "pending_review",
-        "latest_version": req.version.trim(),
+        "latest_version": clean_ver,
+        "metadata_revision": 1,
         "revisions_count": revs.len(),
         "source_scope": "this_org",
     }))
@@ -3427,24 +3987,26 @@ async fn export_approved_public_template_bundle(
     ) {
         return r;
     }
-    let row: Option<(String, String, String, i64, String)> = conn
+    let row: Option<(String, String, String, Option<String>, i64, String)> = conn
         .query_row(
-            "SELECT name, resource_kind, latest_version, approved_internal, visibility FROM org_templates WHERE template_id = ?1",
+            "SELECT name, resource_kind, latest_version, published_version, approved_internal, visibility
+             FROM org_templates WHERE template_id = ?1",
             params![template_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .unwrap();
-    let Some((name, kind, ver, approved, vis)) = row else {
+    let Some((name, kind, latest_ver, pub_ver, approved, vis)) = row else {
         return err_json(StatusCode::NOT_FOUND, "TEMPLATE_NOT_FOUND", "组织模板不存在");
     };
-    if approved == 0 {
+    if approved == 0 && pub_ver.is_none() {
         return err_json(
             StatusCode::CONFLICT,
             "INTERNAL_APPROVAL_REQUIRED_FIRST",
             "对外提交公开审核前，须先完成组织内部模板审核",
         );
     }
+    let ver = pub_ver.unwrap_or(latest_ver);
     let (license_state, Some(license)) = state.current_license_state(&conn) else {
         return err_json(StatusCode::FORBIDDEN, "LICENSE_REQUIRED", "缺少实例授权");
     };
@@ -3476,6 +4038,7 @@ async fn export_approved_public_template_bundle(
     ok_json(json!({
         "ok": true,
         "org_repo_visibility_unchanged": vis,
+        "external_public": false,
         "public_submission_bundle": bundle_payload,
         "org_approval_signature_b64": B64.encode(sig.as_ref()),
         "org_public_key_b64": state.public_key_b64(),
@@ -3844,6 +4407,10 @@ async fn create_org_backup(
     let snap = json!({
         "schema_version": 1,
         "format": "sqlite",
+        "backup_kind": "database_snapshot",
+        "includes_template_artifacts": false,
+        "includes_vault_unseal_material": false,
+        "disaster_recovery_complete": false,
         "sha256": snapshot.sha256,
         "size_bytes": snapshot.size,
         "backup_id": bid,
@@ -3868,7 +4435,14 @@ async fn create_org_backup(
         "allow",
         format!("Created org backup `{bid}`"),
     );
-    ok_json(json!({ "ok": true, "backup": snap }))
+    ok_json(json!({
+        "ok": true,
+        "backup": snap,
+        "backup_kind": "database_snapshot",
+        "includes_template_artifacts": false,
+        "includes_vault_unseal_material": false,
+        "disaster_recovery_complete": false,
+    }))
 }
 
 async fn list_org_backups(
@@ -3890,9 +4464,294 @@ async fn list_org_backups(
         .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .filter_map(Result::ok)
-        .filter_map(|s| serde_json::from_str(&s).ok())
+        .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|mut v| {
+            if let Some(obj) = v.as_object_mut() {
+                obj.entry("backup_kind".to_string())
+                    .or_insert_with(|| json!("database_snapshot"));
+                obj.entry("includes_template_artifacts".to_string())
+                    .or_insert_with(|| json!(false));
+                obj.entry("includes_vault_unseal_material".to_string())
+                    .or_insert_with(|| json!(false));
+                obj.entry("disaster_recovery_complete".to_string())
+                    .or_insert_with(|| json!(false));
+            }
+            v
+        })
         .collect();
     ok_json(json!({ "ok": true, "backups": list }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CreateOrgRestoreSetReq {
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RestoreOrgRestoreSetReq {
+    #[serde(default)]
+    pub destination_dir: Option<String>,
+    #[serde(default)]
+    pub source_bundle_dir: Option<String>,
+    #[serde(default)]
+    pub unseal_key_verified: Option<bool>,
+    #[serde(default)]
+    pub unseal_key_path: Option<String>,
+}
+
+async fn create_org_restore_set(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateOrgRestoreSetReq>>,
+) -> ApiResp {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupCreate, false) {
+        return r;
+    }
+
+    let set_id = format!("orset_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let bundle = match state.create_restore_set(&conn, &set_id, &caller.organization_id) {
+        Ok(b) => b,
+        Err(e) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "RESTORE_SET_CREATE_FAILED",
+                format!("创建灾备恢复集失败: {e}"),
+            );
+        }
+    };
+    let manifest_val = serde_json::to_value(&bundle.manifest).unwrap_or_else(|_| json!({}));
+    let bundle_dir_str = bundle.bundle_dir.to_string_lossy().to_string();
+    let now = state.now_rfc3339();
+    if let Err(e) = conn.execute(
+        "INSERT INTO org_restore_sets (set_id, created_by, note, bundle_dir, manifest_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            set_id,
+            caller.member.member_id,
+            req.note.trim(),
+            bundle_dir_str,
+            manifest_val.to_string(),
+            now,
+        ],
+    ) {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "RESTORE_SET_LEDGER_FAILED",
+            e.to_string(),
+        );
+    }
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "backup.restore_set.create",
+        &set_id,
+        "allow",
+        format!(
+            "Created DR restore set `{set_id}` (artifacts={}, missing_source={})",
+            bundle.manifest.artifacts.len(),
+            bundle.manifest.missing_source_artifacts.len()
+        ),
+    );
+    ok_json(json!({
+        "ok": true,
+        "set_id": set_id,
+        "bundle_dir": bundle_dir_str,
+        "manifest": manifest_val,
+        "backup_kind": "disaster_recovery_restore_set",
+        "includes_template_artifacts": true,
+        "includes_vault_unseal_material": false,
+        "disaster_recovery_complete": bundle.manifest.disaster_recovery_complete,
+    }))
+}
+
+async fn list_org_restore_sets(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !caller.member.has_action(FadeAction::AuditRead)
+        && !caller.member.has_action(FadeAction::BackupCreate)
+        && !caller.member.has_action(FadeAction::BackupRestore)
+    {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "ORG_PERMISSION_DENIED",
+            "无权查看灾备恢复集清单",
+        );
+    }
+    let mut stmt = match conn.prepare(
+        "SELECT set_id, note, bundle_dir, manifest_json, created_at
+         FROM org_restore_sets ORDER BY created_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", e.to_string()),
+    };
+    let sets: Vec<Value> = stmt
+        .query_map([], |r| {
+            let manifest_raw: String = r.get(3)?;
+            Ok(json!({
+                "set_id": r.get::<_, String>(0)?,
+                "note": r.get::<_, String>(1)?,
+                "bundle_dir": r.get::<_, String>(2)?,
+                "manifest": serde_json::from_str::<Value>(&manifest_raw).unwrap_or_else(|_| json!({})),
+                "created_at": r.get::<_, String>(4)?,
+            }))
+        })
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    ok_json(json!({ "ok": true, "restore_sets": sets }))
+}
+
+async fn restore_org_restore_set_isolated(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(set_id): AxumPath<String>,
+    body: Option<Json<RestoreOrgRestoreSetReq>>,
+) -> ApiResp {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupRestore, true) {
+        return r;
+    }
+
+    let Some(clean_set_id) = set_id
+        .strip_prefix("orset_")
+        .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|_| set_id.clone())
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_RESTORE_SET", "无效灾备恢复集编号");
+    };
+
+    let bundle_dir = if let Some(ref src_dir) = req
+        .source_bundle_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if src_dir.contains('\0') {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_PATH", "恢复集源路径非法");
+        }
+        PathBuf::from(src_dir)
+    } else {
+        let db_dir: Option<String> = conn
+            .query_row(
+                "SELECT bundle_dir FROM org_restore_sets WHERE set_id = ?1",
+                params![clean_set_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        match db_dir {
+            Some(d) => PathBuf::from(d),
+            None => state.data_dir.join("restore-sets").join(&clean_set_id),
+        }
+    };
+
+    let dest_dir = if let Some(ref dst) = req
+        .destination_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if dst.contains('\0') {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_PATH", "隔离恢复目标路径非法");
+        }
+        PathBuf::from(dst)
+    } else {
+        state.data_dir.join(format!(
+            "restore-set-{}-{}",
+            &clean_set_id,
+            &Uuid::new_v4().simple().to_string()[..6]
+        ))
+    };
+
+    let unseal_path = match req
+        .unseal_key_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) if p.contains('\0') => {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_PATH", "解封密钥路径非法");
+        }
+        Some(p) => Some(PathBuf::from(p)),
+        None => None,
+    };
+
+    let opts = RestoreSetIsolatedOptions {
+        expected_set_id: Some(clean_set_id.clone()),
+        expected_org_instance_id: Some(state.org_instance_id.clone()),
+        expected_organization_id: Some(caller.organization_id.clone()),
+        unseal_key_verified: req.unseal_key_verified,
+        unseal_key_path: unseal_path,
+    };
+
+    let report = match OrgServerState::restore_restore_set_isolated(&bundle_dir, &dest_dir, &opts) {
+        Ok(rep) => rep,
+        Err(e) => {
+            state.write_audit(
+                &conn,
+                &caller.member.member_id,
+                "backup.restore_set.restore_isolated",
+                &clean_set_id,
+                "deny",
+                format!("Isolated restore set failed: {e}"),
+            );
+            return err_json(
+                StatusCode::CONFLICT,
+                "RESTORE_SET_FAILED",
+                format!("灾备恢复集隔离恢复失败: {e}"),
+            );
+        }
+    };
+
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "backup.restore_set.restore_isolated",
+        &clean_set_id,
+        if report.cutover_blocked { "deny" } else { "allow" },
+        format!(
+            "Isolated restore into `{}`: db_ok={}, artifacts_verified={}, missing={}, integrity_errors={}, unseal_ready={}, cutover_blocked={}",
+            report.restore_dir,
+            report.db_ok,
+            report.artifacts_verified,
+            report.missing_artifacts.len(),
+            report.integrity_errors.len(),
+            report.unseal_ready,
+            report.cutover_blocked
+        ),
+    );
+
+    let mut payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+    if report.cutover_blocked {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("code".into(), json!("RESTORE_CUTOVER_BLOCKED"));
+            obj.insert(
+                "error".into(),
+                json!("灾备恢复集校验未通过，已硬阻断切换（详见 cutover_block_reasons）"),
+            );
+        }
+        (StatusCode::CONFLICT, Json(payload))
+    } else {
+        ok_json(payload)
+    }
 }
 
 async fn list_org_audit_logs(

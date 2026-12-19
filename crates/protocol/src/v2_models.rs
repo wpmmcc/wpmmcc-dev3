@@ -1452,7 +1452,7 @@ pub struct BackupPlanRunReq {
 }
 
 /// Personal or Organization Git operation request (`git.repo.operate`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct GitRepoOperateReq {
     pub workspace_id: String,
     /// `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"`
@@ -1478,6 +1478,36 @@ pub struct GitRepoOperateReq {
     pub pr_description: Option<String>,
     #[serde(default)]
     pub worktree_card_id: Option<String>,
+    #[serde(default)]
+    pub source_commit_sha: Option<String>,
+    #[serde(default)]
+    pub target_commit_sha: Option<String>,
+    #[serde(default)]
+    pub diff_sha256: Option<String>,
+    #[serde(default)]
+    #[specta(type = Option<f64>)]
+    pub upstream_pr_number: Option<u64>,
+    #[serde(default)]
+    pub merge_method: Option<String>,
+    #[serde(default)]
+    pub expected_source_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_target_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_diff_sha256: Option<String>,
+    #[serde(default)]
+    #[specta(type = Option<f64>)]
+    pub expected_policy_version: Option<u64>,
+    #[serde(default)]
+    pub merge_operation_id: Option<String>,
+    #[serde(default)]
+    pub reconcile_only: Option<bool>,
+    #[serde(default)]
+    pub verify_upstream_head: Option<bool>,
+    #[serde(default)]
+    pub emergency_override: Option<bool>,
+    #[serde(default)]
+    pub emergency_reason: Option<String>,
 }
 
 /// Organization-managed Git repository record (`org-server.sqlite` v4 `org_git_repos`).
@@ -1519,7 +1549,11 @@ pub struct OrgGitGrantRecord {
     pub revoked_at: Option<String>,
 }
 
-/// Organization Git merge request record (`org-server.sqlite` v4 `org_git_merge_requests`).
+fn default_mr_policy_version() -> u64 {
+    1
+}
+
+/// Organization Git merge request record (`org-server.sqlite` v4+ `org_git_merge_requests`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OrgGitMergeRequestRecord {
     pub mr_id: String,
@@ -1530,7 +1564,7 @@ pub struct OrgGitMergeRequestRecord {
     pub source_branch: String,
     pub target_branch: String,
     pub author_member_id: String,
-    /// `"open"` | `"approved"` | `"merged"` | `"rejected"`
+    /// `"pending"` | `"open"` | `"approved"` | `"merging"` | `"merged_verified"` | `"conflict"` | `"rejected"` | `"unverified_pending_reconcile"` (legacy: `"merged"`)
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_by_member_id: Option<String>,
@@ -1538,6 +1572,32 @@ pub struct OrgGitMergeRequestRecord {
     pub merged_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_sha256: Option<String>,
+    #[serde(default = "default_mr_policy_version")]
+    #[specta(type = f64)]
+    pub policy_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(type = Option<f64>)]
+    pub upstream_pr_number: Option<u64>,
+    #[serde(default)]
+    pub upstream_merge_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_operation_id: Option<String>,
+    #[serde(default)]
+    pub legacy_unverified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_note: Option<String>,
 }
 
 /// One-click deployment request for self-hosted MIT Gitea container (`git.org_gitea.deploy`).

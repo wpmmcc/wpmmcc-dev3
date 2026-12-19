@@ -14,7 +14,7 @@
 //!      `.tar.zst` safety checkpoint and automatic Kanban `board` / `issues` state synchronization)
 //!    - Delegated Template Install Task Execution (`template.task.execute`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "mock-suite"))]
 use std::collections::HashMap;
 use std::fs;
@@ -1021,10 +1021,18 @@ if args.mode in ("stateless_business", "container_ops"):
         ctx = json.loads(ctx_file.read_text(encoding="utf-8"))
     round_no = int(ctx.get("round", 1))
     health_snap = ctx.get("health_snapshot", "unknown")
+    health_status = str(ctx.get("health_status", "")).strip().lower()
     scope_kind = ctx.get("scope_kind", "application")
     target_id = ctx.get("target_id", args.item_id)
     skills = ctx.get("mounted_skills", [])
-    verdict = "healthy_nominal" if ("200" in health_snap or "running" in health_snap) else "anomaly_alert"
+    if health_status == "healthy":
+        verdict = "healthy_nominal"
+    elif health_status == "unknown":
+        verdict = "probe_unknown"
+    elif health_status == "unhealthy":
+        verdict = "anomaly_alert"
+    else:
+        verdict = "healthy_nominal" if ("200" in health_snap or "http_ok=true" in health_snap) else "anomaly_alert"
     checkpoint = {
         "protocol": "wpmmcc.ade.stateless_checkpoint.v2",
         "round": round_no,
@@ -1034,6 +1042,7 @@ if args.mode in ("stateless_business", "container_ops"):
         "item_id": args.item_id,
         "title": args.title,
         "observed_health": health_snap,
+        "health_status": health_status or ("healthy" if verdict == "healthy_nominal" else "unhealthy"),
         "verdict": verdict,
         "skills_active": skills,
         "recommended_action": "continue_stateless_watch" if verdict == "healthy_nominal" else "trigger_restart_or_oncall_escalation",
@@ -1425,18 +1434,214 @@ fn prepare_isolated_ade_worktree(
 fn collect_worktree_diff(wt_dir: &Path) -> Result<(Vec<String>, String), CommandError> {
     // Stage intent-to-add (`git add -N .`) so newly created files appear in `git diff` cleanly without committing!
     let _ = run_git(wt_dir, &["add", "-N", "."]);
-    let (_, status_out, _) = run_git(wt_dir, &["status", "--porcelain"])?;
+    let (_, status_out, _) = run_git(wt_dir, &["-c", "core.quotepath=false", "status", "--porcelain"])?;
     let mut changed_files = Vec::new();
     for line in status_out.lines() {
-        if line.len() > 3 {
-            let f = line[3..].trim().to_string();
-            if !f.starts_with(".agents/") && !changed_files.contains(&f) {
-                changed_files.push(f);
+        if line.len() > 3 && line.is_char_boundary(3) {
+            let raw_path = line[3..].trim();
+            let candidates: Vec<&str> = if let Some((old_p, new_p)) = raw_path.split_once(" -> ") {
+                vec![old_p.trim(), new_p.trim()]
+            } else {
+                vec![raw_path]
+            };
+            for cand in candidates {
+                let f = cand.trim_matches('"').replace('\\', "/");
+                if !f.is_empty()
+                    && !f.starts_with(".agents/")
+                    && !f.contains("..")
+                    && !Path::new(&f).is_absolute()
+                    && !changed_files.contains(&f)
+                {
+                    changed_files.push(f);
+                }
             }
         }
     }
+    changed_files.sort();
+    changed_files.dedup();
     let (_, diff_out, _) = run_git(wt_dir, &["diff", "--no-color", "HEAD"])?;
     Ok((changed_files, diff_out))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AdeReviewLock {
+    pub schema_version: u32,
+    pub assignment_id: String,
+    pub diff_sha256: String,
+    pub base_head_sha: String,
+    pub pdir_is_git: bool,
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub target_file_hashes: BTreeMap<String, Option<String>>,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct WorktreeDiffSnapshot {
+    pub changed_files: Vec<String>,
+    pub diff_patch: String,
+    pub diff_sha256: String,
+    pub base_head_sha: String,
+    pub pdir_is_git: bool,
+    pub target_file_hashes: BTreeMap<String, Option<String>>,
+    pub wt_head_files: BTreeSet<String>,
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn worktree_head_files(wt_dir: &Path) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if let Ok((true, out, _)) = run_git(
+        wt_dir,
+        &["-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "HEAD"],
+    ) {
+        for line in out.lines() {
+            let p = line.trim().replace('\\', "/");
+            if !p.is_empty() {
+                set.insert(p);
+            }
+        }
+    }
+    set
+}
+
+fn worktree_head_file_sha256(
+    wt_dir: &Path,
+    rel: &str,
+    head_files: &BTreeSet<String>,
+) -> Result<Option<String>, CommandError> {
+    if !head_files.contains(rel) {
+        return Ok(None);
+    }
+    let out = Command::new("git")
+        .current_dir(wt_dir)
+        .args(["show", &format!("HEAD:{rel}")])
+        .output()
+        .map_err(|e| io_err(format!("读取 Worktree HEAD 基线文件 `{rel}` 失败: {e}")))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(sha256_bytes_hex(&out.stdout)))
+}
+
+fn pdir_file_sha256(pdir: &Path, rel: &str) -> Result<Option<String>, CommandError> {
+    let dst = pdir.join(rel);
+    if dst.is_file() {
+        let bytes = fs::read(&dst)
+            .map_err(|e| io_err(format!("读取主工作区目标文件 `{rel}` 失败: {e}")))?;
+        Ok(Some(sha256_bytes_hex(&bytes)))
+    } else if !dst.exists() {
+        Ok(None)
+    } else {
+        Ok(Some("NON_REGULAR_FILE".to_string()))
+    }
+}
+
+fn collect_worktree_diff_snapshot(
+    wt_dir: &Path,
+    pdir: &Path,
+) -> Result<WorktreeDiffSnapshot, CommandError> {
+    let (changed_files, diff_patch) = collect_worktree_diff(wt_dir)?;
+    let wt_head_files = worktree_head_files(wt_dir);
+
+    let mut diff_hasher = Sha256::new();
+    let mut target_hasher = Sha256::new();
+    let mut target_file_hashes: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    for rel in &changed_files {
+        let wt_file = wt_dir.join(rel);
+        let (op_kind, content_sha256) = if wt_file.is_file() {
+            let bytes = fs::read(&wt_file)
+                .map_err(|e| io_err(format!("读取 Worktree 文件 `{rel}` 计算摘要失败: {e}")))?;
+            let op = if wt_head_files.contains(rel) {
+                "modify"
+            } else {
+                "add"
+            };
+            (op, sha256_bytes_hex(&bytes))
+        } else if !wt_file.exists() {
+            ("delete", "DELETED".to_string())
+        } else {
+            ("other", sha256_bytes_hex(rel.as_bytes()))
+        };
+        diff_hasher.update(rel.as_bytes());
+        diff_hasher.update(b"\0");
+        diff_hasher.update(op_kind.as_bytes());
+        diff_hasher.update(b"\0");
+        diff_hasher.update(content_sha256.as_bytes());
+        diff_hasher.update(b"\n");
+
+        let target_h = pdir_file_sha256(pdir, rel)?;
+        target_hasher.update(rel.as_bytes());
+        target_hasher.update(b"\0");
+        target_hasher.update(target_h.as_deref().unwrap_or("ABSENT").as_bytes());
+        target_hasher.update(b"\n");
+        target_file_hashes.insert(rel.clone(), target_h);
+    }
+
+    let diff_sha256 = format!("{:x}", diff_hasher.finalize());
+    let target_files_digest = format!("{:x}", target_hasher.finalize());
+
+    let (pdir_is_git, base_head_sha) = if pdir.join(".git").exists() {
+        match run_git(pdir, &["rev-parse", "HEAD"]) {
+            Ok((true, head, _)) if !head.trim().is_empty() => (true, head.trim().to_string()),
+            _ => (false, target_files_digest),
+        }
+    } else {
+        (false, target_files_digest)
+    };
+
+    Ok(WorktreeDiffSnapshot {
+        changed_files,
+        diff_patch,
+        diff_sha256,
+        base_head_sha,
+        pdir_is_git,
+        target_file_hashes,
+        wt_head_files,
+    })
+}
+
+fn review_lock_path(wt_dir: &Path) -> PathBuf {
+    wt_dir.join(".agents").join("review_lock.json")
+}
+
+fn write_ade_review_lock(
+    wt_dir: &Path,
+    assignment_id: &str,
+    snap: &WorktreeDiffSnapshot,
+) -> Result<AdeReviewLock, CommandError> {
+    let lock = AdeReviewLock {
+        schema_version: 1,
+        assignment_id: assignment_id.to_string(),
+        diff_sha256: snap.diff_sha256.clone(),
+        base_head_sha: snap.base_head_sha.clone(),
+        pdir_is_git: snap.pdir_is_git,
+        changed_files: snap.changed_files.clone(),
+        target_file_hashes: snap.target_file_hashes.clone(),
+        recorded_at: Utc::now().to_rfc3339(),
+    };
+    let path = review_lock_path(wt_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| io_err(format!("创建 review_lock 目录失败: {e}")))?;
+    }
+    atomic_write_json(&path, &lock)
+        .map_err(|e| io_err(format!("写入 review_lock.json 失败: {e}")))?;
+    Ok(lock)
+}
+
+fn read_ade_review_lock(wt_dir: &Path) -> Option<AdeReviewLock> {
+    let path = review_lock_path(wt_dir);
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<AdeReviewLock>(&raw).ok()
 }
 
 fn create_tar_zst_snapshot(source_dir: &Path, archive_file: &Path) -> Result<u64, CommandError> {
@@ -3061,6 +3266,20 @@ impl CommandBus {
         simulate_quota_failover: bool,
         bound_skill_ids: Option<&[String]>,
     ) -> Result<Value, CommandError> {
+        Box::pin(self.handle_ade_task_execute_inner(
+            assignment_id,
+            simulate_quota_failover,
+            bound_skill_ids,
+        ))
+        .await
+    }
+
+    async fn handle_ade_task_execute_inner(
+        &self,
+        assignment_id: &str,
+        simulate_quota_failover: bool,
+        bound_skill_ids: Option<&[String]>,
+    ) -> Result<Value, CommandError> {
         let store_dir = self.v2_store_dir_pub()?;
         let ade_tasks_file = store_dir.join("ade-assignments.json");
         let agent_cfg_file = store_dir.join("agent-configs.json");
@@ -3222,19 +3441,18 @@ impl CommandBus {
             let rules_copy = assignments[idx].execution_rules.clone();
             let next_round = assignments[idx].followup_rounds + 1;
 
-            let (account_used, run_logs) = self
-                .run_agent_with_quota_failover(
-                    &agent_id,
-                    &accounts,
-                    &wt_dir,
-                    "deploy_continuation",
-                    &item_id,
-                    &title,
-                    &assignments[idx].task_doc_path,
-                    &rules_copy,
-                    &extra_secrets,
-                )
-                .await?;
+            let (account_used, run_logs) = Box::pin(self.run_agent_with_quota_failover(
+                &agent_id,
+                &accounts,
+                &wt_dir,
+                "deploy_continuation",
+                &item_id,
+                &title,
+                &assignments[idx].task_doc_path,
+                &rules_copy,
+                &extra_secrets,
+            ))
+            .await?;
 
             let now = Utc::now().to_rfc3339();
             assignments[idx].followup_rounds = next_round;
@@ -3296,15 +3514,211 @@ impl CommandBus {
                 }
             }
 
-            // Ephemeral / stateless execution context directory (NO Git worktree required!)
-            let ctx_dir = store_dir
-                .join("ade-stateless-contexts")
-                .join(&assignments[idx].assignment_id);
+            // Resolve workspace & strictly bind target deployment/container BEFORE executing any probe (F04).
+            let ws_reg = self.load_fade_registry()?;
+            let mut health_snapshot = "unknown".to_string();
+            let mut probe_evidence = crate::fade_runtime::DeploymentHealthProbeEvidence {
+                health_status: "unknown".to_string(),
+                probe_location: "unprobed".to_string(),
+                probe_reachable: false,
+                host_id: "unknown".to_string(),
+                deployment_id: assignments[idx].deployment_id.clone(),
+                observed_at: Utc::now().to_rfc3339(),
+                detail: "no_probe_executed".to_string(),
+                channel: "none".to_string(),
+            };
+            let mut resolved_app_id_for_ctx: Option<String> = None;
+
+            if assignments[idx].scope_kind == "application" {
+                let part = self.load_workspace_partition(&ws_reg.active_workspace_id)?;
+                let aid = assignments[idx]
+                    .app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        assignments[idx]
+                            .target_id
+                            .strip_prefix("app:")
+                            .and_then(|s| s.split(":dep:").next())
+                            .unwrap_or(assignments[idx].target_id.as_str())
+                            .to_string()
+                    });
+                resolved_app_id_for_ctx = Some(aid.clone());
+
+                let app_deployments: Vec<&wpmmcc_protocol::FadeDeployment> = part
+                    .deployments
+                    .iter()
+                    .filter(|d| d.app_id == aid)
+                    .collect();
+                let req_dep_id = assignments[idx]
+                    .deployment_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let dep = if let Some(did) = req_dep_id {
+                    // STRICT match: deployment_id AND app_id must both match (NO `|| d.app_id == aid` fallback!)
+                    app_deployments
+                        .iter()
+                        .copied()
+                        .find(|d| d.deployment_id == did && d.app_id == aid)
+                        .ok_or_else(|| CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "DEPLOYMENT_NOT_FOUND: 工作空间 `{}` 应用 `{aid}` 不存在部署实例 `{did}`",
+                                ws_reg.active_workspace_id
+                            ),
+                            hint: "请核对 deployment_id 是否属于目标应用且处于已部署状态。"
+                                .to_string(),
+                            retryable: false,
+                        })?
+                } else if app_deployments.len() == 1 {
+                    app_deployments[0]
+                } else if app_deployments.len() > 1 {
+                    let choices: Vec<Value> = app_deployments
+                        .iter()
+                        .map(|d| {
+                            json!({
+                                "deployment_id": d.deployment_id,
+                                "host_id": d.target_host_id,
+                                "env_tier": self.infer_deployment_env_tier(d),
+                                "host_port": d.host_port,
+                            })
+                        })
+                        .collect();
+                    return Err(CommandError {
+                        code: ErrorCode::InvalidParams,
+                        message: format!(
+                            "AMBIGUOUS_DEPLOYMENT: 应用 `{aid}` 存在 {} 个部署实例，必须指定 deployment_id; choices={}",
+                            app_deployments.len(),
+                            serde_json::to_string(&choices).unwrap_or_else(|_| "[]".into())
+                        ),
+                        hint: "请从可用部署列表中明确选择一个 deployment_id 再执行巡检。"
+                            .to_string(),
+                        retryable: false,
+                    });
+                } else {
+                    return Err(CommandError {
+                        code: ErrorCode::InvalidParams,
+                        message: format!(
+                            "DEPLOYMENT_NOT_FOUND: 应用 `{aid}` 在工作空间 `{}` 中尚无部署实例",
+                            ws_reg.active_workspace_id
+                        ),
+                        hint: "请先完成应用部署后再执行应用级巡检。".to_string(),
+                        retryable: false,
+                    });
+                };
+
+                assignments[idx].deployment_id = Some(dep.deployment_id.clone());
+                if assignments[idx]
+                    .env_stage
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    assignments[idx].env_stage = Some(self.infer_deployment_env_tier(dep));
+                }
+
+                probe_evidence = Box::pin(self.probe_target_health_authorized(
+                    &dep.target_host_id,
+                    Some(&dep.driver_kind),
+                    dep.host_port,
+                    Some(&dep.deployment_id),
+                    dep.container_id.as_deref(),
+                ))
+                .await;
+                health_snapshot = format!(
+                    "app={} dep={} host={} port={} runtime={} health_status={} probe_location={} probe_reachable={} ({})",
+                    aid,
+                    dep.deployment_id,
+                    probe_evidence.host_id,
+                    dep.host_port,
+                    dep.runtime_state,
+                    probe_evidence.health_status,
+                    probe_evidence.probe_location,
+                    probe_evidence.probe_reachable,
+                    probe_evidence.detail
+                );
+            } else if assignments[idx].scope_kind == "container" {
+                let containers_file = store_dir.join("containers.json");
+                let ctrs: Vec<ManagedContainerRecord> = if containers_file.is_file() {
+                    serde_json::from_str(&fs::read_to_string(&containers_file).unwrap_or_default())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let cid_lookup = assignments[idx]
+                    .container_id
+                    .as_deref()
+                    .unwrap_or(assignments[idx].target_id.as_str());
+                if let Some(c) = ctrs.iter().find(|c| c.container_id == cid_lookup) {
+                    let host_for_ctr = if c.target_kind.trim() == "local" {
+                        "local"
+                    } else {
+                        c.server_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("remote_unknown")
+                    };
+                    probe_evidence = Box::pin(self.probe_target_health_authorized(
+                        host_for_ctr,
+                        Some(&c.target_kind),
+                        c.host_port,
+                        c.deployment_id.as_deref(),
+                        Some(&c.container_id),
+                    ))
+                    .await;
+                    health_snapshot = format!(
+                        "container={} host={} binding={} status={} port={} health_status={} probe_location={} probe_reachable={} ({})",
+                        c.container_id,
+                        probe_evidence.host_id,
+                        c.binding_kind,
+                        c.status,
+                        c.host_port,
+                        probe_evidence.health_status,
+                        probe_evidence.probe_location,
+                        probe_evidence.probe_reachable,
+                        probe_evidence.detail
+                    );
+                } else {
+                    probe_evidence = crate::fade_runtime::DeploymentHealthProbeEvidence {
+                        health_status: "unknown".to_string(),
+                        probe_location: format!("container:{cid_lookup}"),
+                        probe_reachable: false,
+                        host_id: "unknown".to_string(),
+                        deployment_id: assignments[idx].deployment_id.clone(),
+                        observed_at: Utc::now().to_rfc3339(),
+                        detail: format!("container={cid_lookup} not_found"),
+                        channel: "none".to_string(),
+                    };
+                    health_snapshot = format!("container={cid_lookup} not_found");
+                }
+            }
+
+            // Ephemeral / stateless execution context directory (deployment-isolated for applications!)
+            let ctx_dir = if let (Some(aid), Some(did)) = (
+                resolved_app_id_for_ctx.as_deref(),
+                assignments[idx].deployment_id.as_deref(),
+            ) {
+                store_dir
+                    .join("ade-stateless-contexts")
+                    .join("applications")
+                    .join(aid)
+                    .join(did)
+                    .join(&assignments[idx].assignment_id)
+            } else {
+                store_dir
+                    .join("ade-stateless-contexts")
+                    .join(&assignments[idx].assignment_id)
+            };
             fs::create_dir_all(ctx_dir.join(".agents").join("skills"))
                 .map_err(|e| io_err(format!("创建无状态任务执行上下文目录失败: {e}")))?;
 
             // Copy real mounted skills & MCP config for this agent into the stateless runtime context
-            let ws_reg = self.load_fade_registry()?;
             let active_ws = ws_reg
                 .workspaces
                 .iter()
@@ -3351,58 +3765,6 @@ impl CommandBus {
                 let _ = atomic_write_bytes(&ctx_dir.join(".agents").join("mcp_servers.json"), &mcp_bytes);
             }
 
-            // Live probe target Application HTTP `/health` AND/OR target Container status!
-            let mut health_snapshot = "unknown".to_string();
-            if assignments[idx].scope_kind == "application" {
-                let part = self.load_workspace_partition(&ws_reg.active_workspace_id)?;
-                if let Some(aid) = assignments[idx].app_id.as_deref().or(Some(assignments[idx].target_id.as_str())) {
-                    let dep_opt = part.deployments.iter().find(|d| {
-                        assignments[idx]
-                            .deployment_id
-                            .as_deref()
-                            .is_some_and(|did| d.deployment_id == did)
-                            || d.app_id == aid
-                    });
-                    if let Some(dep) = dep_opt {
-                        let (http_ok, http_line) =
-                            crate::fade_runtime::probe_local_http_health_pub(dep.host_port);
-                        health_snapshot = format!(
-                            "app={} dep={} port={} runtime={} http_ok={} ({})",
-                            aid,
-                            dep.deployment_id,
-                            dep.host_port,
-                            dep.runtime_state,
-                            http_ok,
-                            http_line
-                        );
-                    } else {
-                        health_snapshot = format!("app={aid} no_active_deployment");
-                    }
-                }
-            } else if assignments[idx].scope_kind == "container" {
-                let containers_file = store_dir.join("containers.json");
-                let ctrs: Vec<ManagedContainerRecord> = if containers_file.is_file() {
-                    serde_json::from_str(&fs::read_to_string(&containers_file).unwrap_or_default())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let cid_lookup = assignments[idx]
-                    .container_id
-                    .as_deref()
-                    .unwrap_or(assignments[idx].target_id.as_str());
-                if let Some(c) = ctrs.iter().find(|c| c.container_id == cid_lookup) {
-                    let (tcp_ok, tcp_line) =
-                        crate::fade_runtime::probe_local_http_health_pub(c.host_port);
-                    health_snapshot = format!(
-                        "container={} binding={} status={} port={} http_probe={} ({})",
-                        c.container_id, c.binding_kind, c.status, c.host_port, tcp_ok, tcp_line
-                    );
-                } else {
-                    health_snapshot = format!("container={cid_lookup} not_found");
-                }
-            }
-
             let next_round = assignments[idx].followup_rounds.saturating_add(1);
             atomic_write_json(
                 &ctx_dir.join("stateless_input.json"),
@@ -3410,9 +3772,17 @@ impl CommandBus {
                     "assignment_id": assignments[idx].assignment_id,
                     "scope_kind": assignments[idx].scope_kind,
                     "target_id": assignments[idx].target_id,
+                    "deployment_id": probe_evidence.deployment_id,
+                    "host_id": probe_evidence.host_id,
                     "lifecycle_mode": assignments[idx].lifecycle_mode,
                     "round": next_round,
                     "health_snapshot": health_snapshot,
+                    "health_status": probe_evidence.health_status,
+                    "probe_location": probe_evidence.probe_location,
+                    "probe_reachable": probe_evidence.probe_reachable,
+                    "probe_channel": probe_evidence.channel,
+                    "probe_detail": probe_evidence.detail,
+                    "observed_at": probe_evidence.observed_at,
                     "execution_rules": assignments[idx].execution_rules,
                     "recent_interactions": assignments[idx].interactions,
                     "mounted_skills": skills_to_mount,
@@ -3443,8 +3813,11 @@ impl CommandBus {
             let item_id = assignments[idx].item_id.clone();
             let title = assignments[idx].title.clone();
             let rules_copy = assignments[idx].execution_rules.clone();
-            let (account_used, run_logs) = self
-                .run_agent_with_quota_failover(
+            let cp_file = ctx_dir.join(format!("round_{next_round}_checkpoint.json"));
+            let _ = fs::remove_file(&cp_file);
+
+            let (account_used, run_logs, agent_executed, agent_block_reason) =
+                match Box::pin(self.run_agent_with_quota_failover(
                     &agent_id,
                     &accounts,
                     &ctx_dir,
@@ -3454,20 +3827,53 @@ impl CommandBus {
                     &assignments[idx].task_doc_path,
                     &rules_copy,
                     &extra_secrets,
-                )
-                .await?;
+                ))
+                .await
+            {
+                Ok((acct, logs)) => {
+                    let ran = !logs.is_empty();
+                    (acct, logs, ran, None)
+                }
+                Err(err) => (
+                    "probe_only".to_string(),
+                    Vec::new(),
+                    false,
+                    Some(err.message),
+                ),
+            };
 
-            let cp_file = ctx_dir.join(format!("round_{next_round}_checkpoint.json"));
-            let cp_val: Value = if cp_file.is_file() {
-                serde_json::from_str(&fs::read_to_string(&cp_file).unwrap_or_default())
-                    .unwrap_or_else(|_| json!({}))
+            // Honest Evidence Provenance (F04): ONLY claim `"agent_verified"` when a real Agent turn ran AND wrote `cp_file`!
+            let cp_written_by_agent = agent_executed && cp_file.is_file();
+            let conclusion_source = if cp_written_by_agent {
+                "agent_verified"
             } else {
-                let verdict = if health_snapshot.contains("http_ok=true")
-                    || health_snapshot.contains("http_probe=true")
-                {
-                    "healthy_nominal"
-                } else {
-                    "anomaly_alert"
+                "probe_only_unverified"
+            };
+
+            let cp_val: Value = if cp_written_by_agent {
+                let mut parsed: Value =
+                    serde_json::from_str(&fs::read_to_string(&cp_file).unwrap_or_default())
+                        .unwrap_or_else(|_| json!({}));
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert("agent_executed".into(), json!(agent_executed));
+                    obj.insert("conclusion_source".into(), json!(conclusion_source));
+                    obj.insert("observed_at".into(), json!(probe_evidence.observed_at));
+                    obj.insert("probe_location".into(), json!(probe_evidence.probe_location));
+                    obj.insert("probe_reachable".into(), json!(probe_evidence.probe_reachable));
+                    obj.insert("probe_channel".into(), json!(probe_evidence.channel));
+                    obj.insert("probe_detail".into(), json!(probe_evidence.detail));
+                    obj.insert("deployment_id".into(), json!(probe_evidence.deployment_id));
+                    obj.insert("host_id".into(), json!(probe_evidence.host_id));
+                    obj.insert("health_status".into(), json!(probe_evidence.health_status));
+                }
+                let _ = atomic_write_json(&cp_file, &parsed);
+                parsed
+            } else {
+                // Do NOT fabricate a full Agent verdict pretending the Agent analyzed it!
+                let probe_only_verdict = match probe_evidence.health_status.as_str() {
+                    "healthy" => "probe_only_healthy",
+                    "unhealthy" => "probe_only_unhealthy",
+                    _ => "probe_only_unknown",
                 };
                 let synthesized = json!({
                     "protocol": "wpmmcc.ade.stateless_checkpoint.v2",
@@ -3476,10 +3882,21 @@ impl CommandBus {
                     "agent_id": agent_id,
                     "scope_kind": assignments[idx].scope_kind,
                     "target_id": assignments[idx].target_id,
+                    "deployment_id": probe_evidence.deployment_id,
+                    "host_id": probe_evidence.host_id,
                     "item_id": item_id,
                     "title": title,
                     "observed_health": health_snapshot,
-                    "verdict": verdict,
+                    "health_status": probe_evidence.health_status,
+                    "probe_location": probe_evidence.probe_location,
+                    "probe_reachable": probe_evidence.probe_reachable,
+                    "probe_channel": probe_evidence.channel,
+                    "probe_detail": probe_evidence.detail,
+                    "observed_at": probe_evidence.observed_at,
+                    "agent_executed": agent_executed,
+                    "conclusion_source": conclusion_source,
+                    "agent_block_reason": agent_block_reason,
+                    "verdict": probe_only_verdict,
                     "read_only": true,
                     "agent_output_lines": run_logs,
                     "checked_at": Utc::now().to_rfc3339(),
@@ -3501,9 +3918,16 @@ impl CommandBus {
             } else {
                 "following_up".to_string()
             };
-            assignments[idx].interactions.push(format!(
-                "[{now}] [Round #{next_round}] 无状态 Agent `{agent_id}` (`{account_used}`) 完成巡检跟进: {health_snapshot}"
-            ));
+            if agent_executed {
+                assignments[idx].interactions.push(format!(
+                    "[{now}] [Round #{next_round}] 无状态 Agent `{agent_id}` (`{account_used}`) 完成巡检跟进 [source={conclusion_source}]: {health_snapshot}"
+                ));
+            } else {
+                assignments[idx].interactions.push(format!(
+                    "[{now}] [Round #{next_round}] 仅探针观测 (未执行外部 Agent `{agent_id}`: {}) [source={conclusion_source}]: {health_snapshot}",
+                    agent_block_reason.as_deref().unwrap_or("agent_unavailable")
+                ));
+            }
             for l in &run_logs {
                 if l.contains("[QUOTA-FAILOVER]") {
                     assignments[idx].interactions.push(format!("[{now}] {l}"));
@@ -3526,6 +3950,16 @@ impl CommandBus {
                 "round": next_round,
                 "checkpoint": cp_val,
                 "logs": run_logs,
+                "health_status": probe_evidence.health_status,
+                "probe_location": probe_evidence.probe_location,
+                "probe_reachable": probe_evidence.probe_reachable,
+                "probe_channel": probe_evidence.channel,
+                "probe_detail": probe_evidence.detail,
+                "deployment_id": probe_evidence.deployment_id,
+                "host_id": probe_evidence.host_id,
+                "observed_at": probe_evidence.observed_at,
+                "agent_executed": agent_executed,
+                "conclusion_source": conclusion_source,
             }));
         }
 
@@ -3686,20 +4120,21 @@ impl CommandBus {
         // 4. Execute headless Agent & collect real Git unified diff + run worktree tests
         let exec_mode = if item_kind == "doc_spec" { "doc_spec" } else { "ade" };
         let rules_copy = assignments[idx].execution_rules.clone();
-        let (account_used, mut run_logs) = self
-            .run_agent_with_quota_failover(
-                &agent_id,
-                &accounts,
-                &wt_dir,
-                exec_mode,
-                &item_id,
-                &title,
-                &assignments[idx].task_doc_path,
-                &rules_copy,
-                &extra_secrets,
-            )
-            .await?;
-        let (changed_files, diff_patch) = collect_worktree_diff(&wt_dir)?;
+        let (account_used, mut run_logs) = Box::pin(self.run_agent_with_quota_failover(
+            &agent_id,
+            &accounts,
+            &wt_dir,
+            exec_mode,
+            &item_id,
+            &title,
+            &assignments[idx].task_doc_path,
+            &rules_copy,
+            &extra_secrets,
+        ))
+        .await?;
+        let diff_snap = collect_worktree_diff_snapshot(&wt_dir, &pdir)?;
+        let changed_files = diff_snap.changed_files.clone();
+        let diff_patch = diff_snap.diff_patch.clone();
         let read_only = is_read_only_ade_task(&item_kind, exec_mode, &rules_copy);
 
         if !read_only && changed_files.is_empty() {
@@ -3826,6 +4261,8 @@ impl CommandBus {
             }
         }
 
+        let review_lock = write_ade_review_lock(&wt_dir, &assignments[idx].assignment_id, &diff_snap)?;
+
         let updated = assignments[idx].clone();
         self.rewrite_ade_task_markdown(&updated)?;
         atomic_write_json(&ade_tasks_file, &assignments)
@@ -3836,6 +4273,54 @@ impl CommandBus {
             "account_used": account_used,
             "logs": run_logs,
             "worktree_test": test_outcome,
+            "diff_sha256": review_lock.diff_sha256,
+            "base_sha": review_lock.base_head_sha,
+        }))
+    }
+
+    /// Collect deterministic worktree diff + baseline snapshot and persist `review_lock.json` (`F03`).
+    pub async fn handle_ade_task_diff(
+        &self,
+        assignment_id: &str,
+    ) -> Result<Value, CommandError> {
+        let store_dir = self.v2_store_dir_pub()?;
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rec = assignments
+            .iter()
+            .find(|a| a.assignment_id == assignment_id.trim())
+            .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
+        let pdir = PathBuf::from(&rec.project_dir);
+        let wt_dir = rec
+            .worktree_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                pdir.join(".wpmmcc-dev")
+                    .join("worktrees")
+                    .join(&rec.assignment_id)
+            });
+        if !wt_dir.is_dir() {
+            return Err(bad_req(
+                "该任务尚未生成隔离 Worktree，无法计算差异摘要",
+            ));
+        }
+        let snap = collect_worktree_diff_snapshot(&wt_dir, &pdir)?;
+        let lock = write_ade_review_lock(&wt_dir, &rec.assignment_id, &snap)?;
+        Ok(json!({
+            "assignment_id": rec.assignment_id,
+            "changed_files": snap.changed_files,
+            "diff_patch": snap.diff_patch,
+            "diff_sha256": lock.diff_sha256,
+            "base_sha": lock.base_head_sha,
+            "pdir_is_git": lock.pdir_is_git,
+            "target_file_hashes": lock.target_file_hashes,
+            "recorded_at": lock.recorded_at,
         }))
     }
 
@@ -3845,6 +4330,27 @@ impl CommandBus {
         decision: &str,
         reviewer_note: Option<&str>,
         line_comments: &[AdeDiffLineComment],
+    ) -> Result<Value, CommandError> {
+        Box::pin(self.handle_ade_task_review_with_lock(
+            assignment_id,
+            decision,
+            reviewer_note,
+            line_comments,
+            None,
+            None,
+        ))
+        .await
+    }
+
+    /// Review / approve_merge with F03 deterministic diff digest & main-dir baseline lock + safe delete handling.
+    pub async fn handle_ade_task_review_with_lock(
+        &self,
+        assignment_id: &str,
+        decision: &str,
+        reviewer_note: Option<&str>,
+        line_comments: &[AdeDiffLineComment],
+        expected_diff_sha256: Option<&str>,
+        expected_base_sha: Option<&str>,
     ) -> Result<Value, CommandError> {
         let store_dir = self.v2_store_dir_pub()?;
         let ade_tasks_file = store_dir.join("ade-assignments.json");
@@ -3889,6 +4395,8 @@ impl CommandBus {
         let item_kind = assignments[idx].item_kind.clone();
         let item_id = assignments[idx].item_id.clone();
         let title = assignments[idx].title.clone();
+
+        let mut merge_receipt: Option<Value> = None;
 
         match decision.trim() {
             "request_changes" => {
@@ -3954,6 +4462,83 @@ impl CommandBus {
                         "该任务尚未生成隔离 Worktree 变更，请先执行 Agent 任务 (ade.task.execute)",
                     ));
                 }
+
+                // 0. F03 Pre-merge Diff Digest & Main-Dir Baseline Lock (BEFORE touching pdir!)
+                let current_snap = collect_worktree_diff_snapshot(&wt_dir, &pdir)?;
+                let review_lock = read_ade_review_lock(&wt_dir);
+
+                let effective_expected_diff = expected_diff_sha256
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| review_lock.as_ref().map(|l| l.diff_sha256.as_str()));
+                if let Some(exp_diff) = effective_expected_diff
+                    && current_snap.diff_sha256 != exp_diff
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::VersionConflict,
+                        message: format!(
+                            "ADE_REVIEW_DIFF_STALE: 工作副本在人工审阅后发生变更，请重新审阅最新差异再批准合并 (expected={exp_diff}, current={})",
+                            current_snap.diff_sha256
+                        ),
+                        hint: "请重新审阅最新差异 (ade.task.diff) 并核对最新 diff_sha256 后再批准合并。"
+                            .to_string(),
+                        retryable: false,
+                    });
+                }
+
+                let mut conflicting_paths: Vec<String> = Vec::new();
+                for rel in &current_snap.changed_files {
+                    let cur_pdir_hash = current_snap
+                        .target_file_hashes
+                        .get(rel)
+                        .cloned()
+                        .flatten();
+                    if let Some(ref lock) = review_lock
+                        && let Some(baseline_target_hash) = lock.target_file_hashes.get(rel)
+                        && &cur_pdir_hash != baseline_target_hash
+                        && !conflicting_paths.contains(rel)
+                    {
+                        conflicting_paths.push(rel.clone());
+                    }
+                    let wt_head_hash =
+                        worktree_head_file_sha256(&wt_dir, rel, &current_snap.wt_head_files)?;
+                    if cur_pdir_hash != wt_head_hash && !conflicting_paths.contains(rel) {
+                        conflicting_paths.push(rel.clone());
+                    }
+                }
+                let explicit_base_mismatch = expected_base_sha
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|exp_base| current_snap.base_head_sha != exp_base);
+                let git_head_moved = review_lock
+                    .as_ref()
+                    .is_some_and(|l| l.pdir_is_git && l.base_head_sha != current_snap.base_head_sha);
+
+                if !conflicting_paths.is_empty() || explicit_base_mismatch || git_head_moved {
+                    let detail_paths = if conflicting_paths.is_empty() {
+                        format!(
+                            "base_sha_changed(expected={}, current={})",
+                            expected_base_sha
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| review_lock.as_ref().map(|l| l.base_head_sha.as_str()))
+                                .unwrap_or("unknown"),
+                            current_snap.base_head_sha
+                        )
+                    } else {
+                        conflicting_paths.join(", ")
+                    };
+                    return Err(CommandError {
+                        code: ErrorCode::VersionConflict,
+                        message: format!(
+                            "ADE_MAIN_DIRTY_CONFLICT: 主工作区目标文件在审阅/工作副本基线后已被修改，拒绝覆盖用户编辑: {detail_paths}"
+                        ),
+                        hint: "请先审阅主工作区本地修改并同步基线，再重新审批应用补丁。"
+                            .to_string(),
+                        retryable: false,
+                    });
+                }
+
                 // 1. Pre-merge `.tar.zst` safety checkpoint
                 let cp_path = pdir
                     .join(".wpmmcc-dev")
@@ -3965,33 +4550,94 @@ impl CommandBus {
                     ));
                 let _ = create_tar_zst_snapshot(&pdir, &cp_path)?;
 
-                // 2. Apply changed & created files from isolated worktree into live project root
-                let (changed_files, _) = collect_worktree_diff(&wt_dir)?;
-                let mut merged_files = Vec::new();
-                for rel in &changed_files {
-                    if rel.contains("..") {
+                // 2. Apply changed, created & deleted files from isolated worktree into live project root
+                let mut merged_files: Vec<String> = Vec::new();
+                let mut failed_ops: Vec<Value> = Vec::new();
+                for rel in &current_snap.changed_files {
+                    if rel.contains("..") || Path::new(rel).is_absolute() {
+                        failed_ops.push(json!({
+                            "path": rel,
+                            "op": "reject_path",
+                            "error": "invalid relative path",
+                        }));
                         continue;
                     }
                     let src_f = wt_dir.join(rel);
                     let dst_f = pdir.join(rel);
                     if src_f.is_file() {
-                        if let Some(parent) = dst_f.parent() {
-                            fs::create_dir_all(parent)
-                                .map_err(|e| io_err(format!("创建合并目录失败: {e}")))?;
+                        let apply_res: Result<(), String> = (|| {
+                            if let Some(parent) = dst_f.parent() {
+                                fs::create_dir_all(parent)
+                                    .map_err(|e| format!("创建合并目录失败: {e}"))?;
+                            }
+                            let data = fs::read(&src_f)
+                                .map_err(|e| format!("读取 Worktree 变更文件失败: {e}"))?;
+                            atomic_write_bytes(&dst_f, &data)
+                                .map_err(|e| format!("写入合并文件失败: {e}"))?;
+                            Ok(())
+                        })();
+                        match apply_res {
+                            Ok(()) => merged_files.push(rel.clone()),
+                            Err(err) => failed_ops.push(json!({
+                                "path": rel,
+                                "op": "write",
+                                "error": err,
+                            })),
                         }
-                        let data = fs::read(&src_f)
-                            .map_err(|e| io_err(format!("读取 Worktree 变更文件失败: {e}")))?;
-                        atomic_write_bytes(&dst_f, &data)
-                            .map_err(|e| io_err(format!("写入合并文件失败: {e}")))?;
-                        merged_files.push(rel.clone());
-                    } else if !src_f.exists() && dst_f.is_file() {
-                        let _ = fs::remove_file(&dst_f);
-                        merged_files.push(rel.clone());
+                    } else if !src_f.exists() && dst_f.exists() {
+                        match fs::remove_file(&dst_f) {
+                            Ok(()) => merged_files.push(rel.clone()),
+                            Err(e) => failed_ops.push(json!({
+                                "path": rel,
+                                "op": "delete",
+                                "error": e.to_string(),
+                            })),
+                        }
                     }
                 }
 
                 assignments[idx].safety_checkpoint_path =
                     Some(cp_path.to_string_lossy().to_string());
+
+                if !failed_ops.is_empty() {
+                    assignments[idx].status = "merge_partial_failed".to_string();
+                    assignments[idx].interactions.push(format!(
+                        "[{now}] 本地合并部分失败 (成功 {} 项 / 失败 {} 项)，已阻止发布并保留安全快照 `{}`",
+                        merged_files.len(),
+                        failed_ops.len(),
+                        cp_path.display()
+                    ));
+                    assignments[idx].updated_at = now.clone();
+                    if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+                        assignments[idx].linked_fade_task_id = Some(ftid);
+                    }
+                    let updated = assignments[idx].clone();
+                    self.rewrite_ade_task_markdown(&updated)?;
+                    atomic_write_json(&ade_tasks_file, &assignments)
+                        .map_err(|e| io_err(format!("保存合并部分失败状态失败: {e}")))?;
+                    let detail = json!({
+                        "code": "ADE_MERGE_PARTIAL_FAILED",
+                        "status": "merge_partial_failed",
+                        "merged_files": merged_files,
+                        "failed_ops": failed_ops,
+                        "safety_checkpoint_path": cp_path.to_string_lossy(),
+                        "diff_sha256": current_snap.diff_sha256,
+                        "base_sha": current_snap.base_head_sha,
+                        "applied_locally": false,
+                        "remote_merged": false,
+                    });
+                    return Err(CommandError {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "ADE_MERGE_PARTIAL_FAILED: 部分文件应用/删除失败，已阻止发布: {detail}"
+                        ),
+                        hint: format!(
+                            "请修复文件权限或使用安全快照 `{}` 回滚后重试。",
+                            cp_path.display()
+                        ),
+                        retryable: true,
+                    });
+                }
 
                 // 2b. Post-merge verification inside live workspace root
                 let post_merge_test = run_worktree_verification_tests(&pdir, &[]).await;
@@ -4024,7 +4670,7 @@ impl CommandBus {
 
                 assignments[idx].status = "resolved".to_string();
                 assignments[idx].interactions.push(format!(
-                    "[{now}] 人工审查通过并合并 {} 个变更文件至主工作区 (安全快照: {}){}{}",
+                    "[{now}] 人工审查通过并在本地应用 {} 个变更文件至主工作区 (未执行远端 Git 合并 · 安全快照: {}){}{}",
                     merged_files.len(),
                     cp_path
                         .file_name()
@@ -4045,6 +4691,16 @@ impl CommandBus {
                     }
                 ));
                 assignments[idx].updated_at = now.clone();
+
+                merge_receipt = Some(json!({
+                    "merged_files": merged_files,
+                    "failed_ops": failed_ops,
+                    "diff_sha256": current_snap.diff_sha256,
+                    "base_sha": current_snap.base_head_sha,
+                    "safety_checkpoint_path": cp_path.to_string_lossy(),
+                    "applied_locally": true,
+                    "remote_merged": false,
+                }));
 
                 // 3. Sync Kanban board card to `Done` or Issue to `Closed`
                 if pdir.join("wpmmcc.json").is_file() {
@@ -4136,6 +4792,13 @@ impl CommandBus {
         self.rewrite_ade_task_markdown(&updated)?;
         atomic_write_json(&ade_tasks_file, &assignments)
             .map_err(|e| io_err(format!("保存 ADE 审查结果失败: {e}")))?;
+
+        if let Some(mut receipt) = merge_receipt {
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.insert("assignment".into(), json!(updated));
+            }
+            return Ok(receipt);
+        }
 
         Ok(json!({ "assignment": updated }))
     }
@@ -4830,6 +5493,27 @@ impl CommandBus {
         if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
             assignments[idx].linked_fade_task_id = Some(ftid);
         }
+        // Persist F03 review lock snapshot when a valid Git worktree is attached on submit.
+        let mut submit_diff_sha256: Option<String> = None;
+        let mut submit_base_sha: Option<String> = None;
+        if let Some(wt_s) = assignments[idx].worktree_path.as_deref() {
+            let wt_p = Path::new(wt_s);
+            let pdir_p = Path::new(&assignments[idx].project_dir);
+            if wt_p.join(".git").exists()
+                && pdir_p.is_dir()
+                && let Ok(snap) = collect_worktree_diff_snapshot(wt_p, pdir_p)
+                && let Ok(lock) = write_ade_review_lock(wt_p, &assignments[idx].assignment_id, &snap)
+            {
+                if assignments[idx].changed_files.is_empty() {
+                    assignments[idx].changed_files = snap.changed_files;
+                }
+                if assignments[idx].diff_patch.is_empty() {
+                    assignments[idx].diff_patch = snap.diff_patch;
+                }
+                submit_diff_sha256 = Some(lock.diff_sha256);
+                submit_base_sha = Some(lock.base_head_sha);
+            }
+        }
         let updated = assignments[idx].clone();
         self.rewrite_ade_task_markdown(&updated)?;
         atomic_write_json(&ade_tasks_file, &assignments)
@@ -4843,6 +5527,8 @@ impl CommandBus {
                 "decision": "approve_merge",
                 "reviewer_note": safe_summary,
                 "line_comments": [],
+                "expected_diff_sha256": submit_diff_sha256,
+                "expected_base_sha": submit_base_sha,
             }),
         )?;
 
@@ -4850,6 +5536,8 @@ impl CommandBus {
             "assignment": updated,
             "review_needed": true,
             "l3_request_id": req_id,
+            "diff_sha256": submit_diff_sha256,
+            "base_sha": submit_base_sha,
         }))
     }
 

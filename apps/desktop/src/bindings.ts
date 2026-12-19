@@ -2943,6 +2943,20 @@ export type GitRepoOperateReq_Deserialize = {
 	pr_title?: string | null,
 	pr_description?: string | null,
 	worktree_card_id?: string | null,
+	source_commit_sha?: string | null,
+	target_commit_sha?: string | null,
+	diff_sha256?: string | null,
+	upstream_pr_number?: number | null,
+	merge_method?: string | null,
+	expected_source_commit_sha?: string | null,
+	expected_target_commit_sha?: string | null,
+	expected_diff_sha256?: string | null,
+	expected_policy_version?: number | null,
+	merge_operation_id?: string | null,
+	reconcile_only?: boolean | null,
+	verify_upstream_head?: boolean | null,
+	emergency_override?: boolean | null,
+	emergency_reason?: string | null,
 };
 
 /**  Personal or Organization Git operation request (`git.repo.operate`). */
@@ -2961,6 +2975,20 @@ export type GitRepoOperateReq_Serialize = {
 	pr_title: string | null,
 	pr_description: string | null,
 	worktree_card_id: string | null,
+	source_commit_sha: string | null,
+	target_commit_sha: string | null,
+	diff_sha256: string | null,
+	upstream_pr_number: number | null,
+	merge_method: string | null,
+	expected_source_commit_sha: string | null,
+	expected_target_commit_sha: string | null,
+	expected_diff_sha256: string | null,
+	expected_policy_version: number | null,
+	merge_operation_id: string | null,
+	reconcile_only: boolean | null,
+	verify_upstream_head: boolean | null,
+	emergency_override: boolean | null,
+	emergency_reason: string | null,
 };
 
 export type GlobalIntegrationsSaveInput = GlobalIntegrationsSaveInput_Serialize | GlobalIntegrationsSaveInput_Deserialize;

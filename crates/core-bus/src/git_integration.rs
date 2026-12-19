@@ -46,15 +46,22 @@ fn build_git_http_client() -> Result<reqwest::Client, CommandError> {
 }
 
 fn map_org_git_error(status: reqwest::StatusCode, val: &Value, fallback: &str) -> CommandError {
-    let msg = val["error"]
+    let raw_msg = val["error"]
         .as_str()
         .or_else(|| val["message"].as_str())
-        .unwrap_or(fallback)
-        .to_string();
+        .unwrap_or(fallback);
+    let msg = match val["code"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(server_code) if !raw_msg.contains(server_code) => {
+            format!("{server_code}: {raw_msg}")
+        }
+        _ => raw_msg.to_string(),
+    };
     let code = if status.as_u16() == 400 {
         ErrorCode::ValidationFailed
     } else if status.as_u16() == 401 || status.as_u16() == 403 {
         ErrorCode::AuthScopeViolation
+    } else if status.as_u16() == 409 {
+        ErrorCode::VersionConflict
     } else {
         ErrorCode::EnvUnavailable
     };
@@ -283,16 +290,32 @@ impl CommandBus {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("main");
+                    let mut create_body = json!({
+                        "repo_id": repo_id,
+                        "title": title,
+                        "description": req.pr_description.clone().unwrap_or_default(),
+                        "source_branch": source_branch,
+                        "target_branch": target_branch,
+                    });
+                    if let Some(ref v) = req.source_commit_sha {
+                        create_body["source_commit_sha"] = json!(v);
+                    }
+                    if let Some(ref v) = req.target_commit_sha {
+                        create_body["target_commit_sha"] = json!(v);
+                    }
+                    if let Some(ref v) = req.diff_sha256 {
+                        create_body["diff_sha256"] = json!(v);
+                    }
+                    if let Some(v) = req.upstream_pr_number {
+                        create_body["upstream_pr_number"] = json!(v);
+                    }
+                    if let Some(ref v) = req.merge_method {
+                        create_body["merge_method"] = json!(v);
+                    }
                     let resp = client
                         .post(format!("{base}/v1/org/git/merge-requests"))
                         .bearer_auth(tok)
-                        .json(&json!({
-                            "repo_id": repo_id,
-                            "title": title,
-                            "description": req.pr_description.clone().unwrap_or_default(),
-                            "source_branch": source_branch,
-                            "target_branch": target_branch,
-                        }))
+                        .json(&create_body)
                         .send()
                         .await
                         .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("创建组织 MR 失败: {e}")))?;
@@ -316,14 +339,60 @@ impl CommandBus {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_merge 需要 pr_id / mr_id"))?;
+                    let mut approve_body = json!({
+                        "approve": true,
+                        "execute_merge": true,
+                        "note": req.pr_description.clone().unwrap_or_default(),
+                    });
+                    if let Some(ref v) = req.merge_method {
+                        approve_body["merge_method"] = json!(v);
+                    }
+                    if let Some(v) = req.upstream_pr_number {
+                        approve_body["upstream_pr_number"] = json!(v);
+                    }
+                    if let Some(ref v) = req
+                        .expected_source_commit_sha
+                        .as_ref()
+                        .or(req.source_commit_sha.as_ref())
+                    {
+                        approve_body["expected_source_commit_sha"] = json!(v);
+                    }
+                    if let Some(ref v) = req
+                        .expected_target_commit_sha
+                        .as_ref()
+                        .or(req.target_commit_sha.as_ref())
+                    {
+                        approve_body["expected_target_commit_sha"] = json!(v);
+                    }
+                    if let Some(ref v) = req
+                        .expected_diff_sha256
+                        .as_ref()
+                        .or(req.diff_sha256.as_ref())
+                    {
+                        approve_body["expected_diff_sha256"] = json!(v);
+                    }
+                    if let Some(v) = req.expected_policy_version {
+                        approve_body["expected_policy_version"] = json!(v);
+                    }
+                    if let Some(ref v) = req.merge_operation_id {
+                        approve_body["merge_operation_id"] = json!(v);
+                    }
+                    if let Some(v) = req.reconcile_only {
+                        approve_body["reconcile_only"] = json!(v);
+                    }
+                    if let Some(v) = req.verify_upstream_head {
+                        approve_body["verify_upstream_head"] = json!(v);
+                    }
+                    if let Some(v) = req.emergency_override {
+                        approve_body["emergency_override"] = json!(v);
+                    }
+                    if let Some(ref v) = req.emergency_reason {
+                        approve_body["emergency_reason"] = json!(v);
+                    }
                     let resp = client
                         .post(format!("{base}/v1/org/git/merge-requests/{mr_id}/approve"))
                         .bearer_auth(tok)
-                        .json(&json!({
-                            "approve": true,
-                            "execute_merge": true,
-                            "note": req.pr_description.clone().unwrap_or_default(),
-                        }))
+                        .json(&approve_body)
                         .send()
                         .await
                         .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("审批/合并组织 MR 失败: {e}")))?;
@@ -332,11 +401,47 @@ impl CommandBus {
                     if !st.is_success() {
                         return Err(map_org_git_error(st, &val, "组织合并请求审批/合并被拒绝"));
                     }
+                    let mr = &val["merge_request"];
+                    let mr_status = val["status"]
+                        .as_str()
+                        .or_else(|| mr["status"].as_str())
+                        .unwrap_or("approved");
+                    let merged_commit_sha = val["merged_commit_sha"]
+                        .as_str()
+                        .or_else(|| mr["merged_commit_sha"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let merged_verified = val["merged_verified"]
+                        .as_bool()
+                        .or_else(|| mr["upstream_merge_verified"].as_bool())
+                        .unwrap_or(false)
+                        && mr_status == "merged_verified"
+                        && merged_commit_sha.is_some();
+                    let message = val["message"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            if merged_verified {
+                                "已在上游仓库完成合并并回读核验目标分支提交".to_string()
+                            } else if mr_status == "approved" {
+                                "已批准，待仓库合并（未配置上游合并执行器）".to_string()
+                            } else {
+                                format!("合并请求当前状态：{mr_status}")
+                            }
+                        });
                     return Ok(json!({
                         "ok": true,
                         "mode": "org_proxy",
                         "platform": norm_platform,
                         "action": action,
+                        "status": mr_status,
+                        "merged_verified": merged_verified,
+                        "merged_commit_sha": merged_commit_sha,
+                        "merge_operation_id": val["merge_operation_id"]
+                            .as_str()
+                            .or_else(|| mr["merge_operation_id"].as_str()),
+                        "message": message,
                         "merge_request": val["merge_request"],
                     }));
                 }
@@ -913,18 +1018,50 @@ mod tests {
                             "mr_id": "mr_101",
                             "repo_id": body["repo_id"],
                             "title": body["title"],
-                            "status": "open"
+                            "status": "pending",
+                            "source_commit_sha": body["source_commit_sha"],
+                            "target_commit_sha": body["target_commit_sha"],
+                            "diff_sha256": body["diff_sha256"],
+                            "upstream_pr_number": body["upstream_pr_number"],
+                            "merge_method": body["merge_method"],
                         }
                     }))
                 }),
             )
             .route(
                 "/v1/org/git/merge-requests/{mr_id}/approve",
-                post(|AxumPath(mr_id): AxumPath<String>| async move {
-                    axum::Json(json!({
-                        "ok": true,
-                        "merge_request": { "mr_id": mr_id, "status": "merged" }
-                    }))
+                post(|AxumPath(mr_id): AxumPath<String>, axum::Json(body): axum::Json<Value>| async move {
+                    if body["upstream_pr_number"].as_u64().is_some() {
+                        axum::Json(json!({
+                            "ok": true,
+                            "merged_verified": true,
+                            "status": "merged_verified",
+                            "merged_commit_sha": "deadbeef1234567890",
+                            "merge_operation_id": body["merge_operation_id"],
+                            "message": "已在上游仓库完成合并并回读核验目标分支提交",
+                            "merge_request": {
+                                "mr_id": mr_id,
+                                "status": "merged_verified",
+                                "upstream_merge_verified": true,
+                                "merged_commit_sha": "deadbeef1234567890",
+                                "merge_operation_id": body["merge_operation_id"],
+                                "expected_source_commit_sha_seen": body["expected_source_commit_sha"],
+                                "expected_diff_sha256_seen": body["expected_diff_sha256"],
+                            }
+                        }))
+                    } else {
+                        axum::Json(json!({
+                            "ok": true,
+                            "merged_verified": false,
+                            "status": "approved",
+                            "message": "已批准，待仓库合并（未配置上游合并执行器）",
+                            "merge_request": {
+                                "mr_id": mr_id,
+                                "status": "approved",
+                                "upstream_merge_verified": false,
+                            }
+                        }))
+                    }
                 }),
             )
             .route(
@@ -1012,15 +1149,9 @@ mod tests {
                         workspace_id: ws_id.clone(),
                         action: "push".into(),
                         repo_id: Some("repo_1".into()),
-                        repo_url: None,
-                        local_dir: None,
                         platform: Some("org_gitea".into()),
                         branch: Some("main".into()),
-                        target_branch: None,
-                        pr_id: None,
-                        pr_title: None,
-                        pr_description: None,
-                        worktree_card_id: None,
+                        ..Default::default()
                     },
                 },
             )
@@ -1028,7 +1159,7 @@ mod tests {
         assert!(!pushed_main.ok);
         assert_eq!(pushed_main.error.unwrap().code, ErrorCode::AuthScopeViolation);
 
-        // 2. PR create + approve/merge via org proxy
+        // 2. PR create + approve/merge via org proxy (verifies F02 field forwarding + honest status)
         let pr_c = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -1038,15 +1169,17 @@ mod tests {
                         workspace_id: ws_id.clone(),
                         action: "pr_create".into(),
                         repo_id: Some("repo_1".into()),
-                        repo_url: None,
-                        local_dir: None,
                         platform: Some("forgejo".into()), // compat read alias
                         branch: Some("feat/2d".into()),
                         target_branch: Some("main".into()),
-                        pr_id: None,
                         pr_title: Some("Add 2D".into()),
                         pr_description: Some("desc".into()),
-                        worktree_card_id: None,
+                        source_commit_sha: Some("1111aaaa".into()),
+                        target_commit_sha: Some("2222bbbb".into()),
+                        diff_sha256: Some("diff_sha_01".into()),
+                        upstream_pr_number: Some(42),
+                        merge_method: Some("squash".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -1055,7 +1188,33 @@ mod tests {
         let pr_data = pr_c.data.unwrap();
         assert_eq!(pr_data["platform"], "gitea");
         assert_eq!(pr_data["merge_request"]["mr_id"], "mr_101");
+        assert_eq!(pr_data["merge_request"]["source_commit_sha"], "1111aaaa");
+        assert_eq!(pr_data["merge_request"]["upstream_pr_number"], 42);
 
+        // 2a. Without upstream PR -> honest approved (merged_verified == false, never claims 已合并)
+        let pr_approved_only = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::GitRepoOperate {
+                    req: GitRepoOperateReq {
+                        workspace_id: ws_id.clone(),
+                        action: "pr_merge".into(),
+                        repo_id: Some("repo_1".into()),
+                        platform: Some("org_gitea".into()),
+                        pr_id: Some("mr_101".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(pr_approved_only.ok, "{:?}", pr_approved_only.error);
+        let approved_val = pr_approved_only.data.unwrap();
+        assert_eq!(approved_val["status"], "approved");
+        assert_eq!(approved_val["merged_verified"], false);
+        assert!(approved_val["message"].as_str().unwrap().contains("待仓库合并"));
+
+        // 2b. With upstream PR + commit/diff lock + operation id -> honest merged_verified
         let pr_m = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -1065,21 +1224,26 @@ mod tests {
                         workspace_id: ws_id.clone(),
                         action: "pr_merge".into(),
                         repo_id: Some("repo_1".into()),
-                        repo_url: None,
-                        local_dir: None,
                         platform: Some("org_gitea".into()),
-                        branch: None,
-                        target_branch: None,
                         pr_id: Some("mr_101".into()),
-                        pr_title: None,
-                        pr_description: None,
-                        worktree_card_id: None,
+                        upstream_pr_number: Some(42),
+                        merge_method: Some("squash".into()),
+                        expected_source_commit_sha: Some("1111aaaa".into()),
+                        expected_diff_sha256: Some("diff_sha_01".into()),
+                        merge_operation_id: Some("mop_test_01".into()),
+                        ..Default::default()
                     },
                 },
             )
             .await;
         assert!(pr_m.ok, "{:?}", pr_m.error);
-        assert_eq!(pr_m.data.unwrap()["merge_request"]["status"], "merged");
+        let m_val = pr_m.data.unwrap();
+        assert_eq!(m_val["status"], "merged_verified");
+        assert_eq!(m_val["merged_verified"], true);
+        assert_eq!(m_val["merged_commit_sha"], "deadbeef1234567890");
+        assert_eq!(m_val["merge_operation_id"], "mop_test_01");
+        assert_eq!(m_val["merge_request"]["expected_source_commit_sha_seen"], "1111aaaa");
+        assert_eq!(m_val["merge_request"]["expected_diff_sha256_seen"], "diff_sha_01");
 
         // 3. Reject `:latest` Gitea image; accept pinned MIT `gitea/gitea:1.22.6`; reject AgentMcp L3
         let bad_gitea = bus

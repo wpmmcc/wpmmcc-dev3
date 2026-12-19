@@ -7523,6 +7523,7 @@ mod tests {
                     pr_title: None,
                     pr_description: None,
                     worktree_card_id: None,
+                    ..Default::default()
                 },
             },
             CommandRequest::GitOrgGiteaDeploy {
@@ -8500,6 +8501,7 @@ mod tests {
                 pr_title: None,
                 pr_description: None,
                 worktree_card_id: None,
+                ..Default::default()
             },
         };
         assert_eq!(git_clone.permission_level(), PermissionLevel::L2ControlledEnv);
@@ -8520,6 +8522,7 @@ mod tests {
                     pr_title: None,
                     pr_description: None,
                     worktree_card_id: None,
+                    ..Default::default()
                 },
             };
             assert_eq!(git_merge.permission_level(), PermissionLevel::L3HumanOnly);

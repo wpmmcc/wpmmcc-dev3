@@ -16,7 +16,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use wpmmcc_protocol::{
     FadeAction, FadeOrgRole, GitPlatformAuth, OrgGitGrantRecord, OrgGitMergeRequestRecord,
@@ -33,6 +33,21 @@ use crate::{
 
 pub const PINNED_GITEA_IMAGE: &str = "gitea/gitea:1.22.6";
 
+pub const LEGACY_UNVERIFIED_NOTE: &str =
+    "旧记录待核对（缺少上游合并提交证据，不可自动触发生产发布）";
+
+const NO_UPSTREAM_MERGE_ERROR: &str =
+    "未配置上游仓库合并执行器或 PR 编号：已批准，待仓库合并";
+
+const NO_UPSTREAM_APPROVED_MSG: &str =
+    "已批准，待仓库合并（未配置上游合并执行器）";
+
+const MR_SELECT_COLS: &str = "mr_id, repo_id, title, description, source_branch, target_branch, \
+    author_member_id, status, approved_by_member_id, merged_at, created_at, updated_at, \
+    source_commit_sha, target_commit_sha, diff_sha256, COALESCE(policy_version, 1), \
+    merged_commit_sha, merge_method, upstream_pr_number, COALESCE(upstream_merge_verified, 0), \
+    merge_operation_id, COALESCE(legacy_unverified, 0), merge_error";
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpsertOrgGitRepoReq {
     #[serde(default)]
@@ -43,6 +58,8 @@ pub(crate) struct UpsertOrgGitRepoReq {
     pub platform: String,
     pub repo_name: String,
     pub remote_url: String,
+    #[serde(default)]
+    pub upstream_url: Option<String>,
     #[serde(default = "default_branch_main")]
     pub default_branch: String,
     #[serde(default)]
@@ -130,6 +147,18 @@ pub(crate) struct CreateMergeRequestReq {
     pub description: String,
     pub source_branch: String,
     pub target_branch: String,
+    #[serde(default)]
+    pub source_commit_sha: Option<String>,
+    #[serde(default)]
+    pub target_commit_sha: Option<String>,
+    #[serde(default)]
+    pub diff_sha256: Option<String>,
+    #[serde(default)]
+    pub policy_version: Option<u64>,
+    #[serde(default)]
+    pub merge_method: Option<String>,
+    #[serde(default)]
+    pub upstream_pr_number: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +169,52 @@ pub(crate) struct ApproveMergeRequestReq {
     pub execute_merge: bool,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub expected_source_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_target_commit_sha: Option<String>,
+    #[serde(default)]
+    pub expected_diff_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_policy_version: Option<u64>,
+    #[serde(default)]
+    pub verify_upstream_head: bool,
+    #[serde(default)]
+    pub merge_method: Option<String>,
+    #[serde(default)]
+    pub upstream_pr_number: Option<u64>,
+    #[serde(default)]
+    pub merge_operation_id: Option<String>,
+    #[serde(default)]
+    pub reconcile_only: bool,
+    #[serde(default)]
+    pub emergency_override: bool,
+    #[serde(default)]
+    pub emergency_reason: Option<String>,
+    #[serde(default)]
+    pub upstream_timeout_ms: Option<u64>,
+}
+
+impl Default for ApproveMergeRequestReq {
+    fn default() -> Self {
+        Self {
+            approve: true,
+            execute_merge: true,
+            note: None,
+            expected_source_commit_sha: None,
+            expected_target_commit_sha: None,
+            expected_diff_sha256: None,
+            expected_policy_version: None,
+            verify_upstream_head: false,
+            merge_method: None,
+            upstream_pr_number: None,
+            merge_operation_id: None,
+            reconcile_only: false,
+            emergency_override: false,
+            emergency_reason: None,
+            upstream_timeout_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,7 +357,238 @@ fn row_to_git_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<(OrgGitGrantRecor
     Ok((rec, branch_protection, require_merge_approval))
 }
 
+fn ensure_table_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    col_def: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("failed to inspect {table}: {e}"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("failed to read columns of {table}: {e}"))?
+        .filter_map(Result::ok)
+        .any(|name| name == col);
+    drop(stmt);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def};"))
+            .map_err(|e| format!("failed to add column {table}.{col}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotent F02 schema evolution for `org_git_merge_requests` and `org_git_repos`.
+/// Expands the legacy `CHECK (status IN ('open', 'approved', 'merged', 'rejected'))` constraint
+/// to support honest merge states while preserving all existing historical rows, and ensures all
+/// additive F02 columns exist via idempotent `ALTER TABLE ... ADD COLUMN`.
+pub(crate) fn init_git_proxy_tables(conn: &Connection) -> Result<(), String> {
+    ensure_table_column(conn, "org_git_repos", "upstream_url", "TEXT")?;
+
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'org_git_merge_requests'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("failed to inspect org_git_merge_requests DDL: {e}"))?;
+
+    match ddl {
+        None => {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS org_git_merge_requests (
+                     mr_id TEXT PRIMARY KEY,
+                     repo_id TEXT NOT NULL REFERENCES org_git_repos(repo_id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     source_branch TEXT NOT NULL,
+                     target_branch TEXT NOT NULL,
+                     author_member_id TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN (
+                         'open', 'pending', 'approved', 'merging', 'merged',
+                         'merged_verified', 'conflict', 'rejected', 'unverified_pending_reconcile'
+                     )),
+                     approved_by_member_id TEXT,
+                     merged_at TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     source_commit_sha TEXT,
+                     target_commit_sha TEXT,
+                     diff_sha256 TEXT,
+                     policy_version INTEGER DEFAULT 1,
+                     merged_commit_sha TEXT,
+                     merge_method TEXT,
+                     upstream_pr_number INTEGER,
+                     upstream_merge_verified INTEGER NOT NULL DEFAULT 0,
+                     merge_operation_id TEXT,
+                     legacy_unverified INTEGER NOT NULL DEFAULT 0,
+                     merge_error TEXT
+                 );",
+            )
+            .map_err(|e| format!("failed to create org_git_merge_requests: {e}"))?;
+        }
+        Some(sql) if !sql.contains("merged_verified") => {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(org_git_merge_requests)")
+                .map_err(|e| format!("failed to read org_git_merge_requests columns: {e}"))?;
+            let existing_cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| format!("failed to map org_git_merge_requests columns: {e}"))?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+
+            let allowed_cols: &[&str] = &[
+                "mr_id",
+                "repo_id",
+                "title",
+                "description",
+                "source_branch",
+                "target_branch",
+                "author_member_id",
+                "status",
+                "approved_by_member_id",
+                "merged_at",
+                "created_at",
+                "updated_at",
+                "source_commit_sha",
+                "target_commit_sha",
+                "diff_sha256",
+                "policy_version",
+                "merged_commit_sha",
+                "merge_method",
+                "upstream_pr_number",
+                "upstream_merge_verified",
+                "merge_operation_id",
+                "legacy_unverified",
+                "merge_error",
+            ];
+            let copy_cols: Vec<&str> = allowed_cols
+                .iter()
+                .copied()
+                .filter(|c| existing_cols.iter().any(|ec| ec == c))
+                .collect();
+            let col_list = copy_cols.join(", ");
+
+            conn.execute_batch("SAVEPOINT f02_mr_schema_migrate;")
+                .map_err(|e| format!("failed to start savepoint f02_mr_schema_migrate: {e}"))?;
+            let migrate_res = conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS org_git_merge_requests_f02_new;
+                 CREATE TABLE org_git_merge_requests_f02_new (
+                     mr_id TEXT PRIMARY KEY,
+                     repo_id TEXT NOT NULL REFERENCES org_git_repos(repo_id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     source_branch TEXT NOT NULL,
+                     target_branch TEXT NOT NULL,
+                     author_member_id TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN (
+                         'open', 'pending', 'approved', 'merging', 'merged',
+                         'merged_verified', 'conflict', 'rejected', 'unverified_pending_reconcile'
+                     )),
+                     approved_by_member_id TEXT,
+                     merged_at TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     source_commit_sha TEXT,
+                     target_commit_sha TEXT,
+                     diff_sha256 TEXT,
+                     policy_version INTEGER DEFAULT 1,
+                     merged_commit_sha TEXT,
+                     merge_method TEXT,
+                     upstream_pr_number INTEGER,
+                     upstream_merge_verified INTEGER NOT NULL DEFAULT 0,
+                     merge_operation_id TEXT,
+                     legacy_unverified INTEGER NOT NULL DEFAULT 0,
+                     merge_error TEXT
+                 );
+                 INSERT INTO org_git_merge_requests_f02_new ({col_list})
+                 SELECT {col_list} FROM org_git_merge_requests;
+                 DROP TABLE org_git_merge_requests;
+                 ALTER TABLE org_git_merge_requests_f02_new RENAME TO org_git_merge_requests;"
+            ));
+            if let Err(e) = migrate_res {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT f02_mr_schema_migrate;
+                     RELEASE SAVEPOINT f02_mr_schema_migrate;",
+                );
+                return Err(format!("failed to migrate org_git_merge_requests schema: {e}"));
+            }
+            conn.execute_batch("RELEASE SAVEPOINT f02_mr_schema_migrate;")
+                .map_err(|e| format!("failed to release savepoint f02_mr_schema_migrate: {e}"))?;
+        }
+        Some(_) => {}
+    }
+
+    for (col, def) in [
+        ("source_commit_sha", "TEXT"),
+        ("target_commit_sha", "TEXT"),
+        ("diff_sha256", "TEXT"),
+        ("policy_version", "INTEGER DEFAULT 1"),
+        ("merged_commit_sha", "TEXT"),
+        ("merge_method", "TEXT"),
+        ("upstream_pr_number", "INTEGER"),
+        ("upstream_merge_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("merge_operation_id", "TEXT"),
+        ("legacy_unverified", "INTEGER NOT NULL DEFAULT 0"),
+        ("merge_error", "TEXT"),
+    ] {
+        ensure_table_column(conn, "org_git_merge_requests", col, def)?;
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_org_git_mr_op_id
+         ON org_git_merge_requests(merge_operation_id);",
+    )
+    .map_err(|e| format!("failed to create idx_org_git_mr_op_id: {e}"))?;
+
+    Ok(())
+}
+
+fn normalize_merge_method(raw: Option<&str>) -> Result<String, String> {
+    let m = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("merge")
+        .to_ascii_lowercase();
+    if matches!(m.as_str(), "merge" | "squash" | "rebase") {
+        Ok(m)
+    } else {
+        Err(format!(
+            "不支持的合并方式 `{m}`（仅支持 merge, squash, rebase）"
+        ))
+    }
+}
+
+fn validate_optional_token_id(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => validate_safe_id(v, label).map(Some),
+    }
+}
+
 fn row_to_mr(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrgGitMergeRequestRecord> {
+    let status: String = r.get(7)?;
+    let pv: i64 = r.get(15)?;
+    let merged_commit_sha: Option<String> = r.get(16)?;
+    let upstream_pr_number: Option<u64> = r
+        .get::<_, Option<i64>>(18)?
+        .and_then(|v| (v > 0).then_some(v as u64));
+    let upstream_merge_verified: bool = r.get::<_, i64>(19)? != 0;
+    let stored_legacy_unverified: bool = r.get::<_, i64>(21)? != 0;
+    let has_merged_sha = merged_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let legacy_unverified = stored_legacy_unverified
+        || (status == "merged" && !upstream_merge_verified && !has_merged_sha);
+    let verification_note = if legacy_unverified {
+        Some(LEGACY_UNVERIFIED_NOTE.to_string())
+    } else {
+        None
+    };
     Ok(OrgGitMergeRequestRecord {
         mr_id: r.get(0)?,
         repo_id: r.get(1)?,
@@ -291,12 +597,586 @@ fn row_to_mr(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrgGitMergeRequestRecord
         source_branch: r.get(4)?,
         target_branch: r.get(5)?,
         author_member_id: r.get(6)?,
-        status: r.get(7)?,
+        status,
         approved_by_member_id: r.get(8)?,
         merged_at: r.get(9)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
+        source_commit_sha: r.get(12)?,
+        target_commit_sha: r.get(13)?,
+        diff_sha256: r.get(14)?,
+        policy_version: pv.max(1) as u64,
+        merged_commit_sha,
+        merge_method: r.get(17)?,
+        upstream_pr_number,
+        upstream_merge_verified,
+        merge_operation_id: r.get(20)?,
+        legacy_unverified,
+        merge_error: r.get(22)?,
+        verification_note,
     })
+}
+
+struct ZeroizingToken(String);
+
+impl ZeroizingToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingToken {
+    fn drop(&mut self) {
+        wipe_string_in_place(&mut self.0);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamRepoEndpoint {
+    platform: String,
+    api_base: String,
+    owner: String,
+    repo: String,
+    project_path: String,
+}
+
+fn percent_encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn redact_upstream_error(raw: &str, token: &str) -> String {
+    let mut s = raw.to_string();
+    if !token.is_empty() {
+        s = s.replace(token, "[REDACTED]");
+    }
+    for prefix in [
+        "ghp_",
+        "gho_",
+        "glpat-",
+        "Bearer ",
+        "PRIVATE-TOKEN:",
+        "token ",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
+            let end = s[start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                .map(|off| start + off)
+                .unwrap_or(s.len());
+            s.replace_range(start..end, "[REDACTED]");
+            search_from = start + "[REDACTED]".len();
+            if search_from >= s.len() {
+                break;
+            }
+        }
+    }
+    if s.len() > 512 {
+        let mut cut = 512;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("...[truncated]");
+    }
+    s
+}
+
+fn parse_upstream_repo_endpoint(
+    platform: &str,
+    repo_name: &str,
+    remote_url: &str,
+    explicit_upstream_url: Option<&str>,
+    vault_api_base: Option<&str>,
+) -> Option<UpstreamRepoEndpoint> {
+    if !matches!(platform, "gitea" | "github" | "gitlab") {
+        return None;
+    }
+    let effective_url = explicit_upstream_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(remote_url.trim());
+    if effective_url.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(effective_url).ok()?;
+    let host = parsed.host_str()?;
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => return None,
+    }
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{host}:{p}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+
+    let clean_repo_name = repo_name
+        .trim()
+        .trim_matches('/')
+        .trim_end_matches(".git");
+
+    let remote_parsed = reqwest::Url::parse(remote_url.trim()).ok();
+    let repo_source_path = remote_parsed
+        .as_ref()
+        .map(|u| u.path())
+        .unwrap_or(parsed.path())
+        .trim_matches('/')
+        .trim_end_matches(".git");
+
+    let is_api_path = |p: &str| {
+        let lower = p.to_ascii_lowercase();
+        lower == "api"
+            || lower.ends_with("/api")
+            || lower == "api/v1"
+            || lower.ends_with("/api/v1")
+            || lower == "api/v3"
+            || lower.ends_with("/api/v3")
+            || lower == "api/v4"
+            || lower.ends_with("/api/v4")
+    };
+
+    let mut path_segments: Vec<&str> = repo_source_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if path_segments.len() < 2 || is_api_path(repo_source_path) {
+        path_segments = clean_repo_name
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if path_segments.len() < 2 {
+        return None;
+    }
+
+    let (owner, repo, project_path, url_prefix) = if platform == "gitlab" {
+        let name_segs: Vec<&str> = clean_repo_name
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (proj, prefix) = if name_segs.len() >= 2
+            && path_segments.len() >= name_segs.len()
+            && path_segments[path_segments.len() - name_segs.len()..] == name_segs[..]
+        {
+            let pref_len = path_segments.len() - name_segs.len();
+            let pref = if pref_len > 0 {
+                format!("/{}", path_segments[..pref_len].join("/"))
+            } else {
+                String::new()
+            };
+            (name_segs.join("/"), pref)
+        } else {
+            (path_segments.join("/"), String::new())
+        };
+        let r = path_segments.last().copied().unwrap_or("").to_string();
+        let o = path_segments
+            .get(path_segments.len().saturating_sub(2))
+            .copied()
+            .unwrap_or("")
+            .to_string();
+        (o, r, proj, prefix)
+    } else {
+        let len = path_segments.len();
+        let r = path_segments[len - 1].to_string();
+        let o = path_segments[len - 2].to_string();
+        let pref = if len > 2 && !is_api_path(repo_source_path) {
+            format!("/{}", path_segments[..len - 2].join("/"))
+        } else {
+            String::new()
+        };
+        let proj = format!("{o}/{r}");
+        (o, r, proj, pref)
+    };
+
+    let api_base = if let Some(explicit_api) = vault_api_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_git_remote_url(explicit_api).ok()?;
+        explicit_api.trim_end_matches('/').to_string()
+    } else if let Some(up) = explicit_upstream_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && is_api_path(parsed.path().trim_matches('/'))
+    {
+        up.trim_end_matches('/').to_string()
+    } else {
+        match platform {
+            "gitea" => format!("{origin}{url_prefix}/api/v1"),
+            "github" => {
+                if host.eq_ignore_ascii_case("github.com") {
+                    "https://api.github.com".to_string()
+                } else if is_loopback {
+                    format!("{origin}{url_prefix}")
+                } else {
+                    format!("{origin}{url_prefix}/api/v3")
+                }
+            }
+            "gitlab" => format!("{origin}{url_prefix}/api/v4"),
+            _ => return None,
+        }
+    };
+
+    Some(UpstreamRepoEndpoint {
+        platform: platform.to_string(),
+        api_base,
+        owner,
+        repo,
+        project_path,
+    })
+}
+
+fn load_git_vault_token(
+    state: &OrgServerState,
+    conn: &Connection,
+    vault_secret_id: Option<&str>,
+) -> Result<Option<(ZeroizingToken, Option<String>)>, String> {
+    let Some(sid) = vault_secret_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT target_id, ciphertext_b64, nonce_b64
+             FROM org_vault_secrets
+             WHERE secret_id = ?1 AND scope_kind = 'git_platform'",
+            params![sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((target_id, ct, nonce)) = row else {
+        return Ok(None);
+    };
+    let env = decrypt_secret_envelope(state, sid, "git_platform", &target_id, &ct, &nonce)?;
+    let token_val = ["api_token", "token", "access_token", "pat", "private_token", "password"]
+        .iter()
+        .find_map(|k| {
+            env.secret_fields
+                .get(*k)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            env.secret_fields
+                .values()
+                .map(String::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let api_base_override = env
+        .metadata
+        .get("api_base_url")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    drop(env);
+    Ok(token_val.map(|t| (ZeroizingToken(t), api_base_override)))
+}
+
+fn build_upstream_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(timeout_ms.clamp(200, 30_000)))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("无法初始化上游 Git HTTP 客户端: {e}"))
+}
+
+fn apply_upstream_auth(
+    req: reqwest::RequestBuilder,
+    platform: &str,
+    token: &ZeroizingToken,
+) -> reqwest::RequestBuilder {
+    match platform {
+        "gitea" => req.header("Authorization", format!("token {}", token.as_str())),
+        "github" => req
+            .header("Authorization", format!("Bearer {}", token.as_str()))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "wpmmcc-org-server"),
+        "gitlab" => req.header("PRIVATE-TOKEN", token.as_str()),
+        _ => req,
+    }
+}
+
+async fn fetch_upstream_branch_head(
+    client: &reqwest::Client,
+    ep: &UpstreamRepoEndpoint,
+    token: &ZeroizingToken,
+    branch: &str,
+) -> Result<String, String> {
+    let enc_branch = percent_encode_segment(branch);
+    let url = match ep.platform.as_str() {
+        "gitea" | "github" => format!(
+            "{}/repos/{}/{}/branches/{}",
+            ep.api_base,
+            percent_encode_segment(&ep.owner),
+            percent_encode_segment(&ep.repo),
+            enc_branch
+        ),
+        "gitlab" => format!(
+            "{}/projects/{}/repository/branches/{}",
+            ep.api_base,
+            percent_encode_segment(&ep.project_path),
+            enc_branch
+        ),
+        other => return Err(format!("unsupported platform {other}")),
+    };
+    let resp = apply_upstream_auth(client.get(&url), &ep.platform, token)
+        .send()
+        .await
+        .map_err(|e| redact_upstream_error(&format!("查询上游分支 {branch} 失败: {e}"), token.as_str()))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(redact_upstream_error(
+            &format!("查询上游分支 {branch} 返回 HTTP {}: {body}", status.as_u16()),
+            token.as_str(),
+        ));
+    }
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|_| format!("上游分支 {branch} 响应不是合法 JSON"))?;
+    let sha = val["commit"]["sha"]
+        .as_str()
+        .or_else(|| val["commit"]["id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("上游分支 {branch} 响应缺少 commit sha"))?;
+    Ok(sha)
+}
+
+enum UpstreamMergeCallResult {
+    Accepted { merge_resp_sha: Option<String> },
+    Conflict(String),
+    AuthDenied(String),
+    TimeoutOrTransport(String),
+    OtherUnverified { status: u16, detail: String },
+}
+
+async fn execute_upstream_merge(
+    client: &reqwest::Client,
+    ep: &UpstreamRepoEndpoint,
+    token: &ZeroizingToken,
+    pr_number: u64,
+    merge_method: &str,
+    source_commit_sha: Option<&str>,
+    title: &str,
+) -> UpstreamMergeCallResult {
+    let req_builder = match ep.platform.as_str() {
+        "gitea" => {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{pr_number}/merge",
+                ep.api_base,
+                percent_encode_segment(&ep.owner),
+                percent_encode_segment(&ep.repo)
+            );
+            let mut payload = json!({
+                "Do": merge_method,
+                "MergeTitleField": title,
+            });
+            if let Some(sha) = source_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["head_commit_id"] = json!(sha);
+            }
+            apply_upstream_auth(client.post(&url), &ep.platform, token).json(&payload)
+        }
+        "github" => {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{pr_number}/merge",
+                ep.api_base,
+                percent_encode_segment(&ep.owner),
+                percent_encode_segment(&ep.repo)
+            );
+            let mut payload = json!({
+                "merge_method": merge_method,
+            });
+            if let Some(sha) = source_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["sha"] = json!(sha);
+            }
+            apply_upstream_auth(client.put(&url), &ep.platform, token).json(&payload)
+        }
+        "gitlab" => {
+            let url = format!(
+                "{}/projects/{}/merge_requests/{pr_number}/merge",
+                ep.api_base,
+                percent_encode_segment(&ep.project_path)
+            );
+            let mut payload = json!({
+                "squash": merge_method == "squash",
+            });
+            if let Some(sha) = source_commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+                payload["sha"] = json!(sha);
+            }
+            apply_upstream_auth(client.put(&url), &ep.platform, token).json(&payload)
+        }
+        other => {
+            return UpstreamMergeCallResult::OtherUnverified {
+                status: 400,
+                detail: format!("unsupported platform {other}"),
+            };
+        }
+    };
+
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return UpstreamMergeCallResult::TimeoutOrTransport(redact_upstream_error(
+                &format!("上游合并请求超时或网络异常: {e}"),
+                token.as_str(),
+            ));
+        }
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    let redacted = redact_upstream_error(&body, token.as_str());
+
+    if (200..300).contains(&status) {
+        let merge_resp_sha = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+            v["sha"]
+                .as_str()
+                .or_else(|| v["merge_commit_sha"].as_str())
+                .or_else(|| v["squash_commit_sha"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        UpstreamMergeCallResult::Accepted { merge_resp_sha }
+    } else if matches!(status, 401 | 403) {
+        UpstreamMergeCallResult::AuthDenied(format!(
+            "上游拒绝合并鉴权 (HTTP {status}): {redacted}"
+        ))
+    } else if matches!(status, 405 | 409 | 422) {
+        UpstreamMergeCallResult::Conflict(format!(
+            "上游报告合并冲突或不可合并 (HTTP {status}): {redacted}"
+        ))
+    } else {
+        UpstreamMergeCallResult::OtherUnverified {
+            status,
+            detail: format!("上游返回未确认状态 (HTTP {status}): {redacted}"),
+        }
+    }
+}
+
+enum UpstreamReadbackResult {
+    Verified {
+        merged_commit_sha: String,
+        target_branch_head_sha: String,
+    },
+    NotMerged,
+    UnverifiedError(String),
+}
+
+async fn readback_verify_upstream_merge(
+    client: &reqwest::Client,
+    ep: &UpstreamRepoEndpoint,
+    token: &ZeroizingToken,
+    pr_number: u64,
+    target_branch: &str,
+    merge_resp_sha: Option<&str>,
+) -> UpstreamReadbackResult {
+    let pr_url = match ep.platform.as_str() {
+        "gitea" | "github" => format!(
+            "{}/repos/{}/{}/pulls/{pr_number}",
+            ep.api_base,
+            percent_encode_segment(&ep.owner),
+            percent_encode_segment(&ep.repo)
+        ),
+        "gitlab" => format!(
+            "{}/projects/{}/merge_requests/{pr_number}",
+            ep.api_base,
+            percent_encode_segment(&ep.project_path)
+        ),
+        other => return UpstreamReadbackResult::UnverifiedError(format!("unsupported platform {other}")),
+    };
+
+    let pr_resp = match apply_upstream_auth(client.get(&pr_url), &ep.platform, token)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return UpstreamReadbackResult::UnverifiedError(redact_upstream_error(
+                &format!("回读上游 PR #{pr_number} 失败: {e}"),
+                token.as_str(),
+            ));
+        }
+    };
+    let pr_status = pr_resp.status();
+    let pr_body = pr_resp.text().await.unwrap_or_default();
+    if !pr_status.is_success() {
+        return UpstreamReadbackResult::UnverifiedError(redact_upstream_error(
+            &format!(
+                "回读上游 PR #{pr_number} 返回 HTTP {}: {pr_body}",
+                pr_status.as_u16()
+            ),
+            token.as_str(),
+        ));
+    }
+    let pr_json: Value = match serde_json::from_str(&pr_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return UpstreamReadbackResult::UnverifiedError(
+                "回读上游 PR 响应不是合法 JSON".to_string(),
+            );
+        }
+    };
+
+    let pr_is_merged = match ep.platform.as_str() {
+        "gitlab" => pr_json["state"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("merged")),
+        _ => pr_json["merged"].as_bool().unwrap_or(false),
+    };
+    if !pr_is_merged {
+        return UpstreamReadbackResult::NotMerged;
+    }
+
+    let pr_merge_sha = pr_json["merge_commit_sha"]
+        .as_str()
+        .or_else(|| pr_json["squash_commit_sha"].as_str())
+        .or_else(|| pr_json["sha"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let target_branch_head_sha = match fetch_upstream_branch_head(client, ep, token, target_branch).await {
+        Ok(sha) => sha,
+        Err(e) => return UpstreamReadbackResult::UnverifiedError(e),
+    };
+
+    let verified_sha = pr_merge_sha
+        .or_else(|| {
+            merge_resp_sha
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| target_branch_head_sha.clone());
+
+    if verified_sha.trim().is_empty() {
+        return UpstreamReadbackResult::UnverifiedError(
+            "上游未返回有效的合并提交 SHA".to_string(),
+        );
+    }
+
+    UpstreamReadbackResult::Verified {
+        merged_commit_sha: verified_sha,
+        target_branch_head_sha,
+    }
 }
 
 pub(crate) async fn list_git_repos(
@@ -355,6 +1235,9 @@ pub(crate) async fn upsert_git_repo(
     let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法开启 Git 仓库事务");
     };
+    if let Err(e) = init_git_proxy_tables(&conn) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e);
+    }
     let caller = match authenticate_caller(&state, &conn, &headers) {
         Ok(c) => c,
         Err(r) => return r,
@@ -392,6 +1275,18 @@ pub(crate) async fn upsert_git_repo(
     let remote_url = match validate_git_remote_url(&req.remote_url) {
         Ok(u) => u,
         Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_REMOTE_URL", msg),
+    };
+    let upstream_url = match req
+        .upstream_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_git_remote_url(raw) {
+            Ok(u) => Some(u),
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_UPSTREAM_URL", msg),
+        },
+        None => None,
     };
     let default_branch = match validate_branch_name(&req.default_branch) {
         Ok(b) => b,
@@ -454,14 +1349,15 @@ pub(crate) async fn upsert_git_repo(
     let prot_json = serde_json::to_string(&protected_branches).unwrap();
     if let Err(e) = conn.execute(
         "INSERT INTO org_git_repos
-            (repo_id, organization_id, provider_kind, platform, repo_name, remote_url, default_branch,
+            (repo_id, organization_id, provider_kind, platform, repo_name, remote_url, upstream_url, default_branch,
              protected_branches_json, require_merge_approval, vault_secret_id, host_id, created_by, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(repo_id) DO UPDATE SET
             provider_kind = excluded.provider_kind,
             platform = excluded.platform,
             repo_name = excluded.repo_name,
             remote_url = excluded.remote_url,
+            upstream_url = excluded.upstream_url,
             default_branch = excluded.default_branch,
             protected_branches_json = excluded.protected_branches_json,
             require_merge_approval = excluded.require_merge_approval,
@@ -475,6 +1371,7 @@ pub(crate) async fn upsert_git_repo(
             platform,
             repo_name,
             remote_url,
+            upstream_url,
             default_branch,
             prot_json,
             i64::from(req.require_merge_approval),
@@ -1115,6 +2012,9 @@ pub(crate) async fn list_git_merge_requests(
     Query(q): Query<ListMergeRequestsQuery>,
 ) -> ApiResp {
     let conn = state.conn.lock().expect("db");
+    if let Err(e) = init_git_proxy_tables(&conn) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e);
+    }
     let caller = match authenticate_caller(&state, &conn, &headers) {
         Ok(c) => c,
         Err(r) => return r,
@@ -1124,11 +2024,10 @@ pub(crate) async fn list_git_merge_requests(
         return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权查看合并请求");
     }
 
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT mr_id, repo_id, title, description, source_branch, target_branch, author_member_id,
-                status, approved_by_member_id, merged_at, created_at, updated_at
-         FROM org_git_merge_requests ORDER BY updated_at DESC, mr_id ASC",
-    ) else {
+    let query = format!(
+        "SELECT {MR_SELECT_COLS} FROM org_git_merge_requests ORDER BY updated_at DESC, mr_id ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&query) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法查询合并请求");
     };
     let rows: Vec<OrgGitMergeRequestRecord> = match stmt.query_map([], row_to_mr) {
@@ -1165,6 +2064,9 @@ pub(crate) async fn create_git_merge_request(
     let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法开启 MR 事务");
     };
+    if let Err(e) = init_git_proxy_tables(&conn) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e);
+    }
     let caller = match authenticate_caller(&state, &conn, &headers) {
         Ok(c) => c,
         Err(r) => return r,
@@ -1224,12 +2126,53 @@ pub(crate) async fn create_git_merge_request(
         );
     }
 
+    let source_commit_sha =
+        match validate_optional_token_id(req.source_commit_sha.as_deref(), "source_commit_sha") {
+            Ok(v) => v,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_COMMIT_SHA", msg),
+        };
+    let target_commit_sha =
+        match validate_optional_token_id(req.target_commit_sha.as_deref(), "target_commit_sha") {
+            Ok(v) => v,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_COMMIT_SHA", msg),
+        };
+    let diff_sha256 = match validate_optional_token_id(req.diff_sha256.as_deref(), "diff_sha256") {
+        Ok(v) => v,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_DIFF_SHA256", msg),
+    };
+    let merge_method = if req.merge_method.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        match normalize_merge_method(req.merge_method.as_deref()) {
+            Ok(m) => Some(m),
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_MERGE_METHOD", msg),
+        }
+    } else {
+        None
+    };
+    let upstream_pr_number = req.upstream_pr_number.filter(|&n| n > 0);
+    let org_policy_version: u64 = conn
+        .query_row(
+            "SELECT COALESCE(policy_version, 1) FROM org_singleton WHERE singleton_id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1)
+        .max(1) as u64;
+    let policy_version = req
+        .policy_version
+        .filter(|&v| v > 0)
+        .unwrap_or(org_policy_version);
+
     let mr_id = format!("omr_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = state.now_rfc3339();
     if let Err(e) = conn.execute(
         "INSERT INTO org_git_merge_requests
-            (mr_id, repo_id, title, description, source_branch, target_branch, author_member_id, status, approved_by_member_id, merged_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL, NULL, ?8, ?8)",
+            (mr_id, repo_id, title, description, source_branch, target_branch, author_member_id,
+             status, approved_by_member_id, merged_at, created_at, updated_at,
+             source_commit_sha, target_commit_sha, diff_sha256, policy_version,
+             merged_commit_sha, merge_method, upstream_pr_number, upstream_merge_verified,
+             merge_operation_id, legacy_unverified, merge_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, NULL, ?8, ?8,
+                 ?9, ?10, ?11, ?12, NULL, ?13, ?14, 0, NULL, 0, NULL)",
         params![
             mr_id,
             repo_id,
@@ -1239,6 +2182,12 @@ pub(crate) async fn create_git_merge_request(
             target_branch,
             caller.member.member_id,
             now,
+            source_commit_sha,
+            target_commit_sha,
+            diff_sha256,
+            policy_version as i64,
+            merge_method,
+            upstream_pr_number.map(|n| n as i64),
         ],
     ) {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
@@ -1250,7 +2199,11 @@ pub(crate) async fn create_git_merge_request(
         "git.mr_create",
         &mr_id,
         "allow",
-        format!("repo={repo_id}, {source_branch} -> {target_branch}"),
+        format!(
+            "repo={repo_id}, {source_branch} -> {target_branch}, source_sha={}, pr={:?}",
+            source_commit_sha.as_deref().unwrap_or(""),
+            upstream_pr_number
+        ),
     ) {
         return r;
     }
@@ -1266,13 +2219,56 @@ pub(crate) async fn create_git_merge_request(
         source_branch,
         target_branch,
         author_member_id: caller.member.member_id,
-        status: "open".to_string(),
+        status: "pending".to_string(),
         approved_by_member_id: None,
         merged_at: None,
         created_at: now.clone(),
         updated_at: now,
+        source_commit_sha,
+        target_commit_sha,
+        diff_sha256,
+        policy_version,
+        merged_commit_sha: None,
+        merge_method,
+        upstream_pr_number,
+        upstream_merge_verified: false,
+        merge_operation_id: None,
+        legacy_unverified: false,
+        merge_error: None,
+        verification_note: None,
     };
     ok_json(json!({ "ok": true, "merge_request": mr }))
+}
+
+struct RepoMergeContext {
+    platform: String,
+    repo_name: String,
+    remote_url: String,
+    upstream_url: Option<String>,
+    protected_branches: Vec<String>,
+    require_merge_approval: bool,
+    vault_secret_id: Option<String>,
+}
+
+fn load_mr_by_id(conn: &Connection, mr_id: &str) -> Result<Option<OrgGitMergeRequestRecord>, String> {
+    let sql = format!("SELECT {MR_SELECT_COLS} FROM org_git_merge_requests WHERE mr_id = ?1");
+    conn.query_row(&sql, params![mr_id], row_to_mr)
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn stale_review_err(field: &str, expected: Value, actual: Value) -> ApiResp {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "ok": false,
+            "code": "REVIEW_DIFF_STALE",
+            "error": format!("审阅快照已过时（{field} 不匹配），请重新审阅最新差异后再批准"),
+            "field": field,
+            "expected": expected,
+            "actual": actual,
+        })),
+    )
 }
 
 pub(crate) async fn approve_git_merge_request(
@@ -1281,118 +2277,1322 @@ pub(crate) async fn approve_git_merge_request(
     AxumPath(mr_id): AxumPath<String>,
     body: Option<Json<ApproveMergeRequestReq>>,
 ) -> ApiResp {
-    let req = body
-        .map(|Json(v)| v)
-        .unwrap_or(ApproveMergeRequestReq {
-            approve: true,
-            execute_merge: true,
-            note: None,
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+
+    let requested_merge_method =
+        if req.merge_method.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            match normalize_merge_method(req.merge_method.as_deref()) {
+                Ok(m) => Some(m),
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_MERGE_METHOD", msg),
+            }
+        } else {
+            None
+        };
+    let req_op_id =
+        match validate_optional_token_id(req.merge_operation_id.as_deref(), "merge_operation_id") {
+            Ok(v) => v,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_MERGE_OPERATION_ID", msg),
+        };
+    let timeout_ms = req.upstream_timeout_ms.unwrap_or(15_000).clamp(200, 30_000);
+
+    enum Phase1Plan {
+        Immediate(ApiResp),
+        VerifyHeadOnly {
+            caller_id: String,
+            mr: OrgGitMergeRequestRecord,
+            endpoint: UpstreamRepoEndpoint,
+            token: ZeroizingToken,
+            expected_source_sha: Option<String>,
+            expected_target_sha: Option<String>,
+            emergency_reason: Option<String>,
+        },
+        ReconcileFirst {
+            caller_id: String,
+            mr: OrgGitMergeRequestRecord,
+            endpoint: UpstreamRepoEndpoint,
+            token: ZeroizingToken,
+            pr_number: u64,
+            op_id: String,
+            merge_method: String,
+            reconcile_only: bool,
+            verify_head_before_retry: bool,
+            expected_source_sha: Option<String>,
+            expected_target_sha: Option<String>,
+            emergency_reason: Option<String>,
+        },
+        ExecuteUpstreamMerge {
+            caller_id: String,
+            mr: OrgGitMergeRequestRecord,
+            endpoint: UpstreamRepoEndpoint,
+            token: ZeroizingToken,
+            pr_number: u64,
+            op_id: String,
+            merge_method: String,
+            verify_head_first: bool,
+            expected_source_sha: Option<String>,
+            expected_target_sha: Option<String>,
+            emergency_reason: Option<String>,
+        },
+    }
+
+    // Phase 1: Validate auth, permissions, self-approval, stale review lock & prepare state (DB lock dropped before any .await!).
+    let plan = {
+        let mut db = state.conn.lock().expect("db");
+        let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法开启 MR 审批事务");
+        };
+        if let Err(e) = init_git_proxy_tables(&conn) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e);
+        }
+        let caller = match authenticate_caller(&state, &conn, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::GitManage, false) {
+            return r;
+        }
+
+        let mut mr = match load_mr_by_id(&conn, &mr_id) {
+            Ok(Some(m)) => m,
+            Ok(None) => return err_json(StatusCode::NOT_FOUND, "MR_NOT_FOUND", "合并请求不存在"),
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e),
+        };
+
+        let repo_opt: Option<RepoMergeContext> = conn
+            .query_row(
+                "SELECT platform, repo_name, remote_url, upstream_url, protected_branches_json,
+                        require_merge_approval, vault_secret_id
+                 FROM org_git_repos WHERE repo_id = ?1",
+                params![mr.repo_id],
+                |r| {
+                    let prot_raw: String = r.get(4)?;
+                    let protected_branches: Vec<String> =
+                        serde_json::from_str(&prot_raw).unwrap_or_else(|_| {
+                            vec!["main".to_string(), "master".to_string()]
+                        });
+                    Ok(RepoMergeContext {
+                        platform: r.get(0)?,
+                        repo_name: r.get(1)?,
+                        remote_url: r.get(2)?,
+                        upstream_url: r.get(3)?,
+                        protected_branches,
+                        require_merge_approval: r.get::<_, i64>(5)? != 0,
+                        vault_secret_id: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some(repo_ctx) = repo_opt else {
+            return err_json(StatusCode::NOT_FOUND, "GIT_REPO_NOT_FOUND", "关联的组织 Git 仓库不存在");
+        };
+
+        let grants = load_active_git_grants(
+            &conn,
+            &mr.repo_id,
+            &caller.member.member_id,
+            caller.member.department_id.as_deref(),
+        )
+        .unwrap_or_default();
+        let is_reviewer = is_git_admin(caller.member.role)
+            || grants
+                .iter()
+                .any(|g| g.can_approve_merge || g.access_mode == "maintainer");
+
+        if !is_reviewer {
+            let _ = state.write_audit_checked(
+                &conn,
+                &caller.member.member_id,
+                "git.mr_approve",
+                &mr_id,
+                "deny",
+                "member lacks merge approval permission",
+            );
+            let _ = conn.commit();
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_GIT_APPROVAL_DENIED",
+                "仅仓库管理员或指定审阅人可审批并合并该请求",
+            );
+        }
+
+        // Idempotent replay check: if already merged_verified with matching merge_operation_id (or reconcile_only), return without re-merging!
+        if mr.status == "merged_verified" && mr.upstream_merge_verified {
+            let same_op = req_op_id
+                .as_deref()
+                .is_some_and(|op| mr.merge_operation_id.as_deref() == Some(op));
+            if same_op || req.reconcile_only {
+                return ok_json(json!({
+                    "ok": true,
+                    "idempotent_replay": true,
+                    "merged_verified": true,
+                    "status": "merged_verified",
+                    "merged_commit_sha": mr.merged_commit_sha,
+                    "merge_operation_id": mr.merge_operation_id,
+                    "message": "该合并操作已核实完成（幂等返回，未重复合并）",
+                    "merge_request": mr,
+                }));
+            }
+            return err_json(
+                StatusCode::CONFLICT,
+                "MR_ALREADY_FINAL",
+                "合并请求已完成上游合并核验 (`merged_verified`)",
+            );
+        }
+        if matches!(mr.status.as_str(), "merged" | "rejected") {
+            return err_json(
+                StatusCode::CONFLICT,
+                "MR_ALREADY_FINAL",
+                format!("合并请求已处于终态 `{}`", mr.status),
+            );
+        }
+        if mr.status == "merging" && !req.reconcile_only {
+            let same_op = req_op_id
+                .as_deref()
+                .is_some_and(|op| mr.merge_operation_id.as_deref() == Some(op));
+            if !same_op {
+                return err_json(
+                    StatusCode::CONFLICT,
+                    "MERGE_IN_PROGRESS",
+                    "合并操作正在执行中，请携带原 merge_operation_id 或 reconcile_only=true 对账",
+                );
+            }
+        }
+
+        let effective_merge_method = requested_merge_method
+            .clone()
+            .or_else(|| mr.merge_method.clone())
+            .unwrap_or_else(|| "merge".to_string());
+        let effective_pr_number = req
+            .upstream_pr_number
+            .filter(|&n| n > 0)
+            .or(mr.upstream_pr_number);
+
+        // Protected branch self-approval guard + Owner/Admin emergency override
+        let mut emergency_override_reason: Option<String> = None;
+        if req.approve && !req.reconcile_only && mr.author_member_id == caller.member.member_id {
+            let is_protected_target = repo_ctx
+                .protected_branches
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&mr.target_branch))
+                || matches!(mr.target_branch.to_ascii_lowercase().as_str(), "main" | "master");
+
+            if is_protected_target {
+                if req.emergency_override {
+                    if !is_git_admin(caller.member.role) {
+                        let _ = state.write_audit_checked(
+                            &conn,
+                            &caller.member.member_id,
+                            "git.mr_approve",
+                            &mr_id,
+                            "deny",
+                            "non-admin attempted emergency_override on protected branch",
+                        );
+                        let _ = conn.commit();
+                        return err_json(
+                            StatusCode::FORBIDDEN,
+                            "ORG_GIT_SELF_APPROVAL_DENIED",
+                            "仅组织所有者或管理员可在受保护分支使用 emergency_override 紧急例外",
+                        );
+                    }
+                    let reason = req.emergency_reason.as_deref().map(str::trim).unwrap_or("");
+                    if reason.len() < 4 {
+                        return err_json(
+                            StatusCode::BAD_REQUEST,
+                            "EMERGENCY_REASON_REQUIRED",
+                            "受保护分支紧急自审例外必须填写至少 4 字符的 emergency_reason",
+                        );
+                    }
+                    emergency_override_reason = Some(reason.to_string());
+                } else {
+                    let _ = state.write_audit_checked(
+                        &conn,
+                        &caller.member.member_id,
+                        "git.mr_approve",
+                        &mr_id,
+                        "deny",
+                        format!(
+                            "blocked self-approval on protected branch `{}`",
+                            mr.target_branch
+                        ),
+                    );
+                    let _ = conn.commit();
+                    return err_json(
+                        StatusCode::FORBIDDEN,
+                        "ORG_GIT_SELF_APPROVAL_DENIED",
+                        format!(
+                            "受保护分支 `{}` 禁止作者自审自合；管理员紧急例外需显式提供 emergency_override=true 与 emergency_reason",
+                            mr.target_branch
+                        ),
+                    );
+                }
+            } else if repo_ctx.require_merge_approval
+                && !is_git_admin(caller.member.role)
+                && grants.iter().any(|g| g.require_merge_approval)
+            {
+                let _ = state.write_audit_checked(
+                    &conn,
+                    &caller.member.member_id,
+                    "git.mr_approve",
+                    &mr_id,
+                    "deny",
+                    "self-approval denied by merge approval policy",
+                );
+                let _ = conn.commit();
+                return err_json(
+                    StatusCode::FORBIDDEN,
+                    "ORG_GIT_SELF_APPROVAL_DENIED",
+                    "合并审批策略禁止作者自审自合，请由其他审阅人或管理员审批",
+                );
+            }
+        }
+
+        // Handle explicit rejection
+        if !req.approve && !req.reconcile_only {
+            let now = state.now_rfc3339();
+            mr.status = "rejected".to_string();
+            mr.approved_by_member_id = Some(caller.member.member_id.clone());
+            mr.upstream_merge_verified = false;
+            mr.merge_error = req
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            mr.updated_at = now.clone();
+            if let Err(e) = conn.execute(
+                "UPDATE org_git_merge_requests
+                 SET status = 'rejected', approved_by_member_id = ?1, upstream_merge_verified = 0,
+                     merge_error = ?2, updated_at = ?3
+                 WHERE mr_id = ?4",
+                params![mr.approved_by_member_id, mr.merge_error, mr.updated_at, mr.mr_id],
+            ) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
+            }
+            if let Err(r) = state.write_audit_checked(
+                &conn,
+                &caller.member.member_id,
+                "git.mr_approve",
+                &mr.mr_id,
+                "allow",
+                format!(
+                    "repo={}, status=rejected, note={}",
+                    mr.repo_id,
+                    req.note.as_deref().unwrap_or("")
+                ),
+            ) {
+                return r;
+            }
+            if conn.commit().is_err() {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 MR 拒绝失败");
+            }
+            return ok_json(json!({
+                "ok": true,
+                "merged_verified": false,
+                "status": "rejected",
+                "message": "已拒绝该合并请求",
+                "merge_request": mr,
+            }));
+        }
+
+        // Stale review diff / commit / policy version lock
+        let is_reconcile_flow = req.reconcile_only
+            || matches!(mr.status.as_str(), "unverified_pending_reconcile" | "merging");
+        if !is_reconcile_flow {
+            if let Some(exp_src) = req
+                .expected_source_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && mr.source_commit_sha.as_deref().map(str::trim) != Some(exp_src)
+            {
+                let _ = state.write_audit_checked(
+                    &conn,
+                    &caller.member.member_id,
+                    "git.mr_approve",
+                    &mr.mr_id,
+                    "deny",
+                    format!(
+                        "REVIEW_DIFF_STALE source_commit_sha expected={exp_src} actual={:?}",
+                        mr.source_commit_sha
+                    ),
+                );
+                let _ = conn.commit();
+                return stale_review_err(
+                    "source_commit_sha",
+                    json!(exp_src),
+                    json!(mr.source_commit_sha),
+                );
+            }
+            if let Some(exp_tgt) = req
+                .expected_target_commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && mr.target_commit_sha.as_deref().map(str::trim) != Some(exp_tgt)
+            {
+                let _ = state.write_audit_checked(
+                    &conn,
+                    &caller.member.member_id,
+                    "git.mr_approve",
+                    &mr.mr_id,
+                    "deny",
+                    format!(
+                        "REVIEW_DIFF_STALE target_commit_sha expected={exp_tgt} actual={:?}",
+                        mr.target_commit_sha
+                    ),
+                );
+                let _ = conn.commit();
+                return stale_review_err(
+                    "target_commit_sha",
+                    json!(exp_tgt),
+                    json!(mr.target_commit_sha),
+                );
+            }
+            if let Some(exp_diff) = req
+                .expected_diff_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && mr.diff_sha256.as_deref().map(str::trim) != Some(exp_diff)
+            {
+                let _ = state.write_audit_checked(
+                    &conn,
+                    &caller.member.member_id,
+                    "git.mr_approve",
+                    &mr.mr_id,
+                    "deny",
+                    format!(
+                        "REVIEW_DIFF_STALE diff_sha256 expected={exp_diff} actual={:?}",
+                        mr.diff_sha256
+                    ),
+                );
+                let _ = conn.commit();
+                return stale_review_err("diff_sha256", json!(exp_diff), json!(mr.diff_sha256));
+            }
+            if let Some(exp_pv) = req.expected_policy_version {
+                let current_org_pv: u64 = conn
+                    .query_row(
+                        "SELECT COALESCE(policy_version, 1) FROM org_singleton WHERE singleton_id = 1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(1)
+                    .max(1) as u64;
+                if exp_pv != mr.policy_version || current_org_pv > mr.policy_version.max(exp_pv) {
+                    let actual_pv = if exp_pv != mr.policy_version {
+                        mr.policy_version
+                    } else {
+                        current_org_pv
+                    };
+                    let _ = state.write_audit_checked(
+                        &conn,
+                        &caller.member.member_id,
+                        "git.mr_approve",
+                        &mr.mr_id,
+                        "deny",
+                        format!(
+                            "REVIEW_DIFF_STALE policy_version expected={exp_pv} actual={actual_pv}"
+                        ),
+                    );
+                    let _ = conn.commit();
+                    return stale_review_err("policy_version", json!(exp_pv), json!(actual_pv));
+                }
+            }
+        }
+
+        // Decrypt vault credential in-memory if configured
+        let vault_cred = match load_git_vault_token(&state, &conn, repo_ctx.vault_secret_id.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_DECRYPT_FAILED", e);
+            }
+        };
+        let upstream_endpoint_and_token = vault_cred.and_then(|(tok, api_override)| {
+            parse_upstream_repo_endpoint(
+                &repo_ctx.platform,
+                &repo_ctx.repo_name,
+                &repo_ctx.remote_url,
+                repo_ctx.upstream_url.as_deref(),
+                api_override.as_deref(),
+            )
+            .map(|ep| (ep, tok))
         });
 
+        let expected_source_sha = req
+            .expected_source_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| mr.source_commit_sha.clone());
+        let expected_target_sha = req
+            .expected_target_commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| mr.target_commit_sha.clone());
+
+        // Reconcile path when reconcile_only=true or MR is in unverified_pending_reconcile / merging
+        if is_reconcile_flow {
+            if !req.reconcile_only
+                && let (Some(existing), Some(passed)) =
+                    (mr.merge_operation_id.as_deref(), req_op_id.as_deref())
+                && existing != passed
+            {
+                return err_json(
+                    StatusCode::CONFLICT,
+                    "MERGE_OPERATION_ID_MISMATCH",
+                    format!(
+                        "当前合并请求存在待对账操作 `{existing}`，请使用原 merge_operation_id 对账"
+                    ),
+                );
+            }
+            let Some((endpoint, token)) = upstream_endpoint_and_token else {
+                return err_json(
+                    StatusCode::CONFLICT,
+                    "UPSTREAM_EXECUTOR_NOT_CONFIGURED",
+                    "未配置上游仓库合并执行器，无法执行上游状态对账",
+                );
+            };
+            let Some(pr_number) = effective_pr_number else {
+                return err_json(
+                    StatusCode::CONFLICT,
+                    "UPSTREAM_PR_REQUIRED",
+                    "缺少 upstream_pr_number，无法执行上游状态对账",
+                );
+            };
+            let op_id = mr
+                .merge_operation_id
+                .clone()
+                .or(req_op_id)
+                .unwrap_or_else(|| format!("mop_{}", &Uuid::new_v4().simple().to_string()[..16]));
+            Phase1Plan::ReconcileFirst {
+                caller_id: caller.member.member_id,
+                mr,
+                endpoint,
+                token,
+                pr_number,
+                op_id,
+                merge_method: effective_merge_method,
+                reconcile_only: req.reconcile_only,
+                verify_head_before_retry: req.verify_upstream_head,
+                expected_source_sha,
+                expected_target_sha,
+                emergency_reason: emergency_override_reason,
+            }
+        } else if !req.execute_merge {
+            // Approve without executing upstream merge
+            if req.verify_upstream_head
+                && let Some((endpoint, token)) = upstream_endpoint_and_token
+            {
+                Phase1Plan::VerifyHeadOnly {
+                    caller_id: caller.member.member_id,
+                    mr,
+                    endpoint,
+                    token,
+                    expected_source_sha,
+                    expected_target_sha,
+                    emergency_reason: emergency_override_reason,
+                }
+            } else {
+                let now = state.now_rfc3339();
+                mr.status = "approved".to_string();
+                mr.approved_by_member_id = Some(caller.member.member_id.clone());
+                mr.upstream_merge_verified = false;
+                mr.merge_error = None;
+                mr.updated_at = now.clone();
+                if let Err(e) = conn.execute(
+                    "UPDATE org_git_merge_requests
+                     SET status = 'approved', approved_by_member_id = ?1, upstream_merge_verified = 0,
+                         merge_error = NULL, updated_at = ?2
+                     WHERE mr_id = ?3",
+                    params![mr.approved_by_member_id, mr.updated_at, mr.mr_id],
+                ) {
+                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
+                }
+                if let Some(ref reason) = emergency_override_reason
+                    && let Err(r) = state.write_audit_checked(
+                        &conn,
+                        &caller.member.member_id,
+                        "git.mr_emergency_override",
+                        &mr.mr_id,
+                        "allow",
+                        format!(
+                            "repo={}, target_branch={}, reason={reason}",
+                            mr.repo_id, mr.target_branch
+                        ),
+                    )
+                {
+                    return r;
+                }
+                if let Err(r) = state.write_audit_checked(
+                    &conn,
+                    &caller.member.member_id,
+                    "git.mr_approve",
+                    &mr.mr_id,
+                    "allow",
+                    format!(
+                        "repo={}, status=approved, execute_merge=false, note={}",
+                        mr.repo_id,
+                        req.note.as_deref().unwrap_or("")
+                    ),
+                ) {
+                    return r;
+                }
+                if conn.commit().is_err() {
+                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 MR 审批失败");
+                }
+                Phase1Plan::Immediate(ok_json(json!({
+                    "ok": true,
+                    "merged_verified": false,
+                    "status": "approved",
+                    "message": "已批准，待仓库合并",
+                    "merge_request": mr,
+                })))
+            }
+        } else {
+            // req.execute_merge == true
+            // CRITICAL F02 FIX: If NO real upstream Git host + PR + vault credential is configured,
+            // NEVER set status="merged" or merged_at! Stay honestly in status="approved".
+            match (upstream_endpoint_and_token, effective_pr_number) {
+                (Some((endpoint, token)), Some(pr_number)) => {
+                    let op_id = req_op_id
+                        .or_else(|| mr.merge_operation_id.clone())
+                        .unwrap_or_else(|| {
+                            format!("mop_{}", &Uuid::new_v4().simple().to_string()[..16])
+                        });
+                    if !req.verify_upstream_head {
+                        // Persist status='merging' BEFORE calling upstream API!
+                        let now = state.now_rfc3339();
+                        mr.status = "merging".to_string();
+                        mr.approved_by_member_id = Some(caller.member.member_id.clone());
+                        mr.merge_method = Some(effective_merge_method.clone());
+                        mr.upstream_pr_number = Some(pr_number);
+                        mr.merge_operation_id = Some(op_id.clone());
+                        mr.upstream_merge_verified = false;
+                        mr.merge_error = None;
+                        mr.updated_at = now.clone();
+                        if let Err(e) = conn.execute(
+                            "UPDATE org_git_merge_requests
+                             SET status = 'merging', approved_by_member_id = ?1, merge_method = ?2,
+                                 upstream_pr_number = ?3, merge_operation_id = ?4,
+                                 upstream_merge_verified = 0, merge_error = NULL, updated_at = ?5
+                             WHERE mr_id = ?6",
+                            params![
+                                mr.approved_by_member_id,
+                                mr.merge_method,
+                                pr_number as i64,
+                                op_id,
+                                mr.updated_at,
+                                mr.mr_id,
+                            ],
+                        ) {
+                            return err_json(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "GIT_STORAGE",
+                                e.to_string(),
+                            );
+                        }
+                        if let Some(ref reason) = emergency_override_reason
+                            && let Err(r) = state.write_audit_checked(
+                                &conn,
+                                &caller.member.member_id,
+                                "git.mr_emergency_override",
+                                &mr.mr_id,
+                                "allow",
+                                format!(
+                                    "repo={}, target_branch={}, reason={reason}",
+                                    mr.repo_id, mr.target_branch
+                                ),
+                            )
+                        {
+                            return r;
+                        }
+                        if let Err(r) = state.write_audit_checked(
+                            &conn,
+                            &caller.member.member_id,
+                            "git.mr_merge_started",
+                            &mr.mr_id,
+                            "allow",
+                            format!(
+                                "repo={}, platform={}, pr=#{pr_number}, method={effective_merge_method}, op_id={op_id}",
+                                mr.repo_id, endpoint.platform
+                            ),
+                        ) {
+                            return r;
+                        }
+                        if conn.commit().is_err() {
+                            return err_json(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "GIT_STORAGE",
+                                "提交 MR merging 状态失败",
+                            );
+                        }
+                    }
+                    Phase1Plan::ExecuteUpstreamMerge {
+                        caller_id: caller.member.member_id,
+                        mr,
+                        endpoint,
+                        token,
+                        pr_number,
+                        op_id,
+                        merge_method: effective_merge_method,
+                        verify_head_first: req.verify_upstream_head,
+                        expected_source_sha,
+                        expected_target_sha,
+                        emergency_reason: emergency_override_reason,
+                    }
+                }
+                _ => {
+                    let now = state.now_rfc3339();
+                    mr.status = "approved".to_string();
+                    mr.approved_by_member_id = Some(caller.member.member_id.clone());
+                    mr.merged_at = None;
+                    mr.upstream_merge_verified = false;
+                    mr.merge_error = Some(NO_UPSTREAM_MERGE_ERROR.to_string());
+                    mr.updated_at = now.clone();
+                    if let Err(e) = conn.execute(
+                        "UPDATE org_git_merge_requests
+                         SET status = 'approved', approved_by_member_id = ?1, merged_at = NULL,
+                             upstream_merge_verified = 0, merge_error = ?2, updated_at = ?3
+                         WHERE mr_id = ?4",
+                        params![
+                            mr.approved_by_member_id,
+                            mr.merge_error,
+                            mr.updated_at,
+                            mr.mr_id,
+                        ],
+                    ) {
+                        return err_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "GIT_STORAGE",
+                            e.to_string(),
+                        );
+                    }
+                    if let Some(ref reason) = emergency_override_reason
+                        && let Err(r) = state.write_audit_checked(
+                            &conn,
+                            &caller.member.member_id,
+                            "git.mr_emergency_override",
+                            &mr.mr_id,
+                            "allow",
+                            format!(
+                                "repo={}, target_branch={}, reason={reason}",
+                                mr.repo_id, mr.target_branch
+                            ),
+                        )
+                    {
+                        return r;
+                    }
+                    if let Err(r) = state.write_audit_checked(
+                        &conn,
+                        &caller.member.member_id,
+                        "git.mr_approve",
+                        &mr.mr_id,
+                        "allow",
+                        format!(
+                            "repo={}, status=approved, merged_verified=false, reason=no_upstream_executor, note={}",
+                            mr.repo_id,
+                            req.note.as_deref().unwrap_or("")
+                        ),
+                    ) {
+                        return r;
+                    }
+                    if conn.commit().is_err() {
+                        return err_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "GIT_STORAGE",
+                            "提交 MR 审批失败",
+                        );
+                    }
+                    Phase1Plan::Immediate(ok_json(json!({
+                        "ok": true,
+                        "merged_verified": false,
+                        "status": "approved",
+                        "message": NO_UPSTREAM_APPROVED_MSG,
+                        "merge_request": mr,
+                    })))
+                }
+            }
+        }
+    };
+
+    let client = match build_upstream_http_client(timeout_ms) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "UPSTREAM_HTTP_CLIENT", e),
+    };
+
+    match plan {
+        Phase1Plan::Immediate(resp) => resp,
+        Phase1Plan::VerifyHeadOnly {
+            caller_id,
+            mut mr,
+            endpoint,
+            token,
+            expected_source_sha,
+            expected_target_sha,
+            emergency_reason,
+        } => {
+            if let Err(resp) = verify_live_upstream_heads(
+                &state,
+                &client,
+                &caller_id,
+                &mr,
+                &endpoint,
+                &token,
+                expected_source_sha.as_deref(),
+                expected_target_sha.as_deref(),
+            )
+            .await
+            {
+                return resp;
+            }
+            let mut db = state.conn.lock().expect("db");
+            let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法开启审批提交事务");
+            };
+            let now = state.now_rfc3339();
+            mr.status = "approved".to_string();
+            mr.approved_by_member_id = Some(caller_id.clone());
+            mr.upstream_merge_verified = false;
+            mr.merge_error = None;
+            mr.updated_at = now;
+            if let Err(e) = conn.execute(
+                "UPDATE org_git_merge_requests
+                 SET status = 'approved', approved_by_member_id = ?1, upstream_merge_verified = 0,
+                     merge_error = NULL, updated_at = ?2
+                 WHERE mr_id = ?3",
+                params![mr.approved_by_member_id, mr.updated_at, mr.mr_id],
+            ) {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
+            }
+            if let Some(ref reason) = emergency_reason
+                && let Err(r) = state.write_audit_checked(
+                    &conn,
+                    &caller_id,
+                    "git.mr_emergency_override",
+                    &mr.mr_id,
+                    "allow",
+                    format!(
+                        "repo={}, target_branch={}, reason={reason}",
+                        mr.repo_id, mr.target_branch
+                    ),
+                )
+            {
+                return r;
+            }
+            if let Err(r) = state.write_audit_checked(
+                &conn,
+                &caller_id,
+                "git.mr_approve",
+                &mr.mr_id,
+                "allow",
+                format!("repo={}, status=approved, live_head_verified=true", mr.repo_id),
+            ) {
+                return r;
+            }
+            if conn.commit().is_err() {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 MR 审批失败");
+            }
+            ok_json(json!({
+                "ok": true,
+                "merged_verified": false,
+                "status": "approved",
+                "message": "已批准，待仓库合并",
+                "merge_request": mr,
+            }))
+        }
+        Phase1Plan::ReconcileFirst {
+            caller_id,
+            mr,
+            endpoint,
+            token,
+            pr_number,
+            op_id,
+            merge_method,
+            reconcile_only,
+            verify_head_before_retry,
+            expected_source_sha,
+            expected_target_sha,
+            emergency_reason,
+        } => {
+            match readback_verify_upstream_merge(
+                &client,
+                &endpoint,
+                &token,
+                pr_number,
+                &mr.target_branch,
+                None,
+            )
+            .await
+            {
+                UpstreamReadbackResult::Verified {
+                    merged_commit_sha,
+                    target_branch_head_sha,
+                } => {
+                    persist_verified_merge(
+                        &state,
+                        &caller_id,
+                        mr,
+                        &endpoint.platform,
+                        pr_number,
+                        &merge_method,
+                        &op_id,
+                        &merged_commit_sha,
+                        &target_branch_head_sha,
+                        true,
+                    )
+                }
+                UpstreamReadbackResult::UnverifiedError(err_msg) => {
+                    persist_unverified_timeout(
+                        &state,
+                        &caller_id,
+                        mr,
+                        &op_id,
+                        &err_msg,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "MERGE_UNVERIFIED_TIMEOUT",
+                    )
+                }
+                UpstreamReadbackResult::NotMerged => {
+                    if reconcile_only {
+                        return ok_json(json!({
+                            "ok": true,
+                            "reconciled": false,
+                            "merged_verified": false,
+                            "status": mr.status,
+                            "merge_operation_id": op_id,
+                            "message": "上游 PR 尚未合并，未触发重复合并",
+                            "merge_request": mr,
+                        }));
+                    }
+                    // Confirmed upstream did NOT merge; proceed safely with merge execution using the same merge_operation_id.
+                    execute_merge_phase2(
+                        &state,
+                        &client,
+                        &caller_id,
+                        mr,
+                        &endpoint,
+                        &token,
+                        pr_number,
+                        &op_id,
+                        &merge_method,
+                        verify_head_before_retry,
+                        true,
+                        expected_source_sha.as_deref(),
+                        expected_target_sha.as_deref(),
+                        emergency_reason.as_deref(),
+                    )
+                    .await
+                }
+            }
+        }
+        Phase1Plan::ExecuteUpstreamMerge {
+            caller_id,
+            mr,
+            endpoint,
+            token,
+            pr_number,
+            op_id,
+            merge_method,
+            verify_head_first,
+            expected_source_sha,
+            expected_target_sha,
+            emergency_reason,
+        } => {
+            execute_merge_phase2(
+                &state,
+                &client,
+                &caller_id,
+                mr,
+                &endpoint,
+                &token,
+                pr_number,
+                &op_id,
+                &merge_method,
+                verify_head_first,
+                verify_head_first,
+                expected_source_sha.as_deref(),
+                expected_target_sha.as_deref(),
+                emergency_reason.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_live_upstream_heads(
+    state: &OrgServerState,
+    client: &reqwest::Client,
+    caller_id: &str,
+    mr: &OrgGitMergeRequestRecord,
+    endpoint: &UpstreamRepoEndpoint,
+    token: &ZeroizingToken,
+    expected_source_sha: Option<&str>,
+    expected_target_sha: Option<&str>,
+) -> Result<(), ApiResp> {
+    if let Some(exp_src) = expected_source_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let live_src = match fetch_upstream_branch_head(client, endpoint, token, &mr.source_branch).await {
+            Ok(sha) => sha,
+            Err(e) => {
+                return Err(err_json(
+                    StatusCode::BAD_GATEWAY,
+                    "UPSTREAM_HEAD_CHECK_FAILED",
+                    e,
+                ));
+            }
+        };
+        if live_src != exp_src {
+            let conn = state.conn.lock().expect("db");
+            state.write_audit(
+                &conn,
+                caller_id,
+                "git.mr_approve",
+                &mr.mr_id,
+                "deny",
+                format!("REVIEW_DIFF_STALE upstream_source_head expected={exp_src} actual={live_src}"),
+            );
+            return Err(stale_review_err(
+                "upstream_source_head",
+                json!(exp_src),
+                json!(live_src),
+            ));
+        }
+    }
+    if let Some(exp_tgt) = expected_target_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let live_tgt = match fetch_upstream_branch_head(client, endpoint, token, &mr.target_branch).await {
+            Ok(sha) => sha,
+            Err(e) => {
+                return Err(err_json(
+                    StatusCode::BAD_GATEWAY,
+                    "UPSTREAM_HEAD_CHECK_FAILED",
+                    e,
+                ));
+            }
+        };
+        if live_tgt != exp_tgt {
+            let conn = state.conn.lock().expect("db");
+            state.write_audit(
+                &conn,
+                caller_id,
+                "git.mr_approve",
+                &mr.mr_id,
+                "deny",
+                format!("REVIEW_DIFF_STALE upstream_target_head expected={exp_tgt} actual={live_tgt}"),
+            );
+            return Err(stale_review_err(
+                "upstream_target_head",
+                json!(exp_tgt),
+                json!(live_tgt),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_merge_phase2(
+    state: &OrgServerState,
+    client: &reqwest::Client,
+    caller_id: &str,
+    mut mr: OrgGitMergeRequestRecord,
+    endpoint: &UpstreamRepoEndpoint,
+    token: &ZeroizingToken,
+    pr_number: u64,
+    op_id: &str,
+    merge_method: &str,
+    verify_head_first: bool,
+    need_persist_merging: bool,
+    expected_source_sha: Option<&str>,
+    expected_target_sha: Option<&str>,
+    emergency_reason: Option<&str>,
+) -> ApiResp {
+    if verify_head_first
+        && let Err(resp) = verify_live_upstream_heads(
+            state,
+            client,
+            caller_id,
+            &mr,
+            endpoint,
+            token,
+            expected_source_sha,
+            expected_target_sha,
+        )
+        .await
+    {
+        return resp;
+    }
+
+    if need_persist_merging {
+        let mut db = state.conn.lock().expect("db");
+        let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法写入 merging 状态");
+        };
+        let now = state.now_rfc3339();
+        mr.status = "merging".to_string();
+        mr.approved_by_member_id = Some(caller_id.to_string());
+        mr.merge_method = Some(merge_method.to_string());
+        mr.upstream_pr_number = Some(pr_number);
+        mr.merge_operation_id = Some(op_id.to_string());
+        mr.upstream_merge_verified = false;
+        mr.merge_error = None;
+        mr.updated_at = now;
+        if let Err(e) = conn.execute(
+            "UPDATE org_git_merge_requests
+             SET status = 'merging', approved_by_member_id = ?1, merge_method = ?2,
+                 upstream_pr_number = ?3, merge_operation_id = ?4,
+                 upstream_merge_verified = 0, merge_error = NULL, updated_at = ?5
+             WHERE mr_id = ?6",
+            params![
+                mr.approved_by_member_id,
+                mr.merge_method,
+                pr_number as i64,
+                op_id,
+                mr.updated_at,
+                mr.mr_id,
+            ],
+        ) {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
+        }
+        if let Some(reason) = emergency_reason
+            && let Err(r) = state.write_audit_checked(
+                &conn,
+                caller_id,
+                "git.mr_emergency_override",
+                &mr.mr_id,
+                "allow",
+                format!(
+                    "repo={}, target_branch={}, reason={reason}",
+                    mr.repo_id, mr.target_branch
+                ),
+            )
+        {
+            return r;
+        }
+        if let Err(r) = state.write_audit_checked(
+            &conn,
+            caller_id,
+            "git.mr_merge_started",
+            &mr.mr_id,
+            "allow",
+            format!(
+                "repo={}, platform={}, pr=#{pr_number}, method={merge_method}, op_id={op_id}",
+                mr.repo_id, endpoint.platform
+            ),
+        ) {
+            return r;
+        }
+        if conn.commit().is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 merging 状态失败");
+        }
+    }
+
+    match execute_upstream_merge(
+        client,
+        endpoint,
+        token,
+        pr_number,
+        merge_method,
+        mr.source_commit_sha.as_deref(),
+        &mr.title,
+    )
+    .await
+    {
+        UpstreamMergeCallResult::Accepted { merge_resp_sha } => {
+            match readback_verify_upstream_merge(
+                client,
+                endpoint,
+                token,
+                pr_number,
+                &mr.target_branch,
+                merge_resp_sha.as_deref(),
+            )
+            .await
+            {
+                UpstreamReadbackResult::Verified {
+                    merged_commit_sha,
+                    target_branch_head_sha,
+                } => persist_verified_merge(
+                    state,
+                    caller_id,
+                    mr,
+                    &endpoint.platform,
+                    pr_number,
+                    merge_method,
+                    op_id,
+                    &merged_commit_sha,
+                    &target_branch_head_sha,
+                    false,
+                ),
+                UpstreamReadbackResult::NotMerged => persist_unverified_timeout(
+                    state,
+                    caller_id,
+                    mr,
+                    op_id,
+                    "上游返回 2xx 但回读 PR 仍未显示已合并，请稍后使用原 merge_operation_id 对账",
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "MERGE_UNVERIFIED_TIMEOUT",
+                ),
+                UpstreamReadbackResult::UnverifiedError(err_msg) => persist_unverified_timeout(
+                    state,
+                    caller_id,
+                    mr,
+                    op_id,
+                    &err_msg,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "MERGE_UNVERIFIED_TIMEOUT",
+                ),
+            }
+        }
+        UpstreamMergeCallResult::Conflict(reason) => {
+            let mut db = state.conn.lock().expect("db");
+            let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法保存冲突状态");
+            };
+            let now = state.now_rfc3339();
+            mr.status = "conflict".to_string();
+            mr.upstream_merge_verified = false;
+            mr.merge_error = Some(reason.clone());
+            mr.updated_at = now;
+            let _ = conn.execute(
+                "UPDATE org_git_merge_requests
+                 SET status = 'conflict', upstream_merge_verified = 0, merge_error = ?1, updated_at = ?2
+                 WHERE mr_id = ?3",
+                params![mr.merge_error, mr.updated_at, mr.mr_id],
+            );
+            let _ = state.write_audit_checked(
+                &conn,
+                caller_id,
+                "git.mr_merge_conflict",
+                &mr.mr_id,
+                "deny",
+                format!("repo={}, pr=#{pr_number}, detail={reason}", mr.repo_id),
+            );
+            let _ = conn.commit();
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "MERGE_CONFLICT",
+                    "error": reason,
+                    "status": "conflict",
+                    "merged_verified": false,
+                    "merge_operation_id": op_id,
+                    "merge_request": mr,
+                })),
+            )
+        }
+        UpstreamMergeCallResult::AuthDenied(reason) => {
+            let mut db = state.conn.lock().expect("db");
+            let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法保存鉴权拒绝状态");
+            };
+            let now = state.now_rfc3339();
+            mr.status = "rejected".to_string();
+            mr.upstream_merge_verified = false;
+            mr.merge_error = Some(reason.clone());
+            mr.updated_at = now;
+            let _ = conn.execute(
+                "UPDATE org_git_merge_requests
+                 SET status = 'rejected', upstream_merge_verified = 0, merge_error = ?1, updated_at = ?2
+                 WHERE mr_id = ?3",
+                params![mr.merge_error, mr.updated_at, mr.mr_id],
+            );
+            let _ = state.write_audit_checked(
+                &conn,
+                caller_id,
+                "git.mr_merge_auth_denied",
+                &mr.mr_id,
+                "deny",
+                format!("repo={}, pr=#{pr_number}, detail={reason}", mr.repo_id),
+            );
+            let _ = conn.commit();
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "code": "UPSTREAM_AUTH_DENIED",
+                    "error": reason,
+                    "status": "rejected",
+                    "merged_verified": false,
+                    "merge_operation_id": op_id,
+                    "merge_request": mr,
+                })),
+            )
+        }
+        UpstreamMergeCallResult::TimeoutOrTransport(reason) => persist_unverified_timeout(
+            state,
+            caller_id,
+            mr,
+            op_id,
+            &reason,
+            StatusCode::GATEWAY_TIMEOUT,
+            "MERGE_UNVERIFIED_TIMEOUT",
+        ),
+        UpstreamMergeCallResult::OtherUnverified { status, detail } => {
+            let resp_status = if status == 504 {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            let code = if status == 504 {
+                "MERGE_UNVERIFIED_TIMEOUT"
+            } else {
+                "UPSTREAM_MERGE_UNVERIFIED"
+            };
+            persist_unverified_timeout(state, caller_id, mr, op_id, &detail, resp_status, code)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_verified_merge(
+    state: &OrgServerState,
+    caller_id: &str,
+    mut mr: OrgGitMergeRequestRecord,
+    platform: &str,
+    pr_number: u64,
+    merge_method: &str,
+    op_id: &str,
+    merged_commit_sha: &str,
+    target_branch_head_sha: &str,
+    reconciled: bool,
+) -> ApiResp {
     let mut db = state.conn.lock().expect("db");
     let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法开启 MR 审批事务");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法持久化合并核验结果");
     };
-    let caller = match authenticate_caller(&state, &conn, &headers) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::GitManage, false) {
-        return r;
-    }
-
-    let mr_opt: Option<OrgGitMergeRequestRecord> = conn
-        .query_row(
-            "SELECT mr_id, repo_id, title, description, source_branch, target_branch, author_member_id,
-                    status, approved_by_member_id, merged_at, created_at, updated_at
-             FROM org_git_merge_requests WHERE mr_id = ?1",
-            params![mr_id],
-            row_to_mr,
-        )
-        .optional()
-        .unwrap_or(None);
-    let Some(mut mr) = mr_opt else {
-        return err_json(StatusCode::NOT_FOUND, "MR_NOT_FOUND", "合并请求不存在");
-    };
-    if mr.status == "merged" || mr.status == "rejected" {
-        return err_json(
-            StatusCode::CONFLICT,
-            "MR_ALREADY_FINAL",
-            format!("合并请求已处于终态 `{}`", mr.status),
-        );
-    }
-
-    let repo_require_approval: bool = conn
-        .query_row(
-            "SELECT require_merge_approval FROM org_git_repos WHERE repo_id = ?1",
-            params![mr.repo_id],
-            |r| Ok(r.get::<_, i64>(0)? != 0),
-        )
-        .unwrap_or(true);
-    let grants = load_active_git_grants(
-        &conn,
-        &mr.repo_id,
-        &caller.member.member_id,
-        caller.member.department_id.as_deref(),
-    )
-    .unwrap_or_default();
-    let is_reviewer = is_git_admin(caller.member.role)
-        || grants
-            .iter()
-            .any(|g| g.can_approve_merge || g.access_mode == "maintainer");
-
-    if !is_reviewer {
-        let _ = state.write_audit_checked(
-            &conn,
-            &caller.member.member_id,
-            "git.mr_approve",
-            &mr_id,
-            "deny",
-            "member lacks merge approval permission",
-        );
-        let _ = conn.commit();
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "ORG_GIT_APPROVAL_DENIED",
-            "仅仓库管理员或指定审阅人可审批并合并该请求",
-        );
-    }
-    if repo_require_approval
-        && mr.author_member_id == caller.member.member_id
-        && !is_git_admin(caller.member.role)
-        && grants.iter().any(|g| g.require_merge_approval)
-    {
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "ORG_GIT_SELF_APPROVAL_DENIED",
-            "合并审批策略禁止作者自审自合，请由其他审阅人或管理员审批",
-        );
-    }
-
     let now = state.now_rfc3339();
-    if !req.approve {
-        mr.status = "rejected".to_string();
-        mr.approved_by_member_id = Some(caller.member.member_id.clone());
-        mr.updated_at = now.clone();
-    } else if req.execute_merge {
-        mr.status = "merged".to_string();
-        mr.approved_by_member_id = Some(caller.member.member_id.clone());
-        mr.merged_at = Some(now.clone());
-        mr.updated_at = now.clone();
-    } else {
-        mr.status = "approved".to_string();
-        mr.approved_by_member_id = Some(caller.member.member_id.clone());
-        mr.updated_at = now.clone();
-    }
+    mr.status = "merged_verified".to_string();
+    mr.approved_by_member_id = Some(caller_id.to_string());
+    mr.merged_at = Some(now.clone());
+    mr.merged_commit_sha = Some(merged_commit_sha.to_string());
+    mr.merge_method = Some(merge_method.to_string());
+    mr.upstream_pr_number = Some(pr_number);
+    mr.upstream_merge_verified = true;
+    mr.merge_operation_id = Some(op_id.to_string());
+    mr.legacy_unverified = false;
+    mr.merge_error = None;
+    mr.verification_note = None;
+    mr.updated_at = now;
 
     if let Err(e) = conn.execute(
         "UPDATE org_git_merge_requests
-         SET status = ?1, approved_by_member_id = ?2, merged_at = ?3, updated_at = ?4
-         WHERE mr_id = ?5",
+         SET status = 'merged_verified', approved_by_member_id = ?1, merged_at = ?2,
+             merged_commit_sha = ?3, merge_method = ?4, upstream_pr_number = ?5,
+             upstream_merge_verified = 1, merge_operation_id = ?6,
+             legacy_unverified = 0, merge_error = NULL, updated_at = ?7
+         WHERE mr_id = ?8",
         params![
-            mr.status,
             mr.approved_by_member_id,
             mr.merged_at,
+            mr.merged_commit_sha,
+            mr.merge_method,
+            pr_number as i64,
+            op_id,
             mr.updated_at,
             mr.mr_id,
         ],
@@ -1400,26 +3600,92 @@ pub(crate) async fn approve_git_merge_request(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e.to_string());
     }
 
+    let audit_action = if reconciled {
+        "git.mr_merge_reconciled"
+    } else {
+        "git.mr_merge_verified"
+    };
     if let Err(r) = state.write_audit_checked(
         &conn,
-        &caller.member.member_id,
-        "git.mr_approve",
+        caller_id,
+        audit_action,
         &mr.mr_id,
         "allow",
         format!(
-            "repo={}, status={}, note={}",
-            mr.repo_id,
-            mr.status,
-            req.note.as_deref().unwrap_or("")
+            "repo={}, platform={platform}, pr=#{pr_number}, method={merge_method}, merged_commit_sha={merged_commit_sha}, target_head={target_branch_head_sha}, op_id={op_id}",
+            mr.repo_id
         ),
     ) {
         return r;
     }
     if conn.commit().is_err() {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 MR 审批失败");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交合并核验事务失败");
     }
 
-    ok_json(json!({ "ok": true, "merge_request": mr }))
+    ok_json(json!({
+        "ok": true,
+        "reconciled": reconciled,
+        "merged_verified": true,
+        "status": "merged_verified",
+        "merged_commit_sha": merged_commit_sha,
+        "target_branch_head_sha": target_branch_head_sha,
+        "merge_operation_id": op_id,
+        "message": if reconciled {
+            "对账确认上游已完成合并并核验目标分支提交（未重复合并）"
+        } else {
+            "已在上游仓库完成合并并回读核验目标分支提交"
+        },
+        "merge_request": mr,
+    }))
+}
+
+fn persist_unverified_timeout(
+    state: &OrgServerState,
+    caller_id: &str,
+    mut mr: OrgGitMergeRequestRecord,
+    op_id: &str,
+    reason: &str,
+    status_code: StatusCode,
+    err_code: &str,
+) -> ApiResp {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "无法持久化待对账状态");
+    };
+    let now = state.now_rfc3339();
+    mr.status = "unverified_pending_reconcile".to_string();
+    mr.upstream_merge_verified = false;
+    mr.merge_operation_id = Some(op_id.to_string());
+    mr.merge_error = Some(reason.to_string());
+    mr.updated_at = now;
+    let _ = conn.execute(
+        "UPDATE org_git_merge_requests
+         SET status = 'unverified_pending_reconcile', upstream_merge_verified = 0,
+             merge_operation_id = ?1, merge_error = ?2, updated_at = ?3
+         WHERE mr_id = ?4",
+        params![op_id, mr.merge_error, mr.updated_at, mr.mr_id],
+    );
+    let _ = state.write_audit_checked(
+        &conn,
+        caller_id,
+        "git.mr_merge_unverified_timeout",
+        &mr.mr_id,
+        "deny",
+        format!("repo={}, op_id={op_id}, detail={reason}", mr.repo_id),
+    );
+    let _ = conn.commit();
+    (
+        status_code,
+        Json(json!({
+            "ok": false,
+            "code": err_code,
+            "error": reason,
+            "status": "unverified_pending_reconcile",
+            "merged_verified": false,
+            "merge_operation_id": op_id,
+            "merge_request": mr,
+        })),
+    )
 }
 
 pub(crate) async fn deploy_org_gitea(
