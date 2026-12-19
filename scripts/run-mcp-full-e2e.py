@@ -63,6 +63,10 @@ def build_isolated_env(isolated_home: Path) -> dict[str, str]:
     env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
     env["XDG_CACHE_HOME"] = str(isolated_home / ".cache")
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env.setdefault(
+        "WPMMCC_VAULT_PASSPHRASE",
+        os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "mcp-full-e2e-vault-passphrase",
+    )
     existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
     no_proxy_parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
     for host in ("127.0.0.1", "localhost"):
@@ -74,23 +78,32 @@ def build_isolated_env(isolated_home: Path) -> dict[str, str]:
     return env
 
 EXPECTED_MCP_TOOLS = {
-    "get_project_brief",
-    "manage_spec",
-    "request_user_decision",
+    "ade_task_claim",
+    "ade_task_list",
+    "ade_task_progress",
+    "ade_task_submit",
+    "data_connection_invoke",
+    "data_connection_list",
+    "deploy_recipe_submit",
     "env_control",
-    "update_board_card",
-    "submit_for_testing",
+    "get_project_brief",
     "manage_issues",
-    "sync_project_assets",
-    "vcs_checkpoint",
-    "prepare_release_artifacts",
     "manage_operation",
+    "manage_spec",
+    "prepare_release_artifacts",
+    "request_user_decision",
+    "submit_for_testing",
+    "sync_project_assets",
+    "update_board_card",
+    "vcs_checkpoint",
+    "workflow_inspect",
+    "workflow_trigger",
 }
 
 FORBIDDEN_L3_KEYWORDS = (
     "freeze",
     "secret",
-    "trigger",
+    "release_trigger",
     "export",
     "delete",
     "restore",
@@ -691,8 +704,8 @@ class McpFullE2eRunner:
         sc_json = json.loads(sc_proc.stdout.strip())
         self.assert_true(
             sc_json.get("ok") is True
-            and sc_json.get("tool_count") == 11
-            and sc_json.get("mcp_contract_version") == "2.1"
+            and sc_json.get("tool_count") == len(EXPECTED_MCP_TOOLS)
+            and sc_json.get("mcp_contract_version") == "2.2"
             and sc_json.get("l3_exposed") is False
             and set(sc_json.get("tools") or []) == EXPECTED_MCP_TOOLS,
             f"Unexpected wpmmcc-dev-mcp --self-check output: {sc_json}",
@@ -711,8 +724,8 @@ class McpFullE2eRunner:
         tools = self.mcp.list_tools()
         tool_names = {t["name"] for t in tools}
         self.assert_true(
-            len(tools) == 11 and tool_names == EXPECTED_MCP_TOOLS,
-            f"Expected strictly 11 MCP tools {sorted(EXPECTED_MCP_TOOLS)}, got {sorted(tool_names)}",
+            len(tools) == len(EXPECTED_MCP_TOOLS) and tool_names == EXPECTED_MCP_TOOLS,
+            f"Expected strictly {len(EXPECTED_MCP_TOOLS)} MCP tools {sorted(EXPECTED_MCP_TOOLS)}, got {sorted(tool_names)}",
         )
         for tname in tool_names:
             for kw in FORBIDDEN_L3_KEYWORDS:

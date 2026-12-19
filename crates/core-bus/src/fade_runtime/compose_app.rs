@@ -843,6 +843,7 @@ impl CommandBus {
     }
 
     /// Public helper to validate and prepare a generic declarative compose template or custom compose YAML.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_validated_compose_recipe(
         &self,
         root: &Path,

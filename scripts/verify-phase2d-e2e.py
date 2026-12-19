@@ -712,17 +712,17 @@ class Phase2DE2ERunner:
         )
         assert_true(st_wh == 200, f"relay_topup_1tb_3usd webhook failed: {st_wh}")
 
-        # 1d. Provision org-server with `seat_limit = 2` -> verify v2 license & 403 ORG_SEAT_LIMIT_REACHED
+        # 1d. Phase 3 D2 / O01: pure node license (`seat_limit` is None) & `410 FADE_SEAT_SKU_RETIRED` on `/seats/checkout`
         org_ctx = self.provision_org_server(cloud_url, seat_limit=2, suffix="seats")
         lic_payload = org_ctx["signed_license"]["payload"]
         assert_true(
             lic_payload.get("schema_version") == 2
-            and lic_payload.get("seat_limit") == 2
+            and lic_payload.get("seat_limit") is None
             and set(lic_payload.get("included_features") or []) >= {"mcp_gateway", "bastion", "workflow", "git_governance", "org_templates"},
-            f"Unexpected v2 signed_license payload: {lic_payload}",
+            f"Unexpected v2 node-only signed_license payload: {lic_payload}",
         )
 
-        # Check seat add-on checkout + settle updates v2 license seat_limit
+        # Seat add-on checkout is permanently retired with 410 FADE_SEAT_SKU_RETIRED
         st_addon, _, addon_res = http_json(
             f"{cloud_url}/v1/fade/org-instances/seats/checkout",
             method="POST",
@@ -730,19 +730,8 @@ class Phase2DE2ERunner:
             json_body={"org_instance_id": org_ctx["inst_id"], "seat_count": 3, "provider": "sandbox"},
         )
         assert_true(
-            st_addon == 200 and addon_res.get("order_id") and addon_res.get("projected_seat_limit") == 5,
-            f"seats/checkout failed: {st_addon} {addon_res}",
-        )
-        st_addon_settle, _, addon_settle = http_json(
-            f"{cloud_url}/v1/fade/org-instances/orders/{addon_res['order_id']}/settle",
-            method="POST",
-            token=org_ctx["buyer_tok"],
-            json_body={"notification_id": f"wh_addon_{uniq}"},
-        )
-        assert_true(
-            st_addon_settle == 200
-            and ((addon_settle.get("signed_license") or {}).get("payload") or {}).get("seat_limit") == 5,
-            f"seats addon settle did not issue seat_limit=5: {st_addon_settle} {addon_settle}",
+            st_addon == 410 and extract_error_code(addon_res) == "FADE_SEAT_SKU_RETIRED",
+            f"Expected 410 FADE_SEAT_SKU_RETIRED on seats/checkout, got {st_addon} {addon_res}",
         )
 
         st_rec, _, rec_res = http_json(
@@ -754,27 +743,24 @@ class Phase2DE2ERunner:
             f"legacy-reconciliation failed: {st_rec} {rec_res}",
         )
 
-        # Org has owner (1/2). Creating member #2 succeeds (2/2); creating #3 fails with 403 ORG_SEAT_LIMIT_REACHED
+        # Without local soft cap, org members are NOT limited by official seat quota (members #2 and #3 succeed)
         st_m2, res_m2, _ = self.create_org_member(org_ctx["org_url"], org_ctx["admin_tok"], "seat-member-2")
-        assert_true(st_m2 in (200, 201), f"2nd seat creation failed: {st_m2} {res_m2}")
+        assert_true(st_m2 in (200, 201), f"2nd member creation failed: {st_m2} {res_m2}")
 
         st_m3, res_m3, _ = self.create_org_member(org_ctx["org_url"], org_ctx["admin_tok"], "seat-member-3")
-        assert_true(
-            st_m3 == 403 and extract_error_code(res_m3) == "ORG_SEAT_LIMIT_REACHED",
-            f"Expected 403 ORG_SEAT_LIMIT_REACHED for 3rd seat, got {st_m3} {res_m3}",
-        )
+        assert_true(st_m3 in (200, 201), f"3rd member creation should succeed under pure node license: {st_m3} {res_m3}")
 
         st_info, _, info_res = http_json(f"{org_ctx['org_url']}/v1/org/info")
         assert_true(
-            st_info == 200 and info_res.get("seat_limit") == 2 and info_res.get("active_members_count") == 2,
-            f"Unexpected /v1/org/info seat telemetry: {st_info} {info_res}",
+            st_info == 200 and info_res.get("seat_limit") is None and info_res.get("active_members_count") == 3,
+            f"Unexpected /v1/org/info node-only telemetry: {st_info} {info_res}",
         )
 
         self.record(
             "P2D-COMMERCIAL-SEATS",
             "PASS",
             "real_acceptance",
-            "Instance+Seats v2 license (seat_limit=2), 403 ORG_SEAT_LIMIT_REACHED, seats/checkout, 410 FADE_LEGACY_MODULAR_RETIRED, lifted personal collab/template gates, and relay_topup_1tb_3usd verified",
+            "Pure node v2 license (seat_limit=None), 410 FADE_SEAT_SKU_RETIRED on seats/checkout, unlimited members without official seat cap, 410 FADE_LEGACY_MODULAR_RETIRED, lifted personal collab/template gates, and relay_topup_1tb_3usd verified",
         )
         return org_ctx
 

@@ -336,11 +336,14 @@ pub(crate) fn normalize_visibility_mode(raw: Option<&str>) -> Result<String, Str
     }
 }
 
+pub(crate) type VisibilityAudienceResult =
+    Result<(String, Vec<String>, Vec<String>), (StatusCode, &'static str, String)>;
+
 pub(crate) fn validate_visibility_and_audience(
     raw_vis: Option<&str>,
     depts: &[String],
     members: &[String],
-) -> Result<(String, Vec<String>, Vec<String>), (StatusCode, &'static str, String)> {
+) -> VisibilityAudienceResult {
     let vis = normalize_visibility_mode(raw_vis)
         .map_err(|msg| (StatusCode::BAD_REQUEST, "INVALID_VISIBILITY", msg))?;
     let clean_depts = dedup_clean_ids(depts);

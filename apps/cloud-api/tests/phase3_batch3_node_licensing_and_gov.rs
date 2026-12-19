@@ -1,13 +1,13 @@
 //! Phase 3 Batch 3 Track 3A-CloudPortal integration tests:
 //! - O01: Pure Node Licensing (flat node rate, `seat_limit: null`, `license_model: "node_only"`,
-//!        `org_seat_addon` retired with `410 FADE_SEAT_SKU_RETIRED`, legacy v1/v2 certs verified read-only)
+//!   `org_seat_addon` retired with `410 FADE_SEAT_SKU_RETIRED`, legacy v1/v2 certs verified read-only)
 //! - T09: Org -> Official public template submission permanently disabled (`410 ORG_PUBLIC_SUBMISSION_DISABLED`),
-//!        historical rows marked `historical_metadata_only: true`, `downloadable: false`
+//!   historical rows marked `historical_metadata_only: true`, `downloadable: false`
 //! - T08: Official Public Catalog 3-Role Governance (`template_author` -> `template_reviewer` -> `template_publisher`),
-//!        self-review forbidden (`403 SELF_REVIEW_FORBIDDEN`), reviewer never activates live catalog,
-//!        publisher verifies digest/version before activating, billing role denied (`403`)
+//!   self-review forbidden (`403 SELF_REVIEW_FORBIDDEN`), reviewer never activates live catalog,
+//!   publisher verifies digest/version before activating, billing role denied (`403`)
 //! - O04: Legacy Cloud Organizations read-only migration (`POST /v1/organizations` -> `410 LEGACY_CLOUD_ORG_MIGRATED`,
-//!        `GET` endpoints remain strictly read-only for historical migration visibility)
+//!   `GET` endpoints remain strictly read-only for historical migration visibility)
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -5403,7 +5403,7 @@ async fn load_template_governance_map(
     let mut map = std::collections::HashMap::new();
     if let Some(pg) = &state.pg_store {
         ensure_governance_tables_pg(pg).await?;
-        let rows: Vec<(
+        type TemplateGovPgRow = (
             String,
             String,
             String,
@@ -5411,7 +5411,8 @@ async fn load_template_governance_map(
             Option<String>,
             Option<String>,
             Option<String>,
-        )> = sqlx::query_as(
+        );
+        let rows: Vec<TemplateGovPgRow> = sqlx::query_as(
             "SELECT template_id, submitted_by, submitted_admin_id, reviewed_by, published_by, approved_version, approved_sha256
              FROM official_template_governance",
         )
@@ -5920,7 +5921,8 @@ pub async fn admin_publish_approved_template(
                 "仅已通过独立审核 (approved_pending_publish) 的模板才可发布上架，当前状态为 `{cur_status}`"
             )));
         }
-        let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        type TemplateApprovalRow = (String, Option<String>, Option<String>, Option<String>);
+        let gov: Option<TemplateApprovalRow> = sqlx::query_as(
             "SELECT submitted_by, reviewed_by, approved_version, approved_sha256 FROM official_template_governance WHERE template_id = $1",
         )
         .bind(&tpl_id)
@@ -6004,7 +6006,8 @@ pub async fn admin_publish_approved_template(
                 "仅已通过独立审核 (approved_pending_publish) 的模板才可发布上架，当前状态为 `{cur_status}`"
             )));
         }
-        let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = tx
+        type TemplateApprovalRow = (String, Option<String>, Option<String>, Option<String>);
+        let gov: Option<TemplateApprovalRow> = tx
             .query_row(
                 "SELECT submitted_by, reviewed_by, approved_version, approved_sha256 FROM official_template_governance WHERE template_id = ?1",
                 params![tpl_id],

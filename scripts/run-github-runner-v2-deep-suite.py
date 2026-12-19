@@ -846,17 +846,18 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
             timeout=25,
         )
 
-        # Click through every single one of the 9 left-rail menus & verify live view content
+        # Click through every single one of the 10 personal left-rail menus & verify live view content
         menu_expectations = [
             ("projects", "项目开发"),
             ("apps", "应用中心"),
             ("templates", "Skill"),
             ("agents", "MCP"),
-            ("containers", "SEC-001"),
+            ("containers", "容器运行清单"),
             ("servers", "SSH"),
+            ("workflows", "自动化工作流"),
             ("tasks", "统一任务中心"),
-            ("settings", "本机环境"),
-            ("home", "最近项目"),
+            ("settings", "个人偏好"),
+            ("home", "工作台"),
         ]
         for rail_id, expected_marker in menu_expectations:
             cdp.click_selector(f'[data-testid="activity-btn-{rail_id}"]')

@@ -17932,8 +17932,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 125, "expected 125 Axum route paths");
-        assert_eq!(router_ops.len(), 139, "expected 139 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 145, "expected 145 Axum route paths");
+        assert_eq!(router_ops.len(), 161, "expected 161 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -18093,7 +18093,7 @@ mod tests {
 
         // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
         let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
-        assert_eq!(actual_error_codes.len(), 14, "expected 14 emitted error codes");
+        assert_eq!(actual_error_codes.len(), 25, "expected 25 emitted error codes");
 
         let schemas = doc
             .get("components")

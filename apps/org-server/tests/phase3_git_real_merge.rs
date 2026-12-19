@@ -75,13 +75,16 @@ struct MockPrRecord {
     last_head_sha: Option<String>,
 }
 
+type BranchMap = Arc<Mutex<HashMap<(String, String, String), String>>>;
+type PrMap = Arc<Mutex<HashMap<(String, String, u64), MockPrRecord>>>;
+
 #[derive(Clone)]
 struct FakeUpstreamState {
     expected_token: String,
     /// Map `(platform, repo_key, branch)` -> head commit SHA
-    branches: Arc<Mutex<HashMap<(String, String, String), String>>>,
+    branches: BranchMap,
     /// Map `(platform, repo_key, pr_number)` -> PR state & merge behavior
-    prs: Arc<Mutex<HashMap<(String, String, u64), MockPrRecord>>>,
+    prs: PrMap,
     merge_calls: Arc<AtomicUsize>,
     pr_readback_calls: Arc<AtomicUsize>,
     branch_readback_calls: Arc<AtomicUsize>,

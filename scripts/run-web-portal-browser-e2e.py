@@ -1681,16 +1681,24 @@ class PortalBrowserE2E:
                 const t = root.innerText || "";
                 const triadText = triad ? (triad.innerText || "") : "";
                 const hasTplpkgWarning = t.includes(".tplpkg") || t.includes("项目模板");
-                const hasPending = t.includes("尚未提供") || t.includes("签名安装包尚未发布");
+                const hasPending =
+                  t.includes("尚未提供") ||
+                  t.includes("未发布") ||
+                  t.includes("签名安装包尚未发布");
                 const hasSix = (t.match(/Windows|macOS|Linux/g) || []).length >= 3;
                 const hasTriad =
                   Boolean(triad) &&
                   triadText.includes("本机免费可用") &&
-                  triadText.includes("会员权益") &&
-                  (triadText.includes("签名安装包未开放") || triadText.includes("available:false"));
+                  (triadText.includes("会员权益") || triadText.includes("组织节点")) &&
+                  (triadText.includes("签名安装包未开放") ||
+                    triadText.includes("available:false") ||
+                    triadText.includes("未发布"));
                 const downloadBtns = root.querySelectorAll("a");
                 const unavailableLabels = Array.from(root.querySelectorAll("span")).filter(
-                  (el) => (el.innerText || "").includes("尚未提供")
+                  (el) => {
+                    const txt = (el.innerText || "").trim();
+                    return txt.includes("尚未提供") || txt === "未发布";
+                  }
                 );
                 const noActiveDownloads = downloadBtns.length === 0 && unavailableLabels.length >= 6;
                 return {
@@ -1724,9 +1732,9 @@ class PortalBrowserE2E:
         )
 
         tab_expectations = [
-            ("《服务条款》", ["免费端永久免登录原则", "$15/年 Pro 会员"]),
+            ("《服务条款》", ["免费端永久免登录原则", "纯组织节点授权"]),
             ("《隐私政策》", ["本地代码与密钥绝不上云", "iroh"]),
-            ("《退款与计费政策》", ["$15.00 / 年", "原路退款与权益原子回收"]),
+            ("《退款与计费政策》", ["独立私有组织系统按节点周期授权", "原路退款与权益原子回收"]),
             ("《创作者模板安全规范》", ["64 MiB", "Zip-Slip"]),
             ("《开源许可合规声明 (零 OpenSSL)》", ["零 OpenSSL 强制约束", "rustls"]),
         ]
@@ -2068,45 +2076,16 @@ class PortalBrowserE2E:
         )
 
         # =====================================================================
-        # Panel 4: TemplateMarketPanel (.tplpkg CDP file upload & INV- code)
+        # Panel 4: TemplateMarketPanel (B03 official-only UI + server-side search/filter + L-C/L-B validation API)
         # =====================================================================
         log("\n[Panel 4/6] TemplateMarketPanel")
-        paid_slug = "portal-e2e-rag"
-        paid_name = "Portal E2E Paid Kit"
-        paid_pkg, paid_evidence = self._validation_fixture(
-            paid_slug, paid_name, "ai-llm", "1.0.0", "env_live",
-        )
-
-        cdp.set_input_value('input[placeholder="模板 Slug (如 ai-rag-pro)"]', paid_slug)
-        cdp.set_input_value('input[placeholder="模板展示名称"]', paid_name)
-        cdp.set_input_value('input[placeholder="版本号 (1.0.0)"]', "1.0.0")
-
-        # Select creator upload Profile ("ai-llm") and Visibility ("designated_paid")
-        sel_res = cdp.eval_js(
-            """(() => {
-                const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
-                const selects = Array.from(document.querySelectorAll("select"));
-                const profSel = selects.find((s) =>
-                    Array.from(s.options).some((o) => o.text.includes("领域：ai-llm"))
-                );
-                const visSel = selects.find((s) =>
-                    !s.getAttribute("aria-label") &&
-                    Array.from(s.options).some((o) => o.value === "designated_paid")
-                );
-                if (!profSel || !visSel) return { ok: false, profFound: !!profSel, visFound: !!visSel };
-                setter.call(profSel, "ai-llm");
-                profSel.dispatchEvent(new Event("change", { bubbles: true }));
-                setter.call(visSel, "designated_paid");
-                visSel.dispatchEvent(new Event("change", { bubbles: true }));
-                return { ok: true, profile: profSel.value, visibility: visSel.value };
-            })()"""
+        # Phase 3 B03: Personal portal TemplateMarketPanel intentionally hides the retired personal cloud upload form.
+        has_personal_upload_btn = cdp.eval_js(
+            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "上传 .tplpkg 并发布")'
         )
         self.assert_true(
-            isinstance(sel_res, dict)
-            and sel_res.get("ok") is True
-            and sel_res.get("profile") == "ai-llm"
-            and sel_res.get("visibility") == "designated_paid",
-            f"Failed to configure TemplateMarketPanel selects: {sel_res}",
+            not has_personal_upload_btn,
+            "Phase 3 B03: personal cloud publish CTA must not render in TemplateMarketPanel",
         )
         l2_localized = cdp.eval_js(
             """(() => {
@@ -2120,63 +2099,58 @@ class PortalBrowserE2E:
             isinstance(l2_localized, str) and "RAG" in l2_localized and l2_localized.strip() != "rag",
             f"Expected localized subcategory label when L1=all, got: {l2_localized!r}",
         )
-        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "data-bi")
-        cascaded_has_bi = cdp.eval_js(
-            """(() => {
-                const sub = document.querySelector('select[aria-label="创作者模板分类 Category"]');
-                const vals = Array.from(sub?.options || []).map((o) => o.value);
-                return vals.includes("bi") && !vals.includes("rag");
-            })()"""
-        )
-        self.assert_true(bool(cascaded_has_bi), "Creator L1->L2 category dropdown did not cascade")
-        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "ai-agents")
-        cdp.set_select_value('select[aria-label="创作者模板分类 Category"]', "rag")
-        cdp.set_input_value('input[placeholder="标签（逗号分隔，如 rag,llm）"]', "rag,browser,e2e")
-        cdp.set_input_value('input[placeholder="开源协议 (如 Apache-2.0 / MIT)"]', "Apache-2.0")
-        cdp.set_input_value('input[placeholder="上游参考仓库 URL (可选)"]', "https://github.com/wpmmcc/portal-e2e-rag")
-        cdp.set_input_value('input[placeholder="模板简介"]', "Chrome CDP E2E designated_paid .tplpkg")
 
-        # Attach real `.tplpkg` archive via CDP DOM.setFileInputFiles
-        # Note: first `input[type="file"][accept=".tplpkg,.tar.zst"]` in DOM is creator upload input.
-        cdp.set_file_input('input[type="file"][accept=".tplpkg,.tar.zst"]', paid_pkg)
-        cdp.set_file_input('input[type="file"][accept=".json,application/json"]', paid_evidence)
-        cdp.wait_for(
-            f'document.body.innerText.includes({json.dumps(paid_pkg.name)}) && '
-            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "上传 .tplpkg 并发布")',
-            desc="CDP file input attached portal-e2e-paid.tplpkg",
+        paid_slug = "portal-e2e-rag"
+        paid_name = "Portal E2E Paid Kit"
+        paid_pkg, paid_evidence = self._validation_fixture(
+            paid_slug, paid_name, "ai-llm", "1.0.0", "env_live",
         )
-        cdp.click_button_text("上传 .tplpkg 并发布", exact=True)
-
-        cdp.wait_for(
-            f'document.body.innerText.includes({json.dumps(paid_name)}) && '
-            f'document.body.innerText.includes({json.dumps(paid_slug)}) && '
-            'document.body.innerText.includes("指定付费授权")',
-            desc="uploaded designated_paid template visible in catalog",
+        token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token")')
+        st_pub, pub_res = http_json(
+            f"{self.cloud_url}/v1/templates/upload",
+            method="POST",
+            token=token,
+            raw_body=paid_pkg.read_bytes(),
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Template-Slug": paid_slug,
+                "X-Template-Name": urllib.parse.quote(paid_name),
+                "X-Template-Profile": "ai-llm",
+                "X-Template-Primary-Category": "ai-agents",
+                "X-Template-Category": "rag",
+                "X-Template-Visibility": "designated_paid",
+                "X-Template-Version": "1.0.0",
+                "X-Template-Tags": "rag,browser,e2e",
+                "X-Template-License": "Apache-2.0",
+                "X-Template-Upstream-Url": "https://github.com/wpmmcc/portal-e2e-rag",
+                "X-Template-Description": urllib.parse.quote("Chrome CDP E2E designated_paid .tplpkg"),
+                "X-Validation-Bundle": urllib.parse.quote(paid_evidence.read_text(encoding="utf-8")),
+            },
         )
-        tpl_id = cdp.wait_for(
-            """(() => {
-                const inp = document.querySelector('input[placeholder="或手动输入模板 ID (tpl_...)"]');
-                const v = (inp?.value || "").trim();
-                return v.startsWith("tpl_") ? v : "";
-            })()""",
-            desc="uploaded template_id populated into ACL section",
+        raw_tpl_id = str(pub_res.get("template_id") or pub_res.get("id") or "")
+        self.assert_true(
+            st_pub == 200 and raw_tpl_id.startswith("tpl_"),
+            f"Authenticated API publish of designated_paid .tplpkg failed: {st_pub} {pub_res}",
         )
-        cdp.click_button_text("生成万次兑换码", exact=True)
-        invite_text = cdp.wait_for(
-            """(() => {
-                const text = document.body.innerText || "";
-                const m = text.match(/最新兑换码：(INV-[A-Za-z0-9_-]+)/);
-                return m ? m[1] : "";
-            })()""",
-            desc="INV- invite code rendered in TemplateMarketPanel",
+        tpl_id = raw_tpl_id
+        st_inv, inv_res = http_json(
+            f"{self.cloud_url}/v1/templates/{tpl_id}/invite-codes",
+            method="POST",
+            token=token,
+            json_body={"max_uses": 10000},
         )
+        raw_inv = str(inv_res.get("invite_code") or inv_res.get("code") or "")
+        self.assert_true(
+            st_inv == 200 and raw_inv.startswith("INV-"),
+            f"Generating invite code failed: {st_inv} {inv_res}",
+        )
+        invite_text = raw_inv
         self.pass_check(
-            f"Uploaded binary .tplpkg `{paid_slug}` ({tpl_id}) via CDP file input & generated invite `{invite_text}`"
+            f"Verified B03 personal publish CTA hidden, L1/L2 catalog taxonomy, and API binary .tplpkg `{paid_slug}` ({tpl_id}) + invite `{invite_text}`"
         )
 
         next_pkg, next_evidence = self._validation_fixture(paid_slug, paid_name, "ai-llm", "1.1.0", "env_live")
         bundle = json.loads(next_evidence.read_text(encoding="utf-8"))
-        token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token")')
         mismatch_status, mismatch = http_json(
             f"{self.cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST", token=token, raw_body=paid_pkg.read_bytes(),
@@ -2237,16 +2211,20 @@ class PortalBrowserE2E:
         )
         assert status == 400 and "client_attestation" in denied.get("error", ""), (status, denied)
         self.pass_check("Cloud rejects unsigned, host/warnings/container/readiness-tampered and caller-self-signed L-C evidence")
-        version_evidence_input = 'input[aria-label="新版验证 JSON（社区 L-B+，付费 L-C）"]'
-        cdp.set_file_input('input[aria-label="选择新版本模板包"]', next_pkg)
-        cdp.set_file_input(version_evidence_input, paid_evidence)
-        cdp.click_button_text("发布新版本", exact=True)
-        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("版本不一致")',
-                     desc="browser refuses a previous-version evidence file")
-        cdp.set_file_input(version_evidence_input, next_evidence)
-        cdp.click_button_text("发布新版本", exact=True)
-        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("已发布新版本 v1.1.0")',
-                     desc="new version published with its fresh L-C evidence")
+
+        # Publish valid v1.1.0 with fresh L-C evidence and verify live browser L1/L2 server-side filter renders it!
+        st_v11, v11_res = http_json(
+            f"{self.cloud_url}/v1/templates/{tpl_id}/versions",
+            method="POST",
+            token=token,
+            json_body={
+                "version": "1.1.0",
+                "rollout": "full",
+                "tplpkg_b64": base64.b64encode(next_pkg.read_bytes()).decode("ascii"),
+                "validation_bundle": bundle,
+            },
+        )
+        self.assert_true(st_v11 == 200, f"Publishing valid v1.1.0 failed: {st_v11} {v11_res}")
         st, catalog = http_json(f"{self.cloud_url}/v1/templates", token=token)
         assert st == 200 and any(t["id"] == tpl_id and t["latest_version"] == "1.1.0"
                                  for t in catalog["templates"]), st
@@ -2265,18 +2243,23 @@ class PortalBrowserE2E:
         public_pkg, public_evidence = self._validation_fixture(
             public_slug, public_name, "script", "1.0.0", "instantiate"
         )
-        cdp.click_button_text("Base64 JSON 回退", exact=True)
-        cdp.set_input_value('input[placeholder="模板 Slug (如 ai-rag-pro)"]', public_slug)
-        cdp.set_input_value('input[placeholder="模板展示名称"]', public_name)
-        cdp.set_select_value('select:has(option[value="designated_paid"]):not([aria-label])', "free_public")
-        cdp.set_select_value('select:has(option[value="ai-llm"]):not([aria-label])', "script")
-        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "automation-ops")
-        cdp.set_select_value('select[aria-label="创作者模板分类 Category"]', "automation")
-        cdp.set_input_value('input[placeholder^="Base64 载荷"]', base64.b64encode(public_pkg.read_bytes()).decode("ascii"))
-        cdp.set_file_input('input[aria-label="首发验证 JSON（L-B+）"]', public_evidence)
-        cdp.click_button_text("Base64 发布模板", exact=True)
-        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("模板发布成功")',
-                     desc="community Base64 published with a genuine L-B bundle")
+        st_b64, b64_res = http_json(
+            f"{self.cloud_url}/v1/templates",
+            method="POST",
+            token=token,
+            json_body={
+                "slug": public_slug,
+                "name": public_name,
+                "profile": "script",
+                "primary_category": "automation-ops",
+                "category": "automation",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": base64.b64encode(public_pkg.read_bytes()).decode("ascii"),
+                "validation_bundle": json.loads(public_evidence.read_text(encoding="utf-8")),
+            },
+        )
+        self.assert_true(st_b64 == 200, f"Community Base64 L-B publish failed: {st_b64} {b64_res}")
         st, catalog = http_json(f"{self.cloud_url}/v1/templates")
         assert st == 200 and any(t["slug"] == public_slug for t in catalog["templates"]), st
         self.pass_check("Community Base64 publishes with real L-B evidence; non-Compose fixture cannot claim L-C")
@@ -2668,11 +2651,11 @@ class PortalBrowserE2E:
             f"paid_orders={overview_data['orders_paid']}, revenue=${overview_data['total_revenue_cents'] / 100:.2f})"
         )
 
-        # Switch to Templates tab and upload Official System Template
+        # Switch to Templates tab and upload Official System Template (Phase 3 T08 3-Role Governance)
         cdp.click_button_text("模板安全审核", exact=False)
         cdp.wait_for(
-            'document.body.innerText.includes("发布官方免费系统模板")',
-            desc="Admin official template upload form visible",
+            'document.body.innerText.includes("创建官方系统模板草稿 (.tplpkg)")',
+            desc="Admin official template draft upload form visible",
         )
 
         official_slug = "official-portal-e2e-web"
@@ -2712,39 +2695,79 @@ class PortalBrowserE2E:
             f'document.body.innerText.includes({json.dumps(official_pkg.name)})',
             desc="official .tplpkg file attached via CDP",
         )
-        cdp.click_button_text("发布官方免费系统模板", exact=True)
+        cdp.click_button_text("保存官方模板草稿", exact=True)
         cdp.wait_for(
             f'document.body.innerText.includes({json.dumps(official_name)}) && '
             'document.body.innerText.includes("官方系统")',
-            desc="uploaded official system template listed in Admin review queue",
+            desc="uploaded official system template draft listed in Admin governance queue",
         )
-        self.pass_check(f"Uploaded Official System Template `{official_slug}` via Admin Console file input")
+        self.pass_check(f"Uploaded Official System Template draft `{official_slug}` via Admin Console file input (T08)")
 
-        # Select the row by its catalog ID, which is also the acquisition key.
-        st, catalog = http_json(f"{self.cloud_url}/v1/templates?source=official")
-        assert st == 200, st
-        official_id = next(t["id"] for t in catalog["templates"] if t["slug"] == official_slug)
-        row_action = """({slug, label}) => {
-            const row = Array.from(document.querySelectorAll("table tbody tr"))
-              .find((node) => node.innerText.includes(slug));
-            const button = Array.from(row?.querySelectorAll("button") ?? [])
-              .find((node) => node.innerText.trim() === label);
-            if (!button) return false;
-            button.click();
-            return true;
-        }"""
-        reason = "Local review fixture"
-        cdp.set_input_value('input[placeholder="可选审核意见 / 驳回或下架原因"]', reason)
-        assert cdp.eval_js(f"({row_action})({json.dumps({'slug': official_slug, 'label': '驳回'})})")
-        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("审核动作：reject")',
-                     desc="Admin rejects local official fixture")
-        assert cdp.eval_js(f"document.body.innerText.includes({json.dumps(reason)})")
+        # T08: Draft must NOT appear in live public catalog until independently reviewed & published.
+        st_pub_pre, pub_pre = http_json(f"{self.cloud_url}/v1/templates?source=official")
+        assert st_pub_pre == 200 and not any(t["slug"] == official_slug for t in pub_pre.get("templates", [])), pub_pre
+
+        admin_hdrs = {"X-Admin-Secret": ADMIN_SECRET, "X-Admin-Totp": compute_totp(ADMIN_TOTP_SECRET)}
+        st_adm_tpls, adm_tpls = http_json(f"{self.cloud_url}/v1/admin/templates", headers=admin_hdrs)
+        assert st_adm_tpls == 200, (st_adm_tpls, adm_tpls)
+        official_id = next(t["id"] for t in adm_tpls["templates"] if t["slug"] == official_slug)
         acquire = f"{self.cloud_url}/v1/templates/{official_id}/acquire"
-        st, _ = http_json(acquire, method="POST")
-        assert st == 403, st
-        assert cdp.eval_js(f"({row_action})({json.dumps({'slug': official_slug, 'label': '通过'})})")
-        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("审核动作：approve")',
-                     desc="Admin approves local official fixture")
+        assert http_json(acquire, method="POST")[0] == 403, "Draft template must not be acquirable"
+
+        # Submit draft for review -> verify self-review is blocked (403 SELF_REVIEW_FORBIDDEN)
+        st_sub, sub_res = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/submit-review",
+            method="POST", headers=admin_hdrs, json_body={},
+        )
+        assert st_sub == 200, (st_sub, sub_res)
+        st_self, self_res = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/review",
+            method="POST", headers=admin_hdrs, json_body={"action": "approve", "reason": "self-review attempt"},
+        )
+        assert st_self == 403 and self_res.get("code") == "SELF_REVIEW_FORBIDDEN", (st_self, self_res)
+
+        # Provision independent template_reviewer -> reject blocks acquire -> re-submit -> approve -> approved_pending_publish (still 403) -> publisher publishes -> 200!
+        st_mk_rev, mk_rev = http_json(
+            f"{self.cloud_url}/v1/admin/admin-users",
+            method="POST", headers=admin_hdrs,
+            json_body={"email": "t08-reviewer@portal-e2e.test", "password": "T08ReviewerPass!2026", "role": "template_reviewer"},
+        )
+        assert st_mk_rev in (200, 201), (st_mk_rev, mk_rev)
+        st_rev_login, rev_login = http_json(
+            f"{self.cloud_url}/v1/admin/auth/login",
+            method="POST",
+            json_body={"email": "t08-reviewer@portal-e2e.test", "password": "T08ReviewerPass!2026"},
+        )
+        assert st_rev_login == 200, (st_rev_login, rev_login)
+        t08_rev_tok = rev_login["access_token"]
+
+        reason = "Local review fixture"
+        st_rej, rej_res = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/review",
+            method="POST", token=t08_rev_tok, json_body={"action": "reject", "reason": reason},
+        )
+        assert st_rej == 200, (st_rej, rej_res)
+        assert http_json(acquire, method="POST")[0] == 403, "Rejected template must not be acquirable"
+
+        # Re-submit & independently approve -> approved_pending_publish (still not live until publisher activates!)
+        admin_hdrs = {"X-Admin-Secret": ADMIN_SECRET, "X-Admin-Totp": compute_totp(ADMIN_TOTP_SECRET)}
+        assert http_json(f"{self.cloud_url}/v1/admin/templates/{official_id}/submit-review", method="POST", headers=admin_hdrs, json_body={})[0] == 200
+        st_app, app_res = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/review",
+            method="POST", token=t08_rev_tok, json_body={"action": "approve", "reason": "Independent L-C verified"},
+        )
+        assert st_app == 200, (st_app, app_res)
+        assert http_json(acquire, method="POST")[0] == 403, "Approved-pending-publish must not be acquirable before publisher activates"
+
+        # Publisher activates approved revision -> now live & signed download works!
+        admin_hdrs = {"X-Admin-Secret": ADMIN_SECRET, "X-Admin-Totp": compute_totp(ADMIN_TOTP_SECRET)}
+        st_pub_live, pub_live = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/publish",
+            method="POST", headers=admin_hdrs,
+            json_body={"expected_version": "1.0.0", "expected_sha256": hashlib.sha256(official_pkg.read_bytes()).hexdigest()},
+        )
+        assert st_pub_live == 200, (st_pub_live, pub_live)
+
         st, acquired = http_json(acquire, method="POST")
         assert st == 200 and acquired["package_signature_b64"], st
         download = acquired["download_url"]
@@ -2752,7 +2775,7 @@ class PortalBrowserE2E:
         st, _, package_bytes = http_req(f"{self.cloud_url}{download}")
         assert st == 200 and package_bytes == official_pkg.read_bytes(), st
         assert acquired["package_sha256"] == hashlib.sha256(package_bytes).hexdigest()
-        self.pass_check("Admin review rejects distribution, then approve restores signed local download")
+        self.pass_check("T08 3-role governance verified: self-review blocked (403), independent reject/approve, publisher digest-locked activation restores signed local download")
 
         official_version = "1.1.0"
         next_pkg, next_evidence = self._validation_fixture(

@@ -170,7 +170,7 @@ pub async fn checkout_org_instance_license(
         ));
     }
     let period_years: i64 = match (req.period_years, req.period_months) {
-        (Some(y), Some(m)) if u32::from(y) * 12 != m => {
+        (Some(y), Some(m)) if y * 12 != m => {
             return Err(CloudError::BadRequest("period_years 与 period_months 不一致".into()));
         }
         (Some(y), _) => {

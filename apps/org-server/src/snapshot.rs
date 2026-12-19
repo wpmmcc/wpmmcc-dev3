@@ -188,9 +188,7 @@ fn copy_and_hash_atomic(src: &Path, dst: &Path) -> Result<(String, u64), String>
     drop(out);
 
     let sha = format!("{:x}", hash.finalize());
-    if dst.exists() {
-        let _ = fs::remove_file(&tmp_path);
-    } else if fs::hard_link(&tmp_path, dst).is_ok() {
+    if dst.exists() || fs::hard_link(&tmp_path, dst).is_ok() {
         let _ = fs::remove_file(&tmp_path);
     } else if let Err(e) = fs::rename(&tmp_path, dst) {
         let _ = fs::remove_file(&tmp_path);

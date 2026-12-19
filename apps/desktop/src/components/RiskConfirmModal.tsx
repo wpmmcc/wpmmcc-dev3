@@ -29,7 +29,7 @@ interface RiskConfirmModalProps {
 }
 
 /**
- * Unified risk-tiered confirmation modal (docs/6.3 U17).
+ * Unified risk-tiered confirmation modal (U17).
  * Replaces ad-hoc `window.confirm` and `window.prompt` calls with explicit
  * object/environment/count/data-impact and rollback visibility.
  */

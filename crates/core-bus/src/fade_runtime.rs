@@ -5308,7 +5308,7 @@ impl CommandBus {
         let license_active = body
             .get("license_active")
             .and_then(Value::as_bool)
-            .unwrap_or_else(|| matches!(license_state.as_str(), "active" | "cloud_unreachable_grace"));
+            .unwrap_or(matches!(license_state.as_str(), "active" | "cloud_unreachable_grace"));
         let fp_hex = sha256_bytes(public_key_b64.as_bytes());
         let public_key_fingerprint = format!("sha256:{}", &fp_hex[..16]);
 
@@ -5572,6 +5572,7 @@ impl CommandBus {
         Ok(json!({ "workspace": status["workspace"] }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_org_template_review(
         &self,
         reg: &PersistedFadeRegistry,

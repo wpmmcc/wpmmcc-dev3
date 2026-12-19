@@ -357,6 +357,7 @@ def verify_instance_transactions(container_name: str, harness: Any) -> None:
                     and renewed["license_id"] == first["license_id"], "Renewal mismatch")
         assert_true(post(owner, f"orders/{orders[winner]}/refund", {})[0] == 409,
                     "Historical refund must not revoke a newer order")
+        # Phase 3 D3 / T09: org-to-official public template submission & admin approval are permanently disabled (410 ORG_PUBLIC_SUBMISSION_DISABLED).
         submissions = f"{harness.cloud_url}/v1/org-templates/public-submissions"
         sign = runpy.run_path(str(ROOT / "scripts/verify-release-signing.py"))["ed25519_sign"]
 
@@ -372,32 +373,28 @@ def verify_instance_transactions(container_name: str, harness: Any) -> None:
                 "org_public_key_b64": proof["org_public_key_b64"],
                 "org_approval_signature_b64": base64.b64encode(sig).decode("ascii")})
 
-        def decide(sub_id: str, approved: bool) -> int:
+        def decide(sub_id: str, approved: bool) -> tuple[int, dict]:
             url = f"{harness.cloud_url}/v1/admin/org-templates/public-submissions/{sub_id}/decide"
             return http_json(url, method="POST", headers=harness.admin_headers(),
-                             json_body={"approved": approved})[0]
+                             json_body={"approved": approved})
 
-        assert_true(submit("1.0.0", "another-license")[0] == 403, "Wrong grant accepted")
-        attempts = list(pool.map(lambda _: submit("1.0.0", first["license_id"]), range(2)))
-        assert_true(sorted(code for code, _ in attempts) == [200, 409], "Duplicate package accepted")
-        published = next(row["submission_id"] for code, row in attempts if code == 200)
-        decisions = list(pool.map(lambda _: decide(published, True), range(2)))
-        assert_true(sorted(decisions) == [200, 409], "Publication was not single-use")
-        code, pending = submit("1.0.1", first["license_id"])
-        assert_true(code == 200, "Second version was not queued")
+        sub_attempts = list(pool.map(lambda _: submit("1.0.0", first["license_id"]), range(2)))
+        assert_true(
+            all(code == 410 and row.get("code") == "ORG_PUBLIC_SUBMISSION_DISABLED" for code, row in sub_attempts),
+            f"T09 org public submission must return 410 ORG_PUBLIC_SUBMISSION_DISABLED: {sub_attempts}",
+        )
+        dec_code, dec_body = decide("legacy-sub-001", True)
+        assert_true(
+            dec_code == 410 and dec_body.get("code") == "ORG_PUBLIC_SUBMISSION_DISABLED",
+            f"T09 admin public-submission decide must return 410 ORG_PUBLIC_SUBMISSION_DISABLED: {dec_code} {dec_body}",
+        )
         refunds = list(pool.map(lambda _: post(owner, f"orders/{renewal}/refund", {}), range(2)))
         assert_true(all(code == 200 for code, _ in refunds)
                     and sum(row["idempotent_duplicate"] for _, row in refunds) == 1,
                     "Concurrent refunds were not idempotent")
-    assert_true(decide(pending["submission_id"], True) == 403, "Refunded grant published")
-    assert_true(decide(pending["submission_id"], False) == 200, "Cannot reject stale submission")
-    statuses = sql("""SELECT string_agg(status, ',' ORDER BY version)
-                      FROM fade_public_template_submissions WHERE org_instance_id='pg-race';""")
-    assert_true(statuses == "approved_public,rejected", "PG moderation history mismatch")
     code, catalog = http_json(submissions)
-    assert_true(code == 200 and [t["version"] for t in catalog["public_templates"]
-                                 if t["name"] == "PG starter"] == ["1.0.0"],
-                "Publication was lost or a rejected version leaked")
+    assert_true(code == 200 and catalog.get("public_templates") == [],
+                f"T09 read-only historical archive should expose zero live public_templates: {code} {catalog}")
     events = sql("""SELECT string_agg(event_kind, ',' ORDER BY event_kind)
                     FROM fade_org_instance_audit_events WHERE org_instance_id='pg-race';""")
     assert_true(events == "activated,issued,refunded,renewed", "Missing or duplicate audit event")
@@ -1341,7 +1338,7 @@ def run_phase3_backup_and_restore_drill(
     counts: dict[str, int] = {}
     if include_instance_ledger:
         tables.extend(["fade_org_instance_licenses", "fade_org_instance_audit_events",
-                       "fade_payment_notification_nonces", "fade_public_template_submissions"])
+                       "fade_payment_notification_nonces"])
     for tbl in tables:
         source = query_row_hashes(container_name, PG_DB, tbl)
         restored = query_row_hashes(container_name, DRILL_DB, tbl)
@@ -1352,6 +1349,15 @@ def run_phase3_backup_and_restore_drill(
         )
         assert_true(source == restored, f"Restored row contents differ for '{tbl}'")
         counts[tbl] = src_count
+    if include_instance_ledger:
+        # T09: fade_public_template_submissions is permanently closed to new inserts; verify schema & row parity (0==0).
+        pub_src = query_row_hashes(container_name, PG_DB, "fade_public_template_submissions")
+        pub_dst = query_row_hashes(container_name, DRILL_DB, "fade_public_template_submissions")
+        assert_true(
+            pub_src == pub_dst and len(pub_src) == 0,
+            f"T09 archived table parity failed: {PG_DB}={len(pub_src)}, {DRILL_DB}={len(pub_dst)}",
+        )
+        counts["fade_public_template_submissions"] = len(pub_src)
     counts_str = ", ".join(f"{k}={v}" for k, v in counts.items())
     log(f"  [PASS P3-#04] Row counts and full-row SHA-256 fingerprints match: {counts_str}")
     return counts

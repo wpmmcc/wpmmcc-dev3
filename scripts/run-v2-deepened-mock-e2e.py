@@ -406,11 +406,19 @@ def main():
         )
         assert st_rej_host == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_host), (st_rej_host, rej_host)
 
-        # Phase 2D "Instance License + Account Seats" checkout (`seat_count` accepted & `seat_limit` issued in license!)
+        # Phase 3 D2 / O01 pure node license checkout (no official seat_limit / seat SKU retired 410)
+        st_seat_ret, seat_ret = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/checkout",
+            {"sku": "org_seat_addon", "provider": "sandbox"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_seat_ret == 410 and seat_ret.get("code") == "FADE_SEAT_SKU_RETIRED", (st_seat_ret, seat_ret)
+
         st_co_inst, co_inst = http_json(
             "POST",
             f"{CLOUD_URL}/v1/fade/org-instances/checkout",
-            {"org_instance_id": inst_id, "provider": "sandbox", "seat_count": 20},
+            {"org_instance_id": inst_id, "provider": "sandbox"},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
         assert st_co_inst == 200 and co_inst.get("buyer_grants_org_admin") is False, (st_co_inst, co_inst)
@@ -424,7 +432,7 @@ def main():
         )
         assert st_s1 == 200 and st1.get("idempotent_duplicate") is False and st1.get("org_member_created") is False and bool(st1.get("signed_license")), (st_s1, st1)
         lic_payload = (st1.get("signed_license") or {}).get("payload") or {}
-        assert lic_payload.get("seat_limit") == 20, st1
+        assert lic_payload.get("seat_limit") is None, st1
 
         st_s2, st2 = http_json(
             "POST",
@@ -433,13 +441,13 @@ def main():
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
         assert st_s2 == 200 and st2.get("idempotent_duplicate") is True, (st_s2, st2)
-        assert ((st2.get("signed_license") or {}).get("payload") or {}).get("seat_limit") == 20, st2
+        assert ((st2.get("signed_license") or {}).get("payload") or {}).get("seat_limit") is None, st2
 
         st_inst_list, inst_list = http_json("GET", f"{CLOUD_URL}/v1/fade/org-instances", headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_inst_list == 200, inst_list
         matched_inst = [x for x in inst_list.get("instances", []) if x.get("org_instance_id") == inst_id]
         assert len(matched_inst) == 1 and matched_inst[0].get("status") == "issued", inst_list
-        assert ((matched_inst[0].get("signed_license") or {}).get("payload") or {}).get("seat_limit") == 20, matched_inst[0]
+        assert ((matched_inst[0].get("signed_license") or {}).get("payload") or {}).get("seat_limit") is None, matched_inst[0]
 
         # Personal shared project creation & collaborator invitation are 100% free & unlimited (no membership_annual_15usd required)
         st_sp, sp_create = http_json("POST", f"{CLOUD_URL}/v1/shared-projects", {"name": "Enterprise Collab V2"}, headers={"Authorization": f"Bearer {owner_tok}"})
@@ -469,7 +477,7 @@ def main():
         st_rec, rec_body = http_json("GET", f"{CLOUD_URL}/v1/billing/legacy-reconciliation", headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_rec == 200 and rec_body.get("ok") is True and rec_body.get("historical_records_preserved") is True, (st_rec, rec_body)
         assert len(rec_body.get("fade_org_instance_orders") or []) >= 1 and len(rec_body.get("traffic_orders") or []) >= 1, rec_body
-        record("D10", "官网实例授权+席位结算、已下线模块 410 拦截、免费个人协作与历史对账", f"instance={inst_id}, seat_limit=20, retired_410=True, free_collab_project={sp_id}")
+        record("D10", "官网纯节点授权结算、已下线模块与席位 SKU 410 拦截、免费个人协作与历史对账", f"instance={inst_id}, seat_limit=None, seat_sku_410=True, retired_410=True, free_collab_project={sp_id}")
 
         # Collaborator recharges separate 2 GB traffic (>= 1 GB min) -> issues RelayTicket -> transfers E2EE chunk via :8788 Relay!
         _, me_before = http_json("GET", f"{CLOUD_URL}/v1/me", headers={"Authorization": f"Bearer {collab_tok}"})
@@ -545,7 +553,7 @@ def main():
         record("D12", "流量包退款清零与实例授权退款吊销签名核验", f"traffic_refund_zeroed=True, instance={inst_id} status=revoked_refunded, signed_refund_status=True")
 
 
-        # D13: $0 Free Organization creation, invitation & internal skill catalog without fixed annual seat fee (A2)
+        # D13: O04 legacy cloud org creation retired with 410 LEGACY_CLOUD_ORG_MIGRATED; read-only GET preserved
         free_email = f"free_org_{uniq}@example.com"
         st_freg, freg = http_json("POST", f"{CLOUD_URL}/v1/auth/register", {"email": free_email, "password": "Password123!"})
         assert st_freg in (200, 201), freg
@@ -556,10 +564,10 @@ def main():
             {"name": "Free Open-Source Guild", "slug": f"free-guild-{uniq}"},
             headers={"Authorization": f"Bearer {ftok}"},
         )
-        assert st_forg in (200, 201), f"D13 $0 free org failed: {st_forg} {forg}"
+        assert st_forg == 410 and forg.get("code") == "LEGACY_CLOUD_ORG_MIGRATED", f"D13 expected 410 LEGACY_CLOUD_ORG_MIGRATED: {st_forg} {forg}"
         st_forgs, forgs = http_json("GET", f"{CLOUD_URL}/v1/organizations", headers={"Authorization": f"Bearer {ftok}"},)
-        assert st_forgs == 200 and any(o["org_id"] == forg["org_id"] for o in forgs.get("organizations", [])), forgs
-        record("D13", "组织 $0 免费创建与内部资源协同容器校验", f"org_id={forg['org_id']} (零年费门槛直接创建与枚举通过)")
+        assert st_forgs == 200 and isinstance(forgs.get("organizations"), list), forgs
+        record("D13", "旧版官网云组织创建 410 迁移拦截与历史只读枚举校验", f"post_status=410 LEGACY_CLOUD_ORG_MIGRATED, readonly_orgs={len(forgs.get('organizations', []))}")
 
         print("\n==================================================================")
         print(f"ALL {len(results)}/13 DEEPENED MOCK + KANBAN ADE + COMMERCIAL E2E GATES PASSED!")

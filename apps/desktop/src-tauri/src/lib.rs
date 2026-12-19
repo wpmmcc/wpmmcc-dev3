@@ -3177,6 +3177,7 @@ fn parse_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String>
 /// D03 pure-Rust candidate lock validation executed prior to downloading/installing an update.
 /// Enforces fail-closed revocation, manifest expiry, monotonic anti-replay revision sequence,
 /// and exact `(version, sha256, build_number)` lock parity against the user-confirmed candidate.
+#[allow(clippy::result_large_err)]
 pub fn validate_updater_candidate_lock(
     expected: &UpdaterInstallLock,
     fetched: &UpdaterCandidateMeta,
@@ -3798,11 +3799,10 @@ async fn desktop_updater_install_inner(
                     |chunk_len, content_len| {
                         downloaded_acc = downloaded_acc.saturating_add(chunk_len as u64);
                         let pct = content_len.and_then(|total| {
-                            if total > 0 {
-                                Some(((downloaded_acc.saturating_mul(100)) / total).min(100) as u32)
-                            } else {
-                                None
-                            }
+                            downloaded_acc
+                                .saturating_mul(100)
+                                .checked_div(total)
+                                .map(|v| v.min(100) as u32)
                         });
                         emit_updater_progress(
                             &app_dl,

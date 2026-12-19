@@ -3268,7 +3268,7 @@ async fn enrich_catalog_items_with_governance(
     let mut gov_map: std::collections::HashMap<String, GovInfo> = std::collections::HashMap::new();
     if let Some(pg) = &state.pg_store {
         ensure_catalog_governance_table_pg(pg).await?;
-        let rows: Vec<(
+        type CatalogGovPgRow = (
             String,
             String,
             Option<String>,
@@ -3276,7 +3276,8 @@ async fn enrich_catalog_items_with_governance(
             Option<String>,
             Option<String>,
             String,
-        )> = sqlx::query_as(
+        );
+        let rows: Vec<CatalogGovPgRow> = sqlx::query_as(
             "SELECT item_id, submitted_by, reviewed_by, published_by, approved_version, approved_sha256, rejection_reason
              FROM official_catalog_governance WHERE kind = $1",
         )
@@ -3796,7 +3797,8 @@ pub async fn admin_publish_official_catalog_item(
         )));
     }
 
-    let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+    type CatalogApprovalRow = (String, Option<String>, Option<String>, Option<String>);
+    let gov: Option<CatalogApprovalRow> = conn
         .query_row(
             "SELECT submitted_by, reviewed_by, approved_version, approved_sha256
              FROM official_catalog_governance WHERE kind = ?1 AND item_id = ?2",

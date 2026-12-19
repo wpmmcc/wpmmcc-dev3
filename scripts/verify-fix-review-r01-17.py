@@ -137,6 +137,10 @@ def discover_non_loopback_ipv4() -> str | None:
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = isolated_fixture_env(home_dir)
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+    env.setdefault(
+        "WPMMCC_VAULT_PASSPHRASE",
+        os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "r01-17-fixture-vault-passphrase",
+    )
     if extra:
         env.update(extra)
     return env
@@ -1356,13 +1360,23 @@ class ReviewHarness:
 
         # ---- R-13, S-01, S-02, R-14: Multi-Currency Pricing, Tamper Rejection, Alipay "success" & Overview Separation ----
         _, tok_multi = self.register_user(cloud_url, "r13-multi@example.com")
-        ord_st = self.checkout(cloud_url, tok_multi, "membership_annual_15usd", "stripe")
-        ord_ali = self.checkout(cloud_url, tok_multi, "membership_annual_15usd", "alipay")
+        st_ret, r_ret = http_json(
+            f"{cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=tok_multi,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        assert_true(
+            st_ret == 410 and r_ret.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"Retired membership_annual_15usd expected 410 FADE_LEGACY_MODULAR_RETIRED, got {st_ret} {r_ret}",
+        )
+        ord_st = self.checkout(cloud_url, tok_multi, "relay_topup_1tb_3usd", "stripe")
+        ord_ali = self.checkout(cloud_url, tok_multi, "relay_topup_1tb_3usd", "alipay")
 
         assert_true(
-            ord_st.get("currency") == "USD" and ord_st.get("amount_cents") == 1500
-            and ord_ali.get("currency") == "CNY" and ord_ali.get("amount_cents") == 10800,
-            f"R-13 membership pricing/currency mismatch: st={ord_st} ali={ord_ali}",
+            ord_st.get("currency") == "USD" and ord_st.get("amount_cents") == 300
+            and ord_ali.get("currency") == "CNY" and ord_ali.get("amount_cents") == 2200,
+            f"R-13 relay top-up pricing/currency mismatch: st={ord_st} ali={ord_ali}",
         )
 
         # S-01: Tampered amounts & mismatched app_id / mchid MUST return 400!
@@ -1391,7 +1405,7 @@ class ReviewHarness:
             {
                 "app_id": "2026999999999999",
                 "out_trade_no": ord_ali["order_id"],
-                "total_amount": "108.00",
+                "total_amount": "22.00",
                 "trade_no": "ali_bad_app",
                 "trade_status": "TRADE_SUCCESS",
             },
@@ -1430,8 +1444,8 @@ class ReviewHarness:
         )
         assert_true(st_bst == 400, f"S-01 tampered Stripe amount_total=1 expected 400, got {st_bst}")
 
-        # Settle Stripe $15 USD membership first so top-up SKUs are permitted for tok_multi
-        self.settle_stripe(cloud_url, ord_st["order_id"], 1500)
+        # Settle Stripe $3 USD 1TB top-up & verify additional Stripe USD / WeChat CNY top-up checkouts
+        self.settle_stripe(cloud_url, ord_st["order_id"], 300)
         ord_st_top = self.checkout(cloud_url, tok_multi, "relay_topup_1tb_3usd", "stripe")
         ord_wx = self.checkout(cloud_url, tok_multi, "relay_topup_1tb_3usd", "wechat_pay")
         assert_true(
@@ -1476,14 +1490,14 @@ class ReviewHarness:
         assert_true(st_bmch == 400, f"S-01 mismatched WeChat mchid expected 400, got {st_bmch}")
         self.mark_pass("S-01", "Tampered webhook amounts (0.01/1) & mismatched app_id/mchid rejected with HTTP 400 across Stripe, Alipay & WeChat")
 
-        # Settle Alipay ¥108.00 CNY & WeChat ¥22.00 CNY cleanly
+        # Settle Alipay ¥22.00 CNY & WeChat ¥22.00 CNY cleanly
 
         good_ali_form = build_alipay_notify_form(
             ali_plat_priv,
             {
                 "app_id": ALIPAY_APP_ID,
                 "out_trade_no": ord_ali["order_id"],
-                "total_amount": "108.00",
+                "total_amount": "22.00",
                 "trade_no": f"ali_txn_{ord_ali['order_id']}",
                 "trade_status": "TRADE_SUCCESS",
             },
@@ -1518,25 +1532,25 @@ class ReviewHarness:
         st_wx, wx_r = http_json(f"{cloud_url}/v1/billing/webhook/wechat", method="POST", raw_body=good_wx_body, headers=good_wx_hdrs)
         assert_true(st_wx == 200 and wx_r.get("action") == "paid", f"WeChat paid notify failed: {st_wx} {wx_r}")
 
-        # S-02 & R-13: Admin overview strictly separates USD cents (1500) vs CNY fen (10800 + 2200 = 13000)!
+        # S-02 & R-13: Admin overview strictly separates USD cents (300) vs CNY fen (2200 + 2200 = 4400)!
         st_ov, ov = http_json(f"{cloud_url}/v1/admin/overview", headers={"X-Admin-Secret": ADMIN_SECRET})
         assert_true(
             st_ov == 200
-            and ov.get("total_revenue_usd_cents") == 1500
-            and ov.get("total_revenue_cny_fen") == 13000
-            and ov.get("total_revenue_cents") == 1500
-            and ov.get("revenue_by_currency", {}).get("USD") == 1500
-            and ov.get("revenue_by_currency", {}).get("CNY") == 13000,
+            and ov.get("total_revenue_usd_cents") == 300
+            and ov.get("total_revenue_cny_fen") == 4400
+            and ov.get("total_revenue_cents") == 300
+            and ov.get("revenue_by_currency", {}).get("USD") == 300
+            and ov.get("revenue_by_currency", {}).get("CNY") == 4400,
             f"R-13/S-02 overview mixed currencies or misreported totals: {ov}",
         )
-        self.mark_pass("R-13", "Stripe priced in USD (1500/300); Alipay & WeChat priced in CNY (10800/2200 fen)")
-        self.mark_pass("S-02", f"GET /v1/admin/overview strictly separated USD=1500 cents and CNY=13000 fen ({ov.get('revenue_by_currency')})")
+        self.mark_pass("R-13", "Stripe priced in USD (300 cents); Alipay & WeChat priced in CNY (2200 fen)")
+        self.mark_pass("S-02", f"GET /v1/admin/overview strictly separated USD=300 cents and CNY=4400 fen ({ov.get('revenue_by_currency')})")
 
         # ---- R-11 & S-04: 1-cent partial refunds keep status='paid' & active entitlements; 100% revokes! ----
-        # 1) Stripe 1-cent partial refund -> paid/partially_refunded -> complementary 1500 cumulative -> refunded
+        # 1) Stripe 1-cent partial refund -> paid/partially_refunded -> complementary 300 cumulative -> refunded
         _, tok_p_st = self.register_user(cloud_url, "r11-stripe@example.com")
-        ost = self.checkout(cloud_url, tok_p_st, "membership_annual_15usd", "stripe")["order_id"]
-        self.settle_stripe(cloud_url, ost, 1500)
+        ost = self.checkout(cloud_url, tok_p_st, "relay_topup_1tb_3usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, ost, 300)
 
         p1_st = json.dumps(
             {
@@ -1546,7 +1560,7 @@ class ReviewHarness:
                     "object": {
                         "id": f"ch_{ost}",
                         "payment_intent": f"pi_r_{ost}",
-                        "amount": 1500,
+                        "amount": 300,
                         "amount_refunded": 1,
                         "currency": "usd",
                         "refunded": False,
@@ -1563,7 +1577,10 @@ class ReviewHarness:
         )
         assert_true(st_p1 == 200 and r_p1.get("action") == "partially_refunded", f"R-11 Stripe 1c refund failed: {st_p1} {r_p1}")
         _, me_st_p1 = http_json(f"{cloud_url}/v1/me", token=tok_p_st)
-        assert_true(me_st_p1.get("is_paid_member") is True, f"R-11 Stripe 1c partial refund wrongly revoked membership: {me_st_p1}")
+        assert_true(
+            int(me_st_p1.get("relay_topup_bytes", 0)) == ONE_TB_BYTES,
+            f"R-11 Stripe 1c partial refund wrongly revoked 1TB top-up: {me_st_p1}",
+        )
 
         p2_st = json.dumps(
             {
@@ -1573,8 +1590,8 @@ class ReviewHarness:
                     "object": {
                         "id": f"ch_{ost}",
                         "payment_intent": f"pi_r_{ost}",
-                        "amount": 1500,
-                        "amount_refunded": 1500,
+                        "amount": 300,
+                        "amount_refunded": 300,
                         "currency": "usd",
                         "refunded": True,
                         "metadata": {"order_id": ost},
@@ -1590,11 +1607,14 @@ class ReviewHarness:
         )
         assert_true(st_p2 == 200 and r_p2.get("action") == "refunded", f"R-11 Stripe 100% refund failed: {st_p2} {r_p2}")
         _, me_st_p2 = http_json(f"{cloud_url}/v1/me", token=tok_p_st)
-        assert_true(me_st_p2.get("is_paid_member") is False, f"R-11 Stripe 100% refund did not revoke membership: {me_st_p2}")
+        assert_true(
+            int(me_st_p2.get("relay_topup_bytes", -1)) == 0,
+            f"R-11 Stripe 100% refund did not revoke 1TB top-up: {me_st_p2}",
+        )
 
-        # 2) Alipay 1-fen partial refund -> paid/partially_refunded -> duplicate idempotent -> remaining 107.99 -> refunded
+        # 2) Alipay 1-fen partial refund -> paid/partially_refunded -> duplicate idempotent -> remaining 21.99 -> refunded
         _, tok_p_ali = self.register_user(cloud_url, "r11-alipay@example.com")
-        oali = self.checkout(cloud_url, tok_p_ali, "membership_annual_15usd", "alipay")["order_id"]
+        oali = self.checkout(cloud_url, tok_p_ali, "relay_topup_1tb_3usd", "alipay")["order_id"]
         st_ap, _, raw_ap = http_req(
             f"{cloud_url}/v1/billing/webhook/alipay",
             method="POST",
@@ -1603,7 +1623,7 @@ class ReviewHarness:
                 {
                     "app_id": ALIPAY_APP_ID,
                     "out_trade_no": oali,
-                    "total_amount": "108.00",
+                    "total_amount": "22.00",
                     "trade_no": f"ali_p_{oali}",
                     "trade_status": "TRADE_SUCCESS",
                 },
@@ -1617,7 +1637,7 @@ class ReviewHarness:
             {
                 "app_id": ALIPAY_APP_ID,
                 "out_trade_no": oali,
-                "total_amount": "108.00",
+                "total_amount": "22.00",
                 "refund_fee": "0.01",
                 "out_biz_no": f"biz_p1_{oali}",
                 "trade_no": f"ali_p_{oali}",
@@ -1639,15 +1659,18 @@ class ReviewHarness:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         _, me_ali_p1 = http_json(f"{cloud_url}/v1/me", token=tok_p_ali)
-        assert_true(me_ali_p1.get("is_paid_member") is True, f"R-11 Alipay 1-fen refund wrongly revoked membership: {me_ali_p1}")
+        assert_true(
+            int(me_ali_p1.get("relay_topup_bytes", 0)) == ONE_TB_BYTES,
+            f"R-11 Alipay 1-fen refund wrongly revoked 1TB top-up: {me_ali_p1}",
+        )
 
         ali_part2 = build_alipay_notify_form(
             ali_plat_priv,
             {
                 "app_id": ALIPAY_APP_ID,
                 "out_trade_no": oali,
-                "total_amount": "108.00",
-                "refund_fee": "107.99",
+                "total_amount": "22.00",
+                "refund_fee": "21.99",
                 "out_biz_no": f"biz_p2_{oali}",
                 "trade_no": f"ali_p_{oali}",
                 "trade_status": "TRADE_CLOSED",
@@ -1661,12 +1684,13 @@ class ReviewHarness:
         )
         assert_true(st_ap2 == 200 and raw_ap2 == b"success", f"Alipay complementary refund failed: {st_ap2} {raw_ap2!r}")
         _, me_ali_p2 = http_json(f"{cloud_url}/v1/me", token=tok_p_ali)
-        assert_true(me_ali_p2.get("is_paid_member") is False, f"R-11 Alipay 100% cumulative refund did not revoke membership: {me_ali_p2}")
+        assert_true(
+            int(me_ali_p2.get("relay_topup_bytes", -1)) == 0,
+            f"R-11 Alipay 100% cumulative refund did not revoke 1TB top-up: {me_ali_p2}",
+        )
 
         # 3) WeChat 1-fen partial refund -> paid/partially_refunded -> complementary 2199 fen -> refunded & topup revoked
         _, tok_p_wx = self.register_user(cloud_url, "r11-wechat@example.com")
-        owx_mem = self.checkout(cloud_url, tok_p_wx, "membership_annual_15usd", "sandbox")["order_id"]
-        self.settle_sandbox(cloud_url, owx_mem)
         owx = self.checkout(cloud_url, tok_p_wx, "relay_topup_1tb_3usd", "wechat_pay")["order_id"]
         wb_paid, wh_paid = build_wechat_notify(
             wx_plat_priv,
@@ -1730,11 +1754,11 @@ class ReviewHarness:
         self.mark_pass("R-11", "1-cent/1-fen partial refunds across Stripe/Alipay/WeChat preserved paid status & entitlements; 100% cumulative revoked cleanly")
         self.mark_pass("S-04", "Idempotent partial-refund event accumulation verified in billing_refund_events across all 3 gateways")
 
-        # ---- R-11-MIXED: Stripe 1500c order receives charge.refunded(800) + refund.updated(re_mix_1, 800) -> stays paid;
-        #      subsequent refund.updated(re_mix_2, 700) -> refunded! ----
+        # ---- R-11-MIXED: Stripe 300c order receives charge.refunded(160) + refund.updated(re_mix_1, 160) -> stays paid;
+        #      subsequent refund.updated(re_mix_2, 140) -> refunded! ----
         _, tok_mix = self.register_user(cloud_url, "r11-mixed@example.com")
-        omx = self.checkout(cloud_url, tok_mix, "membership_annual_15usd", "stripe")["order_id"]
-        self.settle_stripe(cloud_url, omx, 1500)
+        omx = self.checkout(cloud_url, tok_mix, "relay_topup_1tb_3usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, omx, 300)
         ch_mix = json.dumps(
             {
                 "id": f"evt_r11_mix_ch_{omx}",
@@ -1743,8 +1767,8 @@ class ReviewHarness:
                     "object": {
                         "id": f"ch_mix_{omx}",
                         "payment_intent": f"pi_r_{omx}",
-                        "amount": 1500,
-                        "amount_refunded": 800,
+                        "amount": 300,
+                        "amount_refunded": 160,
                         "currency": "usd",
                         "refunded": False,
                         "metadata": {"order_id": omx},
@@ -1758,7 +1782,7 @@ class ReviewHarness:
             raw_body=ch_mix,
             headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ch_mix),
         )
-        assert_true(st_m1 == 200 and r_m1.get("action") == "partially_refunded", f"R-11-MIXED charge.refunded(800) failed: {st_m1} {r_m1}")
+        assert_true(st_m1 == 200 and r_m1.get("action") == "partially_refunded", f"R-11-MIXED charge.refunded(160) failed: {st_m1} {r_m1}")
 
         ru_mix1 = json.dumps(
             {
@@ -1768,7 +1792,7 @@ class ReviewHarness:
                     "object": {
                         "id": "re_mix_1",
                         "payment_intent": f"pi_r_{omx}",
-                        "amount": 800,
+                        "amount": 160,
                         "status": "succeeded",
                         "metadata": {"order_id": omx},
                     }
@@ -1783,10 +1807,13 @@ class ReviewHarness:
         )
         assert_true(
             st_m2 == 200 and r_m2.get("action") == "partially_refunded",
-            f"R-11-MIXED refund.updated(re_mix_1, 800) must stay partially_refunded (no double count): {st_m2} {r_m2}",
+            f"R-11-MIXED refund.updated(re_mix_1, 160) must stay partially_refunded (no double count): {st_m2} {r_m2}",
         )
         _, me_mix1 = http_json(f"{cloud_url}/v1/me", token=tok_mix)
-        assert_true(me_mix1.get("is_paid_member") is True, f"R-11-MIXED wrongly revoked membership at 800/1500: {me_mix1}")
+        assert_true(
+            int(me_mix1.get("relay_topup_bytes", 0)) == ONE_TB_BYTES,
+            f"R-11-MIXED wrongly revoked 1TB top-up at 160/300: {me_mix1}",
+        )
 
         ru_mix2 = json.dumps(
             {
@@ -1796,7 +1823,7 @@ class ReviewHarness:
                     "object": {
                         "id": "re_mix_2",
                         "payment_intent": f"pi_r_{omx}",
-                        "amount": 700,
+                        "amount": 140,
                         "status": "succeeded",
                         "metadata": {"order_id": omx},
                     }
@@ -1809,12 +1836,15 @@ class ReviewHarness:
             raw_body=ru_mix2,
             headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ru_mix2),
         )
-        assert_true(st_m3 == 200 and r_m3.get("action") == "refunded", f"R-11-MIXED refund.updated(re_mix_2, 700) failed: {st_m3} {r_m3}")
+        assert_true(st_m3 == 200 and r_m3.get("action") == "refunded", f"R-11-MIXED refund.updated(re_mix_2, 140) failed: {st_m3} {r_m3}")
         _, me_mix2 = http_json(f"{cloud_url}/v1/me", token=tok_mix)
-        assert_true(me_mix2.get("is_paid_member") is False, f"R-11-MIXED 1500/1500 did not revoke membership: {me_mix2}")
+        assert_true(
+            int(me_mix2.get("relay_topup_bytes", -1)) == 0,
+            f"R-11-MIXED 300/300 did not revoke 1TB top-up: {me_mix2}",
+        )
         self.mark_pass(
             "R-11-MIXED",
-            "Stripe 1500c order: charge.refunded(800)+refund.updated(re_mix_1=800) stayed partially_refunded (paid=True); re_mix_2(700) revoked (paid=False)",
+            "Stripe 300c order: charge.refunded(160)+refund.updated(re_mix_1=160) stayed partially_refunded (topup=1TB); re_mix_2(140) revoked (topup=0)",
         )
 
         # ---- R-12: Offline/no-gateway cloud-api rejects non-sandbox admin refund with 502; allows sandbox_ledger_only ----
@@ -1825,7 +1855,7 @@ class ReviewHarness:
             label="cloud-api-no-gateway",
         )
         _, tok_r12 = self.register_user(sb_cloud_url, "r12-user@example.com")
-        ord_r12_stripe = self.checkout(sb_cloud_url, tok_r12, "membership_annual_15usd", "stripe")["order_id"]
+        ord_r12_stripe = self.checkout(sb_cloud_url, tok_r12, "relay_topup_1tb_3usd", "stripe")["order_id"]
         self.settle_sandbox(sb_cloud_url, ord_r12_stripe)
 
         st_502, r_502 = http_json(
@@ -1839,10 +1869,13 @@ class ReviewHarness:
             f"R-12 expected 502 keeping stripe order paid when gateway unconfigured, got {st_502} {r_502}",
         )
         _, me_r12 = http_json(f"{sb_cloud_url}/v1/me", token=tok_r12)
-        assert_true(me_r12.get("is_paid_member") is True, f"R-12 502 refund MUST NOT revoke membership: {me_r12}")
+        assert_true(
+            int(me_r12.get("relay_topup_bytes", 0)) == ONE_TB_BYTES,
+            f"R-12 502 refund MUST NOT revoke 1TB top-up: {me_r12}",
+        )
 
         _, tok_r12_sb = self.register_user(sb_cloud_url, "r12-sandbox@example.com")
-        ord_r12_sb = self.checkout(sb_cloud_url, tok_r12_sb, "membership_annual_15usd", "sandbox")["order_id"]
+        ord_r12_sb = self.checkout(sb_cloud_url, tok_r12_sb, "relay_topup_1tb_3usd", "sandbox")["order_id"]
         self.settle_sandbox(sb_cloud_url, ord_r12_sb)
         st_sb_ok, r_sb_ok = http_json(
             f"{sb_cloud_url}/v1/admin/orders/{ord_r12_sb}/refund",
@@ -1856,11 +1889,11 @@ class ReviewHarness:
             and r_sb_ok.get("refund_channel_status") == "sandbox_ledger_only",
             f"R-12 sandbox refund failed: {st_sb_ok} {r_sb_ok}",
         )
-        self.mark_pass("R-12", "Unconfigured Stripe gateway returned 502 keeping paid+active membership; sandbox provider succeeded with sandbox_ledger_only")
+        self.mark_pass("R-12", "Unconfigured Stripe gateway returned 502 keeping paid+1TB top-up; sandbox provider succeeded with sandbox_ledger_only")
 
         # ---- R-15: Legacy Stripe order with NULL provider_trade_no & cs_... triggers GET /v1/checkout/sessions lookup ----
         _, tok_r15 = self.register_user(cloud_url, "r15-legacy@example.com")
-        ord_null = self.checkout(cloud_url, tok_r15, "membership_annual_15usd", "stripe")["order_id"]
+        ord_null = self.checkout(cloud_url, tok_r15, "relay_topup_1tb_3usd", "stripe")["order_id"]
         self.settle_sandbox(cloud_url, ord_null)  # settles via legacy HMAC webhook -> provider_trade_no stays NULL!
         ord_cs = self.checkout(cloud_url, tok_r15, "relay_topup_1tb_3usd", "stripe")["order_id"]
         self.settle_sandbox(cloud_url, ord_cs)
@@ -1911,7 +1944,7 @@ class ReviewHarness:
         self.mark_pass("R-15", "Legacy Stripe orders (NULL trade_no & cs_...) resolved payment_intent via GET /v1/checkout/sessions & refunded cleanly")
 
         # ---- R-15-STRICT-STRIPE: Unmatched legacy Stripe order MUST fail 502 & NEVER refund unrelated first session! ----
-        ord_unmatched = self.checkout(cloud_url, tok_r15, "membership_annual_15usd", "stripe")["order_id"]
+        ord_unmatched = self.checkout(cloud_url, tok_r15, "relay_topup_1tb_3usd", "stripe")["order_id"]
         self.settle_sandbox(cloud_url, ord_unmatched)  # NULL provider_trade_no, NOT in legacy_pi_by_order
         with pay_state["lock"]:
             pay_state["stripe_refund_calls"].clear()
@@ -2063,19 +2096,27 @@ class ReviewHarness:
                 and int(m1.get("relay_included_bytes", 0)) >= FIVE_HUNDRED_GB_BYTES,
                 f"R-10 ({label}) legacy entitlements lost on startup backfill: {st_m1} {m1}",
             )
-            # Add a new sandbox membership & topup order, settle both, then REFUND both -> legacy entitlements MUST remain!
-            new_m = self.checkout(api_url, legacy_tok, "membership_annual_15usd", "sandbox")["order_id"]
+            # Verify retired membership_annual_15usd checkout returns 410 FADE_LEGACY_MODULAR_RETIRED,
+            # then add a new sandbox top-up order, settle it, and REFUND it -> legacy entitlements MUST remain!
+            st_ret_leg, r_ret_leg = http_json(
+                f"{api_url}/v1/billing/checkout",
+                method="POST",
+                token=legacy_tok,
+                json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+            )
+            assert_true(
+                st_ret_leg == 410 and r_ret_leg.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+                f"R-10 ({label}) retired membership_annual_15usd expected 410 FADE_LEGACY_MODULAR_RETIRED, got {st_ret_leg} {r_ret_leg}",
+            )
             new_t = self.checkout(api_url, legacy_tok, "relay_topup_1tb_3usd", "sandbox")["order_id"]
-            self.settle_sandbox(api_url, new_m)
             self.settle_sandbox(api_url, new_t)
-            for oid in (new_m, new_t):
-                st_r, rr = http_json(
-                    f"{api_url}/v1/admin/orders/{oid}/refund",
-                    method="POST",
-                    headers={"X-Admin-Secret": ADMIN_SECRET},
-                    json_body={"reason": "R-10 refund new order only"},
-                )
-                assert_true(st_r == 200 and rr.get("status") == "refunded", f"R-10 ({label}) refund {oid} failed: {st_r} {rr}")
+            st_r, rr = http_json(
+                f"{api_url}/v1/admin/orders/{new_t}/refund",
+                method="POST",
+                headers={"X-Admin-Secret": ADMIN_SECRET},
+                json_body={"reason": "R-10 refund new order only"},
+            )
+            assert_true(st_r == 200 and rr.get("status") == "refunded", f"R-10 ({label}) refund {new_t} failed: {st_r} {rr}")
             st_m2, m2 = http_json(f"{api_url}/v1/me", token=legacy_tok)
             assert_true(
                 st_m2 == 200
@@ -2315,8 +2356,8 @@ class ReviewHarness:
         uid_b, tok_b = self.register_user(cloud_url, "p2p-b@example.com")
         uid_c, tok_c = self.register_user(cloud_url, "p2p-c@example.com")
         for tok in (tok_a, tok_b, tok_c):
-            oid = self.checkout(cloud_url, tok, "membership_annual_15usd", "stripe")["order_id"]
-            self.settle_stripe(cloud_url, oid, 1500)
+            oid = self.checkout(cloud_url, tok, "relay_topup_1tb_3usd", "stripe")["order_id"]
+            self.settle_stripe(cloud_url, oid, 300)
 
         st_sp, sp_resp = http_json(
             f"{cloud_url}/v1/shared-projects",
@@ -2358,8 +2399,8 @@ class ReviewHarness:
 
         # ---- R-04 & ISS-09-CONCURRENT: Relay SQLite persistence across restart, stale Ticket B ceiling, 2-thread poll barrier ----
         uid_q, tok_q = self.register_user(cloud_url, "r04-quota@example.com")
-        oq = self.checkout(cloud_url, tok_q, "membership_annual_15usd", "stripe")["order_id"]
-        self.settle_stripe(cloud_url, oq, 1500)
+        oq = self.checkout(cloud_url, tok_q, "relay_topup_1tb_3usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, oq, 300)
         st_spq, spq = http_json(
             f"{cloud_url}/v1/shared-projects",
             method="POST",
@@ -2439,8 +2480,8 @@ class ReviewHarness:
         # ---- R-04-FRESH: Brand-new empty Relay DB (issued_used_bytes = 1099511625728, remaining = 2048) ->
         #      Ticket A 2000B returns 200; Ticket B 2000B rejected (402/429) BEFORE & AFTER outbox flush! ----
         uid_rf, tok_rf = self.register_user(cloud_url, "r04-fresh@example.com")
-        o_rf = self.checkout(cloud_url, tok_rf, "membership_annual_15usd", "stripe")["order_id"]
-        self.settle_stripe(cloud_url, o_rf, 1500)
+        o_rf = self.checkout(cloud_url, tok_rf, "relay_topup_1tb_3usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, o_rf, 300)
         st_sprf, sprf = http_json(
             f"{cloud_url}/v1/shared-projects",
             method="POST",
@@ -3049,7 +3090,7 @@ class ReviewHarness:
                 f"{def_url}/v1/billing/checkout",
                 method="POST",
                 token=sec_tok,
-                json_body={"sku": "membership_annual_15usd", "provider": live_prov},
+                json_body={"sku": "relay_topup_1tb_3usd", "provider": live_prov},
             )
             assert_true(
                 st_co == 502 and "checkout_url" not in co_resp,
@@ -3162,7 +3203,7 @@ class ReviewHarness:
         evidence = validate_package(self.cli_bin, pkg_path, "instantiate")
 
         _, pub_tok = self.register_user(cloud_url, "p004-author@example.com")
-        pub_ord = self.checkout(cloud_url, pub_tok, "membership_annual_15usd", "sandbox")["order_id"]
+        pub_ord = self.checkout(cloud_url, pub_tok, "relay_topup_1tb_3usd", "sandbox")["order_id"]
         self.settle_sandbox(cloud_url, pub_ord)
         st_up, up_resp = http_json(
             f"{cloud_url}/v1/templates/upload",
@@ -3360,7 +3401,7 @@ class ReviewHarness:
         email = "p012-gdpr@example.com"
         password = "GdprUser!2026"
         uid, tok = self.register_user(cloud_url, email, password=password)
-        oid = self.checkout(cloud_url, tok, "membership_annual_15usd", "sandbox")["order_id"]
+        oid = self.checkout(cloud_url, tok, "relay_topup_1tb_3usd", "sandbox")["order_id"]
         self.settle_sandbox(cloud_url, oid)
 
         st_exp, exp = http_json(f"{cloud_url}/v1/account/export", token=tok)

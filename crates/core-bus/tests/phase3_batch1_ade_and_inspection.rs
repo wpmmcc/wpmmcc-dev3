@@ -1,10 +1,10 @@
 //! Batch 1 Track 1C integration tests:
 //! - F03: Local ADE `approve_merge` deterministic diff digest & main-dir baseline lock +
-//!        safe file deletion error handling & honest local-vs-remote merge receipt.
+//!   safe file deletion error handling & honest local-vs-remote merge receipt.
 //! - F04: Deployment-bound app/container inspection, strict `deployment_id` matching,
-//!        `AMBIGUOUS_DEPLOYMENT` rejection, deployment-isolated task keys & docs dirs,
-//!        authorized remote probing (NEVER falling back to `127.0.0.1`), and honest
-//!        evidence provenance (`agent_executed`, `conclusion_source`, `probe_location`).
+//!   `AMBIGUOUS_DEPLOYMENT` rejection, deployment-isolated task keys & docs dirs,
+//!   authorized remote probing (NEVER falling back to `127.0.0.1`), and honest
+//!   evidence provenance (`agent_executed`, `conclusion_source`, `probe_location`).
 
 use std::fs;
 use std::path::{Path, PathBuf};

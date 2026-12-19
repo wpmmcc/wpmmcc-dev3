@@ -1377,13 +1377,13 @@ async fn d06_honest_db_snapshot_vs_complete_disaster_recovery_restore_set() {
         },
     )
     .unwrap();
-    assert_eq!(report.ok, true);
-    assert_eq!(report.db_ok, true);
+    assert!(report.ok);
+    assert!(report.db_ok);
     assert_eq!(report.artifacts_verified, 2);
     assert!(report.missing_artifacts.is_empty());
     assert!(report.integrity_errors.is_empty());
-    assert_eq!(report.unseal_ready, true);
-    assert_eq!(report.cutover_blocked, false);
+    assert!(report.unseal_ready);
+    assert!(!report.cutover_blocked);
     assert!(report.cutover_block_reasons.is_empty());
 
     // 6. Boot a brand-new org-server directly from `restored_dir` and verify remapped template downloads succeed!

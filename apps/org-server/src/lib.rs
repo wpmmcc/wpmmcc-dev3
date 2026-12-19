@@ -732,7 +732,7 @@ impl OrgServerState {
             || payload.plan_sku == "org_node_annual"
             || payload.plan_sku.starts_with("org_node_annual:");
         if lic.issuer_public_key_b64 != trusted
-            || !matches!(payload.schema_version, 1 | 2 | 3)
+            || !matches!(payload.schema_version, 1..=3)
             || !sku_valid
             || payload.seat_limit == Some(0)
             || payload.org_instance_id != self.org_instance_id
@@ -5058,7 +5058,7 @@ async fn restore_org_restore_set_isolated(
     } else {
         state.data_dir.join(format!(
             "restore-set-{}-{}",
-            &clean_set_id,
+            clean_set_id,
             &Uuid::new_v4().simple().to_string()[..6]
         ))
     };

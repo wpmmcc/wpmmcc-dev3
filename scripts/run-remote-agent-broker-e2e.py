@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import re
+import os
 import secrets
 import shutil
 import socket
@@ -191,6 +192,10 @@ class BrokerE2E:
 
     def _env(self) -> dict[str, str]:
         env = isolated_fixture_env(self.home_dir)
+        env.setdefault(
+            "WPMMCC_VAULT_PASSPHRASE",
+            os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "remote-broker-e2e-vault-passphrase",
+        )
         return env
 
     def _run_cli(

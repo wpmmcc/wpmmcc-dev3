@@ -104,8 +104,8 @@ export default function LegalComplianceModal({
                   本地硬件体检（hw-advisor）、多语言私有运行时（runtime-mgr）、本地容器编排、CLI/MCP 工具调用、标准交付导出与公开免费模板（free_public）获取均永久免登录、支持离线使用。
                 </li>
                 <li>
-                  <strong>Pro 商业会员权益边界：</strong>
-                  订阅 $15/年 Pro 会员后，单个账号享有：发布最多 100 个云端模板、单模板万级以上指定付费授权（ACL）、创建或加入最多 100 个共享项目（每项目最多 5 名有效付费成员）、每年包含 1 TB 官方计量中转流量（10 Mbps 限速保护），以及最多 5 台设备同时在线的活跃会话配额。
+                  <strong>个人永久免费与纯组织节点授权边界：</strong>
+                  个人用户永久 100% 免费且不限量使用客户端全部本地开发、容器运行、工作流、Agent、官方模板获取与基础 P2P 协作能力；独立私有组织后台按节点周期授权（不按组织成员人数或席位加价，不提供旧版个人会员订阅）；历史已购个人/模块权益保留至原到期日。
                 </li>
                 <li>
                   <strong>账号安全与禁止滥用：</strong>
@@ -144,7 +144,7 @@ export default function LegalComplianceModal({
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>透明定价体系：</strong>
-                  专业会员（Pro）按年计费 <strong>$15.00 / 年</strong>（membership_annual_15usd）；中转增值流量包 <strong>$3.00 / 1 TB</strong>（relay_topup_1tb_3usd，仅有效 Pro 会员可购，跨期不过期）。
+                  独立私有组织系统按节点周期授权（org_instance_annual，不含官方成员席位限制）；跨设备中继流量按需充值（最低 1 GB 起购或 <strong>$3.00 / 1 TB</strong> 增值包，跨期不过期）；旧版个人会员与席位包新购已永久下线，历史已购权益保留至到期。
                 </li>
                 <li>
                   <strong>多通道收银与电子收据：</strong>
@@ -172,7 +172,7 @@ export default function LegalComplianceModal({
                 </li>
                 <li>
                   <strong>审核状态与下架机制：</strong>
-                  模板分发受 review_status（pending_review / approved / rejected / suspended）管控；对于违规模板平台有权立即暂停分发（suspend）并记录完整审计轨迹。指定付费模板（designated_paid）的 CSV/兑换码/Webhook 被授权人须为有效 Pro 会员。
+                  官方公共目录模板与技能均严格执行「提交 → 独立审核 → 发布上架」三权分立治理（review_status：draft / pending_review / approved_pending_publish / approved / rejected / suspended），组织私库与官网公共目录物理隔离且不开放联网投稿。
                 </li>
               </ul>
             </div>

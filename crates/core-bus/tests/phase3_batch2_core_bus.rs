@@ -824,11 +824,13 @@ async fn t05_t06_cloud_search_forwarding_org_degraded_flag_and_source_origin_tax
         )
         .await;
     assert!(list_res.ok, "{:?}", list_res.error);
-    let qs = captured_queries.lock().unwrap();
-    assert_eq!(qs.len(), 1);
-    assert_eq!(qs[0].get("q").map(String::as_str), Some("invoice"));
-    assert_eq!(qs[0].get("tag").map(String::as_str), Some("erp"));
-    assert_eq!(qs[0].get("limit").map(String::as_str), Some("15"));
+    {
+        let qs = captured_queries.lock().unwrap();
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].get("q").map(String::as_str), Some("invoice"));
+        assert_eq!(qs[0].get("tag").map(String::as_str), Some("erp"));
+        assert_eq!(qs[0].get("limit").map(String::as_str), Some("15"));
+    }
 
     // 2. FadeTemplateCatalogQuery distinguishes source_origin accurately AND exposes installability
     let cat_res = bus

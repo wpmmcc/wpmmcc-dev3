@@ -1066,7 +1066,7 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                         f"currency={form.get('line_items[0][price_data][currency]')}",
                     ),
                     (
-                        form.get("line_items[0][price_data][unit_amount]") == "1500",
+                        form.get("line_items[0][price_data][unit_amount]") == "300",
                         f"unit_amount={form.get('line_items[0][price_data][unit_amount]')}",
                     ),
                     (
@@ -1075,7 +1075,7 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                         f"client_ref={form.get('client_reference_id')} meta_ord={form.get('metadata[order_id]')}",
                     ),
                     (
-                        form.get("metadata[sku]") == "membership_annual_15usd",
+                        form.get("metadata[sku]") == "relay_topup_1tb_3usd",
                         f"sku={form.get('metadata[sku]')}",
                     ),
                 ]
@@ -1180,7 +1180,7 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
 
                 biz = json.loads(form.get("biz_content", "{}"))
                 if method_name == "alipay.trade.precreate":
-                    if biz.get("total_amount") not in ("108.00", "22.00") or biz.get("product_code") != "FACE_TO_FACE_PAYMENT":
+                    if biz.get("total_amount") != "22.00" or biz.get("product_code") != "FACE_TO_FACE_PAYMENT":
                         self._record_error(f"Alipay biz_content mismatch: {biz}")
                         self._send_json(400, {"error": "invalid biz_content"})
                         return
@@ -1254,7 +1254,7 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                     if (
                         payload.get("appid") != WECHAT_APP_ID
                         or payload.get("mchid") != WECHAT_MCH_ID
-                        or payload.get("amount", {}).get("total") not in (2200, 10800)
+                        or payload.get("amount", {}).get("total") != 2200
                         or payload.get("amount", {}).get("currency") != "CNY"
                     ):
                         self._record_error(f"WeChat v3 payload mismatch: {payload}")
@@ -1270,7 +1270,7 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                 out_trade_no = payload.get("out_trade_no", "")
                 out_refund_no = payload.get("out_refund_no", "")
                 amt = payload.get("amount", {})
-                if not out_trade_no or not out_refund_no or amt.get("currency") != "CNY" or amt.get("refund") not in (2200, 10800):
+                if not out_trade_no or not out_refund_no or amt.get("currency") != "CNY" or amt.get("refund") != 2200:
                     self._record_error(f"WeChat v3 refund payload mismatch: {payload}")
                     self._send_json(400, {"code": "PARAM_ERROR", "message": "Invalid refund payload"})
                     return
@@ -1730,18 +1730,38 @@ class ExternalMockE2EHarness:
     # ------------------------------------------------------------------
     def test_01_stripe_checkout_and_webhook(self, token: str) -> None:
         log("\n[1/8] Stripe Checkout Sessions API + Nested Event Webhook + Upstream /v1/refunds")
-        st, chk = http_json(
+        # Phase 2D / Phase 3 commercial policy: retired legacy membership SKU returns 410 FADE_LEGACY_MODULAR_RETIRED
+        st_ret, ret_resp = http_json(
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
             json_body={
                 "sku": "membership_annual_15usd",
                 "provider": "stripe",
+            },
+        )
+        self.assert_true(
+            st_ret == 410 and ret_resp.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"Retired membership_annual_15usd must return 410 FADE_LEGACY_MODULAR_RETIRED, got: {st_ret} {ret_resp}",
+        )
+        self.pass_check("Retired membership_annual_15usd checkout rejected with 410 FADE_LEGACY_MODULAR_RETIRED")
+
+        st, chk = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=token,
+            json_body={
+                "sku": "relay_topup_1tb_3usd",
+                "provider": "stripe",
                 "return_url": "https://wpmmcc.dev/billing/ok",
                 "cancel_url": "https://wpmmcc.dev/billing/cancel",
             },
         )
         self.assert_true(st == 200 and chk.get("ok"), f"Stripe checkout failed: {st} {chk}")
+        self.assert_true(
+            chk.get("currency") == "USD" and chk.get("amount_cents") == 300,
+            f"Expected Stripe relay top-up checkout USD 300 cents, got: {chk}",
+        )
         order_id = chk["order_id"]
         expected_url = f"https://checkout.stripe.com/c/pay/cs_test_{order_id}"
         self.assert_true(
@@ -1809,8 +1829,8 @@ class ExternalMockE2EHarness:
         )
         st, me0 = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
-            st == 200 and me0.get("is_paid_member") is False,
-            f"Unpaid Stripe session must NOT unlock membership: {me0}",
+            st == 200 and me0.get("relay_topup_bytes") == 0,
+            f"Unpaid Stripe session must NOT grant relay top-up bytes: {me0}",
         )
         self.pass_check("Stripe webhook rejected legacy flat payload (400) & ignored payment_status=unpaid (activated=false)")
 
@@ -1823,7 +1843,7 @@ class ExternalMockE2EHarness:
                         "id": f"cs_test_{order_id}",
                         "payment_intent": f"pi_test_{order_id}",
                         "payment_status": "paid",
-                        "amount_total": 1500,
+                        "amount_total": 300,
                         "currency": "usd",
                         "client_reference_id": order_id,
                         "metadata": {"order_id": order_id},
@@ -1869,9 +1889,8 @@ class ExternalMockE2EHarness:
         st, me1 = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
             st == 200
-            and me1.get("is_paid_member") is True
-            and me1.get("relay_included_bytes") == ONE_TB_BYTES,
-            f"Membership not activated after Stripe paid webhook: {me1}",
+            and me1.get("relay_topup_bytes") == ONE_TB_BYTES,
+            f"Relay 1TB top-up not activated after Stripe paid webhook: {me1}",
         )
 
         # 1f. Duplicate -> idempotent_paid
@@ -1885,7 +1904,7 @@ class ExternalMockE2EHarness:
             st == 200 and wh_dup.get("action") == "idempotent_paid",
             f"Expected idempotent_paid on duplicate Stripe webhook: {st} {wh_dup}",
         )
-        self.pass_check("Stripe nested Event webhook settled paid membership & handled duplicate idempotently")
+        self.pass_check("Stripe nested Event webhook settled paid 1TB relay top-up & handled duplicate idempotently")
 
         # 1g. Upstream refund via POST /v1/admin/orders/{id}/refund -> calls mock POST /v1/refunds
         st, adm_ref = http_json(
@@ -1911,9 +1930,8 @@ class ExternalMockE2EHarness:
         st, me2 = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
             st == 200
-            and me2.get("is_paid_member") is False
-            and me2.get("relay_included_bytes") == 0,
-            f"Membership not downgraded after Stripe upstream refund: {me2}",
+            and me2.get("relay_topup_bytes") == 0,
+            f"Relay 1TB top-up not reverted after Stripe upstream refund: {me2}",
         )
 
         # 1h. Nested charge.refunded webhook after upstream refund -> idempotent already_refunded
@@ -1925,8 +1943,8 @@ class ExternalMockE2EHarness:
                     "object": {
                         "id": f"ch_test_{order_id}",
                         "payment_intent": f"pi_test_{order_id}",
-                        "amount": 1500,
-                        "amount_refunded": 1500,
+                        "amount": 300,
+                        "amount_refunded": 300,
                         "currency": "usd",
                         "refunded": True,
                         "metadata": {"order_id": order_id},
@@ -1944,15 +1962,15 @@ class ExternalMockE2EHarness:
             st == 200 and wh_ref.get("action") == "already_refunded",
             f"Stripe nested charge.refunded idempotency failed: {st} {wh_ref}",
         )
-        self.pass_check("Admin refund triggered outbound Stripe POST /v1/refunds (succeeded), downgraded membership & nested charge.refunded idempotent")
+        self.pass_check("Admin refund triggered outbound Stripe POST /v1/refunds (succeeded), reverted 1TB top-up & nested charge.refunded idempotent")
 
-        # 1i. R-11 Mixed Stripe Refund Events: charge.refunded(800) + refund.updated(re_mix_ext_1, 800) -> still paid (800c),
-        #     then refund.updated(re_mix_ext_2, 700) -> refunded (is_paid_member == False)!
+        # 1i. R-11 Mixed Stripe Refund Events: charge.refunded(160) + refund.updated(re_mix_ext_1, 160) -> still paid (160c),
+        #     then refund.updated(re_mix_ext_2, 140) -> refunded (relay_topup_bytes == 0)!
         st, chk_mix = http_json(
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
         )
         self.assert_true(st == 200 and chk_mix.get("ok"), f"Stripe mixed-refund checkout failed: {st} {chk_mix}")
         ord_mix = chk_mix["order_id"]
@@ -1966,7 +1984,7 @@ class ExternalMockE2EHarness:
                         "id": f"cs_test_{ord_mix}",
                         "payment_intent": pi_mix,
                         "payment_status": "paid",
-                        "amount_total": 1500,
+                        "amount_total": 300,
                         "currency": "usd",
                         "client_reference_id": ord_mix,
                         "metadata": {"order_id": ord_mix},
@@ -1990,8 +2008,8 @@ class ExternalMockE2EHarness:
                     "object": {
                         "id": f"ch_mix_{ord_mix}",
                         "payment_intent": pi_mix,
-                        "amount": 1500,
-                        "amount_refunded": 800,
+                        "amount": 300,
+                        "amount_refunded": 160,
                         "currency": "usd",
                         "refunded": False,
                         "metadata": {"order_id": ord_mix},
@@ -2007,7 +2025,7 @@ class ExternalMockE2EHarness:
         )
         self.assert_true(
             st == 200 and wh_ch_mix.get("action") == "partially_refunded",
-            f"R-11 charge.refunded(800) failed: {st} {wh_ch_mix}",
+            f"R-11 charge.refunded(160) failed: {st} {wh_ch_mix}",
         )
 
         ru1_body = json.dumps(
@@ -2018,7 +2036,7 @@ class ExternalMockE2EHarness:
                     "object": {
                         "id": "re_mix_ext_1",
                         "payment_intent": pi_mix,
-                        "amount": 800,
+                        "amount": 160,
                         "status": "succeeded",
                         "metadata": {"order_id": ord_mix},
                     }
@@ -2033,20 +2051,20 @@ class ExternalMockE2EHarness:
         )
         self.assert_true(
             st == 200 and wh_ru1.get("action") == "partially_refunded",
-            f"R-11 refund.updated(re_mix_ext_1, 800) must stay partially_refunded (no double-count): {st} {wh_ru1}",
+            f"R-11 refund.updated(re_mix_ext_1, 160) must stay partially_refunded (no double-count): {st} {wh_ru1}",
         )
         st, me_mix1 = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
-            st == 200 and me_mix1.get("is_paid_member") is True,
-            f"R-11 mixed partial refund wrongly revoked membership: {me_mix1}",
+            st == 200 and me_mix1.get("relay_topup_bytes") == ONE_TB_BYTES,
+            f"R-11 mixed partial refund wrongly revoked 1TB top-up: {me_mix1}",
         )
         st, ords_mix = http_json(f"{self.cloud_url}/v1/billing/orders", token=token)
         mix_ord_row = next((o for o in ords_mix.get("orders", []) if o.get("order_id") == ord_mix), None)
         self.assert_true(
             mix_ord_row is not None
-            and mix_ord_row.get("refunded_amount_cents") == 800
+            and mix_ord_row.get("refunded_amount_cents") == 160
             and mix_ord_row.get("status") != "refunded",
-            f"R-11 expected refunded_amount_cents==800 & non-refunded status, got: {mix_ord_row}",
+            f"R-11 expected refunded_amount_cents==160 & non-refunded status, got: {mix_ord_row}",
         )
 
         ru2_body = json.dumps(
@@ -2057,7 +2075,7 @@ class ExternalMockE2EHarness:
                     "object": {
                         "id": "re_mix_ext_2",
                         "payment_intent": pi_mix,
-                        "amount": 700,
+                        "amount": 140,
                         "status": "succeeded",
                         "metadata": {"order_id": ord_mix},
                     }
@@ -2072,14 +2090,14 @@ class ExternalMockE2EHarness:
         )
         self.assert_true(
             st == 200 and wh_ru2.get("action") == "refunded",
-            f"R-11 refund.updated(re_mix_ext_2, 700) should reach full refund: {st} {wh_ru2}",
+            f"R-11 refund.updated(re_mix_ext_2, 140) should reach full refund: {st} {wh_ru2}",
         )
         st, me_mix2 = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
-            st == 200 and me_mix2.get("is_paid_member") is False,
-            f"R-11 full cumulative refund did not revoke membership: {me_mix2}",
+            st == 200 and me_mix2.get("relay_topup_bytes") == 0,
+            f"R-11 full cumulative refund did not revoke 1TB top-up: {me_mix2}",
         )
-        self.pass_check("R-11 mixed Stripe charge.refunded(800) + refund.updated(re_mix_ext_1=800, re_mix_ext_2=700) avoided double-count & revoked cleanly at 1500c")
+        self.pass_check("R-11 mixed Stripe charge.refunded(160) + refund.updated(re_mix_ext_1=160, re_mix_ext_2=140) avoided double-count & revoked cleanly at 300c")
 
         # 1j. R-15 Strict Stripe Legacy Refund (both GET /v1/payment_intents/search & GET /v1/checkout/sessions pagination)
         # First: session pagination (search returns empty; cs_unrelated_other_customer is FIRST; client_reference_id param returns 400)
@@ -2087,7 +2105,7 @@ class ExternalMockE2EHarness:
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
         )
         self.assert_true(st == 200 and chk_r15_a.get("ok"), f"R-15a checkout failed: {st} {chk_r15_a}")
         ord_r15_a = chk_r15_a["order_id"]
@@ -2119,7 +2137,7 @@ class ExternalMockE2EHarness:
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
         )
         self.assert_true(st == 200 and chk_r15_b.get("ok"), f"R-15b checkout failed: {st} {chk_r15_b}")
         ord_r15_b = chk_r15_b["order_id"]
@@ -2183,15 +2201,15 @@ class ExternalMockE2EHarness:
             method="POST",
             token=token,
             json_body={
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "alipay",
                 "return_url": "https://wpmmcc.dev/billing/alipay-return",
             },
         )
         self.assert_true(st == 200 and chk.get("ok"), f"Alipay checkout failed: {st} {chk}")
         self.assert_true(
-            chk.get("currency") == "CNY" and chk.get("amount_cents") == 10800,
-            f"Expected Alipay membership checkout CNY 10800 fen, got: {chk}",
+            chk.get("currency") == "CNY" and chk.get("amount_cents") == 2200,
+            f"Expected Alipay top-up checkout CNY 2200 fen, got: {chk}",
         )
         order_id = chk["order_id"]
         expected_qr = f"https://qr.alipay.com/bax_mock_{order_id}"
@@ -2201,7 +2219,7 @@ class ExternalMockE2EHarness:
         )
         with self.mock_state.lock:
             self.assert_true(len(self.mock_state.alipay_calls) == 1, "Alipay gateway was not called")
-        self.pass_check("Alipay outbound alipay.trade.precreate verified official RSA2 signature & total_amount=108.00 CNY")
+        self.pass_check("Alipay outbound alipay.trade.precreate verified official RSA2 signature & total_amount=22.00 CNY")
 
         # Negative 2a: legacy JSON + X-Alipay-Signature HMAC rejected with 401
         legacy_json = json.dumps({"event_type": "TRADE_SUCCESS", "order_id": order_id}).encode("utf-8")
@@ -2220,7 +2238,7 @@ class ExternalMockE2EHarness:
                 "app_id": ALIPAY_APP_ID,
                 "out_trade_no": order_id,
                 "trade_no": f"20261130ali_{order_id}",
-                "total_amount": "108.00",
+                "total_amount": "22.00",
                 "trade_status": "TRADE_SUCCESS",
                 "sign_type": "RSA2",
                 "sign": base64.b64encode(b"invalid-rsa2-signature").decode("ascii"),
@@ -2242,7 +2260,7 @@ class ExternalMockE2EHarness:
                 "charset": "utf-8",
                 "notify_type": "trade_status_sync",
                 "out_trade_no": order_id,
-                "total_amount": "108.00",
+                "total_amount": "22.00",
                 "trade_no": trade_no,
                 "trade_status": "TRADE_SUCCESS",
             }
@@ -2259,10 +2277,13 @@ class ExternalMockE2EHarness:
             f"Alipay RSA2 notify must return 200 text/plain 'success', got: {st} ct={wh_ct!r} body={wh_raw!r}",
         )
         st, me = http_json(f"{self.cloud_url}/v1/me", token=token)
-        self.assert_true(st == 200 and me.get("is_paid_member") is True, f"Alipay paid member check failed: {me}")
+        self.assert_true(
+            st == 200 and me.get("relay_topup_bytes") == ONE_TB_BYTES,
+            f"Alipay 1TB top-up check failed: {me}",
+        )
         self.pass_check("Alipay official form-urlencoded RSA2 notify rejected HMAC/unsigned (401) & settled TRADE_SUCCESS (200 text/plain 'success')")
 
-        # Alipay upstream refund test on a CNY 22.00 / 1TB top-up order (preserves membership for Test 3)
+        # Alipay upstream refund test on a second CNY 22.00 / 1TB top-up order (verifies batch isolation + outbound RSA2 refund)
         st, chk_top = http_json(
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
@@ -2294,6 +2315,11 @@ class ExternalMockE2EHarness:
             st == 200 and top_raw == b"success",
             f"Alipay top-up settle must return 200 'success', got: {st} hdrs={top_hdrs} body={top_raw!r}",
         )
+        st, me_pre_ref = http_json(f"{self.cloud_url}/v1/me", token=token)
+        self.assert_true(
+            st == 200 and me_pre_ref.get("relay_topup_bytes") == 2 * ONE_TB_BYTES,
+            f"Expected 2TB stacked top-up before Alipay second-order refund: {me_pre_ref}",
+        )
         st, adm_ali_ref = http_json(
             f"{self.cloud_url}/v1/admin/orders/{top_oid}/refund",
             method="POST",
@@ -2313,10 +2339,37 @@ class ExternalMockE2EHarness:
             )
         st, me_post_ali = http_json(f"{self.cloud_url}/v1/me", token=token)
         self.assert_true(
-            st == 200 and me_post_ali.get("relay_topup_bytes") == 0 and me_post_ali.get("is_paid_member") is True,
-            f"Expected 0 top-up & active membership after Alipay top-up refund: {me_post_ali}",
+            st == 200 and me_post_ali.get("relay_topup_bytes") == ONE_TB_BYTES,
+            f"Expected 1TB remaining top-up after refunding second Alipay batch: {me_post_ali}",
         )
-        self.pass_check("Alipay outbound alipay.trade.refund verified RSA2 signature & reverted 1TB top-up batch cleanly")
+        # Refund the first Alipay order via official RSA2 TRADE_CLOSED webhook -> resets relay_topup_bytes to 0 for Test 3
+        ref_first_form = build_alipay_rsa2_notify(
+            {
+                "app_id": ALIPAY_APP_ID,
+                "out_trade_no": order_id,
+                "total_amount": "22.00",
+                "refund_fee": "22.00",
+                "out_biz_no": f"ali_ref_biz_{order_id}",
+                "trade_no": trade_no,
+                "trade_status": "TRADE_CLOSED",
+            }
+        )
+        st, _, ref_first_raw = http_req(
+            f"{self.cloud_url}/v1/billing/webhook/alipay",
+            method="POST",
+            raw_body=ref_first_form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assert_true(
+            st == 200 and ref_first_raw == b"success",
+            f"Alipay RSA2 refund notify failed: {st} body={ref_first_raw!r}",
+        )
+        st, me_post_ali_zero = http_json(f"{self.cloud_url}/v1/me", token=token)
+        self.assert_true(
+            st == 200 and me_post_ali_zero.get("relay_topup_bytes") == 0,
+            f"Expected 0 relay_topup_bytes after refunding both Alipay top-up orders: {me_post_ali_zero}",
+        )
+        self.pass_check("Alipay outbound alipay.trade.refund verified RSA2 signature & reverted 1TB top-up batches cleanly")
 
     # ------------------------------------------------------------------
     # Integration 3: WeChat Pay v3 Native Prepay & Refunds + AEAD_AES_256_GCM Webhook

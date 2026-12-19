@@ -4681,6 +4681,756 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/fade/public-submissions:
+    get:
+      tags: [Templates]
+      summary: Read-only historical archive of legacy org public template submissions (T09)
+      operationId: listLegacyFadePublicSubmissions
+      responses:
+        "200":
+          description: Read-only historical metadata archive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  submissions:
+                    type: array
+                    items:
+                      type: object
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Templates]
+      deprecated: true
+      summary: Permanently disabled org-to-official public template submission endpoint (T09)
+      operationId: submitFadePublicTemplateDisabled
+      responses:
+        "410":
+          description: ORG_PUBLIC_SUBMISSION_DISABLED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/admin/fade/public-submissions/{id}/decide:
+    post:
+      tags: [Admin]
+      deprecated: true
+      summary: Permanently disabled admin decision endpoint for legacy org public submissions (T09)
+      operationId: adminDecideFadePublicSubmissionDisabled
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "410":
+          description: ORG_PUBLIC_SUBMISSION_DISABLED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/admin/templates/{id}/submit-review:
+    post:
+      tags: [Admin]
+      summary: Submit an official template draft for independent review (T08 3-role governance)
+      operationId: adminSubmitTemplateForReview
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Template submitted for review
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/templates/{id}/publish:
+    post:
+      tags: [Admin]
+      summary: Publish an approved official template (T08 publisher role)
+      operationId: adminPublishApprovedTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Approved official template published
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/templates/{id}/rollback:
+    post:
+      tags: [Admin]
+      summary: Roll back a published official template version (T08)
+      operationId: adminRollbackOfficialTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Official template rolled back
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/official-catalog/{kind}/{id}/submit-review:
+    post:
+      tags: [Admin]
+      summary: Submit an official catalog entry (oss/skill/solution) for review (T08)
+      operationId: adminSubmitOfficialCatalogForReview
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Catalog item submitted for review
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
+  /v1/admin/official-catalog/{kind}/{id}/review:
+    post:
+      tags: [Admin]
+      summary: Independently review an official catalog entry (T08; blocks self-review)
+      operationId: adminReviewOfficialCatalog
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                decision:
+                  type: string
+                note:
+                  type: string
+      responses:
+        "200":
+          description: Catalog review recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
+  /v1/admin/official-catalog/{kind}/{id}/publish:
+    post:
+      tags: [Admin]
+      summary: Publish an approved official catalog entry (T08 publisher role)
+      operationId: adminPublishOfficialCatalog
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Official catalog entry published
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
+  /v1/releases/manifest.json:
+    get:
+      tags: [System]
+      summary: Get active official release manifest (D01/D02 single source of truth)
+      operationId: getPublicReleaseManifest
+      parameters:
+        - name: component
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: channel
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active official release manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  component:
+                    type: string
+                  channel:
+                    type: string
+                  version:
+                    type: string
+                  revision_seq:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "503":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/releases/desktop/{target}/{arch}/{current_version}:
+    get:
+      tags: [System]
+      summary: Tauri desktop updater check endpoint (returns 200 update JSON, 204 up-to-date, 400 unknown target, 410 revoked, or 503 unavailable)
+      operationId: getDesktopUpdaterCheck
+      parameters:
+        - name: target
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: arch
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: current_version
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Update available metadata with candidate SHA-256, signature, revision_seq, and expires_at (204 returned when up to date)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                  sha256:
+                    type: string
+                  signature:
+                    type: string
+                  url:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "410":
+          description: Active release channel or artifact revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/download/{artifact_id}:
+    get:
+      tags: [System]
+      summary: Controlled release download entry minting a short-lived session redirect (302 Location to /v1/releases/files/{artifact_id}/{filename})
+      operationId: getReleaseDownloadRedirect
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Redirect descriptor or resolved artifact payload (standard clients receive 302 with Cache-Control no-store)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  location:
+                    type: string
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "410":
+          description: Artifact revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/files/{artifact_id}/{filename}:
+    get:
+      tags: [System]
+      summary: Stream published release artifact bytes with RFC 9110 Range, If-Range, and ETag support
+      operationId: getReleaseArtifactFile
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: filename
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Full or partial artifact byte stream (206 Partial Content on single Range)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "410":
+          description: Artifact revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/telemetry/delivery-events:
+    post:
+      tags: [System]
+      summary: Ingest edge/server byte-range delivery events for D04 interval-merge completion accounting
+      operationId: postReleaseDeliveryTelemetryEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                event_id:
+                  type: string
+                session_id:
+                  type: string
+                artifact_id:
+                  type: string
+                entity_etag:
+                  type: string
+                range_start:
+                  type: integer
+                range_end:
+                  type: integer
+                total_bytes:
+                  type: integer
+      responses:
+        "200":
+          description: Delivery event accepted and merged
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+
+  /v1/releases/telemetry/personal-event:
+    post:
+      tags: [System]
+      summary: Ingest privacy-first opt-in personal install/upgrade event (strict 6-field allowlist, rejects org or identifying fields)
+      operationId: postPersonalOptInTelemetryEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                event_id:
+                  type: string
+                event_type:
+                  type: string
+                component:
+                  type: string
+                version:
+                  type: string
+                platform:
+                  type: string
+                day_utc:
+                  type: string
+      responses:
+        "200":
+          description: Opt-in personal telemetry event recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+
+  /v1/admin/releases:
+    get:
+      tags: [Admin]
+      summary: List official software releases and artifacts (D01)
+      operationId: adminListReleases
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Release list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  releases:
+                    type: array
+                    items:
+                      type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+    post:
+      tags: [Admin]
+      summary: Create a draft official software release (release_builder role)
+      operationId: adminCreateRelease
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                component:
+                  type: string
+                channel:
+                  type: string
+                version:
+                  type: string
+      responses:
+        "200":
+          description: Draft release created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  release_id:
+                    type: string
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
+  /v1/admin/releases/{release_id}/artifacts:
+    post:
+      tags: [Admin]
+      summary: Upload candidate artifact bytes for a draft release (release_builder role)
+      operationId: adminUploadReleaseArtifact
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: release_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_os:
+                  type: string
+                target_arch:
+                  type: string
+                package_format:
+                  type: string
+                filename:
+                  type: string
+                sha256:
+                  type: string
+      responses:
+        "200":
+          description: Candidate artifact uploaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  artifact_id:
+                    type: string
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+
+  /v1/admin/releases/artifacts/{artifact_id}/verify:
+    post:
+      tags: [Admin]
+      summary: Independently verify candidate artifact magic bytes, SHA-256, and signature and promote to immutable CAS key (release_verifier role)
+      operationId: adminVerifyReleaseArtifact
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Artifact verified and promoted to immutable storage
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+
+  /v1/admin/releases/channels/promote:
+    post:
+      tags: [Admin]
+      summary: Atomically promote a verified release to an active channel revision via CAS (release_publisher role)
+      operationId: adminPromoteReleaseChannel
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                component:
+                  type: string
+                channel:
+                  type: string
+                release_id:
+                  type: string
+                expected_previous_revision_seq:
+                  type: integer
+      responses:
+        "200":
+          description: Active channel revision promoted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  revision_seq:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+
+  /v1/admin/releases/channels/revoke:
+    post:
+      tags: [Admin]
+      summary: Revoke an active channel release or roll back to a higher revision_seq (release_publisher role)
+      operationId: adminRevokeReleaseChannel
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                component:
+                  type: string
+                channel:
+                  type: string
+                reason:
+                  type: string
+      responses:
+        "200":
+          description: Release channel revoked or rolled back
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
+  /v1/admin/releases/stats:
+    get:
+      tags: [Admin]
+      summary: Query aggregated D04 release download, delivery completion, and opt-in personal install stats
+      operationId: adminGetReleaseStats
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Daily aggregated release distribution stats
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  daily_stats:
+                    type: array
+                    items:
+                      type: object
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -4801,20 +5551,31 @@ components:
     ErrorCode:
       type: string
       enum:
+        - ARTIFACT_IMMUTABLE
+        - BAD_GATEWAY
         - BAD_REQUEST
-        - PAYLOAD_TOO_LARGE
-        - UNAUTHORIZED
-        - FORBIDDEN
-        - PAYMENT_REQUIRED
-        - QUOTA_EXCEEDED
-        - NOT_FOUND
         - CONFLICT
         - DIRECT_ADD_DEPRECATED
         - FADE_LEGACY_MODULAR_RETIRED
-        - RATE_LIMITED
+        - FADE_SEAT_SKU_RETIRED
+        - FORBIDDEN
         - INTERNAL_ERROR
-        - BAD_GATEWAY
+        - LEGACY_CLOUD_ORG_MIGRATED
+        - NOT_FOUND
+        - ORG_PUBLIC_SUBMISSION_DISABLED
+        - PAYLOAD_TOO_LARGE
+        - PAYMENT_REQUIRED
+        - PRIVACY_FIELD_FORBIDDEN
+        - QUOTA_EXCEEDED
+        - RATE_LIMITED
+        - RELEASE_REVOKED
+        - REVISION_CONFLICT
+        - SELF_REVIEW_FORBIDDEN
+        - SELF_VERIFY_FORBIDDEN
         - SERVICE_UNAVAILABLE
+        - UNAUTHORIZED
+        - UNKNOWN_TARGET
+        - VERIFICATION_INVALIDATED
 
     ErrorResponse:
       type: object

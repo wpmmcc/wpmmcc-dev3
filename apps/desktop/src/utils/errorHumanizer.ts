@@ -1,5 +1,5 @@
 /**
- * User-facing error humanizer (docs/6.3 U09 & U12).
+ * User-facing error humanizer (U09 & U12).
  *
  * Maps backend/protocol error codes into structured Chinese/English guidance:
  *   - title / summary (what happened)

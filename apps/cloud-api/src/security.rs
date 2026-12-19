@@ -95,6 +95,8 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-template-name"),
             HeaderName::from_static("x-template-profile"),
             HeaderName::from_static("x-template-visibility"),
+            HeaderName::from_static("x-template-status"),
+            HeaderName::from_static("x-template-org-id"),
             HeaderName::from_static("x-template-version"),
             HeaderName::from_static("x-template-description"),
             HeaderName::from_static("x-template-primary-category"),
@@ -107,9 +109,12 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-validation-bundle"),
             HeaderName::from_static("x-billing-signature"),
             HeaderName::from_static("x-grant-signature"),
+            HeaderName::from_static("x-delivery-ingest-token"),
             HeaderName::from_static("x-wpmmcc-timestamp"),
             HeaderName::from_static("x-wpmmcc-nonce"),
             HeaderName::from_static("x-wpmmcc-signature"),
+            axum::http::header::RANGE,
+            axum::http::header::IF_RANGE,
             axum::http::header::IF_NONE_MATCH,
         ])
         .expose_headers([axum::http::header::ETAG])

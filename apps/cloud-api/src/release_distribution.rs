@@ -1907,6 +1907,7 @@ async fn verify_stored_artifact_integrity_or_invalidate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_manifest_sha256(
     component: &str,
     channel: &str,
