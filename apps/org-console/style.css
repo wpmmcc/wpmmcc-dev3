@@ -41,4 +41,5 @@ th { background: #f3f6fa; color: #38526e; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
 .badge.allow { background: #e1f3e8; color: #175c34; }
 .badge.deny { background: #fbe8e8; color: #992b2b; }
+.badge.warn { background: #fdf3dc; color: #7c5206; }
 code.mono { font-family: ui-monospace, monospace; font-size: .85rem; }

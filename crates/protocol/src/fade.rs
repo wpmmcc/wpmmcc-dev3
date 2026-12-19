@@ -110,6 +110,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateApproveInternal,
                 FadeAction::TemplateSubmitPublic,
                 FadeAction::BastionUse,
+                FadeAction::McpGatewayUse,
             ],
             Self::Admin => vec![
                 FadeAction::ProjectReadMeta,
@@ -120,6 +121,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::TemplateApproveInternal,
+                FadeAction::McpGatewayUse,
             ],
             Self::Developer => vec![
                 FadeAction::ProjectReadMeta,
@@ -129,6 +131,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::AgentUse,
+                FadeAction::McpGatewayUse,
             ],
             Self::Operator => vec![
                 FadeAction::ProjectReadMeta,
@@ -138,6 +141,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::BastionUse,
+                FadeAction::McpGatewayUse,
             ],
             Self::Tester => vec![
                 FadeAction::ProjectReadMeta,
@@ -145,6 +149,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::BastionUse,
+                FadeAction::McpGatewayUse,
             ],
             Self::Viewer => vec![FadeAction::ProjectReadMeta],
         }
@@ -180,6 +185,7 @@ pub enum FadeAction {
     RevokeMemberOrDevice,
     AuditRead,
     BastionUse,
+    McpGatewayUse,
 }
 
 impl FadeAction {
@@ -211,7 +217,8 @@ impl FadeAction {
             | Self::AgentUse
             | Self::AgentExtensionInstall
             | Self::MemberAndDeviceManage
-            | Self::PolicyConfigure => false,
+            | Self::PolicyConfigure
+            | Self::McpGatewayUse => false,
         }
     }
 
@@ -245,7 +252,8 @@ impl FadeAction {
             | Self::LicenseRenew
             | Self::RevokeMemberOrDevice
             | Self::AuditRead
-            | Self::BastionUse => false,
+            | Self::BastionUse
+            | Self::McpGatewayUse => false,
         }
     }
 
@@ -1793,5 +1801,30 @@ mod tests {
         }"#;
         let qtask: FadeQueuedTask = serde_json::from_str(legacy_task_json).unwrap();
         assert_eq!(qtask.task_category, None);
+    }
+
+    #[test]
+    fn phase2b_mcp_gateway_use_policy_matrix() {
+        assert!(!FadeAction::McpGatewayUse.allowed_in_personal_workspace());
+        assert!(!FadeAction::McpGatewayUse.allowed_during_license_expiry(false));
+        assert!(!FadeAction::McpGatewayUse.allowed_during_license_expiry(true));
+        for role in [
+            FadeOrgRole::Owner,
+            FadeOrgRole::Admin,
+            FadeOrgRole::Developer,
+            FadeOrgRole::Operator,
+            FadeOrgRole::Tester,
+        ] {
+            assert!(
+                role.default_template_actions().contains(&FadeAction::McpGatewayUse),
+                "role {:?} must include McpGatewayUse",
+                role
+            );
+        }
+        assert!(
+            !FadeOrgRole::Viewer
+                .default_template_actions()
+                .contains(&FadeAction::McpGatewayUse)
+        );
     }
 }

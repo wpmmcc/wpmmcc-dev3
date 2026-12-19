@@ -4060,15 +4060,15 @@ paths:
   /v1/meta/catalog/snapshot:
     get:
       tags: [Registry]
-      summary: Fetch signed official OSS and skill catalog snapshot metadata
+      summary: Fetch signed official OSS, skill, and industry-solutions catalog snapshot metadata
       operationId: getSignedCatalogSnapshot
       responses:
         "200":
-          description: Signed official catalog snapshot metadata
+          description: Signed official catalog snapshot metadata (v1 or v2 with optional industry_solutions_sha256)
           content:
             application/json:
               schema:
-                type: object
+                $ref: "#/components/schemas/OfficialCatalogSnapshotResp"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -4373,6 +4373,291 @@ paths:
           $ref: "#/components/responses/ErrorUnauthorized"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/catalog/industry-solutions:
+    get:
+      tags: [Templates]
+      summary: List published official Industry Solutions (18 curated industries)
+      operationId: listPublicIndustrySolutions
+      parameters:
+        - name: industry_key
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Published Industry Solutions list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndustrySolutionListResp"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/industry-solutions:
+    get:
+      tags: [Admin]
+      summary: Admin list all official Industry Solutions (draft, active, delisted)
+      operationId: adminListIndustrySolutions
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Admin Industry Solutions listing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndustrySolutionListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Admin]
+      summary: Admin create or update an Industry Solution
+      operationId: adminUpsertIndustrySolution
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpsertIndustrySolutionReq"
+      responses:
+        "200":
+          description: Industry Solution saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  item:
+                    $ref: "#/components/schemas/IndustrySolutionItem"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/industry-solutions/{id}/publish:
+    post:
+      tags: [Admin]
+      summary: Admin publish/delist an Industry Solution and sign updated catalog snapshot
+      operationId: adminPublishIndustrySolution
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [active, draft, delisted]
+      responses:
+        "200":
+          description: Industry Solution publication status updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  solution_id:
+                    type: string
+                  status:
+                    type: string
+                  sequence:
+                    type: integer
+                    format: int64
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/catalog/industry-solutions/{id}:
+    delete:
+      tags: [Admin]
+      summary: Admin delete an Industry Solution
+      operationId: adminDeleteIndustrySolution
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Industry Solution deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  deleted:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/admin/catalog/review-pool:
+    get:
+      tags: [Admin]
+      summary: Search 27,458 OSS + 7,917 Skill review pool (`fade_catalog_review_v1`)
+      operationId: adminListCatalogReviewPool
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [oss, skill]
+        - name: disposition
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, duplicate, rejected]
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: page_size
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Paginated review pool items
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminReviewPoolResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/catalog/review-pool/{source}/{ordinal}/promote:
+    post:
+      tags: [Admin]
+      summary: Security-verify and promote a review-pool entry into the official curated catalog
+      operationId: adminPromoteCatalogReviewItem
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: source
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [oss, skill]
+        - name: ordinal
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminPromoteReviewPoolReq"
+      responses:
+        "200":
+          description: Item promoted into official catalog after security gate checks
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  promoted_id:
+                    type: string
+                  source:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
+  /v1/catalog/mcp-connectors:
+    get:
+      tags: [Templates]
+      summary: List official 39-platform MCP connector catalog (18 CN + 21 Global)
+      operationId: listMcpPlatformConnectors
+      parameters:
+        - name: region
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [cn, global]
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Official 39-platform MCP connector catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpPlatformCatalogListResp"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
 
 components:
   securitySchemes:
@@ -7770,3 +8055,229 @@ components:
           type: string
         revoked:
           type: boolean
+
+    OfficialCatalogSnapshotResp:
+      type: object
+      required: [ok, schema, catalog_version, sequence, issued_at, oss_sha256, skills_sha256, public_key_b64, signature_b64, oss_items, skill_items]
+      properties:
+        ok:
+          type: boolean
+        schema:
+          type: string
+        catalog_version:
+          type: string
+        sequence:
+          type: integer
+          format: int64
+        issued_at:
+          type: string
+        oss_sha256:
+          type: string
+        skills_sha256:
+          type: string
+        industry_solutions_sha256:
+          type: string
+          nullable: true
+        public_key_b64:
+          type: string
+        signature_b64:
+          type: string
+        oss_items:
+          type: array
+          items:
+            type: object
+        skill_items:
+          type: array
+          items:
+            type: object
+        industry_solutions:
+          type: array
+          items:
+            $ref: "#/components/schemas/IndustrySolutionItem"
+
+    IndustrySolutionItem:
+      type: object
+      required: [solution_id, slug, industry_key, name, summary, oss_project_ids, skill_ids, status, version]
+      properties:
+        solution_id:
+          type: string
+        slug:
+          type: string
+        industry_key:
+          type: string
+        name:
+          type: string
+        summary:
+          type: string
+        oss_project_ids:
+          type: array
+          items:
+            type: string
+        skill_ids:
+          type: array
+          items:
+            type: string
+        sample_workflow_json:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [draft, active, delisted]
+        version:
+          type: string
+        updated_by:
+          type: string
+        updated_at:
+          type: string
+
+    IndustrySolutionListResp:
+      type: object
+      required: [ok, catalog_version, sequence, items]
+      properties:
+        ok:
+          type: boolean
+        catalog_version:
+          type: string
+        sequence:
+          type: integer
+          format: int64
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/IndustrySolutionItem"
+
+    AdminUpsertIndustrySolutionReq:
+      type: object
+      required: [industry_key, name, summary, oss_project_ids, skill_ids]
+      properties:
+        solution_id:
+          type: string
+          nullable: true
+        slug:
+          type: string
+          nullable: true
+        industry_key:
+          type: string
+        name:
+          type: string
+        summary:
+          type: string
+        oss_project_ids:
+          type: array
+          items:
+            type: string
+        skill_ids:
+          type: array
+          items:
+            type: string
+        sample_workflow_json:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [draft, active, delisted]
+        version:
+          type: string
+
+    ReviewPoolItem:
+      type: object
+      required: [source, ordinal, original_id, name, kind, slug, disposition, reason]
+      properties:
+        source:
+          type: string
+        ordinal:
+          type: integer
+          format: int64
+        original_id:
+          type: string
+        name:
+          type: string
+        kind:
+          type: string
+        slug:
+          type: string
+        canonical_url:
+          type: string
+          nullable: true
+        disposition:
+          type: string
+        reason:
+          type: string
+        matched_source:
+          type: string
+          nullable: true
+
+    AdminReviewPoolResp:
+      type: object
+      required: [ok, total, page, page_size, items]
+      properties:
+        ok:
+          type: boolean
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviewPoolItem"
+
+    AdminPromoteReviewPoolReq:
+      type: object
+      properties:
+        primary_category:
+          type: string
+          nullable: true
+        subcategory:
+          type: string
+          nullable: true
+        delivery_form:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+
+    McpPlatformCatalogItem:
+      type: object
+      required: [platform_id, region, display_name, transport_priority, oauth_pkce_supported, auth_kind, capabilities]
+      properties:
+        platform_id:
+          type: string
+        region:
+          type: string
+          enum: [cn, global]
+        display_name:
+          type: string
+        transport_priority:
+          type: string
+          enum: [official_remote_http, self_hosted_container]
+        remote_mcp_url:
+          type: string
+          nullable: true
+        oauth_pkce_supported:
+          type: boolean
+        container_image:
+          type: string
+          nullable: true
+        auth_kind:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+
+    McpPlatformCatalogListResp:
+      type: object
+      required: [ok, total, items]
+      properties:
+        ok:
+          type: boolean
+        total:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpPlatformCatalogItem"

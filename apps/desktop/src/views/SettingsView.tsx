@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   Bot,
   Cloud,
@@ -20,6 +21,11 @@ import {
   Unlock,
 } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
+
+interface SimulationModeState {
+  enabled: boolean;
+  mock_service_url?: string | null;
+}
 import VaultUnlockModal, {
   type VaultModalMode,
   type VaultStatusDto,
@@ -168,7 +174,9 @@ export default function SettingsView({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Mock Third-Party Suite & Live Probes state
+  // Simulation Mode & Standalone Mock Container state (Phase 2B-M4)
+  const [simEnabled, setSimEnabled] = useState(false);
+  const [simMockUrl, setSimMockUrl] = useState("http://127.0.0.1:18977");
   const [mockStatus, setMockStatus] = useState<MockSuiteStatusDto | null>(null);
   const [probes, setProbes] = useState<IntegrationProbeItemDto[]>([]);
 
@@ -211,6 +219,8 @@ export default function SettingsView({
   const [vaultErrorCode, setVaultErrorCode] = useState<string | null>(null);
 
   const effectiveVaultStatus = externalVaultStatus ?? internalVaultStatus;
+  const onVaultStatusChangedRef = useRef(onVaultStatusChanged);
+  onVaultStatusChangedRef.current = onVaultStatusChanged;
 
   const maybeOpenVaultModal = (code?: string | null) => {
     if (code === "VAULT_LOCKED" || code === "KEYRING_UNAVAILABLE") {
@@ -226,14 +236,15 @@ export default function SettingsView({
   };
 
   const loadIntegrations = useCallback(async () => {
-    const [iRes, bRes, rRes, mRes, vRes, aRes] = await Promise.all([
+    const [iRes, bRes, rRes, mRes, sRes, vRes, aRes] = await Promise.all([
       dispatch(null, { command: "integrations_get" }),
       dispatch(null, { command: "backup_list" }),
       dispatch(null, { command: "tunnel_route_list" }),
       dispatch(null, {
         command: "mock_services_control",
         params: { action: "status", port: null, auto_bind_integrations: false },
-      }),
+      }).catch(() => null),
+      dispatch(null, { command: "simulation_mode_get" }).catch(() => null),
       dispatch(null, { command: "vault_status" }).catch(() => null),
       dispatch(null, { command: "agent_scan" }).catch(() => null),
     ]);
@@ -278,24 +289,81 @@ export default function SettingsView({
     if (rRes.ok && rRes.data) {
       setRoutes(((rRes.data as { routes?: TunnelRouteDto[] }).routes) ?? []);
     }
-    if (mRes.ok && mRes.data) {
+    if (mRes?.ok && mRes.data) {
       setMockStatus(mRes.data as MockSuiteStatusDto);
+    }
+    if (sRes?.ok && sRes.data && typeof sRes.data === "object") {
+      const sim = sRes.data as SimulationModeState;
+      setSimEnabled(Boolean(sim.enabled));
+      if (sim.mock_service_url && sim.mock_service_url.trim()) {
+        setSimMockUrl(sim.mock_service_url.trim());
+      }
     }
     if (vRes?.ok && vRes.data && typeof vRes.data === "object") {
       const vst = vRes.data as VaultStatusDto;
       setInternalVaultStatus(vst);
-      onVaultStatusChanged?.(vst);
+      onVaultStatusChangedRef.current?.(vst);
     }
     if (aRes?.ok && Array.isArray(aRes.data)) {
       setAgentAdapters(
         (aRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
       );
     }
-  }, [gitPlatform, onVaultStatusChanged]);
+  }, [gitPlatform]);
 
   useEffect(() => {
     void loadIntegrations();
   }, [loadIntegrations, refreshToken]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSimChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<SimulationModeState | undefined>).detail;
+      if (detail && typeof detail.enabled === "boolean") {
+        setSimEnabled(detail.enabled);
+        if (detail.mock_service_url) {
+          setSimMockUrl(detail.mock_service_url);
+        }
+      }
+    };
+    window.addEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+    return () => window.removeEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+  }, []);
+
+  const handleSaveSimulationMode = async (overrideEnabled?: boolean) => {
+    const nextEnabled = overrideEnabled ?? simEnabled;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "simulation_mode_set",
+        params: {
+          enabled: nextEnabled,
+          mock_service_url: simMockUrl.trim() || null,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const nextState = res.data as SimulationModeState;
+        setSimEnabled(Boolean(nextState.enabled));
+        if (nextState.mock_service_url) {
+          setSimMockUrl(nextState.mock_service_url);
+        }
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("wpmmcc:simulation-mode-changed", { detail: nextState })
+          );
+        }
+        setNotice(t("simModeSavedOk"));
+        await loadIntegrations();
+      } else {
+        setNotice(
+          t("simModeSaveFailed", { message: res.error?.message ?? t("v2OpFailed") })
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleControlMockSuite = async (action: "start" | "stop") => {
     setBusy(true);
@@ -561,7 +629,7 @@ export default function SettingsView({
       if (res.ok && res.data && typeof res.data === "object") {
         const vst = res.data as VaultStatusDto;
         setInternalVaultStatus(vst);
-        onVaultStatusChanged?.(vst);
+        onVaultStatusChangedRef.current?.(vst);
         setNotice(`${t("vaultStatusLabel")}: ${t("vaultStatusLocked")}`);
       } else {
         setNotice(res.error?.message ?? t("v2OpFailed"));
@@ -572,12 +640,20 @@ export default function SettingsView({
   };
 
   const renderMockSuiteBar = () => (
-    <Panel>
+    <Panel data-testid="settings-simulation-mode-panel">
       <PanelHeader
-        title={t("v2MockSuiteTitle")}
-        desc={t("v2MockSuiteDesc")}
+        title={t("simModeSettingsTitle")}
+        desc={t("simModeSettingsDesc")}
         action={
           <div className="flex flex-wrap items-center gap-1.5">
+            {simEnabled && (
+              <Badge tone="warn">
+                <span className="inline-flex items-center gap-1">
+                  <AlertTriangle className="h-3 w-3" />
+                  {t("simModeBadge")}
+                </span>
+              </Badge>
+            )}
             <Badge tone={mockStatus?.running ? "good" : "neutral"}>
               {mockStatus?.running
                 ? t("v2MockStatusRunning", {
@@ -589,23 +665,23 @@ export default function SettingsView({
             </Badge>
             <Button
               size="sm"
+              data-testid="settings-mock-container-start-btn"
               disabled={busy}
               onClick={() => void handleControlMockSuite("start")}
             >
               <Play className="h-3.5 w-3.5" />
-              <span>{t("v2MockStartBindBtn")}</span>
+              <span>{t("simModeMockContainerStartBtn")}</span>
             </Button>
-            {mockStatus?.running && (
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={busy}
-                onClick={() => void handleControlMockSuite("stop")}
-              >
-                <Square className="h-3.5 w-3.5" />
-                <span>{t("v2MockStopBtn")}</span>
-              </Button>
-            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="settings-mock-container-stop-btn"
+              disabled={busy}
+              onClick={() => void handleControlMockSuite("stop")}
+            >
+              <Square className="h-3.5 w-3.5" />
+              <span>{t("simModeMockContainerStopBtn")}</span>
+            </Button>
             <Button
               size="sm"
               variant="secondary"
@@ -618,6 +694,44 @@ export default function SettingsView({
           </div>
         }
       />
+      <div className="grid gap-3 border-t border-ink-100 px-4 py-3 text-xs md:grid-cols-12 md:items-end">
+        <label className="md:col-span-4 flex cursor-pointer items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
+          <input
+            type="checkbox"
+            data-testid="settings-sim-mode-toggle"
+            checked={simEnabled}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setSimEnabled(checked);
+              void handleSaveSimulationMode(checked);
+            }}
+          />
+          <span className="font-semibold text-amber-950">{t("simModeToggleLabel")}</span>
+        </label>
+        <div className="md:col-span-6">
+          <Field label={t("simModeMockUrlLabel")}>
+            <input
+              type="text"
+              data-testid="settings-sim-mode-url-input"
+              value={simMockUrl}
+              onChange={(e) => setSimMockUrl(e.target.value)}
+              placeholder="http://127.0.0.1:18977"
+              className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+            />
+          </Field>
+        </div>
+        <div className="md:col-span-2 flex justify-end">
+          <Button
+            size="sm"
+            data-testid="settings-sim-mode-save-btn"
+            disabled={busy}
+            onClick={() => void handleSaveSimulationMode()}
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span>{t("v2SaveConfigBtn")}</span>
+          </Button>
+        </div>
+      </div>
       {probes.length > 0 && (
         <div className="divide-y divide-ink-100 border-t border-ink-100">
           {probes.map((p) => (
@@ -1080,6 +1194,8 @@ export default function SettingsView({
       {/* Tab 5: System Language, Updater & Owner Kernel */}
       {tab === "system" && (
         <>
+          {renderMockSuiteBar()}
+
           <Panel>
             <PanelHeader title={t("shellSettingsLangTitle")} desc={t("shellSettingsLangDesc")} />
             <div className="flex flex-wrap gap-2 px-4 py-4">
@@ -1317,7 +1433,7 @@ export default function SettingsView({
         onClose={() => setVaultModalOpen(false)}
         onSuccess={(nextStatus) => {
           setInternalVaultStatus(nextStatus);
-          onVaultStatusChanged?.(nextStatus);
+          onVaultStatusChangedRef.current?.(nextStatus);
           setNotice(`${t("vaultStatusLabel")}: ${nextStatus.unlocked ? t("vaultStatusUnlocked") : t("vaultStatusLocked")}`);
           void loadIntegrations();
         }}

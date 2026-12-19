@@ -2207,6 +2207,67 @@ export interface OfficialCatalogSkillItem {
   updated_at?: string;
 }
 
+export interface IndustrySolutionItem {
+  solution_id: string;
+  slug: string;
+  industry_key: string;
+  name: string;
+  summary: string;
+  oss_project_ids: string[];
+  skill_ids: string[];
+  sample_workflow_json?: string | null;
+  status: string;
+  version: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface McpPlatformConnectorItem {
+  platform_id: string;
+  region: "cn" | "global" | string;
+  display_name: string;
+  transport_priority: "official_remote_http" | "self_hosted_container" | string;
+  remote_mcp_url?: string | null;
+  oauth_pkce_supported: boolean;
+  container_image?: string | null;
+  auth_kind: string;
+  capabilities: string[];
+}
+
+export interface CatalogReviewPoolItem {
+  source: "oss" | "skill" | string;
+  ordinal: number;
+  original_id: string;
+  name: string;
+  kind: string;
+  slug: string;
+  canonical_url?: string | null;
+  disposition: "pending" | "duplicate" | "rejected" | string;
+  reason: string;
+  matched_source?: string | null;
+}
+
+export const OFFICIAL_INDUSTRIES = [
+  { key: "ecommerce-retail", label: "电商零售" },
+  { key: "food-local-life", label: "餐饮与本地生活" },
+  { key: "education-training", label: "教育培训" },
+  { key: "healthcare-clinic", label: "医疗健康与诊所" },
+  { key: "manufacturing-mes", label: "制造与工厂 MES" },
+  { key: "logistics-warehousing", label: "物流仓储" },
+  { key: "finance-smb-erp", label: "财务会计与中小企业 ERP" },
+  { key: "legal-contracts", label: "法律与合同" },
+  { key: "real-estate-property", label: "房地产与物业" },
+  { key: "hr-recruiting", label: "人力资源与招聘" },
+  { key: "marketing-content", label: "市场营销与自媒体内容" },
+  { key: "support-ticketing", label: "客服与工单" },
+  { key: "data-analytics-bi", label: "数据分析与 BI" },
+  { key: "hospitality-travel", label: "酒店旅游" },
+  { key: "gov-nonprofit-community", label: "政务/非营利/社区" },
+  { key: "agriculture", label: "农业" },
+  { key: "gaming-entertainment", label: "游戏与数字娱乐" },
+  { key: "automotive-service", label: "汽车服务" },
+] as const;
+
 function resolveAdminAuthArgs(auth: AdminCredentials | string): {
   bearer: string | null;
   extraHeaders?: Record<string, string>;
@@ -2219,16 +2280,190 @@ function resolveAdminAuthArgs(auth: AdminCredentials | string): {
 
 export async function fetchPublicCatalogSnapshot(apiBase: string): Promise<{
   ok: boolean;
+  schema?: string;
   catalog_version: string;
   sequence: number;
   oss_sha256: string;
   skills_sha256: string;
+  industry_solutions_sha256?: string;
   public_key_b64: string;
   signature_b64: string;
   oss_items: OfficialCatalogOssItem[];
   skill_items: OfficialCatalogSkillItem[];
+  industry_solutions?: IndustrySolutionItem[];
 }> {
   return apiRequest(apiBase, "/v1/meta/catalog/snapshot", null);
+}
+
+export async function fetchPublicIndustrySolutions(
+  apiBase: string,
+  params?: { industry_key?: string; query?: string },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  items: IndustrySolutionItem[];
+}> {
+  const qs = new URLSearchParams();
+  if (params?.industry_key?.trim()) qs.set("industry_key", params.industry_key.trim());
+  if (params?.query?.trim()) qs.set("query", params.query.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(apiBase, `/v1/catalog/industry-solutions${suffix}`, null, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function fetchPublicMcpConnectors(
+  apiBase: string,
+  params?: { region?: "cn" | "global" | string; query?: string },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  total: number;
+  items: McpPlatformConnectorItem[];
+}> {
+  const qs = new URLSearchParams();
+  if (params?.region?.trim()) qs.set("region", params.region.trim());
+  if (params?.query?.trim()) qs.set("query", params.query.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(apiBase, `/v1/catalog/mcp-connectors${suffix}`, null, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function adminListIndustrySolutions(
+  apiBase: string,
+  auth: AdminCredentials | string
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  items: IndustrySolutionItem[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/catalog/industry-solutions",
+    bearer,
+    { method: "GET" },
+    extraHeaders
+  );
+}
+
+export async function adminUpsertIndustrySolution(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    solution_id?: string;
+    slug?: string;
+    industry_key: string;
+    name: string;
+    summary: string;
+    oss_project_ids: string[];
+    skill_ids: string[];
+    sample_workflow_json?: string | null;
+    status?: "draft" | "active" | "delisted" | string;
+    version?: string;
+  }
+): Promise<{ ok: boolean; item: IndustrySolutionItem; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/catalog/industry-solutions",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminPublishIndustrySolution(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: string,
+  status: "active" | "draft" | "delisted" = "active"
+): Promise<{ ok: boolean; solution_id: string; status: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/industry-solutions/${encodeURIComponent(id)}/publish`,
+    bearer,
+    { method: "POST", body: JSON.stringify({ status }) },
+    extraHeaders
+  );
+}
+
+export async function adminDeleteIndustrySolution(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  id: string
+): Promise<{ ok: boolean; deleted: boolean; solution_id: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/industry-solutions/${encodeURIComponent(id)}`,
+    bearer,
+    { method: "DELETE" },
+    extraHeaders
+  );
+}
+
+export async function adminListCatalogReviewPool(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  params?: {
+    source?: "oss" | "skill" | string;
+    disposition?: "pending" | "duplicate" | "rejected" | string;
+    query?: string;
+    page?: number;
+    page_size?: number;
+  }
+): Promise<{
+  ok: boolean;
+  total: number;
+  page: number;
+  page_size: number;
+  items: CatalogReviewPoolItem[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  const qs = new URLSearchParams();
+  if (params?.source?.trim()) qs.set("source", params.source.trim());
+  if (params?.disposition?.trim()) qs.set("disposition", params.disposition.trim());
+  if (params?.query?.trim()) qs.set("query", params.query.trim());
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.page_size) qs.set("page_size", String(params.page_size));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/review-pool${suffix}`,
+    bearer,
+    { method: "GET" },
+    extraHeaders
+  );
+}
+
+export async function adminPromoteCatalogReviewItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  source: "oss" | "skill" | string,
+  ordinal: number,
+  payload?: {
+    primary_category?: string;
+    subcategory?: string;
+    delivery_form?: string;
+    description?: string;
+  }
+): Promise<{ ok: boolean; promoted_id: string; source: string; sequence: number }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/catalog/review-pool/${encodeURIComponent(source)}/${encodeURIComponent(String(ordinal))}/promote`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload ?? {}) },
+    extraHeaders
+  );
 }
 
 export async function adminListOfficialOssCatalog(

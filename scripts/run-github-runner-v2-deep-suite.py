@@ -459,98 +459,153 @@ def run_scope_minio_s3_tunnel(
             assert_true(st == 200 and isinstance(resp, dict), f"dispatch {cmd} failed: {st} {resp}")
             return resp
 
-        # Start embedded mock server for CF Tunnel + Git API while pointing R2 & OSS to REAL MinIO!
-        mock_port = reserve_port()
-        ms = call_bus("mock_services_control", {"action": "start", "port": mock_port, "auto_bind_integrations": True})
-        assert_true(ms.get("ok"), f"mock_services_control failed: {ms}")
-        cf_api = ms["data"]["cf_tunnel_api"]
-        git_api = ms["data"]["git_api_base"]
-
-        save_res = call_bus(
-            "integrations_save",
-            {
-                "input": {
-                    "oss_provider": "minio-s3",
-                    "oss_endpoint": minio_endpoint,
-                    "oss_bucket": minio_bucket,
-                    "oss_region": "us-east-1",
-                    "oss_access_key_id": minio_access_key,
-                    "oss_secret_key": minio_secret_key,
-                    "r2_account_id": "gh-runner-minio",
-                    "r2_endpoint": minio_endpoint,
-                    "r2_bucket": minio_bucket,
-                    "r2_access_key_id": minio_access_key,
-                    "r2_secret_key": minio_secret_key,
-                    "cf_tunnel_enabled": True,
-                    "cf_tunnel_account_id": "mock_cf_acct_wpmmcc",
-                    "cf_tunnel_zone_domain": "runner.wpmmcc.test",
-                    "cf_tunnel_name": "wpmmcc-local-mock-tunnel",
-                    "cf_tunnel_token": "cf_tun_mock_bearer_2026",
-                    "cf_tunnel_api_base_url": cf_api,
-                    "git_platform": "github",
-                    "git_base_url": f"{git_api.rstrip('/')}/github",
-                    "git_username": "wpmmcc-mock-user",
-                    "git_token": "ghp_mock_git_pat_2026",
-                }
-            },
-        )
-        assert_true(save_res.get("ok"), f"integrations_save against real MinIO failed: {save_res}")
-
-        ver_res = call_bus("integration_verify", {"target": "all"})
-        assert_true(
-            ver_res.get("ok") and ver_res["data"].get("all_ok", ver_res["data"].get("all_passed")) is True,
-            f"integrations_verify against real MinIO failed: {ver_res}",
-        )
-        checks["MINIO-02_LIVE_INTEGRATION_VERIFY"] = "settings.integrations.verify passed live SigV4 PUT/GET/HEAD probes against real MinIO S3"
-        log(f"  [PASS MINIO-02] {checks['MINIO-02_LIVE_INTEGRATION_VERIFY']}")
-
-        # Create workspace project, upload Project & App backups to REAL MinIO, delete local files & restore from MinIO!
-        proj_dir = tmp_root / "minio-proj"
-        init_env = call_bus("project_init", {"dir": str(proj_dir), "name": "MinIO Cloud Backup App", "profile": "web", "overwrite": True})
-        assert_true(init_env.get("ok") is True, f"project_init failed: {init_env}")
-        secret_doc = proj_dir / "docs" / "architecture-minio.md"
-        secret_doc.parent.mkdir(parents=True, exist_ok=True)
-        secret_doc.write_text("# Real MinIO S3 Backup Payload\nVerified on GitHub Actions Runner.\n", encoding="utf-8")
-
-        bk_proj = call_bus(
-            "backup_create",
-            {"scope": "project", "storage_target": "r2", "target_project_dir": str(proj_dir), "note": "gh-runner-minio"},
-            proj_dir=str(proj_dir),
-        )
-        bk_obj = bk_proj.get("data", {}).get("backup") or bk_proj.get("data", {})
-        assert_true(
-            bk_proj.get("ok") and "sigv4" in str(bk_obj.get("sync_status", "")).lower(),
-            f"Project backup to real MinIO failed: {bk_proj}",
-        )
-        bk_id = bk_obj["backup_id"]
-        remote_key = bk_obj.get("remote_object_key") or ""
-        if remote_key:
-            st_head, _, _ = sigv4_request(
-                "HEAD", minio_endpoint, f"/{minio_bucket}/{remote_key.lstrip('/')}", minio_access_key, minio_secret_key
+        # Prefer standalone `wpmmcc-platform-mock` (Decision #24) for CF Tunnel + Git API
+        # while pointing R2 & OSS to REAL MinIO; fall back to `mock_services_control`
+        # only when testing a `--features mock-suite` build.
+        mock_proc: subprocess.Popen[bytes] | None = None
+        used_embedded_mock = False
+        mock_bin = bin_dir / exe_name("wpmmcc-platform-mock")
+        external_mock_url = os.environ.get("WPMMCC_PLATFORM_MOCK_URL", "").strip().rstrip("/")
+        if external_mock_url:
+            mock_base = external_mock_url
+        elif mock_bin.is_file():
+            mock_port = reserve_port()
+            mock_data_dir = tmp_root / "platform-mock-data"
+            mock_data_dir.mkdir(parents=True, exist_ok=True)
+            mock_proc = subprocess.Popen(
+                [
+                    str(mock_bin),
+                    "--listen",
+                    f"127.0.0.1:{mock_port}",
+                    "--data-dir",
+                    str(mock_data_dir),
+                ],
+                env=clean_no_proxy_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
-            assert_true(st_head == 200, f"Expected real MinIO HEAD 200 for {remote_key}, got {st_head}")
+            mock_base = f"http://127.0.0.1:{mock_port}"
+            mock_deadline = time.monotonic() + 15.0
+            mock_ready = False
+            while time.monotonic() < mock_deadline:
+                try:
+                    st_m, _, _ = http_req(f"{mock_base}/healthz", timeout=2.0)
+                    if st_m == 200:
+                        mock_ready = True
+                        break
+                except Exception:
+                    pass
+                if mock_proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+            assert_true(mock_ready, f"Standalone wpmmcc-platform-mock failed to start at {mock_base}")
+        else:
+            mock_port = reserve_port()
+            ms = call_bus("mock_services_control", {"action": "start", "port": mock_port, "auto_bind_integrations": True})
+            assert_true(ms.get("ok"), f"mock_services_control failed (and standalone wpmmcc-platform-mock not found at {mock_bin}): {ms}")
+            mock_base = str(ms["data"]["base_url"]).rstrip("/")
+            used_embedded_mock = True
 
-        # Delete local project doc AND local cached backup archive to force remote MinIO SigV4 download!
-        secret_doc.unlink()
-        local_arch = Path(bk_obj["archive_path"])
-        if local_arch.is_file():
-            local_arch.unlink()
+        try:
+            if not used_embedded_mock:
+                _ = call_bus("simulation_mode_set", {"enabled": True, "mock_service_url": mock_base})
+            cf_api = f"{mock_base}/mock-cf"
+            git_api = f"{mock_base}/mock-git"
 
-        rest = call_bus(
-            "backup_restore",
-            {"backup_id": bk_id, "target_dir": str(proj_dir), "prefer_remote_download": True},
-            proj_dir=str(proj_dir),
-        )
-        assert_true(
-            rest.get("ok")
-            and (rest.get("data", {}).get("downloaded_from_remote") is True or "remote" in json.dumps(rest.get("data", {})).lower())
-            and secret_doc.is_file(),
-            f"Remote restore from real MinIO failed: {rest}",
-        )
-        checks["MINIO-03_REMOTE_ONLY_RESTORE"] = f"Deleted local `.tar.zst`, downloaded `{bk_id}` from real MinIO S3 via SigV4, verified SHA-256 & restored workspace"
-        log(f"  [PASS MINIO-03] {checks['MINIO-03_REMOTE_ONLY_RESTORE']}")
-        call_bus("mock_services_control", {"action": "stop"})
-        return checks
+            save_res = call_bus(
+                "integrations_save",
+                {
+                    "input": {
+                        "oss_provider": "minio-s3",
+                        "oss_endpoint": minio_endpoint,
+                        "oss_bucket": minio_bucket,
+                        "oss_region": "us-east-1",
+                        "oss_access_key_id": minio_access_key,
+                        "oss_secret_key": minio_secret_key,
+                        "r2_account_id": "gh-runner-minio",
+                        "r2_endpoint": minio_endpoint,
+                        "r2_bucket": minio_bucket,
+                        "r2_access_key_id": minio_access_key,
+                        "r2_secret_key": minio_secret_key,
+                        "cf_tunnel_enabled": True,
+                        "cf_tunnel_account_id": "mock_cf_acct_wpmmcc",
+                        "cf_tunnel_zone_domain": "runner.wpmmcc.test",
+                        "cf_tunnel_name": "wpmmcc-local-mock-tunnel",
+                        "cf_tunnel_token": "cf_tun_mock_bearer_2026",
+                        "cf_tunnel_api_base_url": cf_api,
+                        "git_platform": "github",
+                        "git_base_url": f"{git_api.rstrip('/')}/github",
+                        "git_username": "wpmmcc-mock-user",
+                        "git_token": "ghp_mock_git_pat_2026",
+                    }
+                },
+            )
+            assert_true(save_res.get("ok"), f"integrations_save against real MinIO failed: {save_res}")
+
+            ver_res = call_bus("integration_verify", {"target": "all"})
+            assert_true(
+                ver_res.get("ok") and ver_res["data"].get("all_ok", ver_res["data"].get("all_passed")) is True,
+                f"integrations_verify against real MinIO failed: {ver_res}",
+            )
+            checks["MINIO-02_LIVE_INTEGRATION_VERIFY"] = "settings.integrations.verify passed live SigV4 PUT/GET/HEAD probes against real MinIO S3"
+            log(f"  [PASS MINIO-02] {checks['MINIO-02_LIVE_INTEGRATION_VERIFY']}")
+
+            # Create workspace project, upload Project & App backups to REAL MinIO, delete local files & restore from MinIO!
+            proj_dir = tmp_root / "minio-proj"
+            init_env = call_bus("project_init", {"dir": str(proj_dir), "name": "MinIO Cloud Backup App", "profile": "web", "overwrite": True})
+            assert_true(init_env.get("ok") is True, f"project_init failed: {init_env}")
+            secret_doc = proj_dir / "docs" / "architecture-minio.md"
+            secret_doc.parent.mkdir(parents=True, exist_ok=True)
+            secret_doc.write_text("# Real MinIO S3 Backup Payload\nVerified on GitHub Actions Runner.\n", encoding="utf-8")
+
+            bk_proj = call_bus(
+                "backup_create",
+                {"scope": "project", "storage_target": "r2", "target_project_dir": str(proj_dir), "note": "gh-runner-minio"},
+                proj_dir=str(proj_dir),
+            )
+            bk_obj = bk_proj.get("data", {}).get("backup") or bk_proj.get("data", {})
+            assert_true(
+                bk_proj.get("ok") and "sigv4" in str(bk_obj.get("sync_status", "")).lower(),
+                f"Project backup to real MinIO failed: {bk_proj}",
+            )
+            bk_id = bk_obj["backup_id"]
+            remote_key = bk_obj.get("remote_object_key") or ""
+            if remote_key:
+                st_head, _, _ = sigv4_request(
+                    "HEAD", minio_endpoint, f"/{minio_bucket}/{remote_key.lstrip('/')}", minio_access_key, minio_secret_key
+                )
+                assert_true(st_head == 200, f"Expected real MinIO HEAD 200 for {remote_key}, got {st_head}")
+
+            # Delete local project doc AND local cached backup archive to force remote MinIO SigV4 download!
+            secret_doc.unlink()
+            local_arch = Path(bk_obj["archive_path"])
+            if local_arch.is_file():
+                local_arch.unlink()
+
+            rest = call_bus(
+                "backup_restore",
+                {"backup_id": bk_id, "target_dir": str(proj_dir), "prefer_remote_download": True},
+                proj_dir=str(proj_dir),
+            )
+            assert_true(
+                rest.get("ok")
+                and (rest.get("data", {}).get("downloaded_from_remote") is True or "remote" in json.dumps(rest.get("data", {})).lower())
+                and secret_doc.is_file(),
+                f"Remote restore from real MinIO failed: {rest}",
+            )
+            checks["MINIO-03_REMOTE_ONLY_RESTORE"] = f"Deleted local `.tar.zst`, downloaded `{bk_id}` from real MinIO S3 via SigV4, verified SHA-256 & restored workspace"
+            log(f"  [PASS MINIO-03] {checks['MINIO-03_REMOTE_ONLY_RESTORE']}")
+            if used_embedded_mock:
+                call_bus("mock_services_control", {"action": "stop"})
+            return checks
+        finally:
+            if mock_proc is not None and mock_proc.poll() is None:
+                mock_proc.terminate()
+                try:
+                    mock_proc.wait(timeout=5)
+                except Exception:
+                    mock_proc.kill()
     finally:
         try:
             if os.name != "nt" and bridge_proc.poll() is None and os.getpgid(bridge_proc.pid) != os.getpgrp():

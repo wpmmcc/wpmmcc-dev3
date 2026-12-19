@@ -14,12 +14,16 @@
 //!      `.tar.zst` safety checkpoint and automatic Kanban `board` / `issues` state synchronization)
 //!    - Delegated Template Install Task Execution (`template.task.execute`)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "mock-suite"))]
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
+#[cfg(any(test, feature = "mock-suite"))]
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(any(test, feature = "mock-suite"))]
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,8 +31,11 @@ use wpmmcc_agent_adapters::{
     canonical_agent_id, probe_agent_execution_preflight, resolve_cli_binary_path,
 };
 use wpmmcc_env_providers::process_mgr::sanitize_child_env;
+#[cfg(not(any(test, feature = "mock-suite")))]
+use wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env;
 use wpmmcc_env_providers::redact_secrets;
 
+#[cfg(any(test, feature = "mock-suite"))]
 use axum::{
     Json, Router,
     body::Bytes,
@@ -43,30 +50,43 @@ use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "mock-suite"))]
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use walkdir::WalkDir;
+#[cfg(any(test, feature = "mock-suite"))]
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, atomic_write_bytes_with_options};
 use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
+#[cfg(any(test, feature = "mock-suite"))]
+use wpmmcc_protocol::GlobalIntegrationsSaveInput;
 use wpmmcc_protocol::{
     AdeDiffLineComment, AdeTaskAssignment, AgentExtendedConfig, BackupRestoreReport,
     BackupSnapshotRecord, BoardCard, BoardColumn, CommandError, CommandRequest, ErrorCode,
-    GlobalIntegrationsSaveInput, IntegrationProbeItem, IssueRecord, IssueStatus,
-    ManagedContainerRecord, MockServicesStatus, TemplateInstallTask, WpmmccProject,
+    IntegrationProbeItem, IssueRecord, IssueStatus, ManagedContainerRecord, MockServicesStatus,
+    TemplateInstallTask, WpmmccProject,
 };
 
 use crate::{CallerContext, CommandBus};
 
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_R2_BUCKET: &str = "wpmmcc-r2-mock";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_R2_AK: &str = "AKIA_MOCK_R2_2026";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_R2_SK: &str = "mock_r2_secret_key_sigv4_verified_2026";
 
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_OSS_BUCKET: &str = "wpmmcc-oss-mock";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_OSS_AK: &str = "LTAI_MOCK_OSS_2026";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_OSS_SK: &str = "mock_oss_secret_key_sigv4_verified_2026";
 
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_CF_ACCOUNT_ID: &str = "mock_cf_acct_wpmmcc";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_CF_TOKEN: &str = "cf_tun_mock_bearer_2026";
+#[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_GIT_TOKEN: &str = "ghp_mock_git_pat_2026";
 
 fn bad_req(msg: impl Into<String>) -> CommandError {
@@ -442,465 +462,505 @@ pub async fn sigv4_list_objects(
 }
 
 // ============================================================================
-// Embedded Mock Third-Party Server Suite (S3/R2/OSS SigV4 + CF Tunnel + Git)
+// Embedded Mock Third-Party Server Suite (Strictly gated for test / mock-suite)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedMockSuiteConfig {
-    pub desired_running: bool,
-    pub port: u16,
-}
+#[cfg(any(test, feature = "mock-suite"))]
+mod embedded_mock_suite {
+    use super::*;
 
-#[derive(Clone)]
-struct MockHttpState {
-    storage_root: PathBuf,
-    secrets_by_ak: Arc<Mutex<HashMap<String, String>>>,
-}
-
-struct RunningMockServer {
-    port: u16,
-    secrets_by_ak: Arc<Mutex<HashMap<String, String>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-}
-
-static MOCK_SERVER_REGISTRY: OnceLock<Mutex<HashMap<String, RunningMockServer>>> = OnceLock::new();
-
-fn mock_registry() -> &'static Mutex<HashMap<String, RunningMockServer>> {
-    MOCK_SERVER_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn s3_xml_error(status: StatusCode, code: &str, message: &str) -> Response {
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message></Error>"
-    );
-    let mut resp = (status, xml).into_response();
-    resp.headers_mut().insert(
-        "content-type",
-        HeaderValue::from_static("application/xml; charset=utf-8"),
-    );
-    resp
-}
-
-#[allow(clippy::result_large_err)]
-fn verify_incoming_sigv4(
-    state: &MockHttpState,
-    method: &Method,
-    uri_path: &str,
-    query_map: &BTreeMap<String, String>,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(), Response> {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| s3_xml_error(StatusCode::FORBIDDEN, "AccessDenied", "Missing Authorization header"))?;
-    if !auth.starts_with("AWS4-HMAC-SHA256 ") {
-        return Err(s3_xml_error(
-            StatusCode::FORBIDDEN,
-            "InvalidArgument",
-            "Expected AWS4-HMAC-SHA256 Authorization",
-        ));
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub(super) struct PersistedMockSuiteConfig {
+        pub desired_running: bool,
+        pub port: u16,
     }
-    let amz_date = headers
-        .get("x-amz-date")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| s3_xml_error(StatusCode::FORBIDDEN, "AccessDenied", "Missing x-amz-date"))?;
-    let content_sha = headers
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            s3_xml_error(
+
+    #[derive(Clone)]
+    pub(super) struct MockHttpState {
+        pub storage_root: PathBuf,
+        pub secrets_by_ak: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    pub(super) struct RunningMockServer {
+        pub port: u16,
+        pub secrets_by_ak: Arc<Mutex<HashMap<String, String>>>,
+        pub shutdown_tx: Option<oneshot::Sender<()>>,
+    }
+
+    static MOCK_SERVER_REGISTRY: OnceLock<Mutex<HashMap<String, RunningMockServer>>> =
+        OnceLock::new();
+
+    pub(super) fn mock_registry() -> &'static Mutex<HashMap<String, RunningMockServer>> {
+        MOCK_SERVER_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn s3_xml_error(status: StatusCode, code: &str, message: &str) -> Response {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{message}</Message></Error>"
+        );
+        let mut resp = (status, xml).into_response();
+        resp.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        resp
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn verify_incoming_sigv4(
+        state: &MockHttpState,
+        method: &Method,
+        uri_path: &str,
+        query_map: &BTreeMap<String, String>,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), Response> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_xml_error(
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    "Missing Authorization header",
+                )
+            })?;
+        if !auth.starts_with("AWS4-HMAC-SHA256 ") {
+            return Err(s3_xml_error(
                 StatusCode::FORBIDDEN,
-                "AccessDenied",
-                "Missing x-amz-content-sha256",
-            )
-        })?;
-    let host_header = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1");
-
-    let actual_sha = sha256_hex(body);
-    if content_sha != "UNSIGNED-PAYLOAD" && !content_sha.eq_ignore_ascii_case(&actual_sha) {
-        return Err(s3_xml_error(
-            StatusCode::BAD_REQUEST,
-            "XAmzContentSHA256Mismatch",
-            "Computed payload SHA-256 did not match x-amz-content-sha256",
-        ));
-    }
-
-    // Parse Credential=<ak>/<date>/<region>/s3/aws4_request and Signature=<hex>
-    let mut cred_val = "";
-    let mut sig_val = "";
-    for part in auth["AWS4-HMAC-SHA256 ".len()..].split(',') {
-        let p = part.trim();
-        if let Some(c) = p.strip_prefix("Credential=") {
-            cred_val = c.trim();
-        } else if let Some(s) = p.strip_prefix("Signature=") {
-            sig_val = s.trim();
+                "InvalidArgument",
+                "Expected AWS4-HMAC-SHA256 Authorization",
+            ));
         }
-    }
-    let cred_parts: Vec<&str> = cred_val.split('/').collect();
-    if cred_parts.len() < 5 || sig_val.is_empty() {
-        return Err(s3_xml_error(
-            StatusCode::FORBIDDEN,
-            "AuthorizationHeaderMalformed",
-            "Malformed Credential scope in SigV4 header",
-        ));
-    }
-    let ak = cred_parts[0];
-    let region = cred_parts[2];
+        let amz_date = headers
+            .get("x-amz-date")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| s3_xml_error(StatusCode::FORBIDDEN, "AccessDenied", "Missing x-amz-date"))?;
+        let content_sha = headers
+            .get("x-amz-content-sha256")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                s3_xml_error(
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    "Missing x-amz-content-sha256",
+                )
+            })?;
+        let host_header = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("127.0.0.1");
 
-    let secret = {
-        let map = state.secrets_by_ak.lock().expect("mock ak lock");
-        map.get(ak).cloned()
-    }
-    .ok_or_else(|| s3_xml_error(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "Unknown AccessKeyId"))?;
-
-    let q_vec: Vec<(String, String)> = query_map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let (_, _, expected_auth) = compute_sigv4_authorization(
-        method.as_str(),
-        host_header,
-        uri_path,
-        &q_vec,
-        region,
-        ak,
-        &secret,
-        body,
-        Some(amz_date),
-    );
-    let expected_sig = expected_auth
-        .rsplit("Signature=")
-        .next()
-        .unwrap_or("");
-    if !expected_sig.eq_ignore_ascii_case(sig_val) {
-        return Err(s3_xml_error(
-            StatusCode::FORBIDDEN,
-            "SignatureDoesNotMatch",
-            "The request signature we calculated does not match the signature you provided",
-        ));
-    }
-    Ok(())
-}
-
-fn sanitize_rel_object_path(raw: &str) -> Option<PathBuf> {
-    let mut clean = PathBuf::new();
-    for seg in raw.trim_start_matches('/').split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
+        let actual_sha = sha256_hex(body);
+        if content_sha != "UNSIGNED-PAYLOAD" && !content_sha.eq_ignore_ascii_case(&actual_sha) {
+            return Err(s3_xml_error(
+                StatusCode::BAD_REQUEST,
+                "XAmzContentSHA256Mismatch",
+                "Computed payload SHA-256 did not match x-amz-content-sha256",
+            ));
         }
-        if seg == ".." || seg.contains('\0') || seg.contains('\\') {
-            return None;
+
+        // Parse Credential=<ak>/<date>/<region>/s3/aws4_request and Signature=<hex>
+        let mut cred_val = "";
+        let mut sig_val = "";
+        for part in auth["AWS4-HMAC-SHA256 ".len()..].split(',') {
+            let p = part.trim();
+            if let Some(c) = p.strip_prefix("Credential=") {
+                cred_val = c.trim();
+            } else if let Some(s) = p.strip_prefix("Signature=") {
+                sig_val = s.trim();
+            }
         }
-        clean.push(seg);
-    }
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
-    }
-}
+        let cred_parts: Vec<&str> = cred_val.split('/').collect();
+        if cred_parts.len() < 5 || sig_val.is_empty() {
+            return Err(s3_xml_error(
+                StatusCode::FORBIDDEN,
+                "AuthorizationHeaderMalformed",
+                "Malformed Credential scope in SigV4 header",
+            ));
+        }
+        let ak = cred_parts[0];
+        let region = cred_parts[2];
 
-async fn mock_healthz() -> impl IntoResponse {
-    Json(json!({
-        "ok": true,
-        "suite": "wpmmcc-mock-third-party-v2",
-        "services": ["r2_sigv4", "oss_sigv4", "cf_tunnel_v4", "git_platforms", "headless_agent_cli"]
-    }))
-}
+        let secret = {
+            let map = state.secrets_by_ak.lock().expect("mock ak lock");
+            map.get(ak).cloned()
+        }
+        .ok_or_else(|| s3_xml_error(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "Unknown AccessKeyId"))?;
 
-async fn mock_s3_list_bucket(
-    State(state): State<MockHttpState>,
-    AxumPath((provider, bucket)): AxumPath<(String, String)>,
-    Query(query): Query<BTreeMap<String, String>>,
-    headers: HeaderMap,
-) -> Response {
-    let uri_path = format!("/s3-{provider}/{bucket}");
-    if let Err(err_resp) = verify_incoming_sigv4(&state, &Method::GET, &uri_path, &query, &headers, b"") {
-        return err_resp;
+        let q_vec: Vec<(String, String)> = query_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let (_, _, expected_auth) = compute_sigv4_authorization(
+            method.as_str(),
+            host_header,
+            uri_path,
+            &q_vec,
+            region,
+            ak,
+            &secret,
+            body,
+            Some(amz_date),
+        );
+        let expected_sig = expected_auth
+            .rsplit("Signature=")
+            .next()
+            .unwrap_or("");
+        if !expected_sig.eq_ignore_ascii_case(sig_val) {
+            return Err(s3_xml_error(
+                StatusCode::FORBIDDEN,
+                "SignatureDoesNotMatch",
+                "The request signature we calculated does not match the signature you provided",
+            ));
+        }
+        Ok(())
     }
-    let Some(safe_bucket) = sanitize_rel_object_path(&bucket) else {
-        return s3_xml_error(StatusCode::BAD_REQUEST, "InvalidBucketName", "Invalid bucket");
-    };
-    let bucket_dir = state.storage_root.join(&provider).join(safe_bucket);
-    let prefix = query.get("prefix").cloned().unwrap_or_default();
-    let mut contents_xml = String::new();
-    if bucket_dir.is_dir() {
-        for entry in WalkDir::new(&bucket_dir).into_iter().filter_map(Result::ok) {
-            let p = entry.path();
-            if !p.is_file() {
+
+    fn sanitize_rel_object_path(raw: &str) -> Option<PathBuf> {
+        let mut clean = PathBuf::new();
+        for seg in raw.trim_start_matches('/').split('/') {
+            if seg.is_empty() || seg == "." {
                 continue;
             }
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.ends_with(".wpmmcc_meta.json") {
-                continue;
+            if seg == ".." || seg.contains('\0') || seg.contains('\\') {
+                return None;
             }
-            if let Ok(rel) = p.strip_prefix(&bucket_dir) {
-                let key_s = rel.to_string_lossy().replace('\\', "/");
-                if !prefix.is_empty() && !key_s.starts_with(&prefix) {
+            clean.push(seg);
+        }
+        if clean.as_os_str().is_empty() {
+            None
+        } else {
+            Some(clean)
+        }
+    }
+
+    async fn mock_healthz() -> impl IntoResponse {
+        Json(json!({
+            "ok": true,
+            "suite": "wpmmcc-mock-third-party-v2",
+            "services": ["r2_sigv4", "oss_sigv4", "cf_tunnel_v4", "git_platforms", "headless_agent_cli"]
+        }))
+    }
+
+    async fn mock_s3_list_bucket(
+        State(state): State<MockHttpState>,
+        AxumPath((provider, bucket)): AxumPath<(String, String)>,
+        Query(query): Query<BTreeMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Response {
+        let uri_path = format!("/s3-{provider}/{bucket}");
+        if let Err(err_resp) = verify_incoming_sigv4(&state, &Method::GET, &uri_path, &query, &headers, b"") {
+            return err_resp;
+        }
+        let Some(safe_bucket) = sanitize_rel_object_path(&bucket) else {
+            return s3_xml_error(StatusCode::BAD_REQUEST, "InvalidBucketName", "Invalid bucket");
+        };
+        let bucket_dir = state.storage_root.join(&provider).join(safe_bucket);
+        let prefix = query.get("prefix").cloned().unwrap_or_default();
+        let mut contents_xml = String::new();
+        if bucket_dir.is_dir() {
+            for entry in WalkDir::new(&bucket_dir).into_iter().filter_map(Result::ok) {
+                let p = entry.path();
+                if !p.is_file() {
                     continue;
                 }
-                let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                contents_xml.push_str(&format!(
-                    "<Contents><Key>{key_s}</Key><Size>{sz}</Size></Contents>"
-                ));
-            }
-        }
-    }
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult><Name>{bucket}</Name><Prefix>{prefix}</Prefix>{contents_xml}</ListBucketResult>"
-    );
-    let mut resp = (StatusCode::OK, xml).into_response();
-    resp.headers_mut().insert(
-        "content-type",
-        HeaderValue::from_static("application/xml; charset=utf-8"),
-    );
-    resp
-}
-
-async fn mock_s3_object_handler(
-    State(state): State<MockHttpState>,
-    method: Method,
-    AxumPath((provider, bucket, key)): AxumPath<(String, String, String)>,
-    Query(query): Query<BTreeMap<String, String>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let uri_path = format!("/s3-{provider}/{bucket}/{key}");
-    if let Err(err_resp) = verify_incoming_sigv4(&state, &method, &uri_path, &query, &headers, &body) {
-        return err_resp;
-    }
-    let (Some(safe_bucket), Some(safe_key)) = (
-        sanitize_rel_object_path(&bucket),
-        sanitize_rel_object_path(&key),
-    ) else {
-        return s3_xml_error(StatusCode::BAD_REQUEST, "InvalidKey", "Invalid bucket or key");
-    };
-    let obj_path = state
-        .storage_root
-        .join(&provider)
-        .join(safe_bucket)
-        .join(safe_key);
-    let meta_path = PathBuf::from(format!("{}.wpmmcc_meta.json", obj_path.display()));
-
-    match method {
-        Method::PUT => {
-            if let Some(parent) = obj_path.parent()
-                && let Err(e) = fs::create_dir_all(parent)
-            {
-                return s3_xml_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    &format!("mkdir failed: {e}"),
-                );
-            }
-            let sha = sha256_hex(&body);
-            let etag = sha[..32].to_string();
-            if let Err(e) = atomic_write_bytes(&obj_path, &body) {
-                return s3_xml_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    &format!("write failed: {e}"),
-                );
-            }
-            let _ = atomic_write_json(
-                &meta_path,
-                &json!({
-                    "provider": provider,
-                    "bucket": bucket,
-                    "key": key,
-                    "size_bytes": body.len(),
-                    "sha256": sha,
-                    "etag": etag,
-                    "uploaded_at": Utc::now().to_rfc3339(),
-                }),
-            );
-            let mut resp = StatusCode::OK.into_response();
-            if let Ok(hv) = HeaderValue::from_str(&format!("\"{etag}\"")) {
-                resp.headers_mut().insert("etag", hv);
-            }
-            resp
-        }
-        Method::GET => {
-            if !obj_path.is_file() {
-                return s3_xml_error(StatusCode::NOT_FOUND, "NoSuchKey", "Object not found");
-            }
-            match fs::read(&obj_path) {
-                Ok(data) => {
-                    let etag = sha256_hex(&data)[..32].to_string();
-                    let mut resp = (StatusCode::OK, data).into_response();
-                    if let Ok(hv) = HeaderValue::from_str(&format!("\"{etag}\"")) {
-                        resp.headers_mut().insert("etag", hv);
-                    }
-                    resp
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.ends_with(".wpmmcc_meta.json") {
+                    continue;
                 }
-                Err(e) => s3_xml_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalError",
-                    &format!("read failed: {e}"),
-                ),
+                if let Ok(rel) = p.strip_prefix(&bucket_dir) {
+                    let key_s = rel.to_string_lossy().replace('\\', "/");
+                    if !prefix.is_empty() && !key_s.starts_with(&prefix) {
+                        continue;
+                    }
+                    let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                    contents_xml.push_str(&format!(
+                        "<Contents><Key>{key_s}</Key><Size>{sz}</Size></Contents>"
+                    ));
+                }
             }
         }
-        Method::HEAD => {
-            if !obj_path.is_file() {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            let len = fs::metadata(&obj_path).map(|m| m.len()).unwrap_or(0);
-            let mut resp = StatusCode::OK.into_response();
-            if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-                resp.headers_mut().insert("content-length", hv);
-            }
-            resp
-        }
-        Method::DELETE => {
-            let _ = fs::remove_file(&obj_path);
-            let _ = fs::remove_file(&meta_path);
-            StatusCode::NO_CONTENT.into_response()
-        }
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult><Name>{bucket}</Name><Prefix>{prefix}</Prefix>{contents_xml}</ListBucketResult>"
+        );
+        let mut resp = (StatusCode::OK, xml).into_response();
+        resp.headers_mut().insert(
+            "content-type",
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        resp
     }
-}
 
-async fn mock_cf_get_tunnels(
-    State(state): State<MockHttpState>,
-    AxumPath(account_id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
-        )
-            .into_response();
+    async fn mock_s3_object_handler(
+        State(state): State<MockHttpState>,
+        method: Method,
+        AxumPath((provider, bucket, key)): AxumPath<(String, String, String)>,
+        Query(query): Query<BTreeMap<String, String>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let uri_path = format!("/s3-{provider}/{bucket}/{key}");
+        if let Err(err_resp) = verify_incoming_sigv4(&state, &method, &uri_path, &query, &headers, &body) {
+            return err_resp;
+        }
+        let (Some(safe_bucket), Some(safe_key)) = (
+            sanitize_rel_object_path(&bucket),
+            sanitize_rel_object_path(&key),
+        ) else {
+            return s3_xml_error(StatusCode::BAD_REQUEST, "InvalidKey", "Invalid bucket or key");
+        };
+        let obj_path = state
+            .storage_root
+            .join(&provider)
+            .join(safe_bucket)
+            .join(safe_key);
+        let meta_path = PathBuf::from(format!("{}.wpmmcc_meta.json", obj_path.display()));
+
+        match method {
+            Method::PUT => {
+                if let Some(parent) = obj_path.parent()
+                    && let Err(e) = fs::create_dir_all(parent)
+                {
+                    return s3_xml_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalError",
+                        &format!("mkdir failed: {e}"),
+                    );
+                }
+                let sha = sha256_hex(&body);
+                let etag = sha[..32].to_string();
+                if let Err(e) = atomic_write_bytes(&obj_path, &body) {
+                    return s3_xml_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalError",
+                        &format!("write failed: {e}"),
+                    );
+                }
+                let _ = atomic_write_json(
+                    &meta_path,
+                    &json!({
+                        "provider": provider,
+                        "bucket": bucket,
+                        "key": key,
+                        "size_bytes": body.len(),
+                        "sha256": sha,
+                        "etag": etag,
+                        "uploaded_at": Utc::now().to_rfc3339(),
+                    }),
+                );
+                let mut resp = StatusCode::OK.into_response();
+                if let Ok(hv) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+                    resp.headers_mut().insert("etag", hv);
+                }
+                resp
+            }
+            Method::GET => {
+                if !obj_path.is_file() {
+                    return s3_xml_error(StatusCode::NOT_FOUND, "NoSuchKey", "Object not found");
+                }
+                match fs::read(&obj_path) {
+                    Ok(data) => {
+                        let etag = sha256_hex(&data)[..32].to_string();
+                        let mut resp = (StatusCode::OK, data).into_response();
+                        if let Ok(hv) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+                            resp.headers_mut().insert("etag", hv);
+                        }
+                        resp
+                    }
+                    Err(e) => s3_xml_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalError",
+                        &format!("read failed: {e}"),
+                    ),
+                }
+            }
+            Method::HEAD => {
+                if !obj_path.is_file() {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let len = fs::metadata(&obj_path).map(|m| m.len()).unwrap_or(0);
+                let mut resp = StatusCode::OK.into_response();
+                if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+                    resp.headers_mut().insert("content-length", hv);
+                }
+                resp
+            }
+            Method::DELETE => {
+                let _ = fs::remove_file(&obj_path);
+                let _ = fs::remove_file(&meta_path);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
     }
-    let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
-    let routes: Vec<Value> = fs::read_to_string(&routes_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    (
-        StatusCode::OK,
-        Json(json!({
-            "success": true,
+
+    async fn mock_cf_get_tunnels(
+        State(state): State<MockHttpState>,
+        AxumPath(account_id): AxumPath<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
+            )
+                .into_response();
+        }
+        let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
+        let routes: Vec<Value> = fs::read_to_string(&routes_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "account_id": account_id,
+                "result": [{
+                    "id": "tun_mock_wpmmcc_01",
+                    "name": "wpmmcc-local-mock-tunnel",
+                    "status": "healthy",
+                    "ingress_count": routes.len()
+                }],
+                "routes": routes
+            })),
+        )
+            .into_response()
+    }
+
+    async fn mock_cf_put_route(
+        State(state): State<MockHttpState>,
+        AxumPath(account_id): AxumPath<String>,
+        headers: HeaderMap,
+        Json(payload): Json<Value>,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
+            )
+                .into_response();
+        }
+        let _ = fs::create_dir_all(&state.storage_root);
+        let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
+        let mut routes: Vec<Value> = fs::read_to_string(&routes_file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let hostname = payload["hostname"].as_str().unwrap_or("").to_string();
+        routes.retain(|r| r["hostname"].as_str() != Some(hostname.as_str()));
+        routes.push(json!({
             "account_id": account_id,
-            "result": [{
-                "id": "tun_mock_wpmmcc_01",
-                "name": "wpmmcc-local-mock-tunnel",
-                "status": "healthy",
-                "ingress_count": routes.len()
-            }],
-            "routes": routes
-        })),
-    )
-        .into_response()
-}
-
-async fn mock_cf_put_route(
-    State(state): State<MockHttpState>,
-    AxumPath(account_id): AxumPath<String>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Response {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !auth.starts_with("Bearer ") || auth["Bearer ".len()..].trim().is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"success": false, "errors": [{"message": "Missing Bearer token"}]})),
+            "hostname": hostname,
+            "service": payload["service"],
+            "project_id": payload["project_id"],
+            "env_stage": payload["env_stage"],
+            "updated_at": Utc::now().to_rfc3339(),
+        }));
+        let _ = atomic_write_json(&routes_file, &routes);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "result": {
+                    "hostname": hostname,
+                    "status": "active_mock_cf_ingress",
+                    "total_routes": routes.len()
+                }
+            })),
         )
-            .into_response();
+            .into_response()
     }
-    let _ = fs::create_dir_all(&state.storage_root);
-    let routes_file = state.storage_root.join("_cf_tunnel_routes.json");
-    let mut routes: Vec<Value> = fs::read_to_string(&routes_file)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let hostname = payload["hostname"].as_str().unwrap_or("").to_string();
-    routes.retain(|r| r["hostname"].as_str() != Some(hostname.as_str()));
-    routes.push(json!({
-        "account_id": account_id,
-        "hostname": hostname,
-        "service": payload["service"],
-        "project_id": payload["project_id"],
-        "env_stage": payload["env_stage"],
-        "updated_at": Utc::now().to_rfc3339(),
-    }));
-    let _ = atomic_write_json(&routes_file, &routes);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "success": true,
-            "result": {
-                "hostname": hostname,
-                "status": "active_mock_cf_ingress",
-                "total_routes": routes.len()
+
+    async fn mock_git_user(
+        AxumPath(platform): AxumPath<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth.trim().is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"authenticated": false, "message": "Missing Git PAT token"})),
+            )
+                .into_response();
+        }
+        (
+            StatusCode::OK,
+            Json(json!({
+                "authenticated": true,
+                "platform": platform,
+                "login": format!("wpmmcc-{platform}-bot"),
+                "scopes": ["repo", "workflow", "read:packages"]
+            })),
+        )
+            .into_response()
+    }
+
+    pub(super) fn build_mock_suite_router(state: MockHttpState) -> Router {
+        Router::new()
+            .route("/healthz", get(mock_healthz))
+            .route("/s3-{provider}/{bucket}", get(mock_s3_list_bucket))
+            .route(
+                "/s3-{provider}/{bucket}/{*key}",
+                put(mock_s3_object_handler)
+                    .get(mock_s3_object_handler)
+                    .head(mock_s3_object_handler)
+                    .delete(mock_s3_object_handler),
+            )
+            .route(
+                "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel",
+                get(mock_cf_get_tunnels),
+            )
+            .route(
+                "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
+                put(mock_cf_put_route),
+            )
+            .route("/mock-git/{platform}/user", get(mock_git_user))
+            .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
+            .with_state(state)
+    }
+
+    pub(super) fn count_mock_objects_and_tunnels(storage_root: &Path) -> (usize, usize) {
+        let mut obj_cnt = 0usize;
+        for sub in ["r2", "oss"] {
+            let dir = storage_root.join(sub);
+            if dir.is_dir() {
+                for e in WalkDir::new(&dir).into_iter().filter_map(Result::ok) {
+                    if e.path().is_file()
+                        && !e
+                            .path()
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .ends_with(".wpmmcc_meta.json")
+                    {
+                        obj_cnt += 1;
+                    }
+                }
             }
-        })),
-    )
-        .into_response()
-}
-
-async fn mock_git_user(
-    AxumPath(platform): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if auth.trim().is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"authenticated": false, "message": "Missing Git PAT token"})),
-        )
-            .into_response();
+        }
+        let tun_cnt = fs::read_to_string(storage_root.join("_cf_tunnel_routes.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+            .map(|v| v.len())
+            .unwrap_or(0);
+        (obj_cnt, tun_cnt)
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "authenticated": true,
-            "platform": platform,
-            "login": format!("wpmmcc-{platform}-bot"),
-            "scopes": ["repo", "workflow", "read:packages"]
-        })),
-    )
-        .into_response()
 }
 
-fn build_mock_suite_router(state: MockHttpState) -> Router {
-    Router::new()
-        .route("/healthz", get(mock_healthz))
-        .route("/s3-{provider}/{bucket}", get(mock_s3_list_bucket))
-        .route(
-            "/s3-{provider}/{bucket}/{*key}",
-            put(mock_s3_object_handler)
-                .get(mock_s3_object_handler)
-                .head(mock_s3_object_handler)
-                .delete(mock_s3_object_handler),
-        )
-        .route(
-            "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel",
-            get(mock_cf_get_tunnels),
-        )
-        .route(
-            "/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
-            put(mock_cf_put_route),
-        )
-        .route("/mock-git/{platform}/user", get(mock_git_user))
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(state)
-}
-
+#[cfg(any(test, feature = "mock-suite"))]
 /// Materialize a deterministic local headless Agent CLI script (`wpmmcc-mock-agent`)
 /// so Kanban ADE & Template Install Tasks can run realistic subprocess executions
 /// (including 5-hour quota rate-limit failover & line-comment feedback loops).
@@ -1067,33 +1127,6 @@ if feedback_summary:
     )
     .map_err(|e| io_err(format!("写入 wpmmcc-mock-agent 脚本失败: {e}")))?;
     Ok(script_path)
-}
-
-fn count_mock_objects_and_tunnels(storage_root: &Path) -> (usize, usize) {
-    let mut obj_cnt = 0usize;
-    for sub in ["r2", "oss"] {
-        let dir = storage_root.join(sub);
-        if dir.is_dir() {
-            for e in WalkDir::new(&dir).into_iter().filter_map(Result::ok) {
-                if e.path().is_file()
-                    && !e
-                        .path()
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .ends_with(".wpmmcc_meta.json")
-                {
-                    obj_cnt += 1;
-                }
-            }
-        }
-    }
-    let tun_cnt = fs::read_to_string(storage_root.join("_cf_tunnel_routes.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
-    (obj_cnt, tun_cnt)
 }
 
 pub fn redact_sensitive_log(raw: &str, extra_secrets: &[String]) -> String {
@@ -1454,11 +1487,72 @@ fn create_tar_zst_snapshot(source_dir: &Path, archive_file: &Path) -> Result<u64
     Ok(sz)
 }
 
+#[cfg(not(any(test, feature = "mock-suite")))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedSimulationMode {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mock_service_url: Option<String>,
+}
+
+#[cfg(not(any(test, feature = "mock-suite")))]
+fn parse_port_from_url(url: &str, default_port: u16) -> u16 {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if let Some((_, port_str)) = authority.rsplit_once(':')
+        && let Ok(p) = port_str.parse::<u16>()
+        && p > 0
+    {
+        return p;
+    }
+    default_port
+}
+
+#[cfg(not(any(test, feature = "mock-suite")))]
+async fn docker_platform_mock_running() -> bool {
+    let mut cmd = tokio::process::Command::new("docker");
+    sanitize_local_docker_child_env(&mut cmd, &BTreeMap::new());
+    let Ok(out) = cmd
+        .args([
+            "ps",
+            "--filter",
+            "name=^/wpmmcc-platform-mock$",
+            "--filter",
+            "status=running",
+            "-q",
+        ])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+#[cfg(not(any(test, feature = "mock-suite")))]
+async fn docker_available_for_mock() -> bool {
+    let mut cmd = tokio::process::Command::new("docker");
+    sanitize_local_docker_child_env(&mut cmd, &BTreeMap::new());
+    cmd.args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
 impl CommandBus {
+    #[cfg(any(test, feature = "mock-suite"))]
     fn mock_registry_key(&self) -> String {
         self.profile.data_dir.to_string_lossy().to_string()
     }
 
+    #[cfg(any(test, feature = "mock-suite"))]
     fn mock_state_file(&self) -> Result<PathBuf, CommandError> {
         let dir = self.profile.data_dir.join("v2-state");
         fs::create_dir_all(&dir).map_err(|e| io_err(format!("创建 v2 状态目录失败: {e}")))?;
@@ -1469,9 +1563,33 @@ impl CommandBus {
         self.v2_workspace_store_dir()
     }
 
+    #[cfg(not(any(test, feature = "mock-suite")))]
+    fn read_simulation_mode_file(&self) -> PersistedSimulationMode {
+        let sim_path = self.profile.data_dir.join("simulation-mode.json");
+        let Ok(meta) = fs::symlink_metadata(&sim_path) else {
+            return PersistedSimulationMode::default();
+        };
+        if meta.file_type().is_symlink() {
+            return PersistedSimulationMode::default();
+        }
+        fs::read_to_string(&sim_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedSimulationMode>(&raw).ok())
+            .filter(|p| p.schema_version == 1)
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(any(test, feature = "mock-suite")))]
+    pub async fn ensure_mock_suite_hydrated(&self) -> Result<Option<u16>, CommandError> {
+        Ok(None)
+    }
+
     /// Ensure the in-process Mock Third-Party HTTP server is running if `mock-services-state.json`
     /// indicates `desired_running: true` (e.g. after daemon restart or inside a fresh CLI invocation).
+    #[cfg(any(test, feature = "mock-suite"))]
     pub async fn ensure_mock_suite_hydrated(&self) -> Result<Option<u16>, CommandError> {
+        use embedded_mock_suite::{PersistedMockSuiteConfig, mock_registry};
+
         let state_path = self.mock_state_file()?;
         if !state_path.is_file() {
             return Ok(None);
@@ -1505,12 +1623,174 @@ impl CommandBus {
         Ok(Some(status.port))
     }
 
+    #[cfg(not(any(test, feature = "mock-suite")))]
+    pub async fn control_mock_services(
+        &self,
+        action: &str,
+        requested_port: Option<u16>,
+        _auto_bind_integrations: Option<bool>,
+    ) -> Result<MockServicesStatus, CommandError> {
+        let sim = self.read_simulation_mode_file();
+        let default_port = requested_port.filter(|p| *p > 0).unwrap_or(18977);
+        let base_url = sim
+            .mock_service_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{default_port}"));
+        let port = parse_port_from_url(&base_url, default_port);
+
+        let build_status = |running: bool| MockServicesStatus {
+            running,
+            port,
+            r2_endpoint: if running {
+                format!("{base_url}/mock-s3/r2")
+            } else {
+                String::new()
+            },
+            r2_bucket: String::new(),
+            oss_endpoint: if running {
+                format!("{base_url}/mock-s3/oss")
+            } else {
+                String::new()
+            },
+            oss_bucket: String::new(),
+            cf_tunnel_api: if running {
+                format!("{base_url}/mock-cf")
+            } else {
+                String::new()
+            },
+            git_api_base: if running {
+                format!("{base_url}/mock-git")
+            } else {
+                String::new()
+            },
+            base_url: base_url.clone(),
+            mock_agent_bin: String::new(),
+            stored_objects_count: 0,
+            registered_tunnels_count: 0,
+        };
+
+        let probe_health = async |url: &str| -> bool {
+            let Ok(client) = build_http_client() else {
+                return false;
+            };
+            client
+                .get(format!("{url}/healthz"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        };
+
+        match action.trim() {
+            "status" => {
+                let reachable = probe_health(&base_url).await || docker_platform_mock_running().await;
+                Ok(build_status(reachable))
+            }
+            "start" => {
+                if !sim.enabled {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: "[FEATURE_DISABLED] 发布版未内置 Mock 服务：请先启用 Simulation Mode 后再连接或启动独立容器 wpmmcc-platform-mock".to_string(),
+                        hint: "请先通过 simulation_mode.set 开启模拟模式。".to_string(),
+                        retryable: false,
+                    });
+                }
+                if probe_health(&base_url).await {
+                    return Ok(build_status(true));
+                }
+                if !docker_available_for_mock().await {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: "本机 Docker 引擎不可用，无法启动独立容器 wpmmcc-platform-mock".to_string(),
+                        hint: "请启动本机 Docker，或在 simulation_mode.set 中填写外部 platform-mock-server URL。".to_string(),
+                        retryable: true,
+                    });
+                }
+                let mut rm_cmd = tokio::process::Command::new("docker");
+                sanitize_local_docker_child_env(&mut rm_cmd, &BTreeMap::new());
+                let _ = rm_cmd.args(["rm", "-f", "wpmmcc-platform-mock"]).output().await;
+
+                let image = std::env::var("WPMMCC_PLATFORM_MOCK_IMAGE")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "wpmmcc-platform-mock:latest".to_string());
+                let port_map = format!("127.0.0.1:{port}:18977");
+                let mut run_cmd = tokio::process::Command::new("docker");
+                sanitize_local_docker_child_env(&mut run_cmd, &BTreeMap::new());
+                let out = run_cmd
+                    .args([
+                        "run",
+                        "-d",
+                        "--name",
+                        "wpmmcc-platform-mock",
+                        "--add-host=host.docker.internal:host-gateway",
+                        "-p",
+                        &port_map,
+                        &image,
+                    ])
+                    .output()
+                    .await
+                    .map_err(|e| CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: format!("启动 wpmmcc-platform-mock 容器失败: {e}"),
+                        hint: "请先构建或拉取 wpmmcc-platform-mock 容器镜像。".to_string(),
+                        retryable: true,
+                    })?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: format!("启动 wpmmcc-platform-mock 容器失败: {stderr}"),
+                        hint: "请先构建镜像 (docker build -f deploy/Dockerfile.platform-mock -t wpmmcc-platform-mock:latest .) 或配置外部 mock_service_url。".to_string(),
+                        retryable: true,
+                    });
+                }
+                for _ in 0..10 {
+                    if probe_health(&base_url).await {
+                        return Ok(build_status(true));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(build_status(docker_platform_mock_running().await))
+            }
+            "stop" => {
+                if !sim.enabled && !docker_platform_mock_running().await {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: "[FEATURE_DISABLED] 模拟模式未启用且无运行中的 wpmmcc-platform-mock 容器".to_string(),
+                        hint: "请先开启 Simulation Mode。".to_string(),
+                        retryable: false,
+                    });
+                }
+                if docker_available_for_mock().await {
+                    let mut rm_cmd = tokio::process::Command::new("docker");
+                    sanitize_local_docker_child_env(&mut rm_cmd, &BTreeMap::new());
+                    let _ = rm_cmd.args(["rm", "-f", "wpmmcc-platform-mock"]).output().await;
+                }
+                Ok(build_status(false))
+            }
+            other => Err(bad_req(format!(
+                "不支持的 Mock 控制指令 `{other}`（支持 start / stop / status）"
+            ))),
+        }
+    }
+
+    #[cfg(any(test, feature = "mock-suite"))]
     pub async fn control_mock_services(
         &self,
         action: &str,
         requested_port: Option<u16>,
         auto_bind_integrations: Option<bool>,
     ) -> Result<MockServicesStatus, CommandError> {
+        use embedded_mock_suite::{
+            MockHttpState, PersistedMockSuiteConfig, RunningMockServer, build_mock_suite_router,
+            count_mock_objects_and_tunnels, mock_registry,
+        };
+
         let storage_root = self.profile.data_dir.join("mock-cloud-storage");
         fs::create_dir_all(&storage_root)
             .map_err(|e| io_err(format!("创建 Mock 云存储目录失败: {e}")))?;
@@ -1765,9 +2045,12 @@ impl CommandBus {
         let integrations_file = self.v2_store_dir_pub()?.join("integrations-vault.json");
         let store = self.load_integrations_store_pub(&integrations_file)?;
         // Register any custom AK/SK in active local mock registry if running
+        #[cfg(any(test, feature = "mock-suite"))]
         {
             let key = self.mock_registry_key();
-            let reg = mock_registry().lock().expect("mock reg lock");
+            let reg = embedded_mock_suite::mock_registry()
+                .lock()
+                .expect("mock reg lock");
             if let Some(srv) = reg.get(&key) {
                 let mut m = srv.secrets_by_ak.lock().expect("ak lock");
                 if !store.view.oss.access_key_id.is_empty() && !store.oss_secret_key.is_empty() {
@@ -2390,7 +2673,8 @@ impl CommandBus {
             accounts.to_vec()
         };
 
-        // R12: `wpmmcc-mock-agent` is strictly gated under `cfg!(test)` ONLY and NEVER allowed in formal builds!
+        // R12: `wpmmcc-mock-agent` is strictly gated under `cfg(any(test, feature = "mock-suite"))` ONLY and NEVER allowed in formal builds!
+        #[cfg(any(test, feature = "mock-suite"))]
         if agent_id == "wpmmcc-mock-agent" {
             if !cfg!(test) {
                 return Err(CommandError {
@@ -2474,6 +2758,8 @@ impl CommandBus {
             }
             return Ok((chosen_account, logs));
         }
+        #[cfg(not(any(test, feature = "mock-suite")))]
+        let _ = (&candidate_accounts, task_doc_path);
 
         // Real external Agent preflight & fail-closed gate (R11 / R12)
         let canonical_agent = canonical_agent_id(agent_id);
@@ -4028,6 +4314,7 @@ impl CommandBus {
         if clean_agent.is_empty() {
             return Err(bad_req("task.agent.launch 必须指定 agent_id"));
         }
+        #[cfg(any(test, feature = "mock-suite"))]
         if clean_agent == "wpmmcc-mock-agent" && !cfg!(test) {
             return Err(CommandError {
                 code: ErrorCode::EnvUnavailable,

@@ -39,9 +39,10 @@ use wpmmcc_protocol::{
 };
 
 const PBKDF2_ITERS: NonZeroU32 = NonZeroU32::new(60_000).unwrap();
-pub const CURRENT_ORG_DB_USER_VERSION: i64 = 2;
+pub const CURRENT_ORG_DB_USER_VERSION: i64 = 3;
 mod bastion;
 mod handoff;
+mod mcp_gateway;
 mod refund_sync;
 mod snapshot;
 mod vault;
@@ -329,6 +330,44 @@ impl OrgServerState {
                 .map_err(|e| format!("failed to commit org db v1->v2 migration: {e}"))?;
         }
 
+        if user_version < 3 {
+            // Sequential atomic migration v2 -> v3 (Org MCP Gateway connections & grants)
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed to start v2->v3 migration tx: {e}"))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS org_mcp_connections (
+                     conn_id TEXT PRIMARY KEY,
+                     platform_id TEXT NOT NULL,
+                     display_name TEXT NOT NULL,
+                     transport_mode TEXT NOT NULL,
+                     endpoint_url TEXT NOT NULL,
+                     vault_secret_id TEXT,
+                     status TEXT NOT NULL DEFAULT 'active',
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_mcp_grants (
+                     grant_id TEXT PRIMARY KEY,
+                     conn_id TEXT NOT NULL REFERENCES org_mcp_connections(conn_id) ON DELETE CASCADE,
+                     subject_type TEXT NOT NULL CHECK (subject_type IN ('member', 'department')),
+                     subject_id TEXT NOT NULL,
+                     access_mode TEXT NOT NULL CHECK (access_mode IN ('read_only', 'read_write')),
+                     allowed_tools_json TEXT NOT NULL,
+                     policy_version INTEGER NOT NULL DEFAULT 1,
+                     revoked_at TEXT,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_mcp_grants_subject
+                     ON org_mcp_grants(subject_type, subject_id, conn_id);
+                 PRAGMA user_version = 3;",
+            )
+            .map_err(|e| format!("failed to execute org db v2->v3 migration: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("failed to commit org db v2->v3 migration: {e}"))?;
+        }
+
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT org_instance_id, signing_pkcs8_b64 FROM org_singleton WHERE singleton_id = 1",
@@ -549,6 +588,26 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/bastion/exec", post(bastion::bastion_exec))
         .route("/v1/org/bastion/deploy", post(bastion::bastion_deploy))
         .route("/v1/org/bastion/logs", post(bastion::bastion_logs))
+        .route(
+            "/v1/org/mcp-gateway/connections",
+            get(mcp_gateway::list_mcp_connections).post(mcp_gateway::upsert_mcp_connection),
+        )
+        .route(
+            "/v1/org/mcp-gateway/connections/{conn_id}",
+            delete(mcp_gateway::delete_mcp_connection),
+        )
+        .route(
+            "/v1/org/mcp-gateway/grants",
+            get(mcp_gateway::list_mcp_grants).post(mcp_gateway::upsert_mcp_grant),
+        )
+        .route(
+            "/v1/org/mcp-gateway/grants/{grant_id}",
+            delete(mcp_gateway::revoke_mcp_grant),
+        )
+        .route(
+            "/v1/org/mcp-gateway/{conn_id}/rpc",
+            post(mcp_gateway::proxy_mcp_rpc),
+        )
         .route("/v1/org/audit-logs", get(list_org_audit_logs))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -1364,7 +1423,7 @@ async fn get_current_member(
         FadeAction::RemoteDeployStaging, FadeAction::TemplateUseOrgPrivate,
         FadeAction::TemplateAuthorInternal, FadeAction::TemplateApproveInternal,
         FadeAction::TemplateSubmitPublic, FadeAction::BackupCreate, FadeAction::BackupRestore,
-        FadeAction::BastionUse,
+        FadeAction::BastionUse, FadeAction::McpGatewayUse,
     ].into_iter().filter(|action| caller.member.has_action(*action)).collect();
     let (_, lic_opt) = state.current_license_state(&conn);
     let (org_name, cloud_unreach): (Option<String>, i64) = conn
@@ -3060,6 +3119,9 @@ async fn issue_revocation(
             params![now, req.member_id],
         ).is_err() || conn.execute(
             "UPDATE org_host_grants SET revoked_at=?1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_mcp_grants SET revoked_at=?1,policy_version=policy_version+1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
             params![now, req.member_id],
         ).is_err() { return failed(); }
     }

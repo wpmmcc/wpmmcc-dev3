@@ -5,12 +5,38 @@ import {
   ClipboardList,
   FolderPlus,
   GitBranch,
+  Layers,
   Package,
   RefreshCw,
   Search,
+  Server,
   ShieldCheck,
   Sparkles,
+  Workflow,
+  X,
 } from "lucide-react";
+export interface IndustrySolutionItemDto {
+  solution_id: string;
+  slug: string;
+  industry_key: string;
+  name: string;
+  summary: string;
+  oss_project_ids: string[];
+  skill_ids: string[];
+  sample_workflow_json?: string | null;
+  status: string;
+  version: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+interface IndustrySolutionListResponseDto {
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  items: IndustrySolutionItemDto[];
+  sync_source: string;
+}
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import OpenSourceProjectsView from "./OpenSourceProjectsView";
 import SkillsView from "./SkillsView";
@@ -19,9 +45,10 @@ import {
   resolveCategoryLabelKeys,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../utils/templateTaxonomy";
-import { useI18n } from "../i18n";
+import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
+  type AgentAdapterDto,
   type CloudTemplateItemDto,
   type IndexedProjectDto,
   type OfficialTemplateSummaryDto,
@@ -37,7 +64,39 @@ import {
 } from "../controllers/fadeWorkspaceController";
 import type { ManagedContainerDto } from "./ContainersView";
 
-export type TemplateSubTab = "oss" | "tasks" | "skills" | "projectTemplates";
+export type TemplateSubTab =
+  | "oss"
+  | "tasks"
+  | "skills"
+  | "projectTemplates"
+  | "industrySolutions";
+
+const INDUSTRY_OPTIONS: ReadonlyArray<{ key: string; labelKey: MessageKey }> = [
+  { key: "ecommerce-retail", labelKey: "industryKeyEcommerceRetail" },
+  { key: "food-local-life", labelKey: "industryKeyFoodLocalLife" },
+  { key: "education-training", labelKey: "industryKeyEducationTraining" },
+  { key: "healthcare-clinic", labelKey: "industryKeyHealthcareClinic" },
+  { key: "manufacturing-mes", labelKey: "industryKeyManufacturingMes" },
+  { key: "logistics-warehousing", labelKey: "industryKeyLogisticsWarehousing" },
+  { key: "finance-smb-erp", labelKey: "industryKeyFinanceSmbErp" },
+  { key: "legal-contracts", labelKey: "industryKeyLegalContracts" },
+  { key: "real-estate-property", labelKey: "industryKeyRealEstateProperty" },
+  { key: "hr-recruiting", labelKey: "industryKeyHrRecruiting" },
+  { key: "marketing-content", labelKey: "industryKeyMarketingContent" },
+  { key: "support-ticketing", labelKey: "industryKeySupportTicketing" },
+  { key: "data-analytics-bi", labelKey: "industryKeyDataAnalyticsBi" },
+  { key: "hospitality-travel", labelKey: "industryKeyHospitalityTravel" },
+  { key: "gov-nonprofit-community", labelKey: "industryKeyGovNonprofitCommunity" },
+  { key: "agriculture", labelKey: "industryKeyAgriculture" },
+  { key: "gaming-entertainment", labelKey: "industryKeyGamingEntertainment" },
+  { key: "automotive-service", labelKey: "industryKeyAutomotiveService" },
+];
+
+interface RemoteServerBrief {
+  server_id: string;
+  name: string;
+  host?: string;
+}
 
 interface OssItem {
   id: number;
@@ -104,6 +163,7 @@ interface Props {
   onUseTemplateInWizard?: (prefill: WizardTemplatePrefill) => void;
   onUseGitHubRepository?: (gitUrl: string) => void;
   onNavigateToSafety?: () => void;
+  initialIndustrySolutions?: IndustrySolutionItemDto[];
 }
 
 export default function TemplatesView({
@@ -119,6 +179,7 @@ export default function TemplatesView({
   onOpenWizard,
   onUseTemplateInWizard,
   onUseGitHubRepository,
+  initialIndustrySolutions = [],
 }: Props) {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<TemplateSubTab>(initialSubTab);
@@ -196,6 +257,22 @@ export default function TemplatesView({
   const [restoreArchivePath, setRestoreArchivePath] = useState("");
   const [restoreDestDir, setRestoreDestDir] = useState("");
   const [restoreProjName, setRestoreProjName] = useState("restored-from-template");
+
+  // 5. Industry Solutions state (Phase 2B-M4)
+  const [industrySolutions, setIndustrySolutions] = useState<IndustrySolutionItemDto[]>(
+    () => initialIndustrySolutions
+  );
+  const [industryFilter, setIndustryFilter] = useState("all");
+  const [industrySearch, setIndustrySearch] = useState("");
+  const [remoteServers, setRemoteServers] = useState<RemoteServerBrief[]>([]);
+  const [availableAgents, setAvailableAgents] = useState<AgentAdapterDto[]>([]);
+  const [installModalSol, setInstallModalSol] = useState<IndustrySolutionItemDto | null>(
+    null
+  );
+  const [installTargetHost, setInstallTargetHost] = useState("local");
+  const [installTargetAgents, setInstallTargetAgents] = useState<string[]>(["claude"]);
+  const [installSampleWorkflow, setInstallSampleWorkflow] = useState(true);
+  const [installRemoteConfirmed, setInstallRemoteConfirmed] = useState(false);
 
   const loadOss = useCallback(
     async (
@@ -290,12 +367,75 @@ export default function TemplatesView({
     [skillDomainFilter, skillKindFilter, catalogApiUrl]
   );
 
+  const loadIndustrySolutions = useCallback(
+    async (forceSync = false, overrideApiUrl?: string) => {
+      const res = await dispatch(null, {
+        command: "catalog_industry_solutions_list",
+        params: {
+          api_base_url: (overrideApiUrl ?? catalogApiUrl).trim() || null,
+          industry_key: null,
+          force_sync: forceSync || null,
+        },
+      }).catch(() => null);
+      if (res?.ok && res.data && typeof res.data === "object") {
+        const d = res.data as IndustrySolutionListResponseDto;
+        if (Array.isArray(d.items)) {
+          setIndustrySolutions(d.items);
+        }
+        if (d.catalog_version) setCatalogVersion(d.catalog_version);
+        if (typeof d.sequence === "number" && d.sequence > 0) setCatalogSeq(d.sequence);
+        if (d.sync_source) {
+          setCatalogSyncSource(
+            d.sync_source === "cloud_api" ? "official_cloud_synced" : "local_verified_cache"
+          );
+        }
+      }
+    },
+    [catalogApiUrl]
+  );
+
+  const loadInstallTargetsAndAgents = useCallback(async () => {
+    const [srvRes, tgtRes, agRes] = await Promise.all([
+      dispatch(null, { command: "server_list" }).catch(() => null),
+      dispatch(null, { command: "remote_target_list" }).catch(() => null),
+      dispatch(null, { command: "agent_scan" }).catch(() => null),
+    ]);
+    const hosts: RemoteServerBrief[] = [];
+    if (srvRes?.ok && srvRes.data && typeof srvRes.data === "object") {
+      const list = (srvRes.data as { servers?: RemoteServerBrief[] }).servers ?? [];
+      for (const s of list) {
+        if (s?.server_id && !hosts.some((h) => h.server_id === s.server_id)) {
+          hosts.push(s);
+        }
+      }
+    }
+    if (tgtRes?.ok && tgtRes.data && typeof tgtRes.data === "object") {
+      const list =
+        (tgtRes.data as { targets?: Array<{ target_id: string; display_name: string; host: string }> })
+          .targets ?? [];
+      for (const tgt of list) {
+        if (tgt?.target_id && !hosts.some((h) => h.server_id === tgt.target_id)) {
+          hosts.push({ server_id: tgt.target_id, name: tgt.display_name || tgt.target_id, host: tgt.host });
+        }
+      }
+    }
+    setRemoteServers(hosts);
+    if (agRes?.ok && Array.isArray(agRes.data)) {
+      setAvailableAgents(
+        (agRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
+      );
+    }
+  }, []);
+
   const handleSyncOfficialCatalogNow = async () => {
     setBusy(true);
     setNotice(null);
     try {
       const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter, true, catalogApiUrl);
-      await loadSkills(skillQuery, skillDomainFilter, skillKindFilter, false, catalogApiUrl);
+      await Promise.all([
+        loadSkills(skillQuery, skillDomainFilter, skillKindFilter, false, catalogApiUrl),
+        loadIndustrySolutions(true, catalogApiUrl),
+      ]);
       if (d && d.sequence) {
         setNotice(
           t("officialCatSyncedOkMsg", {
@@ -316,6 +456,14 @@ export default function TemplatesView({
   useEffect(() => {
     void loadSkills(skillQuery, skillDomainFilter, skillKindFilter);
   }, [skillDomainFilter, skillKindFilter, refreshToken]);
+
+  useEffect(() => {
+    void loadIndustrySolutions(false);
+  }, [loadIndustrySolutions, refreshToken]);
+
+  useEffect(() => {
+    void loadInstallTargetsAndAgents();
+  }, [loadInstallTargetsAndAgents, refreshToken]);
 
   useEffect(() => {
     void loadContainersAndTasks();
@@ -541,6 +689,92 @@ export default function TemplatesView({
     }
   };
 
+  const openIndustryInstallModal = (sol: IndustrySolutionItemDto) => {
+    setInstallModalSol(sol);
+    setInstallTargetHost("local");
+    setInstallRemoteConfirmed(false);
+    setInstallSampleWorkflow(Boolean(sol.sample_workflow_json));
+    if (availableAgents.length > 0 && installTargetAgents.length === 0) {
+      setInstallTargetAgents([availableAgents[0].id]);
+    }
+  };
+
+  const toggleInstallAgent = (agentId: string) => {
+    setInstallTargetAgents((prev) =>
+      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId]
+    );
+  };
+
+  const handleConfirmInstallIndustrySolution = async () => {
+    if (!installModalSol) return;
+    if (installTargetHost !== "local" && !installRemoteConfirmed) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "catalog_industry_solutions_install",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            solution_id: installModalSol.solution_id,
+            target_host_id: installTargetHost,
+            target_agents: installTargetAgents,
+            install_sample_workflow: installSampleWorkflow,
+            api_base_url: catalogApiUrl.trim() || null,
+          },
+        },
+      });
+      if (!res.ok) {
+        setNotice(
+          t("industrySolutionsInstallFailed", {
+            message: res.error?.message ?? t("v2OpFailed"),
+          })
+        );
+      } else {
+        const d = (res.data ?? {}) as {
+          installed_apps?: string[];
+          mounted_skills?: string[];
+        };
+        setNotice(
+          t("industrySolutionsInstallOk", {
+            name: installModalSol.name,
+            apps: d.installed_apps?.length ?? 0,
+            skills: d.mounted_skills?.length ?? 0,
+          })
+        );
+        setInstallModalSol(null);
+        await loadContainersAndTasks();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const filteredIndustrySolutions = industrySolutions.filter((sol) => {
+    if (industryFilter !== "all" && sol.industry_key !== industryFilter) return false;
+    const kw = industrySearch.trim().toLowerCase();
+    if (!kw) return true;
+    return (
+      sol.name.toLowerCase().includes(kw) ||
+      sol.summary.toLowerCase().includes(kw) ||
+      sol.industry_key.toLowerCase().includes(kw) ||
+      sol.oss_project_ids.some((id) => id.toLowerCase().includes(kw)) ||
+      sol.skill_ids.some((id) => id.toLowerCase().includes(kw))
+    );
+  });
+
+  const agentOptionsList =
+    availableAgents.length > 0
+      ? availableAgents.map((a) => ({ id: a.id, name: a.name }))
+      : [
+          { id: "claude", name: "Claude Code" },
+          { id: "codex", name: "OpenAI Codex" },
+          { id: "gemini", name: "Gemini CLI" },
+          { id: "cursor", name: "Cursor" },
+        ];
+
   return (
     <div data-testid="templates-view" className="mx-auto max-w-6xl space-y-4">
       <TipBanner id="templates">{t("tipTemplates")}</TipBanner>
@@ -578,6 +812,17 @@ export default function TemplatesView({
           >
             <Package className="h-3.5 w-3.5" />
             <span>{t("v2TplTabProjectTpl")}</span>
+          </Button>
+          <Button
+            size="sm"
+            variant={subTab === "industrySolutions" ? "primary" : "secondary"}
+            data-testid="templates-tab-industry-solutions"
+            onClick={() => setSubTab("industrySolutions")}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>
+              {t("industrySolutionsTab")} ({industrySolutions.length})
+            </span>
           </Button>
         </div>
 
@@ -1513,6 +1758,245 @@ export default function TemplatesView({
             <TipBanner id="templates-project-hint">{t("templatesProjectHint")}</TipBanner>
           )}
         </>
+      )}
+
+      {/* Sub-tab 5: 18 Official Industry Solutions & 1-Click Suite Installer */}
+      {subTab === "industrySolutions" && (
+        <Panel data-testid="industry-solutions-panel">
+          <PanelHeader
+            title={t("industrySolutionsTitle")}
+            desc={t("industrySolutionsSubtitle")}
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  data-testid="industry-solutions-filter"
+                  value={industryFilter}
+                  onChange={(e) => setIndustryFilter(e.target.value)}
+                  className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs"
+                >
+                  <option value="all">{t("industryKeyAll")}</option>
+                  {INDUSTRY_OPTIONS.map((ind) => (
+                    <option key={ind.key} value={ind.key}>
+                      {t(ind.labelKey)}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  data-testid="industry-solutions-search"
+                  value={industrySearch}
+                  onChange={(e) => setIndustrySearch(e.target.value)}
+                  placeholder={t("v2SearchPlaceholder")}
+                  className="rounded-lg border border-ink-200 px-2.5 py-1 text-xs"
+                />
+              </div>
+            }
+          />
+          {filteredIndustrySolutions.length === 0 ? (
+            <div
+              data-testid="industry-solutions-empty"
+              className="px-4 py-8 text-center text-xs text-ink-500"
+            >
+              {t("industrySolutionsEmpty")}
+            </div>
+          ) : (
+            <div className="grid gap-3 px-4 py-4 md:grid-cols-2 lg:grid-cols-3">
+              {filteredIndustrySolutions.map((sol) => {
+                const indMeta = INDUSTRY_OPTIONS.find((i) => i.key === sol.industry_key);
+                return (
+                  <div
+                    key={sol.solution_id}
+                    data-testid={`industry-solution-card-${sol.solution_id}`}
+                    className="flex flex-col justify-between gap-3 rounded-xl border border-ink-200 bg-white p-3.5 text-xs"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-ink-900">{sol.name}</div>
+                          <div className="font-mono text-[10px] text-emerald-700">
+                            {indMeta ? t(indMeta.labelKey) : sol.industry_key}
+                          </div>
+                        </div>
+                        <Badge tone="neutral">{`v${sol.version}`}</Badge>
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-ink-600">{sol.summary}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Badge tone="accent">
+                          {t("industrySolutionsOssCount", {
+                            count: sol.oss_project_ids.length,
+                          })}
+                        </Badge>
+                        <Badge tone="good">
+                          {t("industrySolutionsSkillCount", {
+                            count: sol.skill_ids.length,
+                          })}
+                        </Badge>
+                        {sol.sample_workflow_json && (
+                          <Badge tone="neutral">
+                            <span className="inline-flex items-center gap-1">
+                              <Workflow className="h-3 w-3" />
+                              {t("industrySolutionsWorkflowIncluded")}
+                            </span>
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="space-y-1 font-mono text-[10px] text-ink-500">
+                        <div className="truncate">
+                          {`OSS: ${sol.oss_project_ids.join(", ") || "-"}`}
+                        </div>
+                        <div className="truncate">
+                          {`Skills: ${sol.skill_ids.join(", ") || "-"}`}
+                        </div>
+                      </div>
+                    </div>
+
+                    <Button
+                      size="sm"
+                      data-testid={`industry-solution-install-btn-${sol.solution_id}`}
+                      disabled={busy}
+                      onClick={() => openIndustryInstallModal(sol)}
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      <span>{t("industrySolutionsOneClickInstallBtn")}</span>
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {/* 1-Click Industry Solution Suite Install Modal */}
+      {installModalSol && (
+        <div
+          data-testid="industry-solution-install-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-bold text-ink-900">
+                  {t("industrySolutionsModalTitle", { name: installModalSol.name })}
+                </h3>
+                <p className="text-[11px] text-ink-600">{t("industrySolutionsModalDesc")}</p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("close")}
+                onClick={() => setInstallModalSol(null)}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <Field label={t("industrySolutionsModalHostLabel")}>
+                <div className="flex items-center gap-2">
+                  <Server className="h-4 w-4 shrink-0 text-ink-500" />
+                  <select
+                    data-testid="industry-solution-modal-host-select"
+                    value={installTargetHost}
+                    onChange={(e) => {
+                      setInstallTargetHost(e.target.value);
+                      setInstallRemoteConfirmed(false);
+                    }}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  >
+                    <option value="local">local</option>
+                    {remoteServers.map((s) => (
+                      <option key={s.server_id} value={s.server_id}>
+                        {s.name} ({s.server_id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </Field>
+
+              <Field label={t("industrySolutionsModalAgentsLabel")}>
+                <div className="flex flex-wrap gap-2">
+                  {agentOptionsList.map((ag) => (
+                    <label
+                      key={ag.id}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50 px-2.5 py-1.5"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={installTargetAgents.includes(ag.id)}
+                        onChange={() => toggleInstallAgent(ag.id)}
+                      />
+                      <span>{ag.name}</span>
+                    </label>
+                  ))}
+                </div>
+              </Field>
+
+              {installModalSol.sample_workflow_json && (
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-ink-200 bg-ink-50 px-3 py-2">
+                  <input
+                    type="checkbox"
+                    data-testid="industry-solution-modal-workflow-checkbox"
+                    checked={installSampleWorkflow}
+                    onChange={(e) => setInstallSampleWorkflow(e.target.checked)}
+                  />
+                  <span className="font-medium text-ink-900">
+                    {t("industrySolutionsModalWorkflowLabel")}
+                  </span>
+                </label>
+              )}
+
+              {installTargetHost !== "local" && (
+                <div
+                  data-testid="industry-solution-remote-confirm-box"
+                  className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-amber-950"
+                >
+                  <div className="font-semibold">
+                    {t("industrySolutionsModalRemoteConfirmTitle")}
+                  </div>
+                  <p className="text-[11px]">
+                    {t("industrySolutionsModalRemoteConfirmDesc", {
+                      host: installTargetHost,
+                      name: installModalSol.name,
+                    })}
+                  </p>
+                  <label className="flex cursor-pointer items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      data-testid="industry-solution-remote-confirm-checkbox"
+                      checked={installRemoteConfirmed}
+                      onChange={(e) => setInstallRemoteConfirmed(e.target.checked)}
+                    />
+                    <span>{t("confirmActionBtn")}</span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setInstallModalSol(null)}
+              >
+                <span>{t("cancelBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                data-testid="industry-solution-modal-confirm-btn"
+                disabled={
+                  busy || (installTargetHost !== "local" && !installRemoteConfirmed)
+                }
+                onClick={() => void handleConfirmInstallIndustrySolution()}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>{t("industrySolutionsModalConfirmBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

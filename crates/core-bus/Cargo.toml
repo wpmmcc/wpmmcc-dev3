@@ -11,6 +11,8 @@ description = "Unified CommandBus, L0-L3 security middleware, profile isolation,
 workspace = true
 
 [features]
+default = []
+mock-suite = []
 native-e2e-diagnostics = []
 
 [dependencies]

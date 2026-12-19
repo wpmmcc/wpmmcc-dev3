@@ -1,7 +1,13 @@
-import type { ReactNode } from "react";
-import { Globe, Layers3 } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, Globe, Layers3 } from "lucide-react";
 import { useI18n, type MessageKey } from "../i18n";
+import { dispatch, hasUiBridge, isTauriRuntime } from "../services/bridge";
 import { visibleGlobalViewsForWorkspace, type GlobalViewId } from "./navigation";
+
+export interface SimulationModeState {
+  enabled: boolean;
+  mock_service_url?: string | null;
+}
 
 interface Props {
   activeGlobal: GlobalViewId | null;
@@ -24,6 +30,7 @@ interface Props {
   sidePanel: ReactNode;
   topBar: ReactNode;
   topBanners?: ReactNode;
+  simulationMode?: SimulationModeState;
   children: ReactNode;
 }
 
@@ -61,13 +68,106 @@ export default function AppChrome({
   sidePanel,
   topBar,
   topBanners,
+  simulationMode,
   children,
 }: Props) {
   const { t } = useI18n();
   const visibleViews = visibleGlobalViewsForWorkspace(isOrgWorkspace);
+  const [simMode, setSimMode] = useState<SimulationModeState>(
+    () => simulationMode ?? { enabled: false, mock_service_url: null }
+  );
+  const [disablingSim, setDisablingSim] = useState(false);
+
+  useEffect(() => {
+    if (simulationMode) {
+      setSimMode(simulationMode);
+    }
+  }, [simulationMode]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSimChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<SimulationModeState | undefined>).detail;
+      if (detail && typeof detail.enabled === "boolean") {
+        setSimMode(detail);
+      }
+    };
+    window.addEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+
+    let cancelled = false;
+    if (!simulationMode && (isTauriRuntime() || hasUiBridge())) {
+      void dispatch(null, { command: "simulation_mode_get" })
+        .then((res) => {
+          if (!cancelled && res.ok && res.data && typeof res.data === "object") {
+            const d = res.data as SimulationModeState;
+            if (typeof d.enabled === "boolean") {
+              setSimMode(d);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+    };
+  }, [simulationMode]);
+
+  const handleDisableSimulationMode = async () => {
+    setDisablingSim(true);
+    try {
+      const res = await dispatch(null, {
+        command: "simulation_mode_set",
+        params: {
+          enabled: false,
+          mock_service_url: simMode.mock_service_url ?? null,
+        },
+      });
+      const next: SimulationModeState =
+        res.ok && res.data && typeof res.data === "object"
+          ? (res.data as SimulationModeState)
+          : { enabled: false, mock_service_url: simMode.mock_service_url ?? null };
+      setSimMode(next);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("wpmmcc:simulation-mode-changed", { detail: next }));
+      }
+    } finally {
+      setDisablingSim(false);
+    }
+  };
 
   return (
     <div className="app-shell">
+      {simMode.enabled && (
+        <div
+          data-testid="simulation-mode-banner"
+          role="status"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b-2 border-amber-500 bg-amber-100 px-4 py-1.5 text-xs text-amber-950"
+        >
+          <div className="flex min-w-0 items-center gap-2 font-semibold">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+            <span className="rounded bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+              {t("simModeBadge")}
+            </span>
+            <span className="truncate">{t("simModeBannerText")}</span>
+            {simMode.mock_service_url && (
+              <span className="hidden md:inline rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-amber-900">
+                {simMode.mock_service_url}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="simulation-mode-banner-disable-btn"
+            disabled={disablingSim}
+            onClick={() => void handleDisableSimulationMode()}
+            className="shrink-0 rounded-md border border-amber-700 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-amber-950 hover:bg-amber-50 disabled:opacity-50"
+          >
+            {t("simModeBannerDisableBtn")}
+          </button>
+        </div>
+      )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label={t("shellActivityLabel")}

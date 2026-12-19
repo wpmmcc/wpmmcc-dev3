@@ -196,8 +196,8 @@ async fn spawn_org_server(inst_id: &str) -> (String, OrgServerState, Ed25519KeyP
 }
 
 #[test]
-fn frozen_v1_sqlite_fixture_migrates_atomically_to_v2_and_fails_closed_on_v3() {
-    assert_eq!(CURRENT_ORG_DB_USER_VERSION, 2);
+fn frozen_v1_sqlite_fixture_migrates_atomically_to_v3_and_fails_closed_on_v4() {
+    assert_eq!(CURRENT_ORG_DB_USER_VERSION, 3);
     let dir = TempDirGuard::new("org_v1_fixture");
     let db_path = dir.0.join("org-server.sqlite");
 
@@ -262,13 +262,13 @@ fn frozen_v1_sqlite_fixture_migrates_atomically_to_v2_and_fails_closed_on_v3() {
         .unwrap();
     }
 
-    // Open with v2 server -> atomic v1 -> v2 migration
+    // Open with v3 server -> atomic v1 -> v2 -> v3 migration
     let migrated = OrgServerState::open(&dir.0, Some("oinst_v1")).unwrap();
     assert_eq!(migrated.org_instance_id, "oinst_v1");
     {
         let conn = migrated.conn.lock().unwrap();
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(uv, 2);
+        assert_eq!(uv, 3);
 
         // Existing v1 data intact
         let dept_name: String = conn
@@ -280,15 +280,23 @@ fn frozen_v1_sqlite_fixture_migrates_atomically_to_v2_and_fails_closed_on_v3() {
             .unwrap();
         assert_eq!(dept_name, "Legacy Ops");
 
-        // New v2 tables exist
+        // New v2 & v3 tables exist
         let v_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM org_vault_secrets", [], |r| r.get(0))
             .unwrap();
         let g_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM org_host_grants", [], |r| r.get(0))
             .unwrap();
+        let mcp_c_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM org_mcp_connections", [], |r| r.get(0))
+            .unwrap();
+        let mcp_g_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM org_mcp_grants", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v_cnt, 0);
         assert_eq!(g_cnt, 0);
+        assert_eq!(mcp_c_cnt, 0);
+        assert_eq!(mcp_g_cnt, 0);
     }
 
     // Sealed 0o600 signing key created in data_dir when ORG_VAULT_MASTER_KEY is unset
@@ -304,20 +312,20 @@ fn frozen_v1_sqlite_fixture_migrates_atomically_to_v2_and_fails_closed_on_v3() {
     }
     drop(migrated);
 
-    // Idempotent reopen at v2
+    // Idempotent reopen at v3
     let reopened = OrgServerState::open(&dir.0, Some("oinst_v1")).unwrap();
     {
         let conn = reopened.conn.lock().unwrap();
-        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
     }
     drop(reopened);
 
-    // Future version > 2 MUST fail closed without modifying DB
+    // Future version > 3 MUST fail closed without modifying DB
     let err = match OrgServerState::open(&dir.0, Some("oinst_v1")) {
-        Ok(_) => panic!("user_version=3 must fail closed"),
+        Ok(_) => panic!("user_version=4 must fail closed"),
         Err(e) => e,
     };
-    assert!(err.contains("user_version=3"), "unexpected error: {err}");
+    assert!(err.contains("user_version=4"), "unexpected error: {err}");
 }
 
 #[tokio::test]

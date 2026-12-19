@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Bell,
   Building2,
   Command,
@@ -20,8 +21,18 @@ import {
   type FadeWorkspaceAlertDto,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
+
+interface SimulationModeState {
+  enabled: boolean;
+  mock_service_url?: string | null;
+}
 import { useI18n } from "../i18n";
-import type { IndexedProjectDto } from "../services/bridge";
+import {
+  dispatch,
+  hasUiBridge,
+  isTauriRuntime,
+  type IndexedProjectDto,
+} from "../services/bridge";
 import {
   PROJECT_VIEWS,
   primaryCtaFor,
@@ -53,6 +64,7 @@ interface Props {
   onDisconnectWorkspace?: (workspaceId: string, mode: "disconnect" | "leave_org") => void;
   onOpenTasksCenter?: () => void;
   onOpenAccountView?: () => void;
+  simulationMode?: SimulationModeState;
 }
 
 export default function TopBar({
@@ -76,9 +88,50 @@ export default function TopBar({
   onDisconnectWorkspace,
   onOpenTasksCenter,
   onOpenAccountView,
+  simulationMode,
 }: Props) {
   const { t } = useI18n();
   const [messagesOpen, setMessagesOpen] = useState(false);
+  const [simMode, setSimMode] = useState<SimulationModeState>(
+    () => simulationMode ?? { enabled: false, mock_service_url: null }
+  );
+
+  useEffect(() => {
+    if (simulationMode) {
+      setSimMode(simulationMode);
+    }
+  }, [simulationMode]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSimChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<SimulationModeState | undefined>).detail;
+      if (detail && typeof detail.enabled === "boolean") {
+        setSimMode(detail);
+      }
+    };
+    window.addEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+
+    let cancelled = false;
+    if (!simulationMode && (isTauriRuntime() || hasUiBridge())) {
+      void dispatch(null, { command: "simulation_mode_get" })
+        .then((res) => {
+          if (!cancelled && res.ok && res.data && typeof res.data === "object") {
+            const d = res.data as SimulationModeState;
+            if (typeof d.enabled === "boolean") {
+              setSimMode(d);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
+    };
+  }, [simulationMode]);
+
   const cta = primaryCtaFor(location, activeProject?.profile);
 
   const defaultPersonal = createDefaultPersonalWorkspace();
@@ -251,6 +304,16 @@ export default function TopBar({
       {renderLeft()}
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {simMode.enabled && (
+          <span
+            data-testid="topbar-simulation-mode-badge"
+            title={simMode.mock_service_url ?? undefined}
+            className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-950"
+          >
+            <AlertTriangle className="h-3 w-3 text-amber-700" />
+            <span>{t("simModeBadge")}</span>
+          </span>
+        )}
         {location.kind === "project" && (
           <Button size="sm" variant="secondary" onClick={onOpenTimeMachine}>
             <History className="h-3.5 w-3.5" />

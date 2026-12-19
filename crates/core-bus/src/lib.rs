@@ -2,8 +2,10 @@
 //! shadow checkpoints, OS Keyring secrets, `.tplpkg` templates, and EventBus.
 
 pub mod daemon;
+pub mod data_connections;
 mod fit_engine;
 mod host_admission;
+pub mod industry_solutions;
 #[cfg(feature = "native-e2e-diagnostics")]
 mod native_e2e_diagnostics;
 mod official_skills;
@@ -1208,6 +1210,14 @@ impl CommandBus {
                     | CommandRequest::AdeTaskSubmit { .. }
                     | CommandRequest::DeployRecipeSubmit { .. }
                     | CommandRequest::DataConnectionList { .. }
+                    | CommandRequest::CatalogIndustrySolutionsList { .. }
+                    | CommandRequest::CatalogIndustrySolutionsInstall { .. }
+                    | CommandRequest::McpPlatformsCatalogList { .. }
+                    | CommandRequest::DataConnectionConnect { .. }
+                    | CommandRequest::DataConnectionGrant { .. }
+                    | CommandRequest::SimulationModeGet
+                    | CommandRequest::SimulationModeSet { .. }
+                    | CommandRequest::DataConnectionInvoke { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -2102,6 +2112,7 @@ impl CommandBus {
                 | CommandRequest::AdeTaskSubmit { .. }
                 | CommandRequest::DeployRecipeSubmit { .. }
                 | CommandRequest::DataConnectionList { .. }
+                | CommandRequest::DataConnectionInvoke { .. }
         );
         if matches!(caller, CallerContext::AgentMcp { .. })
             && (!is_global_mcp_v22
@@ -2738,6 +2749,28 @@ impl CommandBus {
             }
             v2_req if Self::is_v2_hub_command(v2_req) => {
                 return match Box::pin(self.handle_v2_hub_command(caller, project_dir, v2_req)).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            dc_req @ (CommandRequest::McpPlatformsCatalogList { .. }
+            | CommandRequest::DataConnectionConnect { .. }
+            | CommandRequest::DataConnectionGrant { .. }
+            | CommandRequest::SimulationModeGet
+            | CommandRequest::SimulationModeSet { .. }
+            | CommandRequest::DataConnectionInvoke { .. }) => {
+                return match Box::pin(self.handle_data_connection_command(caller, dc_req)).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            sol_req @ (CommandRequest::CatalogIndustrySolutionsList { .. }
+            | CommandRequest::CatalogIndustrySolutionsInstall { .. }) => {
+                return match Box::pin(
+                    self.handle_industry_solutions_command(caller, project_dir, sol_req),
+                )
+                .await
+                {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
                 };
@@ -5610,7 +5643,15 @@ impl CommandBus {
                     | CommandRequest::AdeTaskProgress { .. }
                     | CommandRequest::AdeTaskSubmit { .. }
                     | CommandRequest::DeployRecipeSubmit { .. }
-                    | CommandRequest::DataConnectionList { .. } => unreachable!(),
+                    | CommandRequest::DataConnectionList { .. }
+                    | CommandRequest::CatalogIndustrySolutionsList { .. }
+                    | CommandRequest::CatalogIndustrySolutionsInstall { .. }
+                    | CommandRequest::McpPlatformsCatalogList { .. }
+                    | CommandRequest::DataConnectionConnect { .. }
+                    | CommandRequest::DataConnectionGrant { .. }
+                    | CommandRequest::SimulationModeGet
+                    | CommandRequest::SimulationModeSet { .. }
+                    | CommandRequest::DataConnectionInvoke { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -22898,9 +22939,17 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                let expected_tools = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+                    .iter()
+                    .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+                    .filter_map(|d| d.mcp_tool_name)
+                    .collect::<BTreeSet<_>>()
+                    .len();
                 fs::write(
                     &mcp_bin,
-                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":17,\"l3_exposed\":false}'\n",
+                    format!(
+                        "#!/bin/sh\necho '{{\"ok\":true,\"tool_count\":{expected_tools},\"l3_exposed\":false}}'\n"
+                    ),
                 )
                 .unwrap();
                 fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -22908,9 +22957,17 @@ mod tests {
             #[cfg(windows)]
             {
                 let stub_rs = home.join("mcp_self_check_stub.rs");
+                let expected_tools = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+                    .iter()
+                    .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+                    .filter_map(|d| d.mcp_tool_name)
+                    .collect::<BTreeSet<_>>()
+                    .len();
                 fs::write(
                     &stub_rs,
-                    "fn main() { println!(\"{{\\\"ok\\\":true,\\\"tool_count\\\":17,\\\"l3_exposed\\\":false}}\"); }\n",
+                    format!(
+                        "fn main() {{ println!(\"{{{{\\\"ok\\\":true,\\\"tool_count\\\":{expected_tools},\\\"l3_exposed\\\":false}}}}\"); }}\n"
+                    ),
                 )
                 .unwrap();
                 let st = std::process::Command::new("rustc")
@@ -28499,9 +28556,17 @@ profile = "script"
         assert!(!bad_agy.mcp_handshake_ok);
 
         // 2. Replace with healthy --self-check binary (different mtime) -> cache invalidates & reports connected_healthy!
+        let expected_tools = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+            .filter_map(|d| d.mcp_tool_name)
+            .collect::<BTreeSet<_>>()
+            .len();
         fs::write(
             &mcp_bin,
-            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":17,\"l3_exposed\":false}'\n",
+            format!(
+                "#!/bin/sh\necho '{{\"ok\":true,\"tool_count\":{expected_tools},\"l3_exposed\":false}}'\n"
+            ),
         )
         .unwrap();
         fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -29478,10 +29543,16 @@ profile = "script"
         let bin = home.join("fake-mcp");
         // Script: if "--profile" "ok" is passed, always succeeds;
         // otherwise fails on 1st call and succeeds on 2nd call WITHOUT changing binary mtime!
+        let expected_tools = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+            .filter_map(|d| d.mcp_tool_name)
+            .collect::<BTreeSet<_>>()
+            .len();
         let script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"good\" ]; then\n\
-               echo '{{\"ok\":true,\"tool_count\":17}}'\n\
+               echo '{{\"ok\":true,\"tool_count\":{expected_tools}}}'\n\
                exit 0\n\
              fi\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -29489,7 +29560,7 @@ profile = "script"
                echo '{{\"ok\":false,\"tool_count\":0}}'\n\
                exit 0\n\
              fi\n\
-             echo '{{\"ok\":true,\"tool_count\":17}}'\n",
+             echo '{{\"ok\":true,\"tool_count\":{expected_tools}}}'\n",
             counter_file.display(),
             counter_file.display()
         );

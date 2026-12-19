@@ -8053,6 +8053,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "wpmmcc-platform-mock"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "wpmmcc-pm-engine"
 version = "0.1.0"
 dependencies = [

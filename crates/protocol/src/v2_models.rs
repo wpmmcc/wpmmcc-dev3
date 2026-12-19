@@ -709,6 +709,286 @@ pub struct DeployContinuationSettingsDto {
     pub default_handoff_agent_id: Option<String>,
 }
 
+// ============================================================================
+// Phase 2B Contracts: Industry Solutions, 39-Platform MCP Connectors,
+// Org MCP Gateway & Simulation Mode
+// ============================================================================
+
+/// Single Industry Solution entry curated on Cloud API & signed in official catalog snapshot (Decision #4, #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct IndustrySolutionItem {
+    pub solution_id: String,
+    pub slug: String,
+    pub industry_key: String,
+    pub name: String,
+    pub summary: String,
+    #[serde(default)]
+    pub oss_project_ids: Vec<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_workflow_json: Option<String>,
+    pub status: String,
+    pub version: String,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Paginated or full list response for `catalog.industry_solutions.list` / `GET /v1/catalog/industry-solutions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct IndustrySolutionListResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub catalog_version: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub items: Vec<IndustrySolutionItem>,
+    #[serde(default)]
+    pub sync_source: String,
+}
+
+/// One-click Industry Solution suite installation request (`catalog.industry_solutions.install`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct IndustrySolutionInstallReq {
+    pub workspace_id: String,
+    pub solution_id: String,
+    #[serde(default)]
+    pub target_host_id: Option<String>,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+    #[serde(default)]
+    pub install_sample_workflow: bool,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+}
+
+/// Result returned after one-click Industry Solution installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct IndustrySolutionInstallResult {
+    pub ok: bool,
+    pub solution_id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub installed_apps: Vec<String>,
+    #[serde(default)]
+    pub mounted_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_workflow_id: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Signed official catalog snapshot manifest (`GET /v1/meta/catalog/snapshot`).
+/// Preserves v1 (`wpmmcc-official-catalog-v1`) signature bytes cleanly when `industry_solutions_sha256` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OfficialCatalogSnapshotManifest {
+    pub schema: String,
+    pub catalog_version: String,
+    #[specta(type = f64)]
+    pub sequence: u64,
+    pub issued_at: String,
+    pub oss_sha256: String,
+    pub skills_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub industry_solutions_sha256: Option<String>,
+    pub public_key_b64: String,
+    pub signature_b64: String,
+}
+
+impl OfficialCatalogSnapshotManifest {
+    /// Compute canonical Ed25519 signing bytes:
+    /// - When `industry_solutions_sha256` is `None`: exact `wpmmcc-official-catalog-v1` layout.
+    /// - When `industry_solutions_sha256` is `Some(sha)`: `wpmmcc-official-catalog-v2` appending `industry_solutions_sha256`.
+    pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        match self.industry_solutions_sha256.as_deref() {
+            Some(sol_sha) => format!(
+                "wpmmcc-official-catalog-v2\n{}\n{}\n{}\n{}\n{}\n{}",
+                self.catalog_version,
+                self.sequence,
+                self.issued_at,
+                self.oss_sha256,
+                self.skills_sha256,
+                sol_sha
+            )
+            .into_bytes(),
+            None => format!(
+                "wpmmcc-official-catalog-v1\n{}\n{}\n{}\n{}\n{}",
+                self.catalog_version,
+                self.sequence,
+                self.issued_at,
+                self.oss_sha256,
+                self.skills_sha256
+            )
+            .into_bytes(),
+        }
+    }
+}
+
+/// Official 39-platform MCP connector catalog entry (18 CN + 21 Global, Decision #6, #7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct McpPlatformCatalogItem {
+    pub platform_id: String,
+    /// `"cn"` | `"global"`
+    pub region: String,
+    pub display_name: String,
+    /// `"official_remote_http"` | `"self_hosted_container"`
+    pub transport_priority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_mcp_url: Option<String>,
+    pub oauth_pkce_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_image: Option<String>,
+    /// `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"app_credentials"`
+    pub auth_kind: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Response for `mcp.platforms.list` / `GET /v1/catalog/mcp-connectors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct McpPlatformCatalogListResponse {
+    pub total: usize,
+    #[serde(default)]
+    pub items: Vec<McpPlatformCatalogItem>,
+    #[serde(default)]
+    pub sync_source: String,
+}
+
+/// OAuth2 Authorization Code + PKCE (`S256`) start metadata for remote MCP platforms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OAuthPkceStartResp {
+    pub state: String,
+    pub code_challenge: String,
+    /// Fixed `"S256"`
+    pub code_challenge_method: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_at: String,
+}
+
+/// Connect or register a `DataConnection` app (`data_connection.connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DataConnectionConnectReq {
+    pub workspace_id: String,
+    pub platform_id: String,
+    pub app_name: String,
+    /// `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"`
+    pub transport_kind: String,
+    /// `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"`
+    pub auth_mode: String,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub token_or_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_code: Option<String>,
+    #[serde(default)]
+    pub oauth_state: Option<String>,
+    #[serde(default)]
+    pub oauth_code_verifier: Option<String>,
+    #[serde(default)]
+    pub target_host_id: Option<String>,
+    #[serde(default)]
+    pub container_image: Option<String>,
+    #[serde(default)]
+    pub org_connection_id: Option<String>,
+    /// `"read_only"` | `"read_write"`
+    #[serde(default)]
+    pub granted_scopes: Option<String>,
+}
+
+/// Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DataConnectionGrantReq {
+    pub workspace_id: String,
+    pub app_id: String,
+    /// `"agent"` | `"project"` | `"workflow"`
+    pub subject_type: String,
+    pub subject_id: String,
+    /// `"read_only"` | `"read_write"`
+    pub access_mode: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+}
+
+/// Persisted grant binding a `DataConnection` app to an Agent, Project, or Workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DataConnectionGrantRecord {
+    pub grant_id: String,
+    pub workspace_id: String,
+    pub app_id: String,
+    /// `"agent"` | `"project"` | `"workflow"`
+    pub subject_type: String,
+    pub subject_id: String,
+    /// `"read_only"` | `"read_write"`
+    pub access_mode: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    pub updated_at: String,
+}
+
+/// Result returned by `data_connection.invoke` (and MCP `data_connection_invoke`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DataConnectionInvokeResult {
+    pub ok: bool,
+    pub app_id: String,
+    pub platform_id: String,
+    pub tool_name: String,
+    /// `"read_only"` | `"read_write"`
+    pub access_mode: String,
+    /// `"personal"` | `"org_gateway"`
+    pub source_scope: String,
+    pub simulated: bool,
+    pub result: serde_json::Value,
+}
+
+/// Client Simulation Mode persisted toggle & standalone mock service URL (`simulation_mode.get` / `simulation_mode.set`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SimulationModeState {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock_service_url: Option<String>,
+}
+
+/// Organization-managed MCP platform connection record stored in `org-server.sqlite` v3 (`org_mcp_connections`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgMcpConnectionRecord {
+    pub conn_id: String,
+    pub platform_id: String,
+    pub display_name: String,
+    /// `"official_remote_http"` | `"self_hosted_container"`
+    pub transport_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    pub vault_secret_id: String,
+    /// `"active"` | `"disabled"`
+    pub status: String,
+    pub created_by: String,
+    pub updated_at: String,
+}
+
+/// Organization-managed MCP gateway access grant stored in `org-server.sqlite` v3 (`org_mcp_grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgMcpGrantRecord {
+    pub grant_id: String,
+    pub conn_id: String,
+    /// `"member"` | `"department"`
+    pub subject_type: String,
+    pub subject_id: String,
+    /// `"read_only"` | `"read_write"`
+    pub access_mode: String,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[specta(type = f64)]
+    pub policy_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +1062,74 @@ mod tests {
         assert_eq!(ade.continuation_ticket, None);
         assert_eq!(ade.scope_kind, "project");
         assert_eq!(ade.lifecycle_mode, "stateful_worktree");
+    }
+
+    #[test]
+    fn phase2b_catalog_snapshot_preserves_v1_signing_bytes_and_roundtrips_dtos() {
+        let mut snap = OfficialCatalogSnapshotManifest {
+            schema: "wpmmcc.official.catalog.v1".into(),
+            catalog_version: "2026.12.1".into(),
+            sequence: 42,
+            issued_at: "2026-12-19T00:00:00Z".into(),
+            oss_sha256: "aaa".into(),
+            skills_sha256: "bbb".into(),
+            industry_solutions_sha256: None,
+            public_key_b64: "pk".into(),
+            signature_b64: "sig".into(),
+        };
+        let serialized_v1 = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized_v1.contains("industry_solutions_sha256"));
+        assert_eq!(
+            String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
+            "wpmmcc-official-catalog-v1\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb"
+        );
+
+        snap.industry_solutions_sha256 = Some("ccc".into());
+        let serialized_v2 = serde_json::to_string(&snap).unwrap();
+        assert!(serialized_v2.contains("industry_solutions_sha256"));
+        assert_eq!(
+            String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
+            "wpmmcc-official-catalog-v2\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb\nccc"
+        );
+
+        let sol = IndustrySolutionItem {
+            solution_id: "sol_ecommerce".into(),
+            slug: "ecommerce-retail".into(),
+            industry_key: "ecommerce-retail".into(),
+            name: "电商零售套件".into(),
+            summary: "Omnichannel store + BI".into(),
+            oss_project_ids: vec!["203".into(), "401".into(), "501".into()],
+            skill_ids: vec!["mcp_stripe_official".into(), "sk_wpmmcc_workflow".into()],
+            sample_workflow_json: Some("{\"nodes\":[]}".into()),
+            status: "active".into(),
+            version: "1.0.0".into(),
+            updated_by: "admin".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let sol_round: IndustrySolutionItem =
+            serde_json::from_str(&serde_json::to_string(&sol).unwrap()).unwrap();
+        assert_eq!(sol, sol_round);
+
+        let sim = SimulationModeState {
+            enabled: true,
+            mock_service_url: Some("http://127.0.0.1:9910".into()),
+        };
+        let sim_round: SimulationModeState =
+            serde_json::from_str(&serde_json::to_string(&sim).unwrap()).unwrap();
+        assert_eq!(sim, sim_round);
+
+        let grant = OrgMcpGrantRecord {
+            grant_id: "gr_1".into(),
+            conn_id: "conn_feishu".into(),
+            subject_type: "member".into(),
+            subject_id: "mem_1".into(),
+            access_mode: "read_only".into(),
+            allowed_tools: vec!["feishu_read_doc".into()],
+            policy_version: 3,
+            revoked_at: None,
+        };
+        let grant_round: OrgMcpGrantRecord =
+            serde_json::from_str(&serde_json::to_string(&grant).unwrap()).unwrap();
+        assert_eq!(grant, grant_round);
     }
 }

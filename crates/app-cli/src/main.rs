@@ -12,7 +12,8 @@ use wpmmcc_core_bus::{
 };
 use wpmmcc_protocol::{
     AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope,
-    CommandError, CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode,
+    CommandError, CommandRequest, ContainerSynthesisInput, DataConnectionConnectReq,
+    DataConnectionGrantReq, DecisionOption, EnvAction, ErrorCode, IndustrySolutionInstallReq,
     IssueStatus, ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
     TemplateMigrationManifest,
 };
@@ -329,6 +330,34 @@ enum Commands {
         #[arg(long = "workspace-id")]
         workspace_id: Option<String>,
     },
+    /// Manage DataConnection / MCP platform connectors (`connect`, `grant`, `invoke`, `list`).
+    #[command(name = "data-connection")]
+    DataConnection {
+        #[command(subcommand)]
+        action: DataConnectionSub,
+    },
+    /// List 39-platform MCP connector catalog (`mcp.platforms.list`).
+    #[command(name = "mcp-platforms")]
+    McpPlatforms {
+        #[arg(long = "api-base-url")]
+        api_base_url: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Industry Solutions curated suites (`catalog.industry_solutions.list` / `install`).
+    #[command(name = "industry-solutions")]
+    IndustrySolutions {
+        #[command(subcommand)]
+        action: IndustrySolutionsSub,
+    },
+    /// Client Simulation Mode toggle & standalone mock service URL (`simulation_mode.get` / `set`).
+    #[command(name = "simulation-mode")]
+    SimulationMode {
+        #[command(subcommand)]
+        action: SimulationModeSub,
+    },
     /// Read-only Kanban summary across visible projects (`fade.task.project_kanban_summary`).
     #[command(name = "kanban-summary")]
     KanbanSummary {
@@ -343,6 +372,113 @@ enum Commands {
         /// Start owner in safe recovery mode (skip auto-watchers & orphan service sweeps) (`A5`).
         #[arg(long, default_value_t = false)]
         safe_mode: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataConnectionSub {
+    /// List connected DataConnection apps.
+    List {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Connect or start OAuth2 PKCE for a DataConnection app.
+    Connect {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "platform-id")]
+        platform_id: String,
+        #[arg(long = "app-name")]
+        app_name: String,
+        #[arg(long = "transport-kind", default_value = "official_remote_http")]
+        transport_kind: String,
+        #[arg(long = "auth-mode", default_value = "bearer_token")]
+        auth_mode: String,
+        #[arg(long = "endpoint-url")]
+        endpoint_url: Option<String>,
+        #[arg(long = "token")]
+        token_or_secret: Option<String>,
+        #[arg(long = "oauth-code")]
+        oauth_code: Option<String>,
+        #[arg(long = "oauth-state")]
+        oauth_state: Option<String>,
+        #[arg(long = "oauth-code-verifier")]
+        oauth_code_verifier: Option<String>,
+        #[arg(long = "target-host-id")]
+        target_host_id: Option<String>,
+        #[arg(long = "container-image")]
+        container_image: Option<String>,
+        #[arg(long = "org-connection-id")]
+        org_connection_id: Option<String>,
+        #[arg(long = "granted-scopes")]
+        granted_scopes: Option<String>,
+    },
+    /// Grant a connected DataConnection app to an agent, project, or workflow.
+    Grant {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "app-id")]
+        app_id: String,
+        #[arg(long = "subject-type")]
+        subject_type: String,
+        #[arg(long = "subject-id")]
+        subject_id: String,
+        #[arg(long = "access-mode", default_value = "read_only")]
+        access_mode: String,
+        #[arg(long = "allowed-tool")]
+        allowed_tools: Vec<String>,
+    },
+    /// Invoke a tool on a DataConnection app.
+    Invoke {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+        #[arg(long = "app-id")]
+        app_id: String,
+        #[arg(long = "tool")]
+        tool_name: String,
+        #[arg(long = "args-json", default_value = "{}")]
+        args_json: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum IndustrySolutionsSub {
+    /// List official signed industry solutions.
+    List {
+        #[arg(long = "api-base-url")]
+        api_base_url: Option<String>,
+        #[arg(long = "industry-key")]
+        industry_key: Option<String>,
+        #[arg(long = "force-sync")]
+        force_sync: Option<bool>,
+    },
+    /// Install an industry solution suite into a workspace.
+    Install {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "solution-id")]
+        solution_id: String,
+        #[arg(long = "target-host-id")]
+        target_host_id: Option<String>,
+        #[arg(long = "agent")]
+        target_agents: Vec<String>,
+        #[arg(long = "install-sample-workflow", default_value_t = true)]
+        install_sample_workflow: bool,
+        #[arg(long = "api-base-url")]
+        api_base_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SimulationModeSub {
+    /// Read current simulation mode toggle & mock service URL.
+    Get,
+    /// Enable/disable simulation mode and optional mock service URL.
+    Set {
+        #[arg(long)]
+        enabled: bool,
+        #[arg(long = "mock-service-url")]
+        mock_service_url: Option<String>,
     },
 }
 
@@ -3797,6 +3933,132 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         Commands::DataConnections { workspace_id } => {
             CommandRequest::DataConnectionList { workspace_id }
         }
+        Commands::DataConnection { action } => match action {
+            DataConnectionSub::List { workspace_id } => {
+                CommandRequest::DataConnectionList { workspace_id }
+            }
+            DataConnectionSub::Connect {
+                workspace_id,
+                platform_id,
+                app_name,
+                transport_kind,
+                auth_mode,
+                endpoint_url,
+                token_or_secret,
+                oauth_code,
+                oauth_state,
+                oauth_code_verifier,
+                target_host_id,
+                container_image,
+                org_connection_id,
+                granted_scopes,
+            } => CommandRequest::DataConnectionConnect {
+                req: DataConnectionConnectReq {
+                    workspace_id,
+                    platform_id,
+                    app_name,
+                    transport_kind,
+                    auth_mode,
+                    endpoint_url,
+                    token_or_secret,
+                    oauth_code,
+                    oauth_state,
+                    oauth_code_verifier,
+                    target_host_id,
+                    container_image,
+                    org_connection_id,
+                    granted_scopes,
+                },
+            },
+            DataConnectionSub::Grant {
+                workspace_id,
+                app_id,
+                subject_type,
+                subject_id,
+                access_mode,
+                allowed_tools,
+            } => CommandRequest::DataConnectionGrant {
+                req: DataConnectionGrantReq {
+                    workspace_id,
+                    app_id,
+                    subject_type,
+                    subject_id,
+                    access_mode,
+                    allowed_tools,
+                },
+            },
+            DataConnectionSub::Invoke {
+                workspace_id,
+                app_id,
+                tool_name,
+                args_json,
+            } => {
+                let arguments: serde_json::Value = serde_json::from_str(&args_json).map_err(|e| {
+                    (
+                        "data_connection.invoke",
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!("--args-json 解析失败: {e}"),
+                            hint: "请传入合法 JSON 对象字符串。".to_string(),
+                            retryable: false,
+                        },
+                    )
+                })?;
+                CommandRequest::DataConnectionInvoke {
+                    workspace_id,
+                    app_id,
+                    tool_name,
+                    arguments,
+                }
+            }
+        },
+        Commands::McpPlatforms {
+            api_base_url,
+            region,
+            query,
+        } => CommandRequest::McpPlatformsCatalogList {
+            api_base_url,
+            region,
+            query,
+        },
+        Commands::IndustrySolutions { action } => match action {
+            IndustrySolutionsSub::List {
+                api_base_url,
+                industry_key,
+                force_sync,
+            } => CommandRequest::CatalogIndustrySolutionsList {
+                api_base_url,
+                industry_key,
+                force_sync,
+            },
+            IndustrySolutionsSub::Install {
+                workspace_id,
+                solution_id,
+                target_host_id,
+                target_agents,
+                install_sample_workflow,
+                api_base_url,
+            } => CommandRequest::CatalogIndustrySolutionsInstall {
+                req: IndustrySolutionInstallReq {
+                    workspace_id,
+                    solution_id,
+                    target_host_id,
+                    target_agents,
+                    install_sample_workflow,
+                    api_base_url,
+                },
+            },
+        },
+        Commands::SimulationMode { action } => match action {
+            SimulationModeSub::Get => CommandRequest::SimulationModeGet,
+            SimulationModeSub::Set {
+                enabled,
+                mock_service_url,
+            } => CommandRequest::SimulationModeSet {
+                enabled,
+                mock_service_url,
+            },
+        },
         Commands::KanbanSummary { workspace_id } => {
             CommandRequest::FadeTaskProjectKanbanSummary { workspace_id }
         }
@@ -6339,5 +6601,113 @@ mod tests {
             .unwrap(),
             "env-secret"
         );
+    }
+
+    #[test]
+    fn phase2b_cli_parses_all_new_8_commands() {
+        let ind_list = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "industry-solutions",
+            "list",
+            "--industry-key",
+            "ecommerce-retail",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(ind_list.command).unwrap(),
+            CommandRequest::CatalogIndustrySolutionsList { industry_key: Some(k), .. } if k == "ecommerce-retail"
+        ));
+
+        let ind_inst = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "industry-solutions",
+            "install",
+            "--solution-id",
+            "sol_ecom_1",
+            "--agent",
+            "claude",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(ind_inst.command).unwrap(),
+            CommandRequest::CatalogIndustrySolutionsInstall { req } if req.solution_id == "sol_ecom_1"
+        ));
+
+        let mcp_plat = Cli::try_parse_from(["wpmmcc-dev", "mcp-platforms", "--region", "cn"]).unwrap();
+        assert!(matches!(
+            build_command_request(mcp_plat.command).unwrap(),
+            CommandRequest::McpPlatformsCatalogList { region: Some(r), .. } if r == "cn"
+        ));
+
+        let dc_conn = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "data-connection",
+            "connect",
+            "--platform-id",
+            "feishu",
+            "--app-name",
+            "Feishu App",
+            "--token",
+            "tok_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(dc_conn.command).unwrap(),
+            CommandRequest::DataConnectionConnect { req } if req.platform_id == "feishu"
+        ));
+
+        let dc_grant = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "data-connection",
+            "grant",
+            "--app-id",
+            "fapp_1",
+            "--subject-type",
+            "agent",
+            "--subject-id",
+            "claude",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(dc_grant.command).unwrap(),
+            CommandRequest::DataConnectionGrant { req } if req.app_id == "fapp_1"
+        ));
+
+        let sim_get = Cli::try_parse_from(["wpmmcc-dev", "simulation-mode", "get"]).unwrap();
+        assert!(matches!(
+            build_command_request(sim_get.command).unwrap(),
+            CommandRequest::SimulationModeGet
+        ));
+
+        let sim_set = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "simulation-mode",
+            "set",
+            "--enabled",
+            "--mock-service-url",
+            "http://127.0.0.1:18990",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(sim_set.command).unwrap(),
+            CommandRequest::SimulationModeSet { enabled: true, mock_service_url: Some(u) } if u == "http://127.0.0.1:18990"
+        ));
+
+        let dc_inv = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "data-connection",
+            "invoke",
+            "--app-id",
+            "fapp_1",
+            "--tool",
+            "search_docs",
+            "--args-json",
+            r#"{"q":"ok"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(dc_inv.command).unwrap(),
+            CommandRequest::DataConnectionInvoke { app_id, tool_name, .. } if app_id == "fapp_1" && tool_name == "search_docs"
+        ));
     }
 }

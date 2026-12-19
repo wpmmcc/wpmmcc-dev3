@@ -1,21 +1,30 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Boxes,
   Check,
   Copy,
   Cpu,
+  Database,
   Globe,
   HardDrive,
+  Layers,
   RefreshCw,
   Search,
   Server,
   ShieldCheck,
+  Workflow,
 } from "lucide-react";
-import type {
-  PortalEcosystemCatalogPayload,
-  PortalEcosystemMirrorsPayload,
-  PortalRegistryBundleResp,
-  PortalTemplateItem,
+import {
+  DEFAULT_CLOUD_API,
+  fetchPublicIndustrySolutions,
+  fetchPublicMcpConnectors,
+  OFFICIAL_INDUSTRIES,
+  type IndustrySolutionItem,
+  type McpPlatformConnectorItem,
+  type PortalEcosystemCatalogPayload,
+  type PortalEcosystemMirrorsPayload,
+  type PortalRegistryBundleResp,
+  type PortalTemplateItem,
 } from "../api";
 
 interface Props {
@@ -23,6 +32,9 @@ interface Props {
   loading: boolean;
   officialTemplates: PortalTemplateItem[];
   onRefresh: () => void;
+  apiBase?: string;
+  initialIndustrySolutions?: IndustrySolutionItem[];
+  initialMcpConnectors?: McpPlatformConnectorItem[];
 }
 
 function safeParseJson<T>(raw?: string | null): T | null {
@@ -39,10 +51,101 @@ export default function EcosystemCatalogPanel({
   loading,
   officialTemplates,
   onRefresh,
+  apiBase,
+  initialIndustrySolutions,
+  initialMcpConnectors,
 }: Props) {
   const [catFilter, setCatFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [copiedPubkey, setCopiedPubkey] = useState(false);
+  const [industryFilter, setIndustryFilter] = useState("all");
+  const [industrySearch, setIndustrySearch] = useState("");
+  const [mcpRegionFilter, setMcpRegionFilter] = useState<"all" | "cn" | "global">("all");
+  const [solutions, setSolutions] = useState<IndustrySolutionItem[]>(
+    () => initialIndustrySolutions ?? []
+  );
+  const [mcpConnectors, setMcpConnectors] = useState<McpPlatformConnectorItem[]>(
+    () => initialMcpConnectors ?? []
+  );
+  const [publicEcoLoading, setPublicEcoLoading] = useState(false);
+
+  const resolvedApiBase = useMemo(() => {
+    if (apiBase && apiBase.trim()) return apiBase.trim();
+    try {
+      if (typeof window !== "undefined") {
+        const stored = window.sessionStorage.getItem("wpmmcc_portal_api_base");
+        if (stored && stored.trim()) return stored.trim();
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return DEFAULT_CLOUD_API;
+  }, [apiBase]);
+
+  useEffect(() => {
+    if (initialIndustrySolutions) setSolutions(initialIndustrySolutions);
+  }, [initialIndustrySolutions]);
+
+  useEffect(() => {
+    if (initialMcpConnectors) setMcpConnectors(initialMcpConnectors);
+  }, [initialMcpConnectors]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (initialIndustrySolutions && initialMcpConnectors) return;
+    const ac = new AbortController();
+    setPublicEcoLoading(true);
+    void Promise.all([
+      initialIndustrySolutions
+        ? Promise.resolve(null)
+        : fetchPublicIndustrySolutions(resolvedApiBase, undefined, ac.signal).catch(() => null),
+      initialMcpConnectors
+        ? Promise.resolve(null)
+        : fetchPublicMcpConnectors(resolvedApiBase, undefined, ac.signal).catch(() => null),
+    ])
+      .then(([solResp, mcpResp]) => {
+        if (ac.signal.aborted) return;
+        if (solResp && Array.isArray(solResp.items)) {
+          setSolutions(solResp.items);
+        }
+        if (mcpResp && Array.isArray(mcpResp.items)) {
+          setMcpConnectors(mcpResp.items);
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setPublicEcoLoading(false);
+      });
+    return () => ac.abort();
+  }, [resolvedApiBase, bundle?.etag, initialIndustrySolutions, initialMcpConnectors]);
+
+  const filteredSolutions = useMemo(() => {
+    const q = industrySearch.trim().toLowerCase();
+    return solutions.filter((s) => {
+      if (industryFilter !== "all" && s.industry_key !== industryFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.summary.toLowerCase().includes(q) ||
+        s.industry_key.toLowerCase().includes(q) ||
+        s.oss_project_ids.some((id) => id.toLowerCase().includes(q)) ||
+        s.skill_ids.some((id) => id.toLowerCase().includes(q))
+      );
+    });
+  }, [solutions, industryFilter, industrySearch]);
+
+  const filteredConnectors = useMemo(() => {
+    if (mcpRegionFilter === "all") return mcpConnectors;
+    return mcpConnectors.filter((c) => c.region === mcpRegionFilter);
+  }, [mcpConnectors, mcpRegionFilter]);
+
+  const cnConnectorCount = useMemo(
+    () => mcpConnectors.filter((c) => c.region === "cn").length,
+    [mcpConnectors]
+  );
+  const globalConnectorCount = useMemo(
+    () => mcpConnectors.filter((c) => c.region === "global").length,
+    [mcpConnectors]
+  );
 
   const mirrorsPayload = useMemo(
     () =>
@@ -464,6 +567,184 @@ export default function EcosystemCatalogPanel({
           </div>
         </>
       )}
+
+      {/* 18 Official Industry Solutions Showcase & 39-Platform MCP Connectors Summary */}
+      <div
+        data-testid="ecosystem-industry-solutions-section"
+        className="space-y-4 border-t border-slate-200 pt-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Layers className="h-4 w-4 text-emerald-600" />
+              <h3 className="text-sm font-bold text-slate-900">
+                官方行业解决方案矩阵（18 大行业 · Ed25519 签名下发至桌面端模板中心一键安装）
+              </h3>
+              <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-800">
+                {solutions.length} 个行业方案
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              每个行业精选 3–6 个官方核验开源项目、2–5 个 Agent Skill/MCP 与可选示例工作流，可直接在桌面端「模板中心 → 行业解决方案」一键部署至本机或服务器。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              value={industrySearch}
+              onChange={(e) => setIndustrySearch(e.target.value)}
+              placeholder="检索行业 / OSS / Skill..."
+              className="w-44 rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
+            />
+            <select
+              value={industryFilter}
+              onChange={(e) => setIndustryFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs"
+            >
+              <option value="all">全部 18 个行业</option>
+              {OFFICIAL_INDUSTRIES.map((ind) => (
+                <option key={ind.key} value={ind.key}>
+                  {ind.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {filteredSolutions.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-center text-xs text-slate-500">
+            {publicEcoLoading
+              ? "正在加载官方行业解决方案..."
+              : "暂无匹配的行业解决方案（请连接 Cloud API 或在后台发布行业方案）。"}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {filteredSolutions.map((sol) => {
+              const indMeta = OFFICIAL_INDUSTRIES.find((i) => i.key === sol.industry_key);
+              return (
+                <div
+                  key={sol.solution_id}
+                  data-testid={`ecosystem-solution-${sol.industry_key}`}
+                  className="flex flex-col justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 text-xs"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-semibold text-slate-900">{sol.name}</span>
+                        <div className="font-mono text-[10px] text-emerald-700">
+                          {indMeta?.label ?? sol.industry_key} ({sol.industry_key})
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200">
+                        v{sol.version}
+                      </span>
+                    </div>
+                    <p className="line-clamp-2 text-[11px] text-slate-600">{sol.summary}</p>
+                    <div className="space-y-1 pt-1">
+                      <div className="flex flex-wrap gap-1">
+                        <span className="text-[10px] font-medium text-slate-500">
+                          OSS ({sol.oss_project_ids.length}):
+                        </span>
+                        {sol.oss_project_ids.map((oid) => (
+                          <span
+                            key={oid}
+                            className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700 ring-1 ring-slate-200"
+                          >
+                            {oid}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        <span className="text-[10px] font-medium text-slate-500">
+                          Skills ({sol.skill_ids.length}):
+                        </span>
+                        {sol.skill_ids.map((sid) => (
+                          <span
+                            key={sid}
+                            className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-800 ring-1 ring-indigo-200"
+                          >
+                            {sid}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-slate-200/70 pt-2 text-[10px] text-slate-500">
+                    {sol.sample_workflow_json ? (
+                      <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                        <Workflow className="h-3 w-3" />
+                        含示例工作流
+                      </span>
+                    ) : (
+                      <span>可按需组合工作流</span>
+                    )}
+                    <span className="font-mono">
+                      支持 39 家 MCP 接入 ({mcpConnectors.length || 39})
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* 39-Platform MCP Connectors Summary */}
+        <div
+          data-testid="ecosystem-mcp-connectors-summary"
+          className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-slate-900">
+              <Database className="h-4 w-4 text-sky-600" />
+              <span>
+                39 家平台 MCP 数据连接器目录（国内 {cnConnectorCount || 18} 家 + 海外{" "}
+                {globalConnectorCount || 21} 家）
+              </span>
+            </div>
+            <div className="flex gap-1">
+              {(
+                [
+                  ["all", `全部 (${mcpConnectors.length})`],
+                  ["cn", `国内 (${cnConnectorCount})`],
+                  ["global", `海外 (${globalConnectorCount})`],
+                ] as const
+              ).map(([reg, label]) => (
+                <button
+                  key={reg}
+                  type="button"
+                  onClick={() => setMcpRegionFilter(reg)}
+                  className={`rounded-md px-2 py-1 text-[11px] font-medium ${
+                    mcpRegionFilter === reg
+                      ? "bg-slate-900 text-white"
+                      : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {filteredConnectors.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {filteredConnectors.map((conn) => (
+                <span
+                  key={conn.platform_id}
+                  title={`${conn.transport_priority} · ${conn.auth_kind} · ${conn.capabilities.join(", ")}`}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] ring-1 ${
+                    conn.transport_priority === "official_remote_http"
+                      ? "bg-emerald-50 text-emerald-900 ring-emerald-200"
+                      : "bg-white text-slate-700 ring-slate-200"
+                  }`}
+                >
+                  <span className="font-semibold">{conn.display_name}</span>
+                  <span className="font-mono opacity-70">
+                    {conn.transport_priority === "official_remote_http" ? "HTTP" : "Container"}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

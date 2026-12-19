@@ -57,6 +57,16 @@ FORBIDDEN_SYMBOL_TOKENS: tuple[str, ...] = (
     "exit_ui_e2e_with_fallback",
 )
 
+FORBIDDEN_MOCK_BYTE_TOKENS: tuple[bytes, ...] = (
+    b"wpmmcc-mock-agent",
+    b"MOCK_R2_SECRET",
+    b"mock_r2_secret_key_sigv4_verified_2026",
+    b"mock_oss_secret_key_sigv4_verified_2026",
+    b"cf_tun_mock_bearer_2026",
+    b"ghp_mock_git_pat_2026",
+    b"/mock-cf/client/v4",
+)
+
 REQUIRED_PRODUCTION_MARKERS: tuple[bytes, ...] = (
     b"dispatch_command",
     b"get_profile_info",
@@ -310,9 +320,41 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
     return checks
 
 
+def _cli_exe_name() -> str:
+    return "wpmmcc-dev.exe" if os.name == "nt" else "wpmmcc-dev"
+
+
+def _resolve_cli_binary(
+    cli_binary_arg: pathlib.Path | None,
+    desktop_binary: pathlib.Path,
+) -> tuple[pathlib.Path | None, bool]:
+    if cli_binary_arg is not None:
+        p = cli_binary_arg.expanduser().resolve()
+        if not p.is_file() and os.name == "nt" and p.suffix.lower() != ".exe":
+            alt = p.with_suffix(".exe")
+            if alt.is_file():
+                return alt, True
+        return p, True
+    sibling = desktop_binary.parent / _cli_exe_name()
+    if sibling.is_file():
+        return sibling, False
+    return None, False
+
+
+def _scan_forbidden_mock_tokens(raw_bytes: bytes) -> dict[str, int]:
+    hits: dict[str, int] = {}
+    for tok in FORBIDDEN_MOCK_BYTE_TOKENS:
+        cnt = raw_bytes.count(tok)
+        if cnt > 0:
+            hits[tok.decode("ascii")] = cnt
+    return hits
+
+
 def verify_release_strip(
     binary_path: pathlib.Path,
     *,
+    cli_binary_path: pathlib.Path | None = None,
+    cli_explicit: bool = False,
     skip_runtime: bool = False,
     probe_timeout_s: float = 2.0,
 ) -> dict[str, Any]:
@@ -363,7 +405,46 @@ def verify_release_strip(
         }
     )
 
-    # 3. Native symbol table inspection (`nm`/`objdump` when installed)
+    # 3. Cross-OS raw binary literal scan for forbidden mock fixtures/agents (Decision #24)
+    mock_hits = _scan_forbidden_mock_tokens(raw_bytes)
+    checks.append(
+        {
+            "name": "raw_binary_zero_mock_literals",
+            "passed": len(mock_hits) == 0,
+            "detail": (
+                f"0 hits across {len(FORBIDDEN_MOCK_BYTE_TOKENS)} forbidden mock tokens in {binary_path.name}"
+                if not mock_hits
+                else f"FAIL: found unstripped mock literals in {binary_path.name}: {mock_hits}"
+            ),
+        }
+    )
+
+    # 3b. Sibling or explicit `wpmmcc-dev` CLI binary mock-exclusion scan
+    if cli_binary_path is not None:
+        if not cli_binary_path.is_file():
+            checks.append(
+                {
+                    "name": "cli_binary_zero_mock_literals",
+                    "passed": not cli_explicit,
+                    "detail": f"CLI binary not found at {cli_binary_path}",
+                }
+            )
+        else:
+            cli_bytes = cli_binary_path.read_bytes()
+            cli_mock_hits = _scan_forbidden_mock_tokens(cli_bytes)
+            checks.append(
+                {
+                    "name": "cli_binary_zero_mock_literals",
+                    "passed": len(cli_mock_hits) == 0,
+                    "detail": (
+                        f"0 hits across {len(FORBIDDEN_MOCK_BYTE_TOKENS)} forbidden mock tokens in {cli_binary_path.name} ({len(cli_bytes)}B)"
+                        if not cli_mock_hits
+                        else f"FAIL: found unstripped mock literals in {cli_binary_path.name}: {cli_mock_hits}"
+                    ),
+                }
+            )
+
+    # 4. Native symbol table inspection (`nm`/`objdump` when installed)
     sym_res = _inspect_symbol_table(binary_path)
     checks.append(
         {
@@ -373,7 +454,7 @@ def verify_release_strip(
         }
     )
 
-    # 4. Runtime behavior probes (under isolated temp HOME & ephemeral profile)
+    # 5. Runtime behavior probes (under isolated temp HOME & ephemeral profile)
     if not skip_runtime:
         checks.extend(_run_runtime_probes(binary_path, probe_timeout_s=probe_timeout_s))
 
@@ -381,6 +462,7 @@ def verify_release_strip(
     return {
         "ok": all_passed,
         "binary": str(binary_path),
+        "cli_binary": str(cli_binary_path) if cli_binary_path else None,
         "size_bytes": len(raw_bytes),
         "sha256": sha256,
         "checks": checks,
@@ -389,13 +471,19 @@ def verify_release_strip(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Verify release wpmmcc-desktop strips --ui-e2e / finish_ui_e2e / emit_e2e_native_probes."
+        description="Verify release wpmmcc-desktop & wpmmcc-dev strip --ui-e2e hooks and mock fixtures."
     )
     parser.add_argument(
         "--binary",
         type=pathlib.Path,
         default=None,
         help="Path to release wpmmcc-desktop binary (defaults to target/release/wpmmcc-desktop).",
+    )
+    parser.add_argument(
+        "--cli-binary",
+        type=pathlib.Path,
+        default=None,
+        help="Optional path to release wpmmcc-dev binary (auto-checks sibling wpmmcc-dev if present).",
     )
     parser.add_argument(
         "--bin-dir",
@@ -422,8 +510,11 @@ def main() -> int:
     args = parser.parse_args()
 
     binary_path = _resolve_binary(args.binary, args.bin_dir)
+    cli_binary_path, cli_explicit = _resolve_cli_binary(args.cli_binary, binary_path)
     report = verify_release_strip(
         binary_path,
+        cli_binary_path=cli_binary_path,
+        cli_explicit=cli_explicit,
         skip_runtime=args.skip_runtime,
         probe_timeout_s=args.probe_timeout,
     )

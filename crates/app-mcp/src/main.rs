@@ -219,6 +219,16 @@ pub struct DataConnectionListParams {
     pub workspace_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DataConnectionInvokeParams {
+    pub app_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
 /// Default bounded wait window (ms) for long-running MCP tools (`A6` / `B2`) so external Agent
 /// clients with ~60s tool timeouts receive a clean `pending: true` + `operation_id` instead of hanging.
 const MCP_BOUNDED_WAIT_MS: u32 = 45_000;
@@ -760,6 +770,20 @@ impl WpmmccMcpServer {
         })
         .await
     }
+
+    #[tool(description = "18. Invoke an authorized DataConnection / MCP platform connector tool via personal vault, simulation mode mock service, or org MCP gateway (never exposes plaintext credentials).")]
+    async fn data_connection_invoke(
+        &self,
+        Parameters(p): Parameters<DataConnectionInvokeParams>,
+    ) -> String {
+        self.dispatch_json(CommandRequest::DataConnectionInvoke {
+            app_id: p.app_id,
+            tool_name: p.tool_name,
+            arguments: p.arguments,
+            workspace_id: p.workspace_id,
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -886,12 +910,13 @@ mod tests {
             "ade_task_submit",
             "deploy_recipe_submit",
             "data_connection_list",
+            "data_connection_invoke",
         ]
         .into_iter()
         .map(ToString::to_string)
         .collect();
 
-        assert_eq!(registered.len(), 17);
+        assert_eq!(registered.len(), 18);
         assert_eq!(registered, expected);
 
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -1398,7 +1423,7 @@ mod tests {
         assert!(instructions.contains("wpmmcc-dev remote"));
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         let mut saw_prepare_release = false;
         for tool in tools {
             let desc = tool.description.as_deref().unwrap_or("").to_lowercase();

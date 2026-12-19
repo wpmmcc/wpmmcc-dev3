@@ -1,28 +1,40 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowUpRight,
   BookOpen,
   CheckCircle2,
   GitBranch,
+  Layers,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
 } from "lucide-react";
 import {
+  adminDeleteIndustrySolution,
   adminDeleteOfficialOssItem,
   adminDeleteOfficialSkillItem,
+  adminListCatalogReviewPool,
+  adminListIndustrySolutions,
   adminListOfficialOssCatalog,
   adminListOfficialSkillCatalog,
+  adminPromoteCatalogReviewItem,
+  adminPublishIndustrySolution,
   adminUpdateOfficialOssStatus,
   adminUpdateOfficialSkillStatus,
+  adminUpsertIndustrySolution,
   adminUpsertOfficialOssItem,
   adminUpsertOfficialSkillItem,
   OFFICIAL_CATALOG_PRIMARY_CATEGORIES,
+  OFFICIAL_INDUSTRIES,
   OFFICIAL_OSS_DELIVERY_FORMS,
   OFFICIAL_SKILL_KINDS,
   type AdminCredentials,
+  type CatalogReviewPoolItem,
+  type IndustrySolutionItem,
   type OfficialCatalogOssItem,
   type OfficialCatalogSkillItem,
 } from "../api";
@@ -40,7 +52,7 @@ export default function AdminCatalogManager({
   adminRole,
   onNotify,
 }: Props) {
-  const [subMode, setSubMode] = useState<"oss" | "skills">("oss");
+  const [subMode, setSubMode] = useState<"oss" | "skills" | "solutions">("oss");
   const [busy, setBusy] = useState(false);
   const [catalogVersion, setCatalogVersion] = useState("2026.12.1");
   const [sequence, setSequence] = useState<number>(1);
@@ -48,9 +60,36 @@ export default function AdminCatalogManager({
 
   const [ossItems, setOssItems] = useState<OfficialCatalogOssItem[]>([]);
   const [skillItems, setSkillItems] = useState<OfficialCatalogSkillItem[]>([]);
+  const [solutions, setSolutions] = useState<IndustrySolutionItem[]>([]);
   const [filterCategory, setFilterCategory] = useState<string>("all");
   const [filterFormOrKind, setFilterFormOrKind] = useState<string>("all");
+  const [filterIndustry, setFilterIndustry] = useState<string>("all");
   const [searchKw, setSearchKw] = useState<string>("");
+
+  // Industry Solution form state
+  const [solEditId, setSolEditId] = useState<string | null>(null);
+  const [solSlug, setSolSlug] = useState("");
+  const [solIndustryKey, setSolIndustryKey] = useState<string>(OFFICIAL_INDUSTRIES[0].key);
+  const [solName, setSolName] = useState("");
+  const [solSummary, setSolSummary] = useState("");
+  const [solOssIdsText, setSolOssIdsText] = useState("101, 203, 501");
+  const [solSkillIdsText, setSolSkillIdsText] = useState("sk_wpmmcc_workflow, sk_anthropic_webapp_testing");
+  const [solWorkflowJson, setSolWorkflowJson] = useState("");
+  const [solVersion, setSolVersion] = useState("1.0.0");
+  const [solStatus, setSolStatus] = useState<"draft" | "active" | "delisted">("draft");
+
+  // Review Pool (27,458 OSS / 7,917 Skills) state
+  const [reviewPoolOpen, setReviewPoolOpen] = useState(false);
+  const [reviewPoolBusy, setReviewPoolBusy] = useState(false);
+  const [reviewSource, setReviewSource] = useState<"oss" | "skill">("oss");
+  const [reviewDisposition, setReviewDisposition] = useState<"pending" | "duplicate" | "rejected">("pending");
+  const [reviewQuery, setReviewQuery] = useState("");
+  const [reviewPage, setReviewPage] = useState(1);
+  const [reviewTotal, setReviewTotal] = useState(0);
+  const [reviewItems, setReviewItems] = useState<CatalogReviewPoolItem[]>([]);
+  const [promoteCategory, setPromoteCategory] = useState("ai-agents");
+  const [promoteForm, setPromoteForm] = useState("deployable_service");
+  const [promoteDesc, setPromoteDesc] = useState("");
 
   // OSS upsert form state
   const [ossEditId, setOssEditId] = useState<number | null>(null);
@@ -85,18 +124,26 @@ export default function AdminCatalogManager({
   const loadCatalogs = async (silent = false) => {
     setBusy(true);
     try {
-      const [ossResp, skResp] = await Promise.all([
+      const [ossResp, skResp, solResp] = await Promise.all([
         adminListOfficialOssCatalog(apiBase, adminAuth),
         adminListOfficialSkillCatalog(apiBase, adminAuth),
+        adminListIndustrySolutions(apiBase, adminAuth).catch(() => ({
+          ok: true,
+          catalog_version: "2026.12.1",
+          sequence: 1,
+          items: [] as IndustrySolutionItem[],
+        })),
       ]);
       setOssItems(Array.isArray(ossResp.items) ? ossResp.items : []);
       setSkillItems(Array.isArray(skResp.items) ? skResp.items : []);
-      setCatalogVersion(ossResp.catalog_version || skResp.catalog_version || "2026.12.1");
-      setSequence(Math.max(ossResp.sequence || 1, skResp.sequence || 1));
+      setSolutions(Array.isArray(solResp.items) ? solResp.items : []);
+      const maxSeq = Math.max(ossResp.sequence || 1, skResp.sequence || 1, solResp.sequence || 1);
+      setCatalogVersion(ossResp.catalog_version || skResp.catalog_version || solResp.catalog_version || "2026.12.1");
+      setSequence(maxSeq);
       setUpdatedAt(ossResp.updated_at || skResp.updated_at || "");
       if (!silent) {
         onNotify(
-          `已同步官方目录管理账本（sequence=${Math.max(ossResp.sequence || 1, skResp.sequence || 1)}）`,
+          `已同步官方目录管理账本（sequence=${maxSeq}）`,
           "success"
         );
       }
@@ -110,9 +157,164 @@ export default function AdminCatalogManager({
     }
   };
 
+  const loadReviewPool = async (pageOverride?: number) => {
+    setReviewPoolBusy(true);
+    try {
+      const nextPage = pageOverride ?? reviewPage;
+      const resp = await adminListCatalogReviewPool(apiBase, adminAuth, {
+        source: reviewSource,
+        disposition: reviewDisposition,
+        query: reviewQuery.trim() || undefined,
+        page: nextPage,
+        page_size: 12,
+      });
+      setReviewItems(Array.isArray(resp.items) ? resp.items : []);
+      setReviewTotal(resp.total ?? 0);
+      setReviewPage(resp.page ?? nextPage);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "加载历史审核池 (27,458 / 7,917) 失败",
+        "error"
+      );
+    } finally {
+      setReviewPoolBusy(false);
+    }
+  };
+
   useEffect(() => {
     void loadCatalogs(true);
   }, [apiBase]);
+
+  const resetSolutionForm = () => {
+    setSolEditId(null);
+    setSolSlug("");
+    setSolIndustryKey(OFFICIAL_INDUSTRIES[0].key);
+    setSolName("");
+    setSolSummary("");
+    setSolOssIdsText("101, 203, 501");
+    setSolSkillIdsText("sk_wpmmcc_workflow, sk_anthropic_webapp_testing");
+    setSolWorkflowJson("");
+    setSolVersion("1.0.0");
+    setSolStatus("draft");
+  };
+
+  const parseCommaIds = (raw: string): string[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/[\s,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+
+  const handleSaveSolution = async () => {
+    const ossIds = parseCommaIds(solOssIdsText);
+    const skillIds = parseCommaIds(solSkillIdsText);
+    if (!solName.trim() || !solSummary.trim()) {
+      onNotify("请填写行业解决方案名称与摘要说明。", "error");
+      return;
+    }
+    if (ossIds.length < 3 || ossIds.length > 6) {
+      onNotify(`行业解决方案须关联 3–6 个 OSS 项目（当前 ${ossIds.length} 个）。`, "error");
+      return;
+    }
+    if (skillIds.length < 2 || skillIds.length > 5) {
+      onNotify(`行业解决方案须关联 2–5 个 Skill/MCP（当前 ${skillIds.length} 个）。`, "error");
+      return;
+    }
+    if (solWorkflowJson.trim()) {
+      try {
+        JSON.parse(solWorkflowJson.trim());
+      } catch {
+        onNotify("示例工作流 JSON 格式非法，请检查后重试。", "error");
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      const res = await adminUpsertIndustrySolution(apiBase, adminAuth, {
+        solution_id: solEditId ?? undefined,
+        slug: solSlug.trim() || undefined,
+        industry_key: solIndustryKey,
+        name: solName.trim(),
+        summary: solSummary.trim(),
+        oss_project_ids: ossIds,
+        skill_ids: skillIds,
+        sample_workflow_json: solWorkflowJson.trim() || null,
+        status: solStatus,
+        version: solVersion.trim() || "1.0.0",
+      });
+      resetSolutionForm();
+      await loadCatalogs(true);
+      onNotify(
+        `行业解决方案「${res.item.name}」已保存（status=${res.item.status} · sequence=${res.sequence}）`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "保存行业解决方案失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePublishSolution = async (
+    sol: IndustrySolutionItem,
+    targetStatus: "active" | "delisted" | "draft"
+  ) => {
+    setBusy(true);
+    try {
+      const res = await adminPublishIndustrySolution(apiBase, adminAuth, sol.solution_id, targetStatus);
+      await loadCatalogs(true);
+      onNotify(
+        `行业解决方案 ${sol.name} 已更新为 ${res.status} 并更新 Ed25519 签名快照（sequence=${res.sequence}）`,
+        targetStatus === "active" ? "success" : "info"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "发布/下架行业解决方案失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSolution = async (sol: IndustrySolutionItem) => {
+    setBusy(true);
+    try {
+      const res = await adminDeleteIndustrySolution(apiBase, adminAuth, sol.solution_id);
+      await loadCatalogs(true);
+      onNotify(`已删除行业解决方案 ${sol.name}（sequence=${res.sequence}）`, "info");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "删除行业解决方案失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePromoteReviewItem = async (item: CatalogReviewPoolItem) => {
+    setReviewPoolBusy(true);
+    try {
+      const res = await adminPromoteCatalogReviewItem(
+        apiBase,
+        adminAuth,
+        item.source,
+        item.ordinal,
+        {
+          primary_category: promoteCategory,
+          delivery_form: item.source === "oss" ? promoteForm : undefined,
+          description: promoteDesc.trim() || undefined,
+        }
+      );
+      await Promise.all([loadCatalogs(true), loadReviewPool(reviewPage)]);
+      onNotify(
+        `已通过供应链安检并晋升 ${item.source}#${item.ordinal} -> 官方目录 (${res.promoted_id} · sequence=${res.sequence})`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "审核池晋升失败", "error");
+    } finally {
+      setReviewPoolBusy(false);
+    }
+  };
 
   const resetOssForm = () => {
     setOssEditId(null);
@@ -300,6 +502,20 @@ export default function AdminCatalogManager({
     return okCat && okKind && okKw;
   });
 
+  const filteredSolutions = solutions.filter((it) => {
+    const okIndustry = filterIndustry === "all" || it.industry_key === filterIndustry;
+    const okKw =
+      !kw ||
+      it.name.toLowerCase().includes(kw) ||
+      it.slug.toLowerCase().includes(kw) ||
+      it.industry_key.toLowerCase().includes(kw) ||
+      it.summary.toLowerCase().includes(kw);
+    return okIndustry && okKw;
+  });
+
+  const parsedOssCount = parseCommaIds(solOssIdsText).length;
+  const parsedSkillCount = parseCommaIds(solSkillIdsText).length;
+
   return (
     <div data-testid="admin-official-catalog-manager" className="space-y-4">
       {/* Official Remote Signed Feed Banner */}
@@ -321,16 +537,230 @@ export default function AdminCatalogManager({
             {updatedAt ? ` 最近更新：${new Date(updatedAt).toLocaleString()}` : ""}
           </p>
         </div>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void loadCatalogs(false)}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-          刷新目录账本
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="admin-review-pool-toggle-btn"
+            onClick={() => {
+              const next = !reviewPoolOpen;
+              setReviewPoolOpen(next);
+              if (next && reviewItems.length === 0) {
+                void loadReviewPool(1);
+              }
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-semibold ${
+              reviewPoolOpen
+                ? "border-indigo-600 bg-indigo-600 text-white"
+                : "border-indigo-300 bg-white text-indigo-900 hover:bg-indigo-50"
+            }`}
+          >
+            <ArrowUpRight className="h-3.5 w-3.5" />
+            审核池晋升 (27,458 / 7,917)
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void loadCatalogs(false)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+            刷新目录账本
+          </button>
+        </div>
       </div>
+
+      {/* Historical Review Pool Search & Promote Panel */}
+      {reviewPoolOpen && (
+        <div
+          data-testid="admin-catalog-review-pool-panel"
+          className="space-y-3 rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <ShieldCheck className="h-4 w-4 text-indigo-600" />
+                <span>历史开源与 Skill 审核池（27,458 OSS + 7,917 Skill · 安全门禁晋升）</span>
+                <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-mono text-[10px] text-indigo-800">
+                  共 {reviewTotal} 条匹配
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-600">
+                未审核条目仅在官网管理员后台可见；晋升前强制执行防投毒/HTTPS/入口安全检查并自动递增官方签名快照序号。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                data-testid="admin-review-pool-source-select"
+                value={reviewSource}
+                onChange={(e) => {
+                  setReviewSource(e.target.value as "oss" | "skill");
+                  setReviewPage(1);
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="oss">OSS 开源池 (27,458)</option>
+                <option value="skill">Skill / MCP 池 (7,917)</option>
+              </select>
+              <select
+                data-testid="admin-review-pool-disposition-select"
+                value={reviewDisposition}
+                onChange={(e) => {
+                  setReviewDisposition(e.target.value as "pending" | "duplicate" | "rejected");
+                  setReviewPage(1);
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="pending">待审核 (pending)</option>
+                <option value="duplicate">已重复/已晋升 (duplicate)</option>
+                <option value="rejected">已拦截 (rejected)</option>
+              </select>
+              <input
+                data-testid="admin-review-pool-search-input"
+                value={reviewQuery}
+                onChange={(e) => setReviewQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void loadReviewPool(1);
+                }}
+                placeholder="检索名称 / Slug / URL..."
+                className="w-48 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                data-testid="admin-review-pool-search-btn"
+                disabled={reviewPoolBusy}
+                onClick={() => void loadReviewPool(1)}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <Search className="h-3.5 w-3.5" />
+                检索审核池
+              </button>
+            </div>
+          </div>
+
+          {/* Promotion classification defaults */}
+          <div className="grid grid-cols-1 gap-2 rounded-xl border border-indigo-100 bg-white p-3 sm:grid-cols-3">
+            <select
+              value={promoteCategory}
+              onChange={(e) => setPromoteCategory(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+            >
+              {OFFICIAL_CATALOG_PRIMARY_CATEGORIES.map((c) => (
+                <option key={c.id} value={c.id}>
+                  晋升目标领域：{c.label}
+                </option>
+              ))}
+            </select>
+            {reviewSource === "oss" && (
+              <select
+                value={promoteForm}
+                onChange={(e) => setPromoteForm(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                {OFFICIAL_OSS_DELIVERY_FORMS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    交付形态：{f.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <input
+              value={promoteDesc}
+              onChange={(e) => setPromoteDesc(e.target.value)}
+              placeholder="可选：人工审核备注/官方说明（留空自动生成）"
+              className={`rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs ${
+                reviewSource === "skill" ? "sm:col-span-2" : ""
+              }`}
+            />
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] text-slate-500">
+                  <th className="px-3 py-2 font-medium">来源#序号</th>
+                  <th className="px-3 py-2 font-medium">名称 / Slug</th>
+                  <th className="px-3 py-2 font-medium">HTTPS 上游地址</th>
+                  <th className="px-3 py-2 font-medium">审核状态</th>
+                  <th className="px-3 py-2 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {reviewItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-slate-400">
+                      {reviewPoolBusy ? "正在查询审核池..." : "当前筛选条件下无审核池条目。"}
+                    </td>
+                  </tr>
+                ) : (
+                  reviewItems.map((it) => (
+                    <tr key={`${it.source}-${it.ordinal}`} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                        {it.source}#{it.ordinal}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="font-semibold text-slate-900">{it.name}</div>
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {it.slug || it.original_id} {it.kind ? `· ${it.kind}` : ""}
+                        </div>
+                      </td>
+                      <td className="max-w-xs truncate px-3 py-2 font-mono text-[10px] text-slate-600">
+                        {it.canonical_url ?? "-"}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            it.disposition === "pending"
+                              ? "bg-amber-100 text-amber-800"
+                              : it.disposition === "rejected"
+                              ? "bg-rose-100 text-rose-800"
+                              : "bg-slate-100 text-slate-700"
+                          }`}
+                        >
+                          {it.disposition} ({it.reason})
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <button
+                          type="button"
+                          data-testid={`admin-review-promote-${it.source}-${it.ordinal}`}
+                          disabled={reviewPoolBusy || it.disposition !== "pending"}
+                          onClick={() => void handlePromoteReviewItem(it)}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          安全审核并晋升
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] text-slate-600">
+            <span>第 {reviewPage} 页 · 共 {reviewTotal} 条</span>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                disabled={reviewPoolBusy || reviewPage <= 1}
+                onClick={() => void loadReviewPool(Math.max(1, reviewPage - 1))}
+                className="rounded border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:opacity-40"
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                disabled={reviewPoolBusy || reviewPage * 12 >= reviewTotal}
+                onClick={() => void loadReviewPool(reviewPage + 1)}
+                className="rounded border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:opacity-40"
+              >
+                下一页
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mode Switcher & 2-D Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-sm">
@@ -367,22 +797,54 @@ export default function AdminCatalogManager({
             <Sparkles className="h-3.5 w-3.5" />
             真实 Skill / MCP / 插件库 ({skillItems.length})
           </button>
+          <button
+            type="button"
+            data-testid="admin-catalog-submode-solutions"
+            onClick={() => {
+              setSubMode("solutions");
+              setFilterFormOrKind("all");
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold ${
+              subMode === "solutions"
+                ? "bg-slate-900 text-white"
+                : "border border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            行业解决方案 ({solutions.length})
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="一级业务领域筛选"
-            value={filterCategory}
-            onChange={(e) => setFilterCategory(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
-          >
-            <option value="all">全部 8 大一级领域</option>
-            {OFFICIAL_CATALOG_PRIMARY_CATEGORIES.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.label} ({c.id})
-              </option>
-            ))}
-          </select>
+          {subMode === "solutions" ? (
+            <select
+              aria-label="行业分类筛选"
+              value={filterIndustry}
+              onChange={(e) => setFilterIndustry(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            >
+              <option value="all">全部 18 个行业</option>
+              {OFFICIAL_INDUSTRIES.map((ind) => (
+                <option key={ind.key} value={ind.key}>
+                  {ind.label} ({ind.key})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              aria-label="一级业务领域筛选"
+              value={filterCategory}
+              onChange={(e) => setFilterCategory(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            >
+              <option value="all">全部 8 大一级领域</option>
+              {OFFICIAL_CATALOG_PRIMARY_CATEGORIES.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label} ({c.id})
+                </option>
+              ))}
+            </select>
+          )}
 
           {subMode === "oss" ? (
             <select
@@ -398,7 +860,7 @@ export default function AdminCatalogManager({
                 </option>
               ))}
             </select>
-          ) : (
+          ) : subMode === "skills" ? (
             <select
               aria-label="Skill 能力形态筛选"
               value={filterFormOrKind}
@@ -412,7 +874,7 @@ export default function AdminCatalogManager({
                 </option>
               ))}
             </select>
-          )}
+          ) : null}
 
           <input
             value={searchKw}
@@ -873,6 +1335,277 @@ export default function AdminCatalogManager({
                             type="button"
                             onClick={() => void handleDeleteSkill(sk.id, sk.slug)}
                             className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Industry Solutions Management Panel (18 Industries · Ed25519 Signed) */}
+      {subMode === "solutions" && (
+        <div data-testid="admin-industry-solutions-panel" className="space-y-4">
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 font-semibold text-slate-900">
+                <Layers className="h-4 w-4 text-emerald-600" />
+                <span>
+                  {solEditId
+                    ? `编辑行业解决方案 (${solEditId})`
+                    : "新建 / 维护行业解决方案（每行业关联 3–6 个 OSS 项目 + 2–5 个 Skill + 可选示例工作流）"}
+                </span>
+              </div>
+              {solEditId && (
+                <button
+                  type="button"
+                  onClick={resetSolutionForm}
+                  className="text-[11px] text-slate-500 underline"
+                >
+                  取消编辑
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              <select
+                data-testid="admin-sol-industry-select"
+                value={solIndustryKey}
+                onChange={(e) => setSolIndustryKey(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+              >
+                {OFFICIAL_INDUSTRIES.map((ind) => (
+                  <option key={ind.key} value={ind.key}>
+                    {ind.label} ({ind.key})
+                  </option>
+                ))}
+              </select>
+              <input
+                data-testid="admin-sol-name-input"
+                value={solName}
+                onChange={(e) => setSolName(e.target.value)}
+                placeholder="解决方案展示名称"
+                className="rounded-lg border border-slate-200 px-2.5 py-1.5"
+              />
+              <input
+                data-testid="admin-sol-slug-input"
+                value={solSlug}
+                onChange={(e) => setSolSlug(e.target.value)}
+                placeholder="Slug（留空自动取 industry_key）"
+                className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
+              />
+              <div className="flex gap-2">
+                <input
+                  value={solVersion}
+                  onChange={(e) => setSolVersion(e.target.value)}
+                  placeholder="版本 (如 1.0.0)"
+                  className="w-1/2 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
+                />
+                <select
+                  value={solStatus}
+                  onChange={(e) => setSolStatus(e.target.value as "draft" | "active" | "delisted")}
+                  className="w-1/2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                >
+                  <option value="draft">draft (草稿)</option>
+                  <option value="active">active (上架签名)</option>
+                  <option value="delisted">delisted (下架)</option>
+                </select>
+              </div>
+            </div>
+
+            <input
+              data-testid="admin-sol-summary-input"
+              value={solSummary}
+              onChange={(e) => setSolSummary(e.target.value)}
+              placeholder="行业方案业务摘要说明..."
+              className="w-full rounded-lg border border-slate-200 px-3 py-1.5"
+            />
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                  <span className="font-medium">关联开源项目 ID/Slug（要求 3–6 个，逗号分隔）</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      parsedOssCount >= 3 && parsedOssCount <= 6
+                        ? "text-emerald-700"
+                        : "text-rose-600"
+                    }`}
+                  >
+                    {parsedOssCount} / 3..6
+                  </span>
+                </div>
+                <input
+                  data-testid="admin-sol-oss-ids-input"
+                  value={solOssIdsText}
+                  onChange={(e) => setSolOssIdsText(e.target.value)}
+                  placeholder="如 101, 203, 501"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-slate-600">
+                  <span className="font-medium">关联 Skill / MCP ID（要求 2–5 个，逗号分隔）</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      parsedSkillCount >= 2 && parsedSkillCount <= 5
+                        ? "text-emerald-700"
+                        : "text-rose-600"
+                    }`}
+                  >
+                    {parsedSkillCount} / 2..5
+                  </span>
+                </div>
+                <input
+                  data-testid="admin-sol-skill-ids-input"
+                  value={solSkillIdsText}
+                  onChange={(e) => setSolSkillIdsText(e.target.value)}
+                  placeholder="如 sk_wpmmcc_workflow, sk_anthropic_webapp_testing"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <textarea
+              data-testid="admin-sol-workflow-json-input"
+              rows={2}
+              value={solWorkflowJson}
+              onChange={(e) => setSolWorkflowJson(e.target.value)}
+              placeholder='可选：示例工作流 JSON（如 {"nodes":[{"id":"t1","kind":"trigger_manual"}]}）'
+              className="w-full rounded-lg border border-slate-200 p-2.5 font-mono text-[11px]"
+            />
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="admin-sol-save-btn"
+                disabled={busy}
+                onClick={() => void handleSaveSolution()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {solEditId ? "保存行业方案并更新" : "创建行业方案"}
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] text-slate-500">
+                  <th className="py-2 pr-3 font-medium">行业与解决方案</th>
+                  <th className="py-2 pr-3 font-medium">包含开源项目 (3–6)</th>
+                  <th className="py-2 pr-3 font-medium">包含 Skill (2–5)</th>
+                  <th className="py-2 pr-3 font-medium">状态 & 版本</th>
+                  <th className="py-2 text-right font-medium">签名与发布操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredSolutions.map((sol) => (
+                  <tr key={sol.solution_id} className="hover:bg-slate-50">
+                    <td className="py-2.5 pr-3">
+                      <div className="font-semibold text-slate-900">{sol.name}</div>
+                      <div className="font-mono text-[10px] text-slate-500">
+                        {sol.industry_key} · {sol.solution_id}
+                        {sol.sample_workflow_json ? " · 含示例工作流" : ""}
+                      </div>
+                      <div className="line-clamp-1 max-w-xs text-[11px] text-slate-500">
+                        {sol.summary}
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <div className="flex flex-wrap gap-1">
+                        {sol.oss_project_ids.map((oid) => (
+                          <span
+                            key={oid}
+                            className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700"
+                          >
+                            {oid}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <div className="flex flex-wrap gap-1">
+                        {sol.skill_ids.map((sid) => (
+                          <span
+                            key={sid}
+                            className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-800"
+                          >
+                            {sid}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          sol.status === "active"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : sol.status === "draft"
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-rose-100 text-rose-800"
+                        }`}
+                      >
+                        {sol.status} · v{sol.version}
+                      </span>
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSolEditId(sol.solution_id);
+                            setSolSlug(sol.slug);
+                            setSolIndustryKey(sol.industry_key);
+                            setSolName(sol.name);
+                            setSolSummary(sol.summary);
+                            setSolOssIdsText(sol.oss_project_ids.join(", "));
+                            setSolSkillIdsText(sol.skill_ids.join(", "));
+                            setSolWorkflowJson(sol.sample_workflow_json || "");
+                            setSolVersion(sol.version || "1.0.0");
+                            setSolStatus(
+                              sol.status === "active" || sol.status === "delisted"
+                                ? sol.status
+                                : "draft"
+                            );
+                          }}
+                          className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] hover:bg-slate-100"
+                        >
+                          编辑
+                        </button>
+                        {sol.status !== "active" ? (
+                          <button
+                            type="button"
+                            data-testid={`admin-sol-publish-${sol.solution_id}`}
+                            onClick={() => void handlePublishSolution(sol, "active")}
+                            className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                          >
+                            签名并发布
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`admin-sol-delist-${sol.solution_id}`}
+                            onClick={() => void handlePublishSolution(sol, "delisted")}
+                            className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900 hover:bg-amber-100"
+                          >
+                            下架
+                          </button>
+                        )}
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            data-testid={`admin-sol-delete-${sol.solution_id}`}
+                            onClick={() => void handleDeleteSolution(sol)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-100"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>

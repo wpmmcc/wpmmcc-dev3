@@ -57,8 +57,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let db = CloudDb::open(&cli.data_dir.join("cloud.sqlite"))?;
     if let Some(dir) = cli.import_fade_catalog {
-        let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
-        let report = wpmmcc_cloud_api::official_catalog::review::import_baseline(&mut conn, &dir)?;
+        let report = if let Some(ref db_url) = cli.database_url
+            && !db_url.trim().is_empty()
+        {
+            let pg = PgMirrorStore::connect(db_url).await?;
+            pg.init_schema().await?;
+            pg.health_check().await?;
+            tracing::info!(
+                "PostgreSQL dual-backend connected and migrated for catalog import: {}",
+                pg.masked_url()
+            );
+            wpmmcc_cloud_api::official_catalog::review::import_baseline_pg(&pg, &dir).await?
+        } else {
+            let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
+            wpmmcc_cloud_api::official_catalog::review::import_baseline(&mut conn, &dir)?
+        };
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }

@@ -1455,6 +1455,9 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "vault_status",
   "fade_task_project_kanban_summary",
   "data_connection_list",
+  "catalog_industry_solutions_list",
+  "mcp_platforms_catalog_list",
+  "simulation_mode_get",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

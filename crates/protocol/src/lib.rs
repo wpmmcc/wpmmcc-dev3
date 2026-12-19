@@ -4679,6 +4679,46 @@ pub enum CommandRequest {
         #[serde(default)]
         workspace_id: Option<String>,
     },
+    // --- Phase 2B Contracts (Industry Solutions, 39-Platform MCP Connectors, Simulation Mode) ---
+    CatalogIndustrySolutionsList {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        industry_key: Option<String>,
+        #[serde(default)]
+        force_sync: Option<bool>,
+    },
+    CatalogIndustrySolutionsInstall {
+        req: IndustrySolutionInstallReq,
+    },
+    McpPlatformsCatalogList {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        region: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    DataConnectionConnect {
+        req: DataConnectionConnectReq,
+    },
+    DataConnectionGrant {
+        req: DataConnectionGrantReq,
+    },
+    SimulationModeGet,
+    SimulationModeSet {
+        enabled: bool,
+        #[serde(default)]
+        mock_service_url: Option<String>,
+    },
+    DataConnectionInvoke {
+        app_id: String,
+        tool_name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -4998,6 +5038,14 @@ const DESC_ADE_TASK_PROGRESS: CommandDescriptor = desc("ade.task.progress", Perm
 const DESC_ADE_TASK_SUBMIT: CommandDescriptor = desc("ade.task.submit", PermissionLevel::L1LocalSoftWrite, Some("ade_task_submit"), "wpmmcc.cmd.ade_task_submit.v2", "wpmmcc.res.ade_task_assign.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
 const DESC_DEPLOY_RECIPE_SUBMIT: CommandDescriptor = desc("deploy.recipe.submit", PermissionLevel::L1LocalSoftWrite, Some("deploy_recipe_submit"), "wpmmcc.cmd.deploy_recipe_submit.v2", "wpmmcc.res.deploy_recipe_submit.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
 const DESC_DATA_CONNECTION_LIST: CommandDescriptor = desc("data_connection.list", PermissionLevel::L0Read, Some("data_connection_list"), "wpmmcc.cmd.data_connection_list.v2", "wpmmcc.res.data_connection_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_CATALOG_INDUSTRY_SOLUTIONS_LIST: CommandDescriptor = desc("catalog.industry_solutions.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.catalog_industry_solutions_list.v2", "wpmmcc.res.industry_solution_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CATALOG_INDUSTRY_SOLUTIONS_INSTALL: CommandDescriptor = desc("catalog.industry_solutions.install", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.catalog_industry_solutions_install.v2", "wpmmcc.res.industry_solution_install.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_MCP_PLATFORMS_CATALOG_LIST: CommandDescriptor = desc("mcp.platforms.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.mcp_platforms_list.v2", "wpmmcc.res.mcp_platform_catalog_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_CONNECT: CommandDescriptor = desc("data_connection.connect", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.data_connection_connect.v2", "wpmmcc.res.fade_application.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_GRANT: CommandDescriptor = desc("data_connection.grant", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.data_connection_grant.v2", "wpmmcc.res.data_connection_grant.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_SIMULATION_MODE_GET: CommandDescriptor = desc("simulation_mode.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.simulation_mode_get.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SIMULATION_MODE_SET: CommandDescriptor = desc("simulation_mode.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.simulation_mode_set.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_INVOKE: CommandDescriptor = desc("data_connection.invoke", PermissionLevel::L2ControlledEnv, Some("data_connection_invoke"), "wpmmcc.cmd.data_connection_invoke.v2", "wpmmcc.res.data_connection_invoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5216,6 +5264,14 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_ADE_TASK_SUBMIT,
     DESC_DEPLOY_RECIPE_SUBMIT,
     DESC_DATA_CONNECTION_LIST,
+    DESC_CATALOG_INDUSTRY_SOLUTIONS_LIST,
+    DESC_CATALOG_INDUSTRY_SOLUTIONS_INSTALL,
+    DESC_MCP_PLATFORMS_CATALOG_LIST,
+    DESC_DATA_CONNECTION_CONNECT,
+    DESC_DATA_CONNECTION_GRANT,
+    DESC_SIMULATION_MODE_GET,
+    DESC_SIMULATION_MODE_SET,
+    DESC_DATA_CONNECTION_INVOKE,
 ];
 
 impl CommandRequest {
@@ -5437,6 +5493,16 @@ impl CommandRequest {
             Self::AdeTaskSubmit { .. } => &DESC_ADE_TASK_SUBMIT,
             Self::DeployRecipeSubmit { .. } => &DESC_DEPLOY_RECIPE_SUBMIT,
             Self::DataConnectionList { .. } => &DESC_DATA_CONNECTION_LIST,
+            Self::CatalogIndustrySolutionsList { .. } => &DESC_CATALOG_INDUSTRY_SOLUTIONS_LIST,
+            Self::CatalogIndustrySolutionsInstall { .. } => {
+                &DESC_CATALOG_INDUSTRY_SOLUTIONS_INSTALL
+            }
+            Self::McpPlatformsCatalogList { .. } => &DESC_MCP_PLATFORMS_CATALOG_LIST,
+            Self::DataConnectionConnect { .. } => &DESC_DATA_CONNECTION_CONNECT,
+            Self::DataConnectionGrant { .. } => &DESC_DATA_CONNECTION_GRANT,
+            Self::SimulationModeGet => &DESC_SIMULATION_MODE_GET,
+            Self::SimulationModeSet { .. } => &DESC_SIMULATION_MODE_SET,
+            Self::DataConnectionInvoke { .. } => &DESC_DATA_CONNECTION_INVOKE,
         }
     }
 
@@ -5529,7 +5595,10 @@ impl CommandRequest {
             | Self::FadeTaskQueueList { .. }
             | Self::VaultStatus
             | Self::FadeTaskProjectKanbanSummary { .. }
-            | Self::DataConnectionList { .. } => PermissionLevel::L0Read,
+            | Self::DataConnectionList { .. }
+            | Self::CatalogIndustrySolutionsList { .. }
+            | Self::McpPlatformsCatalogList { .. }
+            | Self::SimulationModeGet => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -5539,6 +5608,14 @@ impl CommandRequest {
             }
             Self::FadeAppRegisterTyped { target_host_id, .. }
                 if target_host_id
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local") =>
+            {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::CatalogIndustrySolutionsInstall { req }
+                if req
+                    .target_host_id
                     .as_deref()
                     .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local") =>
             {
@@ -5599,7 +5676,8 @@ impl CommandRequest {
             | Self::AdeTaskClaim { .. }
             | Self::AdeTaskProgress { .. }
             | Self::AdeTaskSubmit { .. }
-            | Self::DeployRecipeSubmit { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::DeployRecipeSubmit { .. }
+            | Self::SimulationModeSet { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -5641,7 +5719,11 @@ impl CommandRequest {
             | Self::FadeTaskQueueManage { .. }
             | Self::FadeProjectExportGuard { .. }
             | Self::FadeAppRegisterTyped { .. }
-            | Self::TaskAgentLaunch { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::TaskAgentLaunch { .. }
+            | Self::CatalogIndustrySolutionsInstall { .. }
+            | Self::DataConnectionConnect { .. }
+            | Self::DataConnectionGrant { .. }
+            | Self::DataConnectionInvoke { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -6116,7 +6198,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 215);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 223);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7062,6 +7144,65 @@ mod tests {
                 summary: None,
             },
             CommandRequest::DataConnectionList { workspace_id: None },
+            CommandRequest::CatalogIndustrySolutionsList {
+                api_base_url: None,
+                industry_key: None,
+                force_sync: None,
+            },
+            CommandRequest::CatalogIndustrySolutionsInstall {
+                req: IndustrySolutionInstallReq {
+                    workspace_id: "personal".into(),
+                    solution_id: "sol_ecommerce".into(),
+                    target_host_id: Some("local".into()),
+                    target_agents: vec![],
+                    install_sample_workflow: false,
+                    api_base_url: None,
+                },
+            },
+            CommandRequest::McpPlatformsCatalogList {
+                api_base_url: None,
+                region: None,
+                query: None,
+            },
+            CommandRequest::DataConnectionConnect {
+                req: DataConnectionConnectReq {
+                    workspace_id: "personal".into(),
+                    platform_id: "github".into(),
+                    app_name: "GitHub MCP".into(),
+                    transport_kind: "official_remote_http".into(),
+                    auth_mode: "bearer_token".into(),
+                    endpoint_url: Some("https://api.githubcopilot.com/mcp/".into()),
+                    token_or_secret: None,
+                    oauth_code: None,
+                    oauth_state: None,
+                    oauth_code_verifier: None,
+                    target_host_id: Some("local".into()),
+                    container_image: None,
+                    org_connection_id: None,
+                    granted_scopes: Some("read_only".into()),
+                },
+            },
+            CommandRequest::DataConnectionGrant {
+                req: DataConnectionGrantReq {
+                    workspace_id: "personal".into(),
+                    app_id: "app_dc_1".into(),
+                    subject_type: "agent".into(),
+                    subject_id: "claude".into(),
+                    access_mode: "read_only".into(),
+                    allowed_tools: vec![],
+                },
+            },
+            CommandRequest::SimulationModeGet,
+            CommandRequest::SimulationModeSet {
+                enabled: false,
+                mock_service_url: None,
+            },
+            CommandRequest::DataConnectionInvoke {
+                app_id: "app_dc_1".into(),
+                tool_name: "search_repositories".into(),
+                arguments: serde_json::json!({}),
+                workspace_id: None,
+            },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -7686,5 +7827,59 @@ mod tests {
         let ticket_round: DeployContinuationTicket =
             serde_json::from_str(&serde_json::to_string(&ticket).unwrap()).unwrap();
         assert_eq!(ticket, ticket_round);
+    }
+
+    #[test]
+    fn phase2b_contract_freeze_industry_solutions_mcp_connectors_and_sim_mode() {
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert!(mcp_tools.len() >= 18);
+        assert!(mcp_tools.contains("data_connection_invoke"));
+        assert!(mcp_tools.contains("data_connection_list"));
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0
+        );
+
+        let invoke = CommandRequest::DataConnectionInvoke {
+            app_id: "app_gh".into(),
+            tool_name: "list_issues".into(),
+            arguments: serde_json::json!({"repo":"owner/name"}),
+            workspace_id: Some("personal".into()),
+        };
+        assert_eq!(invoke.command_id(), "data_connection.invoke");
+        assert_eq!(invoke.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(invoke.is_mcp_exposed());
+
+        let install_remote = CommandRequest::CatalogIndustrySolutionsInstall {
+            req: IndustrySolutionInstallReq {
+                workspace_id: "personal".into(),
+                solution_id: "sol_1".into(),
+                target_host_id: Some("srv_1".into()),
+                target_agents: vec!["claude".into()],
+                install_sample_workflow: true,
+                api_base_url: None,
+            },
+        };
+        assert_eq!(install_remote.permission_level(), PermissionLevel::L3HumanOnly);
+        assert!(!install_remote.is_mcp_exposed());
+
+        let install_local = CommandRequest::CatalogIndustrySolutionsInstall {
+            req: IndustrySolutionInstallReq {
+                workspace_id: "personal".into(),
+                solution_id: "sol_1".into(),
+                target_host_id: Some("local".into()),
+                target_agents: vec![],
+                install_sample_workflow: false,
+                api_base_url: None,
+            },
+        };
+        assert_eq!(install_local.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(!install_local.is_mcp_exposed());
     }
 }

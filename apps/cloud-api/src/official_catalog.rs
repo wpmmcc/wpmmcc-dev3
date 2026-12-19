@@ -30,6 +30,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use wpmmcc_protocol::{
+    IndustrySolutionItem, McpPlatformCatalogItem, OfficialCatalogSnapshotManifest,
+};
+
 use crate::{
     CloudError, CloudState,
     admin::{AdminRole, verify_admin_role},
@@ -119,47 +123,117 @@ pub fn init_sqlite_official_catalog_tables(conn: &Connection) -> rusqlite::Resul
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_official_skill_cat_state
-            ON official_skill_catalog (lifecycle_state, primary_category, kind);",
+            ON official_skill_catalog (lifecycle_state, primary_category, kind);
+        CREATE TABLE IF NOT EXISTS fade_catalog_review_v1 (
+            source TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            original_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            canonical_url TEXT,
+            disposition TEXT NOT NULL CHECK(disposition IN ('pending','duplicate','rejected')),
+            reason TEXT NOT NULL,
+            matched_source TEXT,
+            PRIMARY KEY(source, ordinal)
+        );
+        CREATE INDEX IF NOT EXISTS fade_catalog_review_status_v1
+            ON fade_catalog_review_v1(disposition, source);
+        CREATE TABLE IF NOT EXISTS official_industry_solutions (
+            solution_id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            industry_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            oss_project_ids_json TEXT NOT NULL DEFAULT '[]',
+            skill_ids_json TEXT NOT NULL DEFAULT '[]',
+            sample_workflow_json TEXT,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft', 'active', 'delisted')),
+            version TEXT NOT NULL DEFAULT '1.0.0',
+            updated_by TEXT NOT NULL DEFAULT 'system',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_official_industry_solutions_status
+            ON official_industry_solutions (status, industry_key);
+        CREATE TABLE IF NOT EXISTS official_mcp_connectors (
+            platform_id TEXT PRIMARY KEY,
+            region TEXT NOT NULL CHECK(region IN ('cn', 'global')),
+            display_name TEXT NOT NULL,
+            transport_priority TEXT NOT NULL CHECK(transport_priority IN ('official_remote_http', 'self_hosted_container')),
+            remote_mcp_url TEXT,
+            oauth_pkce_supported INTEGER NOT NULL DEFAULT 0,
+            container_image TEXT,
+            auth_kind TEXT NOT NULL,
+            capabilities_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_official_mcp_connectors_region
+            ON official_mcp_connectors (region, status);",
     )?;
     seed_curated_catalog_if_empty(conn)?;
     Ok(())
 }
 
-struct OssSeed {
-    id: i64,
-    name: &'static str,
-    url: &'static str,
-    homepage: &'static str,
-    primary: &'static str,
-    sub: &'static str,
-    sub_label: &'static str,
-    form: &'static str,
-    tier: &'static str,
-    preset: &'static str,
-    port: i64,
-    health: &'static str,
-    license: &'static str,
-    lang: &'static str,
-    stars: i64,
-    tags: &'static str,
-    desc: &'static str,
+pub(crate) struct OssSeed {
+    pub id: i64,
+    pub name: &'static str,
+    pub url: &'static str,
+    pub homepage: &'static str,
+    pub primary: &'static str,
+    pub sub: &'static str,
+    pub sub_label: &'static str,
+    pub form: &'static str,
+    pub tier: &'static str,
+    pub preset: &'static str,
+    pub port: i64,
+    pub health: &'static str,
+    pub license: &'static str,
+    pub lang: &'static str,
+    pub stars: i64,
+    pub tags: &'static str,
+    pub desc: &'static str,
 }
 
-struct SkillSeed {
-    id: &'static str,
-    slug: &'static str,
-    name: &'static str,
-    kind: &'static str,
-    tier: &'static str,
-    primary: &'static str,
-    sub: &'static str,
-    publisher: &'static str,
-    url: &'static str,
-    desc: &'static str,
-    install_cmd: &'static str,
+pub(crate) struct SkillSeed {
+    pub id: &'static str,
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub tier: &'static str,
+    pub primary: &'static str,
+    pub sub: &'static str,
+    pub publisher: &'static str,
+    pub url: &'static str,
+    pub desc: &'static str,
+    pub install_cmd: &'static str,
 }
 
-fn curated_oss_seeds() -> Vec<OssSeed> {
+pub(crate) struct IndustrySolutionSeed {
+    pub solution_id: &'static str,
+    pub slug: &'static str,
+    pub industry_key: &'static str,
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub oss_project_ids: &'static [&'static str],
+    pub skill_ids: &'static [&'static str],
+    pub sample_workflow_json: &'static str,
+    pub version: &'static str,
+}
+
+pub(crate) struct McpConnectorSeed {
+    pub platform_id: &'static str,
+    pub region: &'static str,
+    pub display_name: &'static str,
+    pub transport_priority: &'static str,
+    pub remote_mcp_url: Option<&'static str>,
+    pub oauth_pkce_supported: bool,
+    pub container_image: Option<&'static str>,
+    pub auth_kind: &'static str,
+    pub capabilities: &'static [&'static str],
+}
+
+pub(crate) fn curated_oss_seeds() -> Vec<OssSeed> {
     vec![
         OssSeed { id: 101, name: "langgenius/dify", url: "https://github.com/langgenius/dify", homepage: "https://dify.ai", primary: "ai-agents", sub: "agent-orchestration", sub_label: "智能体编排与 RAG 平台", form: "deployable_service", tier: "L1", preset: "web-fullstack", port: 3000, health: "/health", license: "Apache-2.0", lang: "TypeScript/Python", stars: 92000, tags: "agent,rag,workflow,docker-compose", desc: "开源 LLM 应用与 Agent 工作流开发运营平台，自带完整 Docker Compose 编排。" },
         OssSeed { id: 102, name: "ollama/ollama", url: "https://github.com/ollama/ollama", homepage: "https://ollama.com", primary: "ai-agents", sub: "llm-runtime", sub_label: "本地模型推理与网关", form: "deployable_service", tier: "L1", preset: "clean-linux", port: 11434, health: "/api/tags", license: "MIT", lang: "Go", stars: 125000, tags: "llm,inference,local-ai", desc: "本地与容器化运行 Llama、Qwen、DeepSeek、Gemma 等开源大模型的标准推理服务。" },
@@ -197,10 +271,35 @@ fn curated_oss_seeds() -> Vec<OssSeed> {
         OssSeed { id: 703, name: "BurntSushi/ripgrep", url: "https://github.com/BurntSushi/ripgrep", homepage: "https://github.com/BurntSushi/ripgrep", primary: "client-apps", sub: "desktop-tauri-electron", sub_label: "开发者极速 CLI 工具", form: "cli_desktop_tool", tier: "L2", preset: "rust-go", port: 0, health: "", license: "MIT", lang: "Rust", stars: 51000, tags: "cli,search,regex,agent-tool", desc: "AI 编程 Agent 标配的极速递归正则代码检索命令行工具 (`rg`)。" },
         OssSeed { id: 801, name: "home-assistant/core", url: "https://github.com/home-assistant/core", homepage: "https://www.home-assistant.io", primary: "hardware-iot", sub: "iot-home", sub_label: "物联网中枢与边缘网关", form: "deployable_service", tier: "L1", preset: "python-ai", port: 8123, health: "/manifest.json", license: "Apache-2.0", lang: "Python", stars: 78000, tags: "iot,smart-home,mqtt,automation", desc: "注重本地隐私的开源物联网设备接入、传感器遥测与自动化规则中枢。" },
         OssSeed { id: 802, name: "eclipse-mosquitto/mosquitto", url: "https://github.com/eclipse-mosquitto/mosquitto", homepage: "https://mosquitto.org", primary: "hardware-iot", sub: "embedded-firmware", sub_label: "MQTT 消息与嵌入式通信", form: "deployable_service", tier: "L1", preset: "clean-linux", port: 1883, health: "/", license: "EPL-2.0", lang: "C", stars: 9500, tags: "mqtt,iot,broker,edge", desc: "轻量级标准 MQTT v5.0 物联网消息代理服务，适用于边缘服务器与嵌入式设备遥测汇聚。" },
+        // Promoted from 27,458 OSS baseline for 18 Industry Solutions
+        OssSeed { id: 901, name: "saleor/saleor", url: "https://github.com/saleor/saleor", homepage: "https://saleor.io", primary: "web-content", sub: "commerce-retail", sub_label: "电商独立站与数字零售", form: "deployable_service", tier: "L2", preset: "python-ai", port: 8000, health: "/graphql/", license: "BSD-3-Clause", lang: "Python", stars: 23657, tags: "ecommerce,graphql,omnichannel,retail", desc: "高性能可组合开源无头电商核心引擎，支持多渠道订单、库存与定价。" },
+        OssSeed { id: 902, name: "opensourcepos/opensourcepos", url: "https://github.com/opensourcepos/opensourcepos", homepage: "https://opensourcepos.org", primary: "app-backend", sub: "crm-erp", sub_label: "门店收银与进销存", form: "deployable_service", tier: "L2", preset: "php-caddy", port: 8080, health: "/", license: "MIT", lang: "PHP", stars: 4552, tags: "pos,retail,restaurant,billing", desc: "开源 Web POS 收银与门店销售系统，覆盖点单结算、库存扣减与税务小票。" },
+        OssSeed { id: 903, name: "TomBursch/kitchenowl", url: "https://github.com/TomBursch/kitchenowl", homepage: "https://kitchenowl.org", primary: "app-backend", sub: "lowcode-internal", sub_label: "餐饮后厨与采购协同", form: "deployable_service", tier: "L1", preset: "python-ai", port: 8080, health: "/", license: "AGPL-3.0", lang: "Dart/Python", stars: 3928, tags: "kitchen,recipe,grocery,food", desc: "自托管餐饮采购清单、菜谱排期与原材料库存协同服务。" },
+        OssSeed { id: 904, name: "classroomio/classroomio", url: "https://github.com/classroomio/classroomio", homepage: "https://classroomio.com", primary: "web-content", sub: "docs-wiki", sub_label: "在线教学与教培 LMS", form: "deployable_service", tier: "L2", preset: "node-ts", port: 3000, health: "/", license: "AGPL-3.0", lang: "TypeScript", stars: 1757, tags: "lms,education,classroom,courses", desc: "开源 AI 原生教培学习管理系统，支持课程编排、作业批改与学员进度追踪。" },
+        OssSeed { id: 905, name: "informatici/openhospital", url: "https://github.com/informatici/openhospital", homepage: "https://www.open-hospital.org", primary: "app-backend", sub: "crm-erp", sub_label: "诊所病历与医疗信息系统", form: "deployable_service", tier: "L2", preset: "clean-linux", port: 8080, health: "/", license: "GPL-2.0", lang: "Java", stars: 644, tags: "healthcare,ehr,clinic,pharmacy", desc: "开源电子健康档案与门诊管理平台，覆盖挂号分诊、电子处方与药房库存。" },
+        OssSeed { id: 906, name: "calcom/cal.diy", url: "https://github.com/calcom/cal.diy", homepage: "https://cal.com", primary: "collab-office", sub: "im-meeting", sub_label: "智能预约与排班日历", form: "deployable_service", tier: "L2", preset: "web-fullstack", port: 3000, health: "/api/health", license: "AGPL-3.0", lang: "TypeScript", stars: 50787, tags: "scheduling,booking,appointments,calendar", desc: "可自托管的开源预约排班基础设施，适配门店预约、问诊排号与面试日程。" },
+        OssSeed { id: 907, name: "frappe/erpnext", url: "https://github.com/frappe/erpnext", homepage: "https://erpnext.com", primary: "app-backend", sub: "crm-erp", sub_label: "制造 MES 与企业 ERP", form: "deployable_service", tier: "L2", preset: "python-ai", port: 8000, health: "/api/method/ping", license: "GPL-3.0", lang: "Python", stars: 42123, tags: "erp,manufacturing,mes,bom,accounting", desc: "开源企业级 ERP 与制造执行套件，覆盖 BOM 工单、车间排产、仓储与财务。" },
+        OssSeed { id: 908, name: "sysadminsmedia/homebox", url: "https://github.com/sysadminsmedia/homebox", homepage: "https://homebox.software", primary: "app-backend", sub: "lowcode-internal", sub_label: "仓储资产与物资台账", form: "deployable_service", tier: "L1", preset: "rust-go", port: 7745, health: "/api/v1/status", license: "AGPL-3.0", lang: "Go", stars: 8103, tags: "inventory,warehouse,assets,qrcode", desc: "轻量高速仓储资产与货位物资台账系统，支持条码标签与快速出入库检索。" },
+        OssSeed { id: 909, name: "traccar/traccar", url: "https://github.com/traccar/traccar", homepage: "https://www.traccar.org", primary: "hardware-iot", sub: "iot-home", sub_label: "车队调度与 GPS 遥测", form: "deployable_service", tier: "L2", preset: "clean-linux", port: 8082, health: "/api/server", license: "Apache-2.0", lang: "Java", stars: 8314, tags: "gps,fleet,logistics,tracking,automotive", desc: "开源实时 GPS 车辆定位、物流运输轨迹与车队维保告警平台。" },
+        OssSeed { id: 910, name: "akaunting/akaunting", url: "https://github.com/akaunting/akaunting", homepage: "https://akaunting.com", primary: "app-backend", sub: "crm-erp", sub_label: "中小企业财务记账", form: "deployable_service", tier: "L2", preset: "php-caddy", port: 8080, health: "/", license: "GPL-3.0", lang: "PHP", stars: 10378, tags: "accounting,finance,smb,tax,ledger", desc: "面向中小企业的开源在线财务会计平台，提供总账、应收应付、税务与多币种报表。" },
+        OssSeed { id: 911, name: "invoiceninja/invoiceninja", url: "https://github.com/invoiceninja/invoiceninja", homepage: "https://invoiceninja.com", primary: "app-backend", sub: "crm-erp", sub_label: "发票开具与报价收款", form: "deployable_service", tier: "L1", preset: "php-caddy", port: 8080, health: "/api/v1/ping", license: "Elastic-2.0", lang: "PHP", stars: 10695, tags: "invoice,billing,quotes,payments", desc: "开源专业报价单、周期账单与发票自动化对账平台。" },
+        OssSeed { id: 912, name: "docusealco/docuseal", url: "https://github.com/docusealco/docuseal", homepage: "https://www.docuseal.com", primary: "collab-office", sub: "doc-office", sub_label: "电子合同签署与法务归档", form: "deployable_service", tier: "L1", preset: "clean-linux", port: 3000, health: "/health", license: "AGPL-3.0", lang: "Ruby", stars: 19328, tags: "esignature,contracts,legal,pdf", desc: "开源电子合同模板编辑、多方签署审批与防篡改归档平台。" },
+        OssSeed { id: 913, name: "etewiah/property_web_builder", url: "https://github.com/etewiah/property_web_builder", homepage: "https://propertywebbuilder.com", primary: "web-content", sub: "cms-portal", sub_label: "房产展示与物业门户", form: "deployable_service", tier: "L2", preset: "clean-linux", port: 3000, health: "/", license: "MIT", lang: "Ruby", stars: 653, tags: "real-estate,property,listings,portal", desc: "开源房源展示、租赁检索与物业信息发布门户引擎。" },
+        OssSeed { id: 914, name: "frappe/hrms", url: "https://github.com/frappe/hrms", homepage: "https://frappehr.com", primary: "app-backend", sub: "crm-erp", sub_label: "人力资源、考勤与薪酬", form: "deployable_service", tier: "L2", preset: "python-ai", port: 8000, health: "/api/method/ping", license: "GPL-3.0", lang: "Python", stars: 9252, tags: "hrms,payroll,recruiting,attendance", desc: "开源人力资源与薪酬管理套件，涵盖招聘面试、排班考勤、绩效与发薪。" },
+        OssSeed { id: 915, name: "gitroomhq/postiz-app", url: "https://github.com/gitroomhq/postiz-app", homepage: "https://postiz.com", primary: "web-content", sub: "cms-portal", sub_label: "多平台社媒内容分发", form: "deployable_service", tier: "L1", preset: "web-fullstack", port: 5000, health: "/api/health", license: "AGPL-3.0", lang: "TypeScript", stars: 43664, tags: "marketing,social-media,content,scheduling", desc: "AI 驱动的开源全媒体排期发布、素材协同与投放数据追踪平台。" },
+        OssSeed { id: 916, name: "knadh/listmonk", url: "https://github.com/knadh/listmonk", homepage: "https://listmonk.app", primary: "web-content", sub: "cms-portal", sub_label: "邮件订阅与自动化触达", form: "deployable_service", tier: "L1", preset: "rust-go", port: 9000, health: "/health", license: "AGPL-3.0", lang: "Go", stars: 24678, tags: "newsletter,email-marketing,campaigns", desc: "Go 编写的高性能自托管 EDM 邮件群发、用户分群与转化统计平台。" },
+        OssSeed { id: 917, name: "chatwoot/chatwoot", url: "https://github.com/chatwoot/chatwoot", homepage: "https://www.chatwoot.com", primary: "collab-office", sub: "im-meeting", sub_label: "全渠道在线客服工作台", form: "deployable_service", tier: "L1", preset: "web-fullstack", port: 3000, health: "/api", license: "MIT", lang: "Ruby", stars: 41365, tags: "support,live-chat,helpdesk,omnichannel", desc: "开源全渠道客户支持工作台，整合网页对话、邮件、社媒消息与 AI 自动分流。" },
+        OssSeed { id: 918, name: "zammad/zammad", url: "https://github.com/zammad/zammad", homepage: "https://zammad.org", primary: "collab-office", sub: "project-issue", sub_label: "SLA 工单与售后支持", form: "deployable_service", tier: "L2", preset: "clean-linux", port: 8080, health: "/api/v1/monitoring/health_check", license: "AGPL-3.0", lang: "Ruby", stars: 6198, tags: "ticketing,helpdesk,sla,support", desc: "企业级开源工单流转、SLA 时效升级与客服知识库系统。" },
+        OssSeed { id: 919, name: "apache/superset", url: "https://github.com/apache/superset", homepage: "https://superset.apache.org", primary: "data-bi", sub: "bi-analytics", sub_label: "企业级大数据 BI 平台", form: "deployable_service", tier: "L2", preset: "python-ai", port: 8088, health: "/health", license: "Apache-2.0", lang: "Python", stars: 75909, tags: "bi,superset,charts,sql-lab,analytics", desc: "Apache 顶级开源数据探索与企业级 BI 仪表盘平台，内置 SQL Lab。" },
+        OssSeed { id: 920, name: "Qloapps/QloApps", url: "https://github.com/Qloapps/QloApps", homepage: "https://qloapps.com", primary: "web-content", sub: "commerce-retail", sub_label: "酒店预订与房态 PMS", form: "deployable_service", tier: "L2", preset: "php-caddy", port: 8080, health: "/", license: "OSL-3.0", lang: "PHP", stars: 14625, tags: "hotel,pms,hospitality,booking", desc: "开源酒店官网直销预订引擎与多门店房态 PMS 管理系统。" },
+        OssSeed { id: 921, name: "discourse/discourse", url: "https://github.com/discourse/discourse", homepage: "https://www.discourse.org", primary: "collab-office", sub: "im-meeting", sub_label: "社区议事与公共门户", form: "deployable_service", tier: "L1", preset: "web-fullstack", port: 3000, health: "/srv/status", license: "GPL-2.0", lang: "Ruby", stars: 48187, tags: "community,forum,civic,governance", desc: "现代化开源社区讨论、公开征集与成员治理门户平台。" },
+        OssSeed { id: 922, name: "farmOS/farmOS", url: "https://github.com/farmOS/farmOS", homepage: "https://farmos.org", primary: "hardware-iot", sub: "iot-home", sub_label: "智慧农业与农场台账", form: "deployable_service", tier: "L2", preset: "php-caddy", port: 8080, health: "/", license: "GPL-2.0", lang: "PHP", stars: 1400, tags: "agriculture,farm,sensors,iot", desc: "开源农业种植、地块测绘、农事作业日志与传感器数据管理平台。" },
+        OssSeed { id: 923, name: "pterodactyl/panel", url: "https://github.com/pterodactyl/panel", homepage: "https://pterodactyl.io", primary: "automation-ops", sub: "cicd-devops", sub_label: "游戏联机服编排面板", form: "deployable_service", tier: "L1", preset: "php-caddy", port: 8080, health: "/", license: "MIT", lang: "PHP", stars: 9602, tags: "gaming,game-server,docker,panel", desc: "基于隔离容器架构的开源游戏联机服务端管理、配额监控与控制台面板。" },
+        OssSeed { id: 924, name: "directus/directus", url: "https://github.com/directus/directus", homepage: "https://directus.io", primary: "app-backend", sub: "baas-auth", sub_label: "无头数据底座与运营后台", form: "deployable_service", tier: "L1", preset: "node-ts", port: 8055, health: "/server/health", license: "BSL-1.1", lang: "TypeScript", stars: 39005, tags: "headless-cms,data-studio,api,flows", desc: "将任意 SQL 数据库即时转化为可视化运营后台、工作流与 REST/GraphQL API。" },
     ]
 }
 
-fn curated_skill_seeds() -> Vec<SkillSeed> {
+pub(crate) fn curated_skill_seeds() -> Vec<SkillSeed> {
     vec![
         SkillSeed { id: "sk_wpmmcc_workflow", slug: "wpmmcc-workflow", name: "wpmmcc 标准项目协同工作流 (SKILL.md)", kind: "skill_md", tier: "official_vendor", primary: "ai-agents", sub: "coding-assistant", publisher: "wpmmcc Official", url: "https://github.com/anthropics/skills", desc: "标准本地协同规约：先读取项目 Brief、规格与看板，严格在 L0–L2 MCP 边界内开发并提交审查。", install_cmd: "wpmmcc-dev skill import --skill-id wpmmcc-workflow --scope project" },
         SkillSeed { id: "sk_wpmmcc_spec_elicit", slug: "wpmmcc-spec-elicit", name: "需求澄清与架构规格收敛技能 (SKILL.md)", kind: "skill_md", tier: "official_vendor", primary: "ai-agents", sub: "coding-assistant", publisher: "wpmmcc Official", url: "https://github.com/anthropics/skills", desc: "通过结构化决策收件箱澄清边界条件、权限矩阵与验收标准后再进入编码。", install_cmd: "wpmmcc-dev skill import --skill-id wpmmcc-spec-elicit --scope project" },
@@ -229,6 +328,694 @@ fn curated_skill_seeds() -> Vec<SkillSeed> {
     ]
 }
 
+pub(crate) fn curated_industry_solutions() -> Vec<IndustrySolutionSeed> {
+    vec![
+        IndustrySolutionSeed {
+            solution_id: "sol_ecommerce_retail",
+            slug: "ecommerce-retail",
+            industry_key: "ecommerce-retail",
+            name: "电商零售全渠道套件",
+            summary: "覆盖独立站电商交易、商品库存、财务支付核对与销售 BI 看板的一站式开源零售方案。",
+            oss_project_ids: &["203", "901", "401", "501"],
+            skill_ids: &["mcp_stripe_official", "sk_anthropic_xlsx", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"电商订单对账与异常通知","triggers":["webhook"],"nodes":["medusa","stripe_mcp","metabase","n8n"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_food_local_life",
+            slug: "food-local-life",
+            industry_key: "food-local-life",
+            name: "餐饮与本地生活门店运营套件",
+            summary: "整合门店 POS 收银点单、后厨采购备料、到店预约排位与自动化对账工作流。",
+            oss_project_ids: &["902", "903", "906", "501"],
+            skill_ids: &["mcp_stripe_official", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"每日打烊备货与营收汇总","triggers":["cron"],"nodes":["opensourcepos","kitchenowl","sqlite_mcp","n8n"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_education_training",
+            slug: "education-training",
+            industry_key: "education-training",
+            name: "教育培训与 AI 教学实训套件",
+            summary: "结合开源 LMS 课程学习平台、RAG 教材知识库、教案文档协作与约课排期服务。",
+            oss_project_ids: &["904", "601", "104", "906"],
+            skill_ids: &["sk_anthropic_pdf", "sk_anthropic_docx", "mcp_official_memory"],
+            sample_workflow_json: r#"{"name":"课件解析入库与学员答疑","triggers":["manual"],"nodes":["classroomio","ragflow","outline","pdf_skill"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_healthcare_clinic",
+            slug: "healthcare-clinic",
+            industry_key: "healthcare-clinic",
+            name: "医疗健康与诊所数字化套件",
+            summary: "提供诊所电子病历、患者分时段预约挂号、医学指南检索与报告 PDF 归档能力。",
+            oss_project_ids: &["905", "906", "104", "604"],
+            skill_ids: &["sk_anthropic_pdf", "sk_openai_sec_audit", "mcp_official_postgres"],
+            sample_workflow_json: r#"{"name":"患者随访预约与病历归档","triggers":["webhook"],"nodes":["openhospital","cal_diy","stirling_pdf","postgres_mcp"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_manufacturing_mes",
+            slug: "manufacturing-mes",
+            industry_key: "manufacturing-mes",
+            name: "制造与工厂 MES 生产协同套件",
+            summary: "打通 BOM 生产工单、车间设备 MQTT 遥测采集、产能监控大盘与企业 ERP 台账。",
+            oss_project_ids: &["907", "302", "802", "503"],
+            skill_ids: &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"产线设备告警与工单联动","triggers":["mqtt"],"nodes":["mosquitto","erpnext","grafana","postgres_mcp"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_logistics_warehousing",
+            slug: "logistics-warehousing",
+            industry_key: "logistics-warehousing",
+            name: "物流仓储与车队追踪套件",
+            summary: "集成库位物资条码台账、车队 GPS 实时轨迹、多维运单后台与自动化异常派单。",
+            oss_project_ids: &["908", "909", "304", "501"],
+            skill_ids: &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"入库盘点与运输延迟预警","triggers":["cron"],"nodes":["homebox","traccar","nocodb","n8n"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_finance_smb_erp",
+            slug: "finance-smb-erp",
+            industry_key: "finance-smb-erp",
+            name: "财务会计与中小企业 ERP 套件",
+            summary: "覆盖企业总账会计、发票报价收款、进销存 ERP 与经营现金流 BI 报表分析。",
+            oss_project_ids: &["910", "911", "302", "401"],
+            skill_ids: &["sk_anthropic_xlsx", "sk_anthropic_pdf", "mcp_stripe_official"],
+            sample_workflow_json: r#"{"name":"月度发票核销与财务报表导出","triggers":["cron"],"nodes":["akaunting","invoiceninja","metabase","xlsx_skill"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_legal_contracts",
+            slug: "legal-contracts",
+            industry_key: "legal-contracts",
+            name: "法律合规与电子合同审签套件",
+            summary: "提供电子合同签署、PDF 拆合OCR、法规条款 RAG 比对与法务知识沉淀库。",
+            oss_project_ids: &["912", "604", "104", "601"],
+            skill_ids: &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
+            sample_workflow_json: r#"{"name":"合同条款风险预审与归档签署","triggers":["manual"],"nodes":["ragflow","docuseal","stirling_pdf","docx_skill"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_real_estate_property",
+            slug: "real-estate-property",
+            industry_key: "real-estate-property",
+            name: "房地产经纪与物业管理套件",
+            summary: "结合房源展示门户、客户跟进 CRM、物业工单多维表格与租约电子签署。",
+            oss_project_ids: &["913", "301", "304", "912"],
+            skill_ids: &["sk_anthropic_pdf", "sk_anthropic_frontend_design", "mcp_official_postgres"],
+            sample_workflow_json: r#"{"name":"看房线索入库与租约自动生成","triggers":["webhook"],"nodes":["property_web_builder","twenty","docuseal","nocodb"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_hr_recruiting",
+            slug: "hr-recruiting",
+            industry_key: "hr-recruiting",
+            name: "人力资源、招聘与薪酬套件",
+            summary: "打通招聘流程与考勤薪酬 HRMS、面试预约排期、员工手册 Wiki 与花名册台账。",
+            oss_project_ids: &["914", "906", "601", "304"],
+            skill_ids: &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_anthropic_xlsx"],
+            sample_workflow_json: r#"{"name":"候选人面试排期与入职档案归档","triggers":["webhook"],"nodes":["hrms","cal_diy","outline","nocodb"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_marketing_content",
+            slug: "marketing-content",
+            industry_key: "marketing-content",
+            name: "市场营销与全媒体内容增长套件",
+            summary: "整合社媒多渠道定时分发、EDM 邮件订阅触达、内容博客 CMS 与自动化拉新编排。",
+            oss_project_ids: &["915", "916", "202", "501"],
+            skill_ids: &["sk_anthropic_frontend_design", "mcp_official_fetch", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"内容发布与订阅周报自动投递","triggers":["cron"],"nodes":["ghost","postiz","listmonk","n8n"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_support_ticketing",
+            slug: "support-ticketing",
+            industry_key: "support-ticketing",
+            name: "全渠道智能客服与工单协同套件",
+            summary: "结合全渠道即时客服、SLA 工单升级流转、Dify AI 问答机器人与研发缺陷看板。",
+            oss_project_ids: &["917", "918", "101", "602"],
+            skill_ids: &["mcp_official_memory", "mcp_official_fetch", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"客服会话 AI 分类与工单转研发","triggers":["webhook"],"nodes":["chatwoot","dify","zammad","plane"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_data_analytics_bi",
+            slug: "data-analytics-bi",
+            industry_key: "data-analytics-bi",
+            name: "企业级数据分析、数据湖与 BI 套件",
+            summary: "集成 Apache Superset 与 Metabase 双 BI 引擎、PostgreSQL 数据仓、MinIO 对象存储与 Qdrant 向量库。",
+            oss_project_ids: &["919", "401", "403", "404", "406"],
+            skill_ids: &["mcp_official_postgres", "mcp_official_sqlite", "sk_anthropic_xlsx"],
+            sample_workflow_json: r#"{"name":"数据指标巡检与 BI 周报生成","triggers":["cron"],"nodes":["postgres","superset","metabase","xlsx_skill"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_hospitality_travel",
+            slug: "hospitality-travel",
+            industry_key: "hospitality-travel",
+            name: "酒店民宿与文旅预订运营套件",
+            summary: "提供酒店房态预订 PMS、行程预约日历、会员客户 CRM 与订单确认自动化流程。",
+            oss_project_ids: &["920", "906", "301", "501"],
+            skill_ids: &["mcp_stripe_official", "sk_anthropic_frontend_design", "mcp_official_fetch"],
+            sample_workflow_json: r#"{"name":"客房预订确认与会员回访","triggers":["webhook"],"nodes":["qloapps","cal_diy","twenty","n8n"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_gov_nonprofit_community",
+            slug: "gov-nonprofit-community",
+            industry_key: "gov-nonprofit-community",
+            name: "政务公开、非营利组织与社区治理套件",
+            summary: "包含公共议事社区论坛、政策知识库、私有化即时协同与无头政务信息发布底座。",
+            oss_project_ids: &["921", "601", "603", "924"],
+            skill_ids: &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
+            sample_workflow_json: r#"{"name":"社区提案汇总与公开文档发布","triggers":["manual"],"nodes":["discourse","directus","outline","rocketchat"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_agriculture",
+            slug: "agriculture",
+            industry_key: "agriculture",
+            name: "智慧农业与大棚物联网监测套件",
+            summary: "整合 farmOS 农事种植台账、温室传感器控制中枢、MQTT 边缘通信与墒情监控看板。",
+            oss_project_ids: &["922", "801", "802", "503"],
+            skill_ids: &["sk_anthropic_xlsx", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"土壤温湿度异常告警与农事记录","triggers":["mqtt"],"nodes":["mosquitto","home_assistant","farmos","grafana"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_gaming_entertainment",
+            slug: "gaming-entertainment",
+            industry_key: "gaming-entertainment",
+            name: "游戏联机服务与数字娱乐运营套件",
+            summary: "覆盖容器化游戏联机服编排面板、Redis 排行榜缓存、实时负载监控与玩家社群频道。",
+            oss_project_ids: &["923", "402", "503", "603"],
+            skill_ids: &["mcp_cloudflare_remote", "mcp_sentry_remote", "sk_anthropic_webapp_testing"],
+            sample_workflow_json: r#"{"name":"游戏节点压测告警与社群公告","triggers":["webhook"],"nodes":["pterodactyl","redis","grafana","rocketchat"]}"#,
+            version: "1.0.0",
+        },
+        IndustrySolutionSeed {
+            solution_id: "sol_automotive_service",
+            slug: "automotive-service",
+            industry_key: "automotive-service",
+            name: "汽车维保门店与车联网服务套件",
+            summary: "打通车辆轨迹与维保提醒、到店保养预约、车主 CRM 档案与门店配件收银结算。",
+            oss_project_ids: &["909", "906", "301", "902"],
+            skill_ids: &["mcp_official_postgres", "sk_anthropic_pdf", "sk_wpmmcc_workflow"],
+            sample_workflow_json: r#"{"name":"里程保养触发预约与工单结算","triggers":["webhook"],"nodes":["traccar","cal_diy","twenty","opensourcepos"]}"#,
+            version: "1.0.0",
+        },
+    ]
+}
+
+pub(crate) fn curated_mcp_connectors() -> Vec<McpConnectorSeed> {
+    vec![
+        // CN 18 Platforms (Decision #7)
+        McpConnectorSeed {
+            platform_id: "feishu",
+            region: "cn",
+            display_name: "飞书 (Feishu / Lark)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://open.feishu.cn/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["read_docs", "send_message", "bitable_query", "calendar_events"],
+        },
+        McpConnectorSeed {
+            platform_id: "dingding",
+            region: "cn",
+            display_name: "钉钉 (DingTalk)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.dingtalk.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["send_message", "read_docs", "approval_status", "contacts_read"],
+        },
+        McpConnectorSeed {
+            platform_id: "wecom",
+            region: "cn",
+            display_name: "企业微信 (WeCom)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-wecom:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["send_message", "wedoc_read", "approval_list", "customer_kf"],
+        },
+        McpConnectorSeed {
+            platform_id: "wechat-mp",
+            region: "cn",
+            display_name: "微信公众号/小程序 (WeChat MP)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-wechat-mp:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["draft_article", "publish_notice", "user_tags", "miniprogram_stats"],
+        },
+        McpConnectorSeed {
+            platform_id: "aliyun",
+            region: "cn",
+            display_name: "阿里云 (Alibaba Cloud)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.aliyun.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "api_key",
+            capabilities: &["ecs_describe", "oss_buckets", "rds_metrics", "dns_records"],
+        },
+        McpConnectorSeed {
+            platform_id: "tencent-cloud",
+            region: "cn",
+            display_name: "腾讯云 (Tencent Cloud)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.cloud.tencent.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "api_key",
+            capabilities: &["cvm_list", "cos_buckets", "lighthouse_status", "cls_logs"],
+        },
+        McpConnectorSeed {
+            platform_id: "huawei-cloud",
+            region: "cn",
+            display_name: "华为云 (Huawei Cloud)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-huawei-cloud:1.0.0"),
+            auth_kind: "api_key",
+            capabilities: &["ecs_list", "obs_buckets", "cce_clusters", "vpc_status"],
+        },
+        McpConnectorSeed {
+            platform_id: "amap",
+            region: "cn",
+            display_name: "高德地图 (Amap)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.amap.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "api_key",
+            capabilities: &["geocode", "poi_search", "route_planning", "weather_query"],
+        },
+        McpConnectorSeed {
+            platform_id: "baidu-maps",
+            region: "cn",
+            display_name: "百度地图 (Baidu Maps)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.map.baidu.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "api_key",
+            capabilities: &["geocode", "place_search", "direction_matrix", "ip_location"],
+        },
+        McpConnectorSeed {
+            platform_id: "alipay",
+            region: "cn",
+            display_name: "支付宝开放平台 (Alipay)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.alipay.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "app_credentials",
+            capabilities: &["trade_query", "bill_download", "refund_audit", "merchant_info"],
+        },
+        McpConnectorSeed {
+            platform_id: "youzan",
+            region: "cn",
+            display_name: "有赞 (Youzan)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-youzan:1.0.0"),
+            auth_kind: "bearer_token",
+            capabilities: &["orders_list", "products_sync", "member_points", "refund_query"],
+        },
+        McpConnectorSeed {
+            platform_id: "kingdee",
+            region: "cn",
+            display_name: "金蝶云 (Kingdee Cloud)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-kingdee:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["voucher_query", "inventory_stock", "ar_ap_ledger", "sales_orders"],
+        },
+        McpConnectorSeed {
+            platform_id: "yuque",
+            region: "cn",
+            display_name: "语雀 (Yuque)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://www.yuque.com/mcp"),
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: "bearer_token",
+            capabilities: &["repos_list", "doc_read", "doc_upsert", "search_knowledge"],
+        },
+        McpConnectorSeed {
+            platform_id: "tencent-docs",
+            region: "cn",
+            display_name: "腾讯文档 (Tencent Docs)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-tencent-docs:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["sheet_read", "doc_search", "smartsheet_rows", "export_pdf"],
+        },
+        McpConnectorSeed {
+            platform_id: "yonyou",
+            region: "cn",
+            display_name: "用友开放平台 (Yonyou YonBIP)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-yonyou:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["erp_vouchers", "staff_directory", "purchase_orders", "warehouse_io"],
+        },
+        McpConnectorSeed {
+            platform_id: "douyin-open",
+            region: "cn",
+            display_name: "抖音开放平台 (Douyin Open)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-douyin-open:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["video_analytics", "comment_list", "shop_orders", "poi_verify"],
+        },
+        McpConnectorSeed {
+            platform_id: "xiaohongshu",
+            region: "cn",
+            display_name: "小红书开放平台 (Xiaohongshu)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-xiaohongshu:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["notes_metrics", "ark_orders", "ad_reports", "comment_reply"],
+        },
+        McpConnectorSeed {
+            platform_id: "jd-taobao-open",
+            region: "cn",
+            display_name: "京东/淘宝开放平台 (JD & Taobao Open)",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-jd-taobao-open:1.0.0"),
+            auth_kind: "app_credentials",
+            capabilities: &["trade_orders", "sku_inventory", "logistics_trace", "after_sale"],
+        },
+        // Global 21 Platforms (Decision #7)
+        McpConnectorSeed {
+            platform_id: "github",
+            region: "global",
+            display_name: "GitHub",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://api.githubcopilot.com/mcp/"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["repos_search", "issues_pr", "actions_runs", "code_scanning"],
+        },
+        McpConnectorSeed {
+            platform_id: "gitlab",
+            region: "global",
+            display_name: "GitLab",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-gitlab:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["merge_requests", "issues_list", "pipelines_status", "repo_files"],
+        },
+        McpConnectorSeed {
+            platform_id: "slack",
+            region: "global",
+            display_name: "Slack",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.slack.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["channels_list", "post_message", "search_messages", "thread_replies"],
+        },
+        McpConnectorSeed {
+            platform_id: "notion",
+            region: "global",
+            display_name: "Notion",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.notion.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["search_pages", "database_query", "page_create", "comments_list"],
+        },
+        McpConnectorSeed {
+            platform_id: "google-workspace",
+            region: "global",
+            display_name: "Google Workspace",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-google-workspace:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["gmail_search", "drive_files", "calendar_events", "sheets_read"],
+        },
+        McpConnectorSeed {
+            platform_id: "microsoft-365",
+            region: "global",
+            display_name: "Microsoft 365",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-microsoft-365:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["outlook_mail", "onedrive_files", "teams_chat", "calendar_events"],
+        },
+        McpConnectorSeed {
+            platform_id: "atlassian",
+            region: "global",
+            display_name: "Atlassian (Jira & Confluence)",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.atlassian.com/v1/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["jira_jql", "jira_issue_update", "confluence_search", "page_read"],
+        },
+        McpConnectorSeed {
+            platform_id: "linear",
+            region: "global",
+            display_name: "Linear",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.linear.app/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["issues_search", "issue_create", "cycles_list", "project_status"],
+        },
+        McpConnectorSeed {
+            platform_id: "figma",
+            region: "global",
+            display_name: "Figma",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.figma.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["design_context", "variables_read", "components_inspect", "comments_list"],
+        },
+        McpConnectorSeed {
+            platform_id: "stripe",
+            region: "global",
+            display_name: "Stripe",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.stripe.com"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["customers_list", "invoices_query", "payments_audit", "subscriptions"],
+        },
+        McpConnectorSeed {
+            platform_id: "shopify",
+            region: "global",
+            display_name: "Shopify",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-shopify:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["orders_query", "products_catalog", "inventory_levels", "fulfillments"],
+        },
+        McpConnectorSeed {
+            platform_id: "salesforce",
+            region: "global",
+            display_name: "Salesforce",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-salesforce:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["soql_query", "accounts_leads", "opportunities", "cases_support"],
+        },
+        McpConnectorSeed {
+            platform_id: "hubspot",
+            region: "global",
+            display_name: "HubSpot",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.hubspot.com"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["crm_contacts", "deals_pipeline", "tickets_list", "engagements"],
+        },
+        McpConnectorSeed {
+            platform_id: "airtable",
+            region: "global",
+            display_name: "Airtable",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-airtable:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["bases_list", "records_query", "record_upsert", "schema_inspect"],
+        },
+        McpConnectorSeed {
+            platform_id: "cloudflare",
+            region: "global",
+            display_name: "Cloudflare",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://observability.mcp.cloudflare.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["workers_logs", "dns_zones", "kv_namespaces", "r2_buckets"],
+        },
+        McpConnectorSeed {
+            platform_id: "sentry",
+            region: "global",
+            display_name: "Sentry",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.sentry.dev/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["issues_list", "event_stacktrace", "releases_health", "issue_triage"],
+        },
+        McpConnectorSeed {
+            platform_id: "discord",
+            region: "global",
+            display_name: "Discord",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-discord:1.0.0"),
+            auth_kind: "bearer_token",
+            capabilities: &["guilds_list", "channels_read", "send_message", "threads_manage"],
+        },
+        McpConnectorSeed {
+            platform_id: "telegram",
+            region: "global",
+            display_name: "Telegram",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: Some("ghcr.io/wpmmcc/mcp-telegram:1.0.0"),
+            auth_kind: "bearer_token",
+            capabilities: &["send_message", "updates_poll", "chat_info", "inline_reply"],
+        },
+        McpConnectorSeed {
+            platform_id: "supabase",
+            region: "global",
+            display_name: "Supabase",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.supabase.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["sql_query", "migrations_list", "edge_functions", "logs_inspect"],
+        },
+        McpConnectorSeed {
+            platform_id: "zendesk",
+            region: "global",
+            display_name: "Zendesk",
+            transport_priority: "self_hosted_container",
+            remote_mcp_url: None,
+            oauth_pkce_supported: true,
+            container_image: Some("ghcr.io/wpmmcc/mcp-zendesk:1.0.0"),
+            auth_kind: "oauth2_pkce",
+            capabilities: &["tickets_search", "ticket_comment", "users_lookup", "macros_list"],
+        },
+        McpConnectorSeed {
+            platform_id: "paypal",
+            region: "global",
+            display_name: "PayPal",
+            transport_priority: "official_remote_http",
+            remote_mcp_url: Some("https://mcp.paypal.com/mcp"),
+            oauth_pkce_supported: true,
+            container_image: None,
+            auth_kind: "oauth2_pkce",
+            capabilities: &["orders_status", "invoices_list", "transactions_audit", "disputes_read"],
+        },
+    ]
+}
+
+pub(crate) fn insert_sqlite_oss_seed(
+    conn: &Connection,
+    s: &OssSeed,
+    now: &str,
+    ignore_conflict: bool,
+) -> rusqlite::Result<()> {
+    let slug = s.name.to_ascii_lowercase().replace('/', "-");
+    let cat_label = primary_category_label(s.primary);
+    let verb = if ignore_conflict {
+        "INSERT OR IGNORE"
+    } else {
+        "INSERT"
+    };
+    let sql = format!(
+        "{verb} INTO official_oss_catalog (
+            id, slug, name, url, homepage, primary_category, subcategory,
+            category_label, subcategory_label, delivery_form, tier,
+            recommended_preset, default_port, health_path, license, lang,
+            stars, tags, description, status, updated_by, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'active', 'official_seed', ?20)"
+    );
+    conn.execute(
+        &sql,
+        params![
+            s.id,
+            slug,
+            s.name,
+            s.url,
+            s.homepage,
+            s.primary,
+            s.sub,
+            cat_label,
+            s.sub_label,
+            s.form,
+            s.tier,
+            s.preset,
+            s.port,
+            s.health,
+            s.license,
+            s.lang,
+            s.stars,
+            s.tags,
+            s.desc,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
 fn seed_curated_catalog_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -240,38 +1027,7 @@ fn seed_curated_catalog_if_empty(conn: &Connection) -> rusqlite::Result<()> {
     let oss_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM official_oss_catalog", [], |r| r.get(0))?;
     if oss_cnt == 0 {
         for s in curated_oss_seeds() {
-            let slug = s.name.to_ascii_lowercase().replace('/', "-");
-            let cat_label = primary_category_label(s.primary);
-            conn.execute(
-                "INSERT INTO official_oss_catalog (
-                    id, slug, name, url, homepage, primary_category, subcategory,
-                    category_label, subcategory_label, delivery_form, tier,
-                    recommended_preset, default_port, health_path, license, lang,
-                    stars, tags, description, status, updated_by, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 'active', 'official_seed', ?20)",
-                params![
-                    s.id,
-                    slug,
-                    s.name,
-                    s.url,
-                    s.homepage,
-                    s.primary,
-                    s.sub,
-                    cat_label,
-                    s.sub_label,
-                    s.form,
-                    s.tier,
-                    s.preset,
-                    s.port,
-                    s.health,
-                    s.license,
-                    s.lang,
-                    s.stars,
-                    s.tags,
-                    s.desc,
-                    now
-                ],
-            )?;
+            insert_sqlite_oss_seed(conn, &s, &now, false)?;
         }
     }
 
@@ -321,10 +1077,70 @@ fn seed_curated_catalog_if_empty(conn: &Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
+
+    let sol_cnt: i64 =
+        conn.query_row("SELECT COUNT(*) FROM official_industry_solutions", [], |r| r.get(0))?;
+    if sol_cnt == 0 {
+        if oss_cnt > 0 {
+            for s in curated_oss_seeds() {
+                insert_sqlite_oss_seed(conn, &s, &now, true)?;
+            }
+        }
+        for sol in curated_industry_solutions() {
+            let oss_json = serde_json::to_string(sol.oss_project_ids).unwrap_or_else(|_| "[]".into());
+            let sk_json = serde_json::to_string(sol.skill_ids).unwrap_or_else(|_| "[]".into());
+            conn.execute(
+                "INSERT OR IGNORE INTO official_industry_solutions (
+                    solution_id, slug, industry_key, name, summary,
+                    oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                    status, version, updated_by, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, 'official_seed', ?10)",
+                params![
+                    sol.solution_id,
+                    sol.slug,
+                    sol.industry_key,
+                    sol.name,
+                    sol.summary,
+                    oss_json,
+                    sk_json,
+                    sol.sample_workflow_json,
+                    sol.version,
+                    now
+                ],
+            )?;
+        }
+    }
+
+    let mcp_cnt: i64 =
+        conn.query_row("SELECT COUNT(*) FROM official_mcp_connectors", [], |r| r.get(0))?;
+    if mcp_cnt == 0 {
+        for m in curated_mcp_connectors() {
+            let caps_json = serde_json::to_string(m.capabilities).unwrap_or_else(|_| "[]".into());
+            conn.execute(
+                "INSERT OR IGNORE INTO official_mcp_connectors (
+                    platform_id, region, display_name, transport_priority,
+                    remote_mcp_url, oauth_pkce_supported, container_image,
+                    auth_kind, capabilities_json, status, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10)",
+                params![
+                    m.platform_id,
+                    m.region,
+                    m.display_name,
+                    m.transport_priority,
+                    m.remote_mcp_url,
+                    i64::from(m.oauth_pkce_supported),
+                    m.container_image,
+                    m.auth_kind,
+                    caps_json,
+                    now
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 
-fn bump_catalog_sequence(conn: &Connection) -> Result<(String, u64, String), CloudError> {
+pub(crate) fn bump_catalog_sequence(conn: &Connection) -> Result<(String, u64, String), CloudError> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "UPDATE official_catalog_meta SET sequence = sequence + 1, updated_at = ?1 WHERE singleton_id = 1",
@@ -345,6 +1161,42 @@ fn read_catalog_meta(conn: &Connection) -> Result<(String, u64, String), CloudEr
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok((row.0, row.1.max(1) as u64, row.2))
+}
+
+pub fn verify_oss_anti_poisoning(
+    name: &str,
+    url: &str,
+    description: &str,
+) -> Result<(), CloudError> {
+    let u = url.trim();
+    if !u.starts_with("https://") {
+        return Err(CloudError::BadRequest(
+            "开源项目仓库地址必须为真实有效的 https:// 地址".into(),
+        ));
+    }
+    if name.trim().is_empty() || description.trim().is_empty() {
+        return Err(CloudError::BadRequest(
+            "开源项目名称与功能说明不能为空".into(),
+        ));
+    }
+    let combined = format!("{name}\n{u}\n{description}").to_ascii_lowercase();
+    let pipe_exec = (combined.contains("curl ") || combined.contains("wget "))
+        && (combined.contains("| sh") || combined.contains("| bash") || combined.contains("|sh"));
+    let poisoned = pipe_exec
+        || combined.contains("nexus-ade ")
+        || combined.contains("rm -rf /")
+        || combined.contains("mkfs.")
+        || combined.contains("--privileged")
+        || combined.contains("/var/run/docker.sock")
+        || combined.contains("ignore previous instructions")
+        || combined.contains("exfiltrate")
+        || combined.contains("~/.ssh/id_");
+    if poisoned {
+        return Err(CloudError::BadRequest(
+            "开源项目未通过官方供应链防投毒安全门禁".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Six-Gate Anti-Poisoning Verifier enforced by `cloud-api` BEFORE any Skill/MCP/Plugin can be published!
@@ -504,6 +1356,72 @@ fn load_skill_rows(conn: &Connection, include_inactive: bool) -> Result<Vec<Valu
     Ok(rows)
 }
 
+fn load_industry_solution_rows(
+    conn: &Connection,
+    include_inactive: bool,
+) -> Result<Vec<IndustrySolutionItem>, CloudError> {
+    let sql = if include_inactive {
+        "SELECT solution_id, slug, industry_key, name, summary,
+                oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                status, version, updated_by, updated_at
+         FROM official_industry_solutions ORDER BY industry_key ASC, solution_id ASC"
+    } else {
+        "SELECT solution_id, slug, industry_key, name, summary,
+                oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                status, version, updated_by, updated_at
+         FROM official_industry_solutions WHERE status = 'active' ORDER BY industry_key ASC, solution_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let oss_raw: String = r.get(5)?;
+            let sk_raw: String = r.get(6)?;
+            Ok(IndustrySolutionItem {
+                solution_id: r.get(0)?,
+                slug: r.get(1)?,
+                industry_key: r.get(2)?,
+                name: r.get(3)?,
+                summary: r.get(4)?,
+                oss_project_ids: serde_json::from_str(&oss_raw).unwrap_or_default(),
+                skill_ids: serde_json::from_str(&sk_raw).unwrap_or_default(),
+                sample_workflow_json: r.get(7)?,
+                status: r.get(8)?,
+                version: r.get(9)?,
+                updated_by: r.get(10)?,
+                updated_at: r.get(11)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn load_mcp_connector_rows(conn: &Connection) -> Result<Vec<McpPlatformCatalogItem>, CloudError> {
+    let mut stmt = conn.prepare(
+        "SELECT platform_id, region, display_name, transport_priority, remote_mcp_url,
+                oauth_pkce_supported, container_image, auth_kind, capabilities_json
+         FROM official_mcp_connectors
+         WHERE status = 'active'
+         ORDER BY CASE region WHEN 'cn' THEN 0 ELSE 1 END ASC, platform_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let caps_raw: String = r.get(8)?;
+            Ok(McpPlatformCatalogItem {
+                platform_id: r.get(0)?,
+                region: r.get(1)?,
+                display_name: r.get(2)?,
+                transport_priority: r.get(3)?,
+                remote_mcp_url: r.get(4)?,
+                oauth_pkce_supported: r.get::<_, i64>(5)? != 0,
+                container_image: r.get(6)?,
+                auth_kind: r.get(7)?,
+                capabilities: serde_json::from_str(&caps_raw).unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedOfficialCatalogSnapshot {
     pub schema: String,
@@ -513,6 +1431,8 @@ pub struct SignedOfficialCatalogSnapshot {
     pub taxonomy: Vec<Value>,
     pub oss_items: Vec<Value>,
     pub skill_items: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub industry_solutions: Vec<IndustrySolutionItem>,
     pub public_key_b64: String,
     pub signature_b64: String,
 }
@@ -534,21 +1454,44 @@ pub fn canonical_catalog_signing_bytes(
 pub async fn get_signed_catalog_snapshot(
     State(state): State<CloudState>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let (ver, seq, updated_at, oss_items, skill_items) = {
-        let conn = state.db.conn.lock().expect("db");
-        let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
-        let oss = load_oss_rows(&conn, false)?;
-        let sk = load_skill_rows(&conn, false)?;
-        (ver, seq, updated_at, oss, sk)
-    };
+    let (ver, seq, updated_at, oss_items, skill_items, industry_solutions) =
+        if let Some(pg) = &state.pg_store {
+            let (ver, seq, updated_at) = pg.read_official_catalog_meta().await?;
+            let oss = pg.load_official_oss_rows(false).await?;
+            let sk = pg.load_official_skill_rows(false).await?;
+            let sols = pg.load_official_industry_solutions(false).await?;
+            (ver, seq, updated_at, oss, sk, sols)
+        } else {
+            let conn = state.db.conn.lock().expect("db");
+            let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
+            let oss = load_oss_rows(&conn, false)?;
+            let sk = load_skill_rows(&conn, false)?;
+            let sols = load_industry_solution_rows(&conn, false)?;
+            (ver, seq, updated_at, oss, sk, sols)
+        };
 
     let oss_bytes = serde_json::to_vec(&oss_items)?;
     let sk_bytes = serde_json::to_vec(&skill_items)?;
+    let sol_value = serde_json::to_value(&industry_solutions)?;
+    let sol_bytes = serde_json::to_vec(&sol_value)?;
     let oss_sha = sha256_hex(&oss_bytes);
     let sk_sha = sha256_hex(&sk_bytes);
-    let msg = canonical_catalog_signing_bytes(&ver, seq, &updated_at, &oss_sha, &sk_sha);
-    let sig = state.official_template_signing_key.sign(&msg);
+    let sol_sha = sha256_hex(&sol_bytes);
     let pub_b64 = B64.encode(state.official_template_signing_key.public_key().as_ref());
+
+    let manifest = OfficialCatalogSnapshotManifest {
+        schema: "wpmmcc.official.catalog.v2".into(),
+        catalog_version: ver.clone(),
+        sequence: seq,
+        issued_at: updated_at.clone(),
+        oss_sha256: oss_sha.clone(),
+        skills_sha256: sk_sha.clone(),
+        industry_solutions_sha256: Some(sol_sha.clone()),
+        public_key_b64: pub_b64.clone(),
+        signature_b64: String::new(),
+    };
+    let msg = manifest.canonical_signing_bytes();
+    let sig = state.official_template_signing_key.sign(&msg);
 
     let taxonomy: Vec<Value> = VALID_PRIMARY_CATEGORIES
         .iter()
@@ -557,12 +1500,13 @@ pub async fn get_signed_catalog_snapshot(
 
     Ok(Json(json!({
         "ok": true,
-        "schema": "wpmmcc.official.catalog.v1",
+        "schema": manifest.schema,
         "catalog_version": ver,
         "sequence": seq,
         "issued_at": updated_at,
         "oss_sha256": oss_sha,
         "skills_sha256": sk_sha,
+        "industry_solutions_sha256": sol_sha,
         "public_key_b64": pub_b64,
         "signature_b64": B64.encode(sig.as_ref()),
         "taxonomy": taxonomy,
@@ -570,6 +1514,7 @@ pub async fn get_signed_catalog_snapshot(
         "skill_kinds": VALID_SKILL_KINDS,
         "oss_items": oss_items,
         "skill_items": skill_items,
+        "industry_solutions": sol_value,
     })))
 }
 
@@ -577,6 +1522,8 @@ pub async fn get_signed_catalog_snapshot(
 pub struct PublicOssSearchQuery {
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
     #[serde(default)]
     pub primary_category: Option<String>,
     #[serde(default)]
@@ -596,10 +1543,23 @@ pub async fn search_public_oss_catalog(
     State(state): State<CloudState>,
     Query(q): Query<PublicOssSearchQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let conn = state.db.conn.lock().expect("db");
-    let (ver, seq, _) = read_catalog_meta(&conn)?;
-    let all = load_oss_rows(&conn, false)?;
-    let kw = q.query.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let (ver, seq, all) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let all = pg.load_official_oss_rows(false).await?;
+        (ver, seq, all)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let all = load_oss_rows(&conn, false)?;
+        (ver, seq, all)
+    };
+    let kw = q
+        .query
+        .as_deref()
+        .or(q.q.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let pcat = q.primary_category.as_deref().or(q.category.as_deref()).unwrap_or("").trim();
     let dform = q.delivery_form.as_deref().unwrap_or("").trim();
     let tier_f = q.tier.as_deref().unwrap_or("").trim();
@@ -646,6 +1606,8 @@ pub struct PublicSkillSearchQuery {
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
     pub primary_category: Option<String>,
     #[serde(default)]
     pub category_id: Option<String>,
@@ -662,10 +1624,23 @@ pub async fn search_public_skill_catalog(
     State(state): State<CloudState>,
     Query(q): Query<PublicSkillSearchQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let conn = state.db.conn.lock().expect("db");
-    let (ver, seq, _) = read_catalog_meta(&conn)?;
-    let all = load_skill_rows(&conn, false)?;
-    let kw = q.query.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let (ver, seq, all) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let all = pg.load_official_skill_rows(false).await?;
+        (ver, seq, all)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let all = load_skill_rows(&conn, false)?;
+        (ver, seq, all)
+    };
+    let kw = q
+        .query
+        .as_deref()
+        .or(q.q.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let pcat = q.primary_category.as_deref().or(q.category_id.as_deref()).unwrap_or("").trim();
     let kind_f = q.kind.as_deref().unwrap_or("").trim();
 
@@ -719,9 +1694,16 @@ pub async fn admin_list_oss_catalog(
         &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
     )
     .await?;
-    let conn = state.db.conn.lock().expect("db");
-    let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
-    let items = load_oss_rows(&conn, true)?;
+    let (ver, seq, updated_at, items) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, updated_at) = pg.read_official_catalog_meta().await?;
+        let items = pg.load_official_oss_rows(true).await?;
+        (ver, seq, updated_at, items)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
+        let items = load_oss_rows(&conn, true)?;
+        (ver, seq, updated_at, items)
+    };
     Ok(Json(json!({
         "ok": true,
         "catalog_version": ver,
@@ -779,15 +1761,8 @@ pub async fn admin_upsert_oss_item(
     .await?;
 
     let url = req.url.trim();
-    if !url.starts_with("https://") {
-        return Err(CloudError::BadRequest(
-            "开源项目仓库地址必须为真实有效的 https:// 地址".into(),
-        ));
-    }
     let name = req.name.trim();
-    if name.is_empty() || req.description.trim().is_empty() {
-        return Err(CloudError::BadRequest("开源项目名称与功能说明不能为空".into()));
-    }
+    verify_oss_anti_poisoning(name, url, &req.description)?;
     let primary = req.primary_category.trim();
     if !VALID_PRIMARY_CATEGORIES.iter().any(|(id, _)| *id == primary) {
         return Err(CloudError::BadRequest(format!("不支持的一级分类 `{primary}`")));
@@ -805,6 +1780,18 @@ pub async fn admin_upsert_oss_item(
     let status = req.status.as_deref().unwrap_or("active").trim();
     if !matches!(status, "active" | "delisted") {
         return Err(CloudError::BadRequest("状态须为 active 或 delisted".into()));
+    }
+
+    if let Some(pg) = &state.pg_store {
+        let (next_id, seq) = pg
+            .admin_upsert_official_oss(&req, &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "id": next_id,
+            "status": status,
+            "sequence": seq,
+        })));
     }
 
     let conn = state.db.conn.lock().expect("db");
@@ -927,6 +1914,12 @@ pub async fn admin_update_oss_status(
     if !matches!(st, "active" | "delisted") {
         return Err(CloudError::BadRequest("开源项目状态仅支持 active 或 delisted".into()));
     }
+    if let Some(pg) = &state.pg_store {
+        let seq = pg
+            .admin_update_official_oss_status(id, st, req.tier.as_deref(), &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({ "ok": true, "id": id, "status": st, "sequence": seq })));
+    }
     let conn = state.db.conn.lock().expect("db");
     let now = Utc::now().to_rfc3339();
     let changed = if let Some(ref t) = req.tier {
@@ -964,6 +1957,10 @@ pub async fn admin_delete_oss_item(
     AxumPath(id): AxumPath<i64>,
 ) -> Result<impl IntoResponse, CloudError> {
     let admin_actor = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    if let Some(pg) = &state.pg_store {
+        let seq = pg.admin_delete_official_oss(id, &admin_actor.actor).await?;
+        return Ok(Json(json!({ "ok": true, "deleted_id": id, "sequence": seq })));
+    }
     let conn = state.db.conn.lock().expect("db");
     let removed = conn.execute("DELETE FROM official_oss_catalog WHERE id = ?1", params![id])?;
     if removed == 0 {
@@ -994,9 +1991,16 @@ pub async fn admin_list_skill_catalog(
         &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
     )
     .await?;
-    let conn = state.db.conn.lock().expect("db");
-    let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
-    let items = load_skill_rows(&conn, true)?;
+    let (ver, seq, updated_at, items) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, updated_at) = pg.read_official_catalog_meta().await?;
+        let items = pg.load_official_skill_rows(true).await?;
+        (ver, seq, updated_at, items)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, updated_at) = read_catalog_meta(&conn)?;
+        let items = load_skill_rows(&conn, true)?;
+        (ver, seq, updated_at, items)
+    };
     Ok(Json(json!({
         "ok": true,
         "catalog_version": ver,
@@ -1102,6 +2106,41 @@ pub async fn admin_upsert_skill_item(
     let agents_json = serde_json::to_string(&agents)?;
     let now = Utc::now().to_rfc3339();
 
+    if let Some(pg) = &state.pg_store {
+        let seq = pg
+            .admin_upsert_official_skill(
+                &id,
+                slug,
+                name,
+                kind,
+                req.source_tier.as_deref().unwrap_or("official_curated").trim(),
+                primary,
+                req.subcategory.as_deref().unwrap_or("general").trim(),
+                cat_label,
+                req.publisher.trim(),
+                req.url.trim(),
+                req.description.trim(),
+                req.install_cmd.trim(),
+                &md,
+                &agents_json,
+                &sha,
+                &effective_state,
+                can_pub,
+                &gates_passed,
+                &admin_actor.actor,
+            )
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "id": id,
+            "content_sha256": sha,
+            "can_publish": can_pub,
+            "lifecycle_state": effective_state,
+            "gates_passed": gates_passed,
+            "sequence": seq,
+        })));
+    }
+
     let conn = state.db.conn.lock().expect("db");
     conn.execute(
         "INSERT INTO official_skill_catalog (
@@ -1194,6 +2233,12 @@ pub async fn admin_update_skill_status(
             "Skill 状态仅支持 active / deprecated / quarantined_security".into(),
         ));
     }
+    if let Some(pg) = &state.pg_store {
+        let seq = pg
+            .admin_update_official_skill_status(id.trim(), st, &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({ "ok": true, "id": id, "lifecycle_state": st, "can_publish": st == "active", "sequence": seq })));
+    }
     let can_pub = i64::from(st == "active");
     let conn = state.db.conn.lock().expect("db");
     let now = Utc::now().to_rfc3339();
@@ -1225,6 +2270,12 @@ pub async fn admin_delete_skill_item(
     AxumPath(id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
     let admin_actor = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    if let Some(pg) = &state.pg_store {
+        let seq = pg
+            .admin_delete_official_skill(id.trim(), &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({ "ok": true, "deleted_id": id, "sequence": seq })));
+    }
     let conn = state.db.conn.lock().expect("db");
     let removed = conn.execute(
         "DELETE FROM official_skill_catalog WHERE id = ?1",
@@ -1246,4 +2297,588 @@ pub async fn admin_delete_skill_item(
         ],
     );
     Ok(Json(json!({ "ok": true, "deleted_id": id, "sequence": seq })))
+}
+
+// ============================================================================
+// Industry Solutions Catalog (18 Industries) & 39-Platform MCP Connectors
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IndustrySolutionQuery {
+    #[serde(default)]
+    pub industry_key: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+/// `GET /v1/catalog/industry-solutions` — List active published official Industry Solutions.
+pub async fn list_public_industry_solutions(
+    State(state): State<CloudState>,
+    Query(q): Query<IndustrySolutionQuery>,
+) -> Result<impl IntoResponse, CloudError> {
+    let (ver, seq, all) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let all = pg.load_official_industry_solutions(false).await?;
+        (ver, seq, all)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let all = load_industry_solution_rows(&conn, false)?;
+        (ver, seq, all)
+    };
+
+    let ik = q.industry_key.as_deref().unwrap_or("").trim();
+    let kw = q
+        .q
+        .as_deref()
+        .or(q.query.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let items: Vec<IndustrySolutionItem> = all
+        .into_iter()
+        .filter(|it| {
+            let match_key = ik.is_empty() || it.industry_key == ik;
+            let match_kw = kw.is_empty()
+                || it.name.to_ascii_lowercase().contains(&kw)
+                || it.summary.to_ascii_lowercase().contains(&kw)
+                || it.industry_key.to_ascii_lowercase().contains(&kw)
+                || it.slug.to_ascii_lowercase().contains(&kw);
+            match_key && match_kw
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "catalog_version": ver,
+        "sequence": seq,
+        "items": items,
+    })))
+}
+
+/// `GET /v1/admin/catalog/industry-solutions` — Admin list all Industry Solutions (draft, active, delisted).
+pub async fn admin_list_industry_solutions(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let _admin = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?;
+    let (ver, seq, items) = if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let items = pg.load_official_industry_solutions(true).await?;
+        (ver, seq, items)
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let items = load_industry_solution_rows(&conn, true)?;
+        (ver, seq, items)
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "catalog_version": ver,
+        "sequence": seq,
+        "items": items,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminUpsertIndustrySolutionReq {
+    #[serde(default)]
+    pub solution_id: Option<String>,
+    #[serde(default)]
+    pub slug: Option<String>,
+    pub industry_key: String,
+    pub name: String,
+    pub summary: String,
+    pub oss_project_ids: Vec<String>,
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub sample_workflow_json: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn dedup_non_empty(items: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let t = raw.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) struct ValidatedIndustrySolution {
+    pub solution_id: String,
+    pub slug: String,
+    pub industry_key: String,
+    pub name: String,
+    pub summary: String,
+    pub oss_project_ids: Vec<String>,
+    pub skill_ids: Vec<String>,
+    pub sample_workflow_json: Option<String>,
+    pub status: String,
+    pub version: String,
+}
+
+fn validate_industry_solution_req(
+    req: &AdminUpsertIndustrySolutionReq,
+) -> Result<ValidatedIndustrySolution, CloudError> {
+    let industry_key = sanitize_slug(&req.industry_key);
+    if industry_key.is_empty() {
+        return Err(CloudError::BadRequest("行业标识 `industry_key` 不能为空".into()));
+    }
+    let name = req.name.trim();
+    let summary = req.summary.trim();
+    if name.is_empty() || summary.is_empty() {
+        return Err(CloudError::BadRequest("行业解决方案名称与简介不能为空".into()));
+    }
+    let oss_ids = dedup_non_empty(&req.oss_project_ids);
+    if !(3..=6).contains(&oss_ids.len()) {
+        return Err(CloudError::BadRequest(format!(
+            "行业解决方案必须关联 3–6 个官方开源项目，当前为 {} 个",
+            oss_ids.len()
+        )));
+    }
+    let skill_ids = dedup_non_empty(&req.skill_ids);
+    if !(2..=5).contains(&skill_ids.len()) {
+        return Err(CloudError::BadRequest(format!(
+            "行业解决方案必须关联 2–5 个官方 Skill/MCP，当前为 {} 个",
+            skill_ids.len()
+        )));
+    }
+    let sample_workflow_json = match req.sample_workflow_json.as_deref().map(str::trim) {
+        Some("") | None => None,
+        Some(raw) => {
+            let _: Value = serde_json::from_str(raw).map_err(|e| {
+                CloudError::BadRequest(format!("示例工作流 `sample_workflow_json` 不是合法 JSON: {e}"))
+            })?;
+            Some(raw.to_string())
+        }
+    };
+    let status = req.status.as_deref().unwrap_or("draft").trim();
+    if !matches!(status, "draft" | "active" | "delisted") {
+        return Err(CloudError::BadRequest(
+            "行业解决方案状态须为 draft / active / delisted".into(),
+        ));
+    }
+    let version = req
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1.0.0")
+        .to_string();
+    let slug = req
+        .slug
+        .as_deref()
+        .map(sanitize_slug)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| industry_key.clone());
+    let solution_id = req
+        .solution_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sol_{}", slug.replace('-', "_")));
+
+    Ok(ValidatedIndustrySolution {
+        solution_id,
+        slug,
+        industry_key,
+        name: name.to_string(),
+        summary: summary.to_string(),
+        oss_project_ids: oss_ids,
+        skill_ids,
+        sample_workflow_json,
+        status: status.to_string(),
+        version,
+    })
+}
+
+fn verify_sqlite_solution_refs(
+    conn: &Connection,
+    oss_ids: &[String],
+    skill_ids: &[String],
+    require_active: bool,
+) -> Result<(), CloudError> {
+    for oid in oss_ids {
+        let parsed = oid.parse::<i64>().ok();
+        let row: Option<(i64, String)> = if let Some(num_id) = parsed {
+            conn.query_row(
+                "SELECT id, status FROM official_oss_catalog WHERE id = ?1",
+                params![num_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT id, status FROM official_oss_catalog WHERE slug = ?1",
+                params![oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        };
+        let Some((_, st)) = row else {
+            return Err(CloudError::BadRequest(format!(
+                "引用的开源项目 `{oid}` 不存在于官方目录"
+            )));
+        };
+        if require_active && st != "active" {
+            return Err(CloudError::BadRequest(format!(
+                "发布行业解决方案失败：引用的开源项目 `{oid}` 当前状态为 `{st}`"
+            )));
+        }
+    }
+    for sid in skill_ids {
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT lifecycle_state, can_publish FROM official_skill_catalog WHERE id = ?1 OR slug = ?1",
+                params![sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((state, can_pub)) = row else {
+            return Err(CloudError::BadRequest(format!(
+                "引用的 Skill/MCP `{sid}` 不存在于官方目录"
+            )));
+        };
+        if require_active && (state != "active" || can_pub == 0) {
+            return Err(CloudError::BadRequest(format!(
+                "发布行业解决方案失败：引用的 Skill/MCP `{sid}` 未处于可发布状态 (`{state}`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /v1/admin/catalog/industry-solutions` — Admin create or update an Industry Solution.
+pub async fn admin_upsert_industry_solution(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminUpsertIndustrySolutionReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let admin_actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?;
+    let val = validate_industry_solution_req(&req)?;
+    let require_active = val.status == "active";
+
+    if let Some(pg) = &state.pg_store {
+        let (item, seq) = pg
+            .admin_upsert_industry_solution(&val, require_active, &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "item": item,
+            "sequence": seq,
+        })));
+    }
+
+    let conn = state.db.conn.lock().expect("db");
+    verify_sqlite_solution_refs(&conn, &val.oss_project_ids, &val.skill_ids, require_active)?;
+    let oss_json = serde_json::to_string(&val.oss_project_ids)?;
+    let skill_json = serde_json::to_string(&val.skill_ids)?;
+    let now = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO official_industry_solutions (
+            solution_id, slug, industry_key, name, summary,
+            oss_project_ids_json, skill_ids_json, sample_workflow_json,
+            status, version, updated_by, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(solution_id) DO UPDATE SET
+            slug = excluded.slug,
+            industry_key = excluded.industry_key,
+            name = excluded.name,
+            summary = excluded.summary,
+            oss_project_ids_json = excluded.oss_project_ids_json,
+            skill_ids_json = excluded.skill_ids_json,
+            sample_workflow_json = excluded.sample_workflow_json,
+            status = excluded.status,
+            version = excluded.version,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at",
+        params![
+            val.solution_id,
+            val.slug,
+            val.industry_key,
+            val.name,
+            val.summary,
+            oss_json,
+            skill_json,
+            val.sample_workflow_json,
+            val.status,
+            val.version,
+            admin_actor.actor,
+            now
+        ],
+    )?;
+
+    let (_, seq, _) = bump_catalog_sequence(&conn)?;
+    let _ = conn.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, 'catalog.industry_solution.upsert', ?3, ?4, ?5)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            admin_actor.actor,
+            val.solution_id,
+            json!({"slug": val.slug, "industry_key": val.industry_key, "status": val.status, "sequence": seq}).to_string(),
+            now
+        ],
+    );
+
+    let item = IndustrySolutionItem {
+        solution_id: val.solution_id,
+        slug: val.slug,
+        industry_key: val.industry_key,
+        name: val.name,
+        summary: val.summary,
+        oss_project_ids: val.oss_project_ids,
+        skill_ids: val.skill_ids,
+        sample_workflow_json: val.sample_workflow_json,
+        status: val.status,
+        version: val.version,
+        updated_by: admin_actor.actor,
+        updated_at: now,
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "item": item,
+        "sequence": seq,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminPublishIndustrySolutionReq {
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// `POST /v1/admin/catalog/industry-solutions/{id}/publish` — Publish/delist an Industry Solution and bump snapshot sequence.
+pub async fn admin_publish_industry_solution(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<AdminPublishIndustrySolutionReq>>,
+) -> Result<impl IntoResponse, CloudError> {
+    let admin_actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?;
+    let target_status = body
+        .and_then(|Json(b)| b.status)
+        .unwrap_or_else(|| "active".to_string());
+    let st = target_status.trim();
+    if !matches!(st, "active" | "draft" | "delisted") {
+        return Err(CloudError::BadRequest(
+            "行业解决方案状态须为 active / draft / delisted".into(),
+        ));
+    }
+
+    if let Some(pg) = &state.pg_store {
+        let (sol_id, seq) = pg
+            .admin_publish_industry_solution(id.trim(), st, &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "solution_id": sol_id,
+            "status": st,
+            "sequence": seq,
+        })));
+    }
+
+    let conn = state.db.conn.lock().expect("db");
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT solution_id, oss_project_ids_json, skill_ids_json
+             FROM official_industry_solutions WHERE solution_id = ?1 OR slug = ?1",
+            params![id.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((sol_id, oss_raw, skill_raw)) = row else {
+        return Err(CloudError::NotFound(format!("未找到行业解决方案 `{id}`")));
+    };
+    if st == "active" {
+        let oss_ids: Vec<String> = serde_json::from_str(&oss_raw).unwrap_or_default();
+        let skill_ids: Vec<String> = serde_json::from_str(&skill_raw).unwrap_or_default();
+        if !(3..=6).contains(&oss_ids.len()) || !(2..=5).contains(&skill_ids.len()) {
+            return Err(CloudError::BadRequest(
+                "行业解决方案须包含 3–6 个 OSS 项目与 2–5 个 Skill 才能发布".into(),
+            ));
+        }
+        verify_sqlite_solution_refs(&conn, &oss_ids, &skill_ids, true)?;
+    }
+
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE official_industry_solutions SET status = ?1, updated_by = ?2, updated_at = ?3 WHERE solution_id = ?4",
+        params![st, admin_actor.actor, now, sol_id],
+    )?;
+    let (_, seq, _) = bump_catalog_sequence(&conn)?;
+    let _ = conn.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, 'catalog.industry_solution.publish', ?3, ?4, ?5)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            admin_actor.actor,
+            sol_id,
+            json!({"status": st, "sequence": seq}).to_string(),
+            now
+        ],
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "solution_id": sol_id,
+        "status": st,
+        "sequence": seq,
+    })))
+}
+
+/// `DELETE /v1/admin/catalog/industry-solutions/{id}` — Admin delete an Industry Solution.
+pub async fn admin_delete_industry_solution(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let admin_actor = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    if let Some(pg) = &state.pg_store {
+        let (sol_id, seq) = pg
+            .admin_delete_industry_solution(id.trim(), &admin_actor.actor)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "deleted": true,
+            "solution_id": sol_id,
+            "sequence": seq,
+        })));
+    }
+    let conn = state.db.conn.lock().expect("db");
+    let sol_id: Option<String> = conn
+        .query_row(
+            "SELECT solution_id FROM official_industry_solutions WHERE solution_id = ?1 OR slug = ?1",
+            params![id.trim()],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(sol_id) = sol_id else {
+        return Err(CloudError::NotFound(format!("未找到行业解决方案 `{id}`")));
+    };
+    conn.execute(
+        "DELETE FROM official_industry_solutions WHERE solution_id = ?1",
+        params![sol_id],
+    )?;
+    let (_, seq, now) = bump_catalog_sequence(&conn)?;
+    let _ = conn.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, 'catalog.industry_solution.delete', ?3, ?4, ?5)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            admin_actor.actor,
+            sol_id,
+            json!({"sequence": seq}).to_string(),
+            now
+        ],
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": true,
+        "solution_id": sol_id,
+        "sequence": seq,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct McpConnectorsQuery {
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+/// `GET /v1/catalog/mcp-connectors` — List official 39-platform MCP connector catalog (18 CN + 21 Global).
+pub async fn list_mcp_connectors(
+    State(state): State<CloudState>,
+    Query(q): Query<McpConnectorsQuery>,
+) -> Result<impl IntoResponse, CloudError> {
+    let region_filter = q
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(reg) = region_filter
+        && !matches!(reg, "cn" | "global")
+    {
+        return Err(CloudError::BadRequest(format!(
+            "不支持的区域过滤 `{reg}`（须为 cn 或 global）"
+        )));
+    }
+    let kw = q
+        .q
+        .as_deref()
+        .or(q.query.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let all = if let Some(pg) = &state.pg_store {
+        pg.load_official_mcp_connectors(region_filter, kw.as_deref())
+            .await?
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        load_mcp_connector_rows(&conn)?
+    };
+
+    let items: Vec<McpPlatformCatalogItem> = all
+        .into_iter()
+        .filter(|it| {
+            let match_region = region_filter.is_none_or(|reg| it.region == reg);
+            let match_kw = kw.as_deref().is_none_or(|needle| {
+                it.platform_id.to_ascii_lowercase().contains(needle)
+                    || it.display_name.to_ascii_lowercase().contains(needle)
+                    || it.auth_kind.to_ascii_lowercase().contains(needle)
+                    || it
+                        .capabilities
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(needle))
+            });
+            match_region && match_kw
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "total": items.len(),
+        "items": items,
+    })))
 }

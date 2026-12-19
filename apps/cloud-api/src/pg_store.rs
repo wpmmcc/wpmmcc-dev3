@@ -85,6 +85,8 @@ pub const PG_MIGRATION_0022: &str =
     include_str!("../migrations/0022_fade_org_instance_licensing.sql");
 pub const PG_MIGRATION_0023: &str =
     include_str!("../migrations/0023_official_curated_catalog_and_license_pin.sql");
+pub const PG_MIGRATION_0024: &str =
+    include_str!("../migrations/0024_industry_solutions_and_mcp_registry.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -110,6 +112,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0021", PG_MIGRATION_0021),
     ("0022", PG_MIGRATION_0022),
     ("0023", PG_MIGRATION_0023),
+    ("0024", PG_MIGRATION_0024),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -165,6 +168,9 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "official_catalog_meta",
     "official_oss_catalog",
     "official_skill_catalog",
+    "fade_catalog_review_v1",
+    "official_industry_solutions",
+    "official_mcp_connectors",
 ];
 
 #[derive(Clone)]
@@ -248,6 +254,7 @@ impl PgMirrorStore {
                 CloudError::Internal(format!("执行 PostgreSQL {ver} DDL 失败: {e}"))
             })?;
         }
+        self.seed_official_catalog_if_empty().await?;
         Ok(())
     }
 
@@ -8504,6 +8511,1494 @@ impl PgMirrorStore {
             .map_err(|e| CloudError::Internal(format!("PG 提交事务失败: {e}")))?;
         Ok(())
     }
+
+    // =========================================================================
+    // Official Catalog, Industry Solutions, 39 MCP Connectors & Review Pool
+    // =========================================================================
+
+    pub async fn seed_official_catalog_if_empty(&self) -> Result<(), CloudError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO official_catalog_meta (singleton_id, catalog_version, sequence, updated_at)
+             VALUES (1, '2026.12.1', 1, $1)
+             ON CONFLICT (singleton_id) DO NOTHING",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("初始化官方目录元信息失败", e))?;
+
+        let oss_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM official_oss_catalog")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("统计 PG 官方开源目录失败", e))?;
+        if oss_cnt == 0 {
+            for s in crate::official_catalog::curated_oss_seeds() {
+                Self::insert_pg_oss_seed(&self.pool, &s, &now).await?;
+            }
+        }
+
+        let sk_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM official_skill_catalog")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("统计 PG 官方 Skill 目录失败", e))?;
+        if sk_cnt == 0 {
+            let agents_json = serde_json::to_string(&vec![
+                "claude-code",
+                "codex",
+                "gemini-cli",
+                "cursor",
+                "windsurf",
+                "cline",
+            ])
+            .unwrap_or_else(|_| "[]".into());
+            for sk in crate::official_catalog::curated_skill_seeds() {
+                let cat_label = crate::official_catalog::primary_category_label(sk.primary);
+                let md = format!(
+                    "---\nname: {}\ndescription: {}\nsource: {}\nkind: {}\ncategory: {}/{}\n---\n\n# {}\n\n{}\n\n- Publisher: {}\n- Upstream: {}\n- Verified Install / Entrypoint: `{}`\n",
+                    sk.slug, sk.desc, sk.url, sk.kind, sk.primary, sk.sub, sk.name, sk.desc, sk.publisher, sk.url, sk.install_cmd
+                );
+                let sha = crate::storage::sha256_hex(md.as_bytes());
+                sqlx::query(
+                    "INSERT INTO official_skill_catalog (
+                        id, slug, name, kind, source_tier, primary_category, subcategory,
+                        category_label, publisher, url, description, install_cmd,
+                        skill_markdown, compatible_agents_json, content_sha256,
+                        lifecycle_state, can_publish, updated_by, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'active', TRUE, 'official_seed', $16)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(sk.id)
+                .bind(sk.slug)
+                .bind(sk.name)
+                .bind(sk.kind)
+                .bind(sk.tier)
+                .bind(sk.primary)
+                .bind(sk.sub)
+                .bind(cat_label)
+                .bind(sk.publisher)
+                .bind(sk.url)
+                .bind(sk.desc)
+                .bind(sk.install_cmd)
+                .bind(&md)
+                .bind(&agents_json)
+                .bind(&sha)
+                .bind(&now)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("写入 PG 官方 Skill 种子失败", e))?;
+            }
+        }
+
+        let sol_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM official_industry_solutions",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计 PG 官方行业解决方案失败", e))?;
+        if sol_cnt == 0 {
+            if oss_cnt > 0 {
+                for s in crate::official_catalog::curated_oss_seeds() {
+                    Self::insert_pg_oss_seed(&self.pool, &s, &now).await?;
+                }
+            }
+            for sol in crate::official_catalog::curated_industry_solutions() {
+                let oss_json =
+                    serde_json::to_string(sol.oss_project_ids).unwrap_or_else(|_| "[]".into());
+                let sk_json = serde_json::to_string(sol.skill_ids).unwrap_or_else(|_| "[]".into());
+                sqlx::query(
+                    "INSERT INTO official_industry_solutions (
+                        solution_id, slug, industry_key, name, summary,
+                        oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                        status, version, updated_by, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, 'official_seed', $10)
+                     ON CONFLICT (solution_id) DO NOTHING",
+                )
+                .bind(sol.solution_id)
+                .bind(sol.slug)
+                .bind(sol.industry_key)
+                .bind(sol.name)
+                .bind(sol.summary)
+                .bind(&oss_json)
+                .bind(&sk_json)
+                .bind(sol.sample_workflow_json)
+                .bind(sol.version)
+                .bind(&now)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("写入 PG 官方行业解决方案种子失败", e))?;
+            }
+        }
+
+        let mcp_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM official_mcp_connectors")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("统计 PG 官方 MCP 连接器失败", e))?;
+        if mcp_cnt == 0 {
+            for m in crate::official_catalog::curated_mcp_connectors() {
+                let caps_json =
+                    serde_json::to_string(m.capabilities).unwrap_or_else(|_| "[]".into());
+                sqlx::query(
+                    "INSERT INTO official_mcp_connectors (
+                        platform_id, region, display_name, transport_priority,
+                        remote_mcp_url, oauth_pkce_supported, container_image,
+                        auth_kind, capabilities_json, status, updated_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10)
+                     ON CONFLICT (platform_id) DO NOTHING",
+                )
+                .bind(m.platform_id)
+                .bind(m.region)
+                .bind(m.display_name)
+                .bind(m.transport_priority)
+                .bind(m.remote_mcp_url)
+                .bind(m.oauth_pkce_supported)
+                .bind(m.container_image)
+                .bind(m.auth_kind)
+                .bind(&caps_json)
+                .bind(&now)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("写入 PG 官方 MCP 连接器种子失败", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn insert_pg_oss_seed(
+        pool: &PgPool,
+        s: &crate::official_catalog::OssSeed,
+        now: &str,
+    ) -> Result<(), CloudError> {
+        let slug = s.name.to_ascii_lowercase().replace('/', "-");
+        let cat_label = crate::official_catalog::primary_category_label(s.primary);
+        sqlx::query(
+            "INSERT INTO official_oss_catalog (
+                id, slug, name, url, homepage, primary_category, subcategory,
+                category_label, subcategory_label, delivery_form, tier,
+                recommended_preset, default_port, health_path, license, lang,
+                stars, tags, description, status, updated_by, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'active', 'official_seed', $20)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(s.id)
+        .bind(&slug)
+        .bind(s.name)
+        .bind(s.url)
+        .bind(s.homepage)
+        .bind(s.primary)
+        .bind(s.sub)
+        .bind(cat_label)
+        .bind(s.sub_label)
+        .bind(s.form)
+        .bind(s.tier)
+        .bind(s.preset)
+        .bind(s.port)
+        .bind(s.health)
+        .bind(s.license)
+        .bind(s.lang)
+        .bind(s.stars)
+        .bind(s.tags)
+        .bind(s.desc)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(|e| map_pg_err("写入 PG 官方开源目录种子失败", e))?;
+        Ok(())
+    }
+
+    pub async fn read_official_catalog_meta(&self) -> Result<(String, u64, String), CloudError> {
+        let row = sqlx::query(
+            "SELECT catalog_version, sequence, updated_at FROM official_catalog_meta WHERE singleton_id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("读取 PG 官方目录元信息失败", e))?;
+        let ver: String = row.try_get(0).map_err(map_row_err)?;
+        let seq: i64 = row.try_get(1).map_err(map_row_err)?;
+        let updated_at: String = row.try_get(2).map_err(map_row_err)?;
+        Ok((ver, seq.max(1) as u64, updated_at))
+    }
+
+    async fn bump_official_catalog_sequence_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        now: &str,
+    ) -> Result<u64, CloudError> {
+        let seq: i64 = sqlx::query_scalar(
+            "UPDATE official_catalog_meta
+             SET sequence = sequence + 1, updated_at = $1
+             WHERE singleton_id = 1
+             RETURNING sequence",
+        )
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("递增 PG 官方目录签名序号失败", e))?;
+        Ok(seq.max(1) as u64)
+    }
+
+    pub async fn load_official_oss_rows(
+        &self,
+        include_inactive: bool,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let sql = if include_inactive {
+            "SELECT id, slug, name, url, homepage, primary_category, subcategory, category_label, subcategory_label,
+                    delivery_form, tier, recommended_preset, default_port, health_path, license, lang, stars, tags,
+                    description, status, updated_by, updated_at
+             FROM official_oss_catalog ORDER BY stars DESC, id ASC"
+        } else {
+            "SELECT id, slug, name, url, homepage, primary_category, subcategory, category_label, subcategory_label,
+                    delivery_form, tier, recommended_preset, default_port, health_path, license, lang, stars, tags,
+                    description, status, updated_by, updated_at
+             FROM official_oss_catalog WHERE status = 'active' ORDER BY stars DESC, id ASC"
+        };
+        let rows = sqlx::query(sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询 PG 官方开源目录失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let primary: String = r.try_get(5).map_err(map_row_err)?;
+            let sub: String = r.try_get(6).map_err(map_row_err)?;
+            let cat_label: String = r.try_get(7).map_err(map_row_err)?;
+            let sub_label: String = r.try_get(8).map_err(map_row_err)?;
+            let form: String = r.try_get(9).map_err(map_row_err)?;
+            let updated_at: String = r.try_get(21).map_err(map_row_err)?;
+            out.push(serde_json::json!({
+                "id": r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                "slug": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "url": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "homepage": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "primary_category": primary,
+                "subcategory": sub,
+                "cat": cat_label,
+                "sub": sub_label,
+                "delivery_form": form,
+                "tier": r.try_get::<String, _>(10).map_err(map_row_err)?,
+                "recommended_preset": r.try_get::<String, _>(11).map_err(map_row_err)?,
+                "default_port": r.try_get::<i64, _>(12).map_err(map_row_err)?,
+                "health_path": r.try_get::<String, _>(13).map_err(map_row_err)?,
+                "license": r.try_get::<String, _>(14).map_err(map_row_err)?,
+                "lang": r.try_get::<String, _>(15).map_err(map_row_err)?,
+                "stars": r.try_get::<i64, _>(16).map_err(map_row_err)?,
+                "pushed_at": updated_at,
+                "tags": r.try_get::<String, _>(17).map_err(map_row_err)?,
+                "desc": r.try_get::<String, _>(18).map_err(map_row_err)?,
+                "status": r.try_get::<String, _>(19).map_err(map_row_err)?,
+                "updated_by": r.try_get::<String, _>(20).map_err(map_row_err)?,
+                "updated_at": updated_at,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn load_official_skill_rows(
+        &self,
+        include_inactive: bool,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let sql = if include_inactive {
+            "SELECT id, slug, name, kind, source_tier, primary_category, subcategory, category_label,
+                    publisher, url, description, install_cmd, skill_markdown, compatible_agents_json,
+                    content_sha256, lifecycle_state, can_publish, updated_by, updated_at
+             FROM official_skill_catalog ORDER BY id ASC"
+        } else {
+            "SELECT id, slug, name, kind, source_tier, primary_category, subcategory, category_label,
+                    publisher, url, description, install_cmd, skill_markdown, compatible_agents_json,
+                    content_sha256, lifecycle_state, can_publish, updated_by, updated_at
+             FROM official_skill_catalog WHERE can_publish = TRUE AND lifecycle_state = 'active' ORDER BY id ASC"
+        };
+        let rows = sqlx::query(sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询 PG 官方 Skill 目录失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let compat_raw: String = r.try_get(13).map_err(map_row_err)?;
+            let compat: Vec<String> = serde_json::from_str(&compat_raw).unwrap_or_default();
+            let primary: String = r.try_get(5).map_err(map_row_err)?;
+            let cat_label: String = r.try_get(7).map_err(map_row_err)?;
+            out.push(serde_json::json!({
+                "id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "slug": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "kind": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "source_tier": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "primary_category": primary.clone(),
+                "subcategory": r.try_get::<String, _>(6).map_err(map_row_err)?,
+                "category_id": primary,
+                "category_name": cat_label,
+                "publisher": r.try_get::<String, _>(8).map_err(map_row_err)?,
+                "url": r.try_get::<String, _>(9).map_err(map_row_err)?,
+                "description": r.try_get::<String, _>(10).map_err(map_row_err)?,
+                "install_cmd": r.try_get::<String, _>(11).map_err(map_row_err)?,
+                "skill_markdown": r.try_get::<String, _>(12).map_err(map_row_err)?,
+                "compatible_agents": compat,
+                "content_sha256": r.try_get::<String, _>(14).map_err(map_row_err)?,
+                "lifecycle_state": r.try_get::<String, _>(15).map_err(map_row_err)?,
+                "can_publish": r.try_get::<bool, _>(16).map_err(map_row_err)?,
+                "updated_by": r.try_get::<String, _>(17).map_err(map_row_err)?,
+                "updated_at": r.try_get::<String, _>(18).map_err(map_row_err)?,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn load_official_industry_solutions(
+        &self,
+        include_inactive: bool,
+    ) -> Result<Vec<wpmmcc_protocol::IndustrySolutionItem>, CloudError> {
+        let sql = if include_inactive {
+            "SELECT solution_id, slug, industry_key, name, summary,
+                    oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                    status, version, updated_by, updated_at
+             FROM official_industry_solutions ORDER BY industry_key ASC, solution_id ASC"
+        } else {
+            "SELECT solution_id, slug, industry_key, name, summary,
+                    oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                    status, version, updated_by, updated_at
+             FROM official_industry_solutions WHERE status = 'active' ORDER BY industry_key ASC, solution_id ASC"
+        };
+        let rows = sqlx::query(sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询 PG 行业解决方案失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let oss_raw: String = r.try_get(5).map_err(map_row_err)?;
+            let sk_raw: String = r.try_get(6).map_err(map_row_err)?;
+            out.push(wpmmcc_protocol::IndustrySolutionItem {
+                solution_id: r.try_get(0).map_err(map_row_err)?,
+                slug: r.try_get(1).map_err(map_row_err)?,
+                industry_key: r.try_get(2).map_err(map_row_err)?,
+                name: r.try_get(3).map_err(map_row_err)?,
+                summary: r.try_get(4).map_err(map_row_err)?,
+                oss_project_ids: serde_json::from_str(&oss_raw).unwrap_or_default(),
+                skill_ids: serde_json::from_str(&sk_raw).unwrap_or_default(),
+                sample_workflow_json: r.try_get(7).map_err(map_row_err)?,
+                status: r.try_get(8).map_err(map_row_err)?,
+                version: r.try_get(9).map_err(map_row_err)?,
+                updated_by: r.try_get(10).map_err(map_row_err)?,
+                updated_at: r.try_get(11).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn load_official_mcp_connectors(
+        &self,
+        region: Option<&str>,
+        _query: Option<&str>,
+    ) -> Result<Vec<wpmmcc_protocol::McpPlatformCatalogItem>, CloudError> {
+        let rows = if let Some(reg) = region {
+            sqlx::query(
+                "SELECT platform_id, region, display_name, transport_priority, remote_mcp_url,
+                        oauth_pkce_supported, container_image, auth_kind, capabilities_json
+                 FROM official_mcp_connectors
+                 WHERE status = 'active' AND region = $1
+                 ORDER BY platform_id ASC",
+            )
+            .bind(reg)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT platform_id, region, display_name, transport_priority, remote_mcp_url,
+                        oauth_pkce_supported, container_image, auth_kind, capabilities_json
+                 FROM official_mcp_connectors
+                 WHERE status = 'active'
+                 ORDER BY CASE region WHEN 'cn' THEN 0 ELSE 1 END ASC, platform_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| map_pg_err("查询 PG 官方 MCP 连接器失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let caps_raw: String = r.try_get(8).map_err(map_row_err)?;
+            out.push(wpmmcc_protocol::McpPlatformCatalogItem {
+                platform_id: r.try_get(0).map_err(map_row_err)?,
+                region: r.try_get(1).map_err(map_row_err)?,
+                display_name: r.try_get(2).map_err(map_row_err)?,
+                transport_priority: r.try_get(3).map_err(map_row_err)?,
+                remote_mcp_url: r.try_get(4).map_err(map_row_err)?,
+                oauth_pkce_supported: r.try_get(5).map_err(map_row_err)?,
+                container_image: r.try_get(6).map_err(map_row_err)?,
+                auth_kind: r.try_get(7).map_err(map_row_err)?,
+                capabilities: serde_json::from_str(&caps_raw).unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn admin_upsert_official_oss(
+        &self,
+        req: &crate::official_catalog::AdminUpsertOssReq,
+        actor: &str,
+    ) -> Result<(i64, u64), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let next_id: i64 = match req.id {
+            Some(id) if id > 0 => id,
+            _ => sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(id), 1000) + 1 FROM official_oss_catalog",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(1001),
+        };
+        let slug = req
+            .name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let primary = req.primary_category.trim();
+        let cat_label = crate::official_catalog::primary_category_label(primary);
+        let sub = req.subcategory.as_deref().unwrap_or("general").trim();
+        let sub_label = req.subcategory_label.as_deref().unwrap_or(cat_label).trim();
+        let form = req.delivery_form.trim();
+        let tier = req.tier.as_deref().unwrap_or("L1").trim();
+        let status = req.status.as_deref().unwrap_or("active").trim();
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO official_oss_catalog (
+                id, slug, name, url, homepage, primary_category, subcategory,
+                category_label, subcategory_label, delivery_form, tier,
+                recommended_preset, default_port, health_path, license, lang,
+                stars, tags, description, status, updated_by, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+             ON CONFLICT (id) DO UPDATE SET
+                slug = EXCLUDED.slug,
+                name = EXCLUDED.name,
+                url = EXCLUDED.url,
+                homepage = EXCLUDED.homepage,
+                primary_category = EXCLUDED.primary_category,
+                subcategory = EXCLUDED.subcategory,
+                category_label = EXCLUDED.category_label,
+                subcategory_label = EXCLUDED.subcategory_label,
+                delivery_form = EXCLUDED.delivery_form,
+                tier = EXCLUDED.tier,
+                recommended_preset = EXCLUDED.recommended_preset,
+                default_port = EXCLUDED.default_port,
+                health_path = EXCLUDED.health_path,
+                license = EXCLUDED.license,
+                lang = EXCLUDED.lang,
+                stars = EXCLUDED.stars,
+                tags = EXCLUDED.tags,
+                description = EXCLUDED.description,
+                status = EXCLUDED.status,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(next_id)
+        .bind(format!("{slug}-{next_id}"))
+        .bind(req.name.trim())
+        .bind(req.url.trim())
+        .bind(req.homepage.as_deref().unwrap_or("").trim())
+        .bind(primary)
+        .bind(sub)
+        .bind(cat_label)
+        .bind(sub_label)
+        .bind(form)
+        .bind(tier)
+        .bind(req.recommended_preset.as_deref().unwrap_or("node-ts").trim())
+        .bind(req.default_port.unwrap_or(if form == "cli_desktop_tool" { 0 } else { 3000 }))
+        .bind(req.health_path.as_deref().unwrap_or("/health").trim())
+        .bind(req.license.as_deref().unwrap_or_default().trim())
+        .bind(req.lang.as_deref().unwrap_or("").trim())
+        .bind(req.stars.unwrap_or(0))
+        .bind(req.tags.as_deref().unwrap_or("").trim())
+        .bind(req.description.trim())
+        .bind(status)
+        .bind(actor)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入 PG 官方开源目录条目失败", e))?;
+
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        let detail = serde_json::json!({
+            "name": req.name.trim(),
+            "url": req.url.trim(),
+            "primary_category": primary,
+            "delivery_form": form,
+            "sequence": seq
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.oss.upsert', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(next_id.to_string())
+        .bind(detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 开源目录审计失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 开源目录事务失败", e))?;
+        Ok((next_id, seq))
+    }
+
+    pub async fn admin_update_official_oss_status(
+        &self,
+        id: i64,
+        status: &str,
+        tier: Option<&str>,
+        actor: &str,
+    ) -> Result<u64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let now = Utc::now().to_rfc3339();
+        let res = if let Some(t) = tier {
+            sqlx::query(
+                "UPDATE official_oss_catalog SET status = $1, tier = $2, updated_by = $3, updated_at = $4 WHERE id = $5",
+            )
+            .bind(status)
+            .bind(t.trim())
+            .bind(actor)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE official_oss_catalog SET status = $1, updated_by = $2, updated_at = $3 WHERE id = $4",
+            )
+            .bind(status)
+            .bind(actor)
+            .bind(&now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+        }
+        .map_err(|e| map_pg_err("更新 PG 开源项目状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound(format!("未找到开源项目 #{id}")));
+        }
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.oss.status', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(id.to_string())
+        .bind(serde_json::json!({"status": status, "sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 开源项目状态审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 开源项目状态事务失败", e))?;
+        Ok(seq)
+    }
+
+    pub async fn admin_delete_official_oss(&self, id: i64, actor: &str) -> Result<u64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query("DELETE FROM official_oss_catalog WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("删除 PG 开源项目失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound(format!("未找到开源项目 #{id}")));
+        }
+        let now = Utc::now().to_rfc3339();
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.oss.delete', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(id.to_string())
+        .bind(serde_json::json!({"sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 开源项目删除审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 开源项目删除事务失败", e))?;
+        Ok(seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admin_upsert_official_skill(
+        &self,
+        id: &str,
+        slug: &str,
+        name: &str,
+        kind: &str,
+        source_tier: &str,
+        primary_category: &str,
+        subcategory: &str,
+        category_label: &str,
+        publisher: &str,
+        url: &str,
+        description: &str,
+        install_cmd: &str,
+        skill_markdown: &str,
+        compatible_agents_json: &str,
+        content_sha256: &str,
+        lifecycle_state: &str,
+        can_publish: bool,
+        gates_passed: &[String],
+        actor: &str,
+    ) -> Result<u64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO official_skill_catalog (
+                id, slug, name, kind, source_tier, primary_category, subcategory,
+                category_label, publisher, url, description, install_cmd,
+                skill_markdown, compatible_agents_json, content_sha256,
+                lifecycle_state, can_publish, updated_by, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+             ON CONFLICT (id) DO UPDATE SET
+                slug = EXCLUDED.slug,
+                name = EXCLUDED.name,
+                kind = EXCLUDED.kind,
+                source_tier = EXCLUDED.source_tier,
+                primary_category = EXCLUDED.primary_category,
+                subcategory = EXCLUDED.subcategory,
+                category_label = EXCLUDED.category_label,
+                publisher = EXCLUDED.publisher,
+                url = EXCLUDED.url,
+                description = EXCLUDED.description,
+                install_cmd = EXCLUDED.install_cmd,
+                skill_markdown = EXCLUDED.skill_markdown,
+                compatible_agents_json = EXCLUDED.compatible_agents_json,
+                content_sha256 = EXCLUDED.content_sha256,
+                lifecycle_state = EXCLUDED.lifecycle_state,
+                can_publish = EXCLUDED.can_publish,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(name)
+        .bind(kind)
+        .bind(source_tier)
+        .bind(primary_category)
+        .bind(subcategory)
+        .bind(category_label)
+        .bind(publisher)
+        .bind(url)
+        .bind(description)
+        .bind(install_cmd)
+        .bind(skill_markdown)
+        .bind(compatible_agents_json)
+        .bind(content_sha256)
+        .bind(lifecycle_state)
+        .bind(can_publish)
+        .bind(actor)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入 PG 官方 Skill 条目失败", e))?;
+
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        let detail = serde_json::json!({
+            "slug": slug,
+            "kind": kind,
+            "sha256": content_sha256,
+            "gates_passed": gates_passed,
+            "sequence": seq
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.skill.upsert', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(id)
+        .bind(detail)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG Skill 审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG Skill 事务失败", e))?;
+        Ok(seq)
+    }
+
+    pub async fn admin_update_official_skill_status(
+        &self,
+        id: &str,
+        status: &str,
+        actor: &str,
+    ) -> Result<u64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let now = Utc::now().to_rfc3339();
+        let can_pub = status == "active";
+        let res = sqlx::query(
+            "UPDATE official_skill_catalog SET lifecycle_state = $1, can_publish = $2, updated_by = $3, updated_at = $4 WHERE id = $5",
+        )
+        .bind(status)
+        .bind(can_pub)
+        .bind(actor)
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新 PG Skill 状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound(format!("未找到 Skill `{id}`")));
+        }
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.skill.status', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(id)
+        .bind(serde_json::json!({"status": status, "sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG Skill 状态审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG Skill 状态事务失败", e))?;
+        Ok(seq)
+    }
+
+    pub async fn admin_delete_official_skill(&self, id: &str, actor: &str) -> Result<u64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query("DELETE FROM official_skill_catalog WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("删除 PG Skill 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound(format!("未找到 Skill `{id}`")));
+        }
+        let now = Utc::now().to_rfc3339();
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.skill.delete', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(id)
+        .bind(serde_json::json!({"sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG Skill 删除审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG Skill 删除事务失败", e))?;
+        Ok(seq)
+    }
+
+    async fn verify_pg_solution_refs(
+        tx: &mut Transaction<'_, Postgres>,
+        oss_ids: &[String],
+        skill_ids: &[String],
+        require_active: bool,
+    ) -> Result<(), CloudError> {
+        for oid in oss_ids {
+            let row = if let Ok(num_id) = oid.parse::<i64>() {
+                sqlx::query_scalar::<_, String>("SELECT status FROM official_oss_catalog WHERE id = $1")
+                    .bind(num_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+            } else {
+                sqlx::query_scalar::<_, String>("SELECT status FROM official_oss_catalog WHERE slug = $1")
+                    .bind(oid)
+                    .fetch_optional(&mut **tx)
+                    .await
+            }
+            .map_err(|e| map_pg_err("校验 PG 行业解决方案 OSS 引用失败", e))?;
+            let Some(st) = row else {
+                return Err(CloudError::BadRequest(format!(
+                    "引用的开源项目 `{oid}` 不存在于官方目录"
+                )));
+            };
+            if require_active && st != "active" {
+                return Err(CloudError::BadRequest(format!(
+                    "发布行业解决方案失败：引用的开源项目 `{oid}` 当前状态为 `{st}`"
+                )));
+            }
+        }
+        for sid in skill_ids {
+            let row = sqlx::query(
+                "SELECT lifecycle_state, can_publish FROM official_skill_catalog WHERE id = $1 OR slug = $1",
+            )
+            .bind(sid)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("校验 PG 行业解决方案 Skill 引用失败", e))?;
+            let Some(r) = row else {
+                return Err(CloudError::BadRequest(format!(
+                    "引用的 Skill/MCP `{sid}` 不存在于官方目录"
+                )));
+            };
+            let state: String = r.try_get(0).map_err(map_row_err)?;
+            let can_pub: bool = r.try_get(1).map_err(map_row_err)?;
+            if require_active && (state != "active" || !can_pub) {
+                return Err(CloudError::BadRequest(format!(
+                    "发布行业解决方案失败：引用的 Skill/MCP `{sid}` 未处于可发布状态 (`{state}`)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admin_upsert_industry_solution(
+        &self,
+        val: &crate::official_catalog::ValidatedIndustrySolution,
+        require_active: bool,
+        actor: &str,
+    ) -> Result<(wpmmcc_protocol::IndustrySolutionItem, u64), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::verify_pg_solution_refs(&mut tx, &val.oss_project_ids, &val.skill_ids, require_active)
+            .await?;
+        let oss_json = serde_json::to_string(&val.oss_project_ids)?;
+        let skill_json = serde_json::to_string(&val.skill_ids)?;
+        let now = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO official_industry_solutions (
+                solution_id, slug, industry_key, name, summary,
+                oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                status, version, updated_by, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (solution_id) DO UPDATE SET
+                slug = EXCLUDED.slug,
+                industry_key = EXCLUDED.industry_key,
+                name = EXCLUDED.name,
+                summary = EXCLUDED.summary,
+                oss_project_ids_json = EXCLUDED.oss_project_ids_json,
+                skill_ids_json = EXCLUDED.skill_ids_json,
+                sample_workflow_json = EXCLUDED.sample_workflow_json,
+                status = EXCLUDED.status,
+                version = EXCLUDED.version,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&val.solution_id)
+        .bind(&val.slug)
+        .bind(&val.industry_key)
+        .bind(&val.name)
+        .bind(&val.summary)
+        .bind(&oss_json)
+        .bind(&skill_json)
+        .bind(&val.sample_workflow_json)
+        .bind(&val.status)
+        .bind(&val.version)
+        .bind(actor)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_unique_or_internal("写入 PG 行业解决方案失败", "行业解决方案 slug 已存在", e))?;
+
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.industry_solution.upsert', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(&val.solution_id)
+        .bind(
+            serde_json::json!({
+                "slug": val.slug,
+                "industry_key": val.industry_key,
+                "status": val.status,
+                "sequence": seq
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 行业解决方案审计失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 行业解决方案事务失败", e))?;
+
+        Ok((
+            wpmmcc_protocol::IndustrySolutionItem {
+                solution_id: val.solution_id.clone(),
+                slug: val.slug.clone(),
+                industry_key: val.industry_key.clone(),
+                name: val.name.clone(),
+                summary: val.summary.clone(),
+                oss_project_ids: val.oss_project_ids.clone(),
+                skill_ids: val.skill_ids.clone(),
+                sample_workflow_json: val.sample_workflow_json.clone(),
+                status: val.status.clone(),
+                version: val.version.clone(),
+                updated_by: actor.to_string(),
+                updated_at: now,
+            },
+            seq,
+        ))
+    }
+
+    pub async fn admin_publish_industry_solution(
+        &self,
+        id: &str,
+        status: &str,
+        actor: &str,
+    ) -> Result<(String, u64), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT solution_id, oss_project_ids_json, skill_ids_json
+             FROM official_industry_solutions WHERE solution_id = $1 OR slug = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询 PG 行业解决方案失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound(format!("未找到行业解决方案 `{id}`")));
+        };
+        let sol_id: String = r.try_get(0).map_err(map_row_err)?;
+        let oss_raw: String = r.try_get(1).map_err(map_row_err)?;
+        let skill_raw: String = r.try_get(2).map_err(map_row_err)?;
+        if status == "active" {
+            let oss_ids: Vec<String> = serde_json::from_str(&oss_raw).unwrap_or_default();
+            let skill_ids: Vec<String> = serde_json::from_str(&skill_raw).unwrap_or_default();
+            if !(3..=6).contains(&oss_ids.len()) || !(2..=5).contains(&skill_ids.len()) {
+                return Err(CloudError::BadRequest(
+                    "行业解决方案须包含 3–6 个 OSS 项目与 2–5 个 Skill 才能发布".into(),
+                ));
+            }
+            Self::verify_pg_solution_refs(&mut tx, &oss_ids, &skill_ids, true).await?;
+        }
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE official_industry_solutions SET status = $1, updated_by = $2, updated_at = $3 WHERE solution_id = $4",
+        )
+        .bind(status)
+        .bind(actor)
+        .bind(&now)
+        .bind(&sol_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新 PG 行业解决方案状态失败", e))?;
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.industry_solution.publish', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(&sol_id)
+        .bind(serde_json::json!({"status": status, "sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 行业解决方案发布审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 行业解决方案发布事务失败", e))?;
+        Ok((sol_id, seq))
+    }
+
+    pub async fn admin_delete_industry_solution(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> Result<(String, u64), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let sol_id: Option<String> = sqlx::query_scalar(
+            "SELECT solution_id FROM official_industry_solutions WHERE solution_id = $1 OR slug = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询待删除 PG 行业解决方案失败", e))?;
+        let Some(sol_id) = sol_id else {
+            return Err(CloudError::NotFound(format!("未找到行业解决方案 `{id}`")));
+        };
+        sqlx::query("DELETE FROM official_industry_solutions WHERE solution_id = $1")
+            .bind(&sol_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("删除 PG 行业解决方案失败", e))?;
+        let now = Utc::now().to_rfc3339();
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.industry_solution.delete', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(&sol_id)
+        .bind(serde_json::json!({"sequence": seq}).to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 行业解决方案删除审计失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 行业解决方案删除事务失败", e))?;
+        Ok((sol_id, seq))
+    }
+
+    pub(crate) async fn reconcile_catalog_review(
+        &self,
+        projects: &[crate::official_catalog::review::Row],
+        skills: &[crate::official_catalog::review::Row],
+    ) -> Result<serde_json::Value, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let mut live_oss_seen = BTreeMap::new();
+        let oss_rows = sqlx::query("SELECT id, url FROM official_oss_catalog")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取 PG 开源目录以对账失败", e))?;
+        for r in oss_rows {
+            let id: i64 = r.try_get(0).map_err(map_row_err)?;
+            let url: String = r.try_get(1).map_err(map_row_err)?;
+            if let Some(canon) = crate::official_catalog::review::canonical_url(&url) {
+                live_oss_seen.insert(canon, format!("official_oss:{id}"));
+            }
+        }
+
+        let mut live_skill_seen = BTreeMap::new();
+        let mut live_skill_slugs = BTreeMap::new();
+        let sk_rows = sqlx::query("SELECT id, slug, url FROM official_skill_catalog")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取 PG Skill 目录以对账失败", e))?;
+        for r in sk_rows {
+            let id: String = r.try_get(0).map_err(map_row_err)?;
+            let slug: String = r.try_get(1).map_err(map_row_err)?;
+            let url: String = r.try_get(2).map_err(map_row_err)?;
+            let reference = format!("official_skill:{id}");
+            let slug_lc = slug.trim().to_ascii_lowercase();
+            if !slug_lc.is_empty() {
+                live_skill_slugs.insert(slug_lc, reference.clone());
+            }
+            if let Some(canon) = crate::official_catalog::review::canonical_url(&url) {
+                live_skill_seen.insert(canon, reference);
+            }
+        }
+
+        let mut report = serde_json::json!({"baseline": "953a32e296257e8af05ce6b19970e696f459a938"});
+        for (source, rows, seen, slugs) in [
+            ("oss", projects, live_oss_seen, BTreeMap::new()),
+            ("skill", skills, live_skill_seen, live_skill_slugs),
+        ] {
+            let prepared = crate::official_catalog::review::classify_rows_against_live(
+                source, rows, seen, slugs,
+            );
+            let mut inserted = 0usize;
+            for chunk in prepared.chunks(1000) {
+                let mut qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(
+                    "INSERT INTO fade_catalog_review_v1 (source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source) ",
+                );
+                qb.push_values(chunk, |mut b, item| {
+                    b.push_bind(item.source)
+                        .push_bind(item.ordinal)
+                        .push_bind(&item.original_id)
+                        .push_bind(&item.name)
+                        .push_bind(&item.kind)
+                        .push_bind(&item.slug)
+                        .push_bind(&item.canonical_url)
+                        .push_bind(item.disposition)
+                        .push_bind(item.reason)
+                        .push_bind(&item.matched_source);
+                });
+                qb.push(" ON CONFLICT (source, ordinal) DO NOTHING");
+                let res = qb
+                    .build()
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("批量写入 PG 审核池失败", e))?;
+                inserted += res.rows_affected() as usize;
+            }
+            let mut counts = serde_json::json!({
+                "pending": 0,
+                "duplicate": 0,
+                "rejected": 0,
+                "inserted": inserted,
+                "total": rows.len()
+            });
+            let count_rows = sqlx::query(
+                "SELECT disposition, COUNT(*)::BIGINT FROM fade_catalog_review_v1 WHERE source = $1 GROUP BY disposition",
+            )
+            .bind(source)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("统计 PG 审核池分类失败", e))?;
+            let mut total = 0usize;
+            for cr in count_rows {
+                let disp: String = cr.try_get(0).map_err(map_row_err)?;
+                let cnt: i64 = cr.try_get(1).map_err(map_row_err)?;
+                let cnt_u = usize::try_from(cnt.max(0)).unwrap_or(0);
+                counts[disp] = serde_json::json!(cnt_u);
+                total += cnt_u;
+            }
+            if total != rows.len() {
+                return Err(CloudError::Internal(
+                    "PG 审核池对账总数与基线不一致".to_string(),
+                ));
+            }
+            report[source] = counts;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 审核池对账事务失败", e))?;
+        Ok(report)
+    }
+
+    pub async fn list_catalog_review_pool(
+        &self,
+        source: Option<&str>,
+        disposition: Option<&str>,
+        query: Option<&str>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<(usize, Vec<crate::official_catalog::review::ReviewPoolItem>), CloudError> {
+        let mut count_qb: sqlx::QueryBuilder<Postgres> =
+            sqlx::QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM fade_catalog_review_v1 WHERE TRUE");
+        if let Some(src) = source {
+            count_qb.push(" AND source = ").push_bind(src);
+        }
+        if let Some(disp) = disposition {
+            count_qb.push(" AND disposition = ").push_bind(disp);
+        }
+        let pattern = query.map(|needle| format!("%{needle}%"));
+        if let Some(ref pat) = pattern {
+            count_qb
+                .push(" AND (LOWER(name) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(slug) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(original_id) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(COALESCE(canonical_url, '')) LIKE ")
+                .push_bind(pat)
+                .push(")");
+        }
+        let total: i64 = count_qb
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("统计 PG 审核池条目失败", e))?;
+
+        let offset = ((page - 1) as i64).saturating_mul(page_size as i64);
+        let mut list_qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(
+            "SELECT source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
+             FROM fade_catalog_review_v1 WHERE TRUE",
+        );
+        if let Some(src) = source {
+            list_qb.push(" AND source = ").push_bind(src);
+        }
+        if let Some(disp) = disposition {
+            list_qb.push(" AND disposition = ").push_bind(disp);
+        }
+        if let Some(ref pat) = pattern {
+            list_qb
+                .push(" AND (LOWER(name) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(slug) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(original_id) LIKE ")
+                .push_bind(pat)
+                .push(" OR LOWER(COALESCE(canonical_url, '')) LIKE ")
+                .push_bind(pat)
+                .push(")");
+        }
+        list_qb
+            .push(" ORDER BY source ASC, ordinal ASC LIMIT ")
+            .push_bind(page_size as i64)
+            .push(" OFFSET ")
+            .push_bind(offset);
+
+        let rows = list_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("分页查询 PG 审核池失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(crate::official_catalog::review::ReviewPoolItem {
+                source: r.try_get(0).map_err(map_row_err)?,
+                ordinal: r.try_get(1).map_err(map_row_err)?,
+                original_id: r.try_get(2).map_err(map_row_err)?,
+                name: r.try_get(3).map_err(map_row_err)?,
+                kind: r.try_get(4).map_err(map_row_err)?,
+                slug: r.try_get(5).map_err(map_row_err)?,
+                canonical_url: r.try_get(6).map_err(map_row_err)?,
+                disposition: r.try_get(7).map_err(map_row_err)?,
+                reason: r.try_get(8).map_err(map_row_err)?,
+                matched_source: r.try_get(9).map_err(map_row_err)?,
+            });
+        }
+        Ok((total.max(0) as usize, out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn promote_catalog_review_item(
+        &self,
+        source: &str,
+        ordinal: i64,
+        primary: &str,
+        sub: &str,
+        form: &str,
+        description_override: Option<&str>,
+        actor: &str,
+    ) -> Result<serde_json::Value, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
+             FROM fade_catalog_review_v1 WHERE source = $1 AND ordinal = $2 FOR UPDATE",
+        )
+        .bind(source)
+        .bind(ordinal)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取 PG 审核池待晋升条目失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound(format!(
+                "未找到审核池条目 {source}#{ordinal}"
+            )));
+        };
+        let name: String = r.try_get(3).map_err(map_row_err)?;
+        let kind: String = r.try_get(4).map_err(map_row_err)?;
+        let slug: String = r.try_get(5).map_err(map_row_err)?;
+        let canonical_url: Option<String> = r.try_get(6).map_err(map_row_err)?;
+        let disposition: String = r.try_get(7).map_err(map_row_err)?;
+        let reason: String = r.try_get(8).map_err(map_row_err)?;
+
+        if disposition == "rejected" {
+            return Err(CloudError::BadRequest(format!(
+                "该条目处于 rejected 状态（原因: {reason}），禁止晋升到官方目录"
+            )));
+        }
+        if disposition == "duplicate" {
+            return Err(CloudError::BadRequest(
+                "该条目已存在于官方目录或属于重复条目，无需重复晋升".into(),
+            ));
+        }
+        let Some(url) = canonical_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+        else {
+            return Err(CloudError::BadRequest(
+                "安全门禁拒绝：缺少有效的 https:// 上游来源地址".into(),
+            ));
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let cat_label = crate::official_catalog::primary_category_label(primary);
+        let promoted_id: String = if source == "oss" {
+            let description = description_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("由历史审核池人工安全审核晋升的官方开源项目：{name}")
+                });
+            crate::official_catalog::verify_oss_anti_poisoning(&name, url, &description)?;
+            let dup: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM official_oss_catalog WHERE LOWER(url) = LOWER($1)",
+            )
+            .bind(url)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("检查 PG 开源目录重名失败", e))?;
+            if let Some(existing_id) = dup {
+                return Err(CloudError::BadRequest(format!(
+                    "该仓库 URL 已存在于官方目录 (#{existing_id})"
+                )));
+            }
+            let next_id: i64 = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(MAX(id), 1000) + 1 FROM official_oss_catalog",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(1001);
+            let slug_base = if slug.trim().is_empty() {
+                name.to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string()
+            } else {
+                slug.clone()
+            };
+            let unique_slug = format!("{slug_base}-{next_id}");
+            sqlx::query(
+                "INSERT INTO official_oss_catalog (
+                    id, slug, name, url, homepage, primary_category, subcategory,
+                    category_label, subcategory_label, delivery_form, tier,
+                    recommended_preset, default_port, health_path, license, lang,
+                    stars, tags, description, status, updated_by, updated_at
+                 ) VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $9, 'L2', 'node-ts', 3000, '/health', '', '', 0, 'review-pool', $10, 'active', $11, $12)",
+            )
+            .bind(next_id)
+            .bind(&unique_slug)
+            .bind(name.trim())
+            .bind(url)
+            .bind(primary)
+            .bind(sub)
+            .bind(cat_label)
+            .bind(cat_label)
+            .bind(form)
+            .bind(&description)
+            .bind(actor)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("晋升 PG 官方开源项目失败", e))?;
+            next_id.to_string()
+        } else {
+            let k = kind.trim();
+            if !crate::official_catalog::VALID_SKILL_KINDS.contains(&k) {
+                return Err(CloudError::BadRequest(format!(
+                    "安全门禁拒绝：不支持的 Skill 类型 `{k}`"
+                )));
+            }
+            let description = description_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("由历史审核池人工安全审核晋升的官方能力：{name}")
+                });
+            let slug_base = if slug.trim().is_empty() {
+                name.to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string()
+            } else {
+                slug.clone()
+            };
+            let unique_slug = format!("{slug_base}-r{ordinal}");
+            let skill_id = format!("sk_{}", unique_slug.replace('-', "_"));
+            let install_cmd = if k == "mcp_http" {
+                url.to_string()
+            } else {
+                format!("wpmmcc-dev skill import --skill-id {unique_slug}")
+            };
+            let md = format!(
+                "---\nname: {}\ndescription: {}\nsource: {}\nkind: {}\ncategory: {}/{}\n---\n\n# {}\n\n{}\n\n- Upstream: {}\n- Verified Entrypoint: `{}`\n",
+                unique_slug, description, url, k, primary, sub, name, description, url, install_cmd
+            );
+            let (can_pub, _, _, gate_failures) =
+                crate::official_catalog::verify_skill_supply_chain_gates(
+                    url,
+                    &install_cmd,
+                    &md,
+                    "active",
+                );
+            if !can_pub {
+                return Err(CloudError::BadRequest(format!(
+                    "安全门禁拒绝：Skill 未通过防投毒检查: {}",
+                    gate_failures.join("; ")
+                )));
+            }
+            let dup_sk: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM official_skill_catalog WHERE id = $1 OR LOWER(slug) = LOWER($2) OR LOWER(url) = LOWER($3)",
+            )
+            .bind(&skill_id)
+            .bind(&unique_slug)
+            .bind(url)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("检查 PG Skill 重名失败", e))?;
+            if let Some(existing) = dup_sk {
+                return Err(CloudError::BadRequest(format!(
+                    "该 Skill 已存在于官方目录 (`{existing}`)"
+                )));
+            }
+            let sha = crate::storage::sha256_hex(md.as_bytes());
+            let agents_json = serde_json::to_string(&vec![
+                "claude-code",
+                "codex",
+                "gemini-cli",
+                "cursor",
+            ])?;
+            sqlx::query(
+                "INSERT INTO official_skill_catalog (
+                    id, slug, name, kind, source_tier, primary_category, subcategory,
+                    category_label, publisher, url, description, install_cmd,
+                    skill_markdown, compatible_agents_json, content_sha256,
+                    lifecycle_state, can_publish, updated_by, updated_at
+                 ) VALUES ($1, $2, $3, $4, 'official_curated', $5, $6, $7, 'wpmmcc Review Pool', $8, $9, $10, $11, $12, $13, 'active', TRUE, $14, $15)",
+            )
+            .bind(&skill_id)
+            .bind(&unique_slug)
+            .bind(name.trim())
+            .bind(k)
+            .bind(primary)
+            .bind(sub)
+            .bind(cat_label)
+            .bind(url)
+            .bind(&description)
+            .bind(&install_cmd)
+            .bind(&md)
+            .bind(&agents_json)
+            .bind(&sha)
+            .bind(actor)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("晋升 PG 官方 Skill 失败", e))?;
+            skill_id
+        };
+
+        sqlx::query(
+            "UPDATE fade_catalog_review_v1
+             SET disposition = 'duplicate', reason = 'promoted_to_official', matched_source = $1
+             WHERE source = $2 AND ordinal = $3",
+        )
+        .bind(format!("official:{promoted_id}"))
+        .bind(source)
+        .bind(ordinal)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新 PG 审核池晋升状态失败", e))?;
+        let seq = Self::bump_official_catalog_sequence_tx(&mut tx, &now).await?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.review_pool.promote', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(actor)
+        .bind(&promoted_id)
+        .bind(
+            serde_json::json!({
+                "source": source,
+                "ordinal": ordinal,
+                "url": url,
+                "sequence": seq
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 PG 审核池晋升审计失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 审核池晋升事务失败", e))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "promoted_id": promoted_id,
+            "source": source,
+            "sequence": seq,
+        }))
+    }
 }
 
 
@@ -8829,6 +10324,17 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     if !PG_MIGRATION_0023.contains("ADD COLUMN IF NOT EXISTS activated_org_pubkey_b64 TEXT") {
         return Err("0023 PostgreSQL 迁移缺少实例公钥绑定列".into());
     }
+    for item in [
+        "fade_catalog_review_v1",
+        "official_industry_solutions",
+        "official_mcp_connectors",
+        "industry_key",
+        "transport_priority",
+    ] {
+        if !PG_MIGRATION_0024.contains(item) {
+            return Err(format!("0024 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
     Ok(found)
 }
 
@@ -8857,7 +10363,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 23);
+        assert_eq!(MIGRATIONS.len(), 24);
         for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
             assert_eq!(*id, format!("{:04}", index + 1));
         }

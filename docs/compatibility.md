@@ -13,7 +13,7 @@
 | 协议层 | 权威常量（`crates/protocol/src/lib.rs`） | 当前版本 | 兼容窗口与协商规则 |
 |---|---|---|---|
 | **CommandBus / Owner 协议** | `PROTOCOL_VERSION` / `MIN_SUPPORTED_PROTOCOL_VERSION` | `"2.0"` | 接受 `1.0..=2.x`；拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` |
-| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.2"` | 移除 11 个工具数量上限（Phase 2A 暴露 **17 个 L0–L2 工具**）、**严格保持 0 个 L3**、stdio-first |
+| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.2"` | 移除 11 个工具数量上限（Phase 2A 17 个、Phase 2B **18 个** L0–L2 工具含 `data_connection_invoke`）、**严格保持 0 个 L3**、stdio-first |
 
 ### 2. SQLite 数据库版本（`PRAGMA user_version`）
 
@@ -23,7 +23,7 @@
 |---|---|---|---|
 | **`index.sqlite`** | **v6** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**）；**v5→v6** H02 增加 `trusted_root_path` / `trusted_at`，执行信任绑定规范化根路径 |
 | **`control.sqlite`** | **v5** | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离），以及 **v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交，彻底废弃旧版 4096 条侧车 JSON） |
-| **`org-server.sqlite`** | **v2** *(2A)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验） |
+| **`org-server.sqlite`** | **v3** *(2B)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验）；**v2→v3** 新增 `org_mcp_connections` 与 `org_mcp_grants`（39 家平台组织 MCP 网关连接、只读/读写粒度授权、`policy_version` 与即时撤权） |
 
 > 云端 `apps/cloud-api` 维护 SQLite 与 PostgreSQL 16 双后端迁移（`apps/cloud-api/migrations/0001_*.sql` 起顺序编号），任何表结构变更须双后端同步推进并保持 `PRAGMA`-free 的纯标准 PostgreSQL SQL。
 
@@ -42,6 +42,8 @@
 | **`<project>/.wpmmcc-dev/export-history.json`** | `"1.0"` | `crates/delivery/src/lib.rs` | 离线交付审计历史；遇到损坏文件先备份至 `.corrupt-<ts>.bak` 再恢复写入，严禁静默丢失历史 |
 | **`<profile>/cloud-session.json` / `daemon.json`** | 协议 `v2` | `crates/core-bus` | `0600` 权限原子写、拒绝符号链接；`cloud-session.json` 严格绑定 `api_base_url`，`daemon.json` 绑定 `owner_instance_id` 与 `epoch` |
 | **`registry/mirrors.json` / `registry/agent-adapters.json`** | `"1.1"` / `"2.0"` | `crates/runtime-mgr`<br/>`crates/agent-adapters` | 轨道 B Ed25519 签名校验清单，按 `schema_version` 严格校验后生效 |
+| **`<profile>/official-catalog-cache.json`** | `wpmmcc.official.catalog.v1` *(可选 `industry_solutions_sha256`)* | `crates/protocol`<br/>`crates/core-bus` | 官方 Ed25519 签名目录本地缓存：`industry_solutions_sha256` 为 `None` 时严格保持 `wpmmcc-official-catalog-v1` 签名字节不变；存在时按 `wpmmcc-official-catalog-v2` 校验 `oss_sha256`、`skills_sha256` 与 `industry_solutions_sha256` |
+| **`<profile>/simulation-mode.json`** | `SimulationModeState` (`enabled` / `mock_service_url`) | `crates/protocol`<br/>`crates/core-bus` | 客户端模拟模式持久化开关（默认 `enabled = false`）；仅指向独立容器 `wpmmcc-platform-mock`（`apps/platform-mock-server`），发布版二进制严禁内嵌模拟数据与模拟 Agent |
 
 ---
 

@@ -19,6 +19,7 @@ members = [
     "apps/relay-server",
     "apps/cloud-api",
     "apps/org-server",
+    "apps/platform-mock-server",
 ]
 
 [workspace.package]

@@ -1188,12 +1188,20 @@ impl CommandBus {
         Ok(store)
     }
 
-    fn save_workspace_partition(
+    pub(crate) fn save_workspace_partition(
         &self,
         workspace_id: &str,
         store: &WorkspacePartitionStore,
     ) -> Result<(), CommandError> {
         write_secret_json_0600(&self.fade_partition_store_path(workspace_id), store)
+    }
+
+    pub(crate) async fn sync_org_workspace_pub(
+        &self,
+        reg: &mut PersistedFadeRegistry,
+        workspace_id: &str,
+    ) -> Result<Value, CommandError> {
+        self.sync_org_workspace(reg, workspace_id, None).await
     }
 
     fn local_start_port_conflict(

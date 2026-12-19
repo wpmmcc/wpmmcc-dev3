@@ -58,13 +58,13 @@ flowchart TB
 
 ## 二、统一控制面能力、MCP 工具（`MCP_CONTRACT_VERSION = "2.2"`）与 L0–L3 权限矩阵
 
-系统全部核心能力统一收口为 **10 组领域能力 + 正交异步操作管理 + Phase 2A 扩展能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.2"`**）移除固定 11 个工具数量上限（Phase 2A 共暴露 **17 个 L0–L2 工具**：原 11 个核心工具 + 6 个 2A ADE/续作/数据连接工具），**严格保持 0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`VaultLocked`、`OwnerUnavailable`）。其中：
+系统全部核心能力统一收口为 **10 组领域能力 + 正交异步操作管理 + Phase 2A/2B 扩展能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.2"`**）移除固定 11 个工具数量上限（Phase 2B 共暴露 **18 个 L0–L2 工具**：原 11 个核心工具 + 6 个 2A ADE/续作/数据连接工具 + 2B `data_connection_invoke`），**严格保持 0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`VaultLocked`、`OwnerUnavailable`）。其中：
 * **L0（只读查询）**：MCP 默认免审批；锁定在当前会话 `project_id`，绝不吐出 `.env` 明文。
 * **L1（本地安全写）**：允许在项目沙箱内落盘业务单据与打快照；工作流走**软规范引导**（缺关联文档只加提示不死锁）。
 * **L2（受控环境与测试操作）**：操纵多引擎运行时与执行容器内命令；受项目互斥锁及 **`B3` 混合执行信任门禁**保护（未受人类信任的外部项目阻断 MCP 自动执行）。
 * **L3（人类独占高危红线）**：**`wpmmcc-dev-mcp` 协议层物理不注册（0 个 L3 工具）**；CLI 检测到非人工交互或无桌面 UI 一次性确认票据（Confirmation Nonce）立即返回 `AUTH_HUMAN_APPROVAL_REQUIRED`。
 
-| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（Phase 2A 共 17 个 L0–L2） | 权限等级与治理规则 |
+| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（Phase 2B 共 18 个 L0–L2） | 权限等级与治理规则 |
 |---|---|---|---|---|
 | **1. 上下文与立项** | `brief.get` / `secret.list_keys` | `wpmmcc-dev brief --json` | `get_project_brief` | **L0** · 按项目类型自适应返回硬件、服务端口、模型或串口摘要、密钥键名（绝不返回明文值）以及 **`preview-proxy` 遥测摘要**（`PreviewTelemetrySummary`：`console_error` / `window_error` / `unhandled_rejection` / 失败 `fetch`，`B1`）；分级裁剪防上下文爆炸 |
 | **2. 需求与增量规范** | `spec.get` / `spec.propose` / `change.delta.list` / `change.delta.create` / `spec.freeze` | `wpmmcc-dev spec <get\|propose\|freeze> --json`<br/>`wpmmcc-dev change <list\|create> --json` | `manage_spec` *(仅 `spec.get` / `spec.propose` / `change.delta.*`；`spec.freeze` 仅限 UI/人类)* | **L0/L1 软规范**（读取/起草基线或 `CHG-xxx` Delta）；**`spec.freeze` 为 L3 人类独占** |
@@ -78,7 +78,7 @@ flowchart TB
 | **10. 交付打包与导出** | `release.preflight` / `release.prepare` / `release.export` / `deploy.history.list` | `wpmmcc-dev release <preflight\|prepare\|export\|history> --json` | `prepare_release_artifacts` *(仅 prepare)* | **纯离线打包与部署文档生成，零服务器直连**（不连接生产服务器、不收集 SSH/面板凭据）；**`preflight` / `history` 为 L0，`prepare` 为 L2，`export`（生成碰撞免疫 `.tar.gz` 离线包）为 L3 人类独占** |
 | **11. 异步操作治理（正交）** | Owner Operations API (`/v1/operations/{id}`, `/wait`, `/cancel`, `/by-idempotency-key/{key}`) | `wpmmcc-dev operation <get\|wait\|cancel> --json` | **`manage_operation`** *(`action`: `get` / `wait` (`wait_ms <= 45000`) / `cancel`)* | **L0/L2 正交工具（`B2` / `A6`）** · 严格锁定当前会话 `project_id` 作用域，支持查询长耗时操作状态、有界等待（单次 `<= 45s`）及取消当前项目运行中任务；**0 个 L3 能力，禁止跨项目访问** |
 | **12. 任务中心、ADE 认领与续作（2A）** | `ade.task.list` / `ade.task.claim` / `ade.task.progress` / `ade.task.submit` / `deploy.recipe.submit` | `wpmmcc-dev ade <list\|claim\|progress\|submit> --json` | `ade_task_list` (`L0`) / `ade_task_claim` (`L1`) / `ade_task_progress` (`L1`) / `ade_task_submit` (`L1`) / `deploy_recipe_submit` (`L1`) | **L0/L1** · 外部 Agent 可拉取待办任务、认领、汇报进度、提交工作树 diff 或独立 worktree 修复后的部署配方（`docker-compose.yml` / `Dockerfile` / `run.json`）；**合并主分支、正式建应用（`deploy.continuation.confirm_app`）等关键动作均为 L3 人类独占，MCP 不注册** |
-| **13. 数据连接只读目录（2A）** | `data_connection.list` | `wpmmcc-dev fade --request-json ...` | `data_connection_list` (`L0`) | **L0** · 返回当前空间已授权的数据连接元数据与工具 Schema；**绝不返回密钥、Token 或组织凭据明文** |
+| **13. 数据连接目录与受控调用（2A / 2B）** | `data_connection.list` / `data_connection.invoke` | `wpmmcc-dev fade --request-json ...` | `data_connection_list` (`L0`) / `data_connection_invoke` (`L2`) | **L0/L2** · `data_connection_list` 返回已授权数据连接元数据与工具 Schema（**绝不返回密钥/Token**）；`data_connection_invoke` 严格为 **L2**，由个人凭据保险库或组织 MCP 网关（`FadeAction::McpGatewayUse`）校验 `read_only` / `read_write` 授权并脱敏审计 |
 
 > **预览遥测与浏览器交互边界（`B1`）**：`wpmmcc-dev` 内置 `preview-proxy`（限定仅回环上游、流式透传非 HTML 响应、`connect_timeout` + 响应头超时）自动采集 `console_error`、`window_error`、`unhandled_rejection` 与失败 `fetch`，并通过 `get_project_brief` / `env_control(status)` 脱敏暴露给外部 Agent；若需交互式点击、表单联调或 DOM 巡检，项目生成的 `AGENTS.md` / `SKILL.md` 引导外部 Agent 调用其自身内置浏览器 MCP，`wpmmcc-dev` 不内置无头浏览器或 CDP 驱动。
 
@@ -86,7 +86,7 @@ flowchart TB
 
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[Phase 2A 控制面口径]**：`crates/protocol` 总命令描述符为 **215 条**（在既有 202 条基础上新增 Phase 2A 的 `fade.app.register_typed`、`vault.status` / `vault.unlock` / `vault.lock` / `vault.set_master_password` (`L3`, UI-only)、`fade.task.project_kanban_summary` (`L0`)、`task.agent.launch` (`L2`)、`deploy.continuation.confirm_app` (`L3`, UI-only)、`ade.task.claim` / `ade.task.progress` / `ade.task.submit` (`L1`)、`deploy.recipe.submit` (`L1`)、`data_connection.list` (`L0`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 17 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[Phase 2A/2B 控制面口径]**：`crates/protocol` 总命令描述符为 **223 条**（在 Phase 2A 的 215 条基础上新增 Phase 2B 的 `catalog.industry_solutions.list` (`L0`)、`catalog.industry_solutions.install` (`L2` 本地 / `L3` 远端)、`mcp.platforms.list` (`L0`)、`data_connection.connect` (`L2`)、`data_connection.grant` (`L2`)、`simulation_mode.get` (`L0`)、`simulation_mode.set` (`L1`)、`data_connection.invoke` (`L2` + MCP `data_connection_invoke`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 18 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -156,7 +156,7 @@ flowchart TB
 
 ### 4. 统一返回信封（`protocol_version: "2.0"`）、Owner 握手、有界等待与事件游标重同步
 
-* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.2"`**（移除 11 个上限，Phase 2A 为 17 个 L0–L2 工具、0 个 L3）。
+* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.2"`**（移除 11 个上限，Phase 2B 为 18 个 L0–L2 工具、0 个 L3）。
 
 #### 4.1 `CommandEnvelope` 返回信封
 
@@ -296,7 +296,7 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 
 组织响应的 `org_public_key_b64` 和 `activation_signature_b64` 分别为实例公钥和实例对 UTF-8 `wpmmcc-activate-v1:{license_id}:{org_instance_id}` 的 Ed25519 签名（标准 Base64）。买方核对后连同这两个 ID 提交官网 `POST /v1/fade/org-instances/activate`。无会话 401，非本人授权 404，缺证明、验签失败或失效 403，已绑定其他公钥 409，同公钥重复确认返回原时间。通用支付回调与管理员退款不处理实例订单。退款后列表不再返回该证书；再购重新签发，保留原实例公钥限制，不继承已退时长。官网记录不等于组织已收到撤销通知。操作与限制见[实例授权说明](fade/instance-license.md)。
 
-依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面提供以下 `fade.*` 与 Phase 2A 扩展命令（仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 维持 `MCP_CONTRACT_VERSION = "2.2"`、L0–L2 工具与 0 个 L3 工具不变）：
+依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面提供以下 `fade.*` 与 Phase 2A/2B 扩展命令（`data_connection.list` 与 `data_connection.invoke` 经 L0/L2 安全映射暴露为 MCP 工具，其余仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 维持 `MCP_CONTRACT_VERSION = "2.2"`、L0–L2 工具与 0 个 L3 工具不变）：
 
 | 命令 ID (`command_id`) | 权限等级与幂等类别 | 用途与不变量 |
 |---|---|---|
@@ -321,3 +321,10 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 | `vault.status` / `vault.unlock` / `vault.lock` / `vault.set_master_password` | `L0` / `L1` / `L1` / `L3` (UI-only) | 主密码加密文件保险库（PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305）状态查询、解/锁定与设置主密码（`VaultLocked` Fail-Closed）。 |
 | `task.agent.launch` | `L2ControlledEnv` | 通过 `crates/agent-adapters` 在隔离 worktree/上下文目录立即无头拉起真实外部 Agent CLI。 |
 | `deploy.continuation.confirm_app` | `L3HumanOnly` (UI-only) | Git 部署失败续作在完成配方提交与本机/远端重部署验证后，经人类 L3 确认创建正式 `FadeApplication`。 |
+| `catalog.industry_solutions.list` | `L0Read` (`PureRead`) | 查询经官网签名发布的 18 个行业解决方案（包含开源项目、Skills 与可选示例工作流）。 |
+| `catalog.industry_solutions.install` | 本地 `L2ControlledEnv`，远端 `L3HumanOnly` | 一键安装行业解决方案套件（部署开源服务应用、挂载 Skill 至目标 Agent、可选导入示例工作流）。 |
+| `mcp.platforms.list` | `L0Read` (`PureRead`) | 查询官方 39 家平台（国内 18 家 + 海外 21 家）MCP 数据连接器目录与传输优先级（远程 OAuth2 PKCE HTTP / 自托管容器）。 |
+| `data_connection.connect` | `L2ControlledEnv` (`IdempotentWithKey`) | 绑定个人或组织网关 MCP 数据连接器（OAuth2 PKCE / Token / 容器部署），密钥严格写入对应保险库。 |
+| `data_connection.grant` | `L2ControlledEnv` (`IdempotentWithKey`) | 将已连接的 `DataConnection` 应用按 `read_only` / `read_write` 授权给指定 Agent、项目或工作流。 |
+| `data_connection.invoke` | `L2ControlledEnv` (`IdempotentWithKey`, MCP `data_connection_invoke`) | 按授权范围调用已连接平台 MCP 工具（组织网关经 `org-server` 校验 `FadeAction::McpGatewayUse` 与即时撤权，模拟模式走独立 `platform-mock-server` 容器）。 |
+| `simulation_mode.get` / `simulation_mode.set` | `L0Read` / `L1LocalSoftWrite` | 查询或切换客户端“模拟模式”及独立 `wpmmcc-platform-mock` 服务地址（默认关闭；发布版二进制零内置模拟数据）。 |

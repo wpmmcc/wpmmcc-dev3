@@ -1295,6 +1295,28 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	summary?: string | null,
 } } | { command: "data_connection_list"; params: {
 	workspace_id?: string | null,
+} } | { command: "catalog_industry_solutions_list"; params: {
+	api_base_url?: string | null,
+	industry_key?: string | null,
+	force_sync?: boolean | null,
+} } | { command: "catalog_industry_solutions_install"; params: {
+	req: IndustrySolutionInstallReq_Deserialize,
+} } | { command: "mcp_platforms_catalog_list"; params: {
+	api_base_url?: string | null,
+	region?: string | null,
+	query?: string | null,
+} } | { command: "data_connection_connect"; params: {
+	req: DataConnectionConnectReq_Deserialize,
+} } | { command: "data_connection_grant"; params: {
+	req: DataConnectionGrantReq_Deserialize,
+} } | { command: "simulation_mode_get" } | { command: "simulation_mode_set"; params: {
+	enabled: boolean,
+	mock_service_url?: string | null,
+} } | { command: "data_connection_invoke"; params: {
+	app_id: string,
+	tool_name: string,
+	arguments?: unknown,
+	workspace_id?: string | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2161,6 +2183,28 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	summary: string | null,
 } } | { command: "data_connection_list"; params: {
 	workspace_id: string | null,
+} } | { command: "catalog_industry_solutions_list"; params: {
+	api_base_url: string | null,
+	industry_key: string | null,
+	force_sync: boolean | null,
+} } | { command: "catalog_industry_solutions_install"; params: {
+	req: IndustrySolutionInstallReq_Serialize,
+} } | { command: "mcp_platforms_catalog_list"; params: {
+	api_base_url: string | null,
+	region: string | null,
+	query: string | null,
+} } | { command: "data_connection_connect"; params: {
+	req: DataConnectionConnectReq_Serialize,
+} } | { command: "data_connection_grant"; params: {
+	req: DataConnectionGrantReq_Serialize,
+} } | { command: "simulation_mode_get" } | { command: "simulation_mode_set"; params: {
+	enabled: boolean,
+	mock_service_url: string | null,
+} } | { command: "data_connection_invoke"; params: {
+	app_id: string,
+	tool_name: string,
+	arguments: unknown,
+	workspace_id: string | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -2234,6 +2278,78 @@ export type ContainerSynthesisPlan_Serialize = {
 	estimated_memory_mb: number,
 	estimated_cpu_millis: number,
 	uses_containers: boolean,
+};
+
+/**  Connect or register a `DataConnection` app (`data_connection.connect`). */
+export type DataConnectionConnectReq = DataConnectionConnectReq_Serialize | DataConnectionConnectReq_Deserialize;
+
+/**  Connect or register a `DataConnection` app (`data_connection.connect`). */
+export type DataConnectionConnectReq_Deserialize = {
+	workspace_id: string,
+	platform_id: string,
+	app_name: string,
+	/**  `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"` */
+	transport_kind: string,
+	/**  `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"` */
+	auth_mode: string,
+	endpoint_url?: string | null,
+	token_or_secret?: string | null,
+	oauth_code?: string | null,
+	oauth_state?: string | null,
+	oauth_code_verifier?: string | null,
+	target_host_id?: string | null,
+	container_image?: string | null,
+	org_connection_id?: string | null,
+	/**  `"read_only"` | `"read_write"` */
+	granted_scopes?: string | null,
+};
+
+/**  Connect or register a `DataConnection` app (`data_connection.connect`). */
+export type DataConnectionConnectReq_Serialize = {
+	workspace_id: string,
+	platform_id: string,
+	app_name: string,
+	/**  `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"` */
+	transport_kind: string,
+	/**  `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"` */
+	auth_mode: string,
+	endpoint_url: string | null,
+	token_or_secret: string | null,
+	oauth_code: string | null,
+	oauth_state: string | null,
+	oauth_code_verifier: string | null,
+	target_host_id: string | null,
+	container_image: string | null,
+	org_connection_id: string | null,
+	/**  `"read_only"` | `"read_write"` */
+	granted_scopes: string | null,
+};
+
+/**  Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`). */
+export type DataConnectionGrantReq = DataConnectionGrantReq_Serialize | DataConnectionGrantReq_Deserialize;
+
+/**  Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`). */
+export type DataConnectionGrantReq_Deserialize = {
+	workspace_id: string,
+	app_id: string,
+	/**  `"agent"` | `"project"` | `"workflow"` */
+	subject_type: string,
+	subject_id: string,
+	/**  `"read_only"` | `"read_write"` */
+	access_mode: string,
+	allowed_tools?: string[],
+};
+
+/**  Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`). */
+export type DataConnectionGrantReq_Serialize = {
+	workspace_id: string,
+	app_id: string,
+	/**  `"agent"` | `"project"` | `"workflow"` */
+	subject_type: string,
+	subject_id: string,
+	/**  `"read_only"` | `"read_write"` */
+	access_mode: string,
+	allowed_tools: string[],
 };
 
 /**  Human-in-the-loop clarification or architecture choice option. */
@@ -2704,6 +2820,29 @@ export type HardwareReport_Serialize = {
 
 /**  Idempotency classification for runtime operation deduplication (`A-01` / `A-02`). */
 export type IdempotencyMode = "pure_read" | "idempotent_with_key" | "non_idempotent";
+
+/**  One-click Industry Solution suite installation request (`catalog.industry_solutions.install`). */
+export type IndustrySolutionInstallReq = IndustrySolutionInstallReq_Serialize | IndustrySolutionInstallReq_Deserialize;
+
+/**  One-click Industry Solution suite installation request (`catalog.industry_solutions.install`). */
+export type IndustrySolutionInstallReq_Deserialize = {
+	workspace_id: string,
+	solution_id: string,
+	target_host_id?: string | null,
+	target_agents?: string[],
+	install_sample_workflow?: boolean,
+	api_base_url?: string | null,
+};
+
+/**  One-click Industry Solution suite installation request (`catalog.industry_solutions.install`). */
+export type IndustrySolutionInstallReq_Serialize = {
+	workspace_id: string,
+	solution_id: string,
+	target_host_id: string | null,
+	target_agents: string[],
+	install_sample_workflow: boolean,
+	api_base_url: string | null,
+};
 
 /**  Issue lifecycle state (`DOC-05`). */
 export type IssueStatus = "open" | "in_progress" | "ready_for_retest" | "closed" | "reopened";

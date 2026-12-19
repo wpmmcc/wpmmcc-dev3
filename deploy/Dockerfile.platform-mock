@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1-bookworm AS builder
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps ./apps
+COPY registry ./registry
+
+RUN cargo build --release --locked -p wpmmcc-platform-mock \
+    && ldd /app/target/release/wpmmcc-platform-mock \
+    && ! ldd /app/target/release/wpmmcc-platform-mock | grep -qiE 'libssl|libcrypto'
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 wpmmcc \
+    && useradd --system --uid 10001 --gid wpmmcc --home-dir /var/lib/wpmmcc-platform-mock --create-home --shell /usr/sbin/nologin wpmmcc
+
+COPY --from=builder /app/target/release/wpmmcc-platform-mock /usr/local/bin/wpmmcc-platform-mock
+
+RUN chmod 0755 /usr/local/bin/wpmmcc-platform-mock \
+    && mkdir -p /var/lib/wpmmcc-platform-mock/data \
+    && chown -R wpmmcc:wpmmcc /var/lib/wpmmcc-platform-mock
+
+USER wpmmcc
+WORKDIR /var/lib/wpmmcc-platform-mock
+
+ENV WPMMCC_MOCK_LISTEN=0.0.0.0:18977 \
+    WPMMCC_MOCK_DATA_DIR=/var/lib/wpmmcc-platform-mock/data \
+    RUST_LOG=info
+
+EXPOSE 18977
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/18977 && printf 'GET /healthz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+
+ENTRYPOINT ["/usr/local/bin/wpmmcc-platform-mock"]

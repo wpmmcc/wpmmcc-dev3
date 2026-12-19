@@ -35,9 +35,9 @@ use wpmmcc_protocol::{
     AdeTaskAssignment, AgentCliToolStatus, AgentExtendedConfig, BackupSnapshotRecord,
     BaseContainerPreset, CommandError, CommandRequest, ContainerSecurityFinding, ErrorCode,
     FadeAction, GitPlatformAuth, GlobalIntegrationsSaveInput,
-    GlobalIntegrationsView, ManagedContainerRecord, OssCatalogItem, OssCatalogPage,
-    OssProbeReport, PERSONAL_WORKSPACE_ID, ProjectProfile, ProjectTemplateExportReport,
-    RemoteServerRecord, SkillCatalogItem, SkillCatalogPage,
+    GlobalIntegrationsView, ManagedContainerRecord, OfficialCatalogSnapshotManifest,
+    OssCatalogItem, OssCatalogPage, OssProbeReport, PERSONAL_WORKSPACE_ID, ProjectProfile,
+    ProjectTemplateExportReport, RemoteServerRecord, SkillCatalogItem, SkillCatalogPage,
     TemplateInstallTask, TunnelDomainRoute, WpmmccProject,
 };
 
@@ -57,6 +57,8 @@ pub struct CachedOfficialCatalog {
     pub signature_b64: String,
     pub oss_sha256: String,
     pub skills_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub industry_solutions_sha256: Option<String>,
     #[serde(default)]
     pub oss_items: Vec<OssCatalogItem>,
     #[serde(default)]
@@ -2134,13 +2136,18 @@ impl CommandBus {
         let cached: CachedOfficialCatalog = serde_json::from_str(&raw).ok()?;
         let pk_bytes = B64.decode(cached.public_key_b64.trim().as_bytes()).ok()?;
         let sig_bytes = B64.decode(cached.signature_b64.trim().as_bytes()).ok()?;
-        let msg = canonical_official_catalog_signing_bytes(
-            &cached.catalog_version,
-            cached.sequence,
-            &cached.issued_at,
-            &cached.oss_sha256,
-            &cached.skills_sha256,
-        );
+        let manifest = OfficialCatalogSnapshotManifest {
+            schema: cached.schema.clone(),
+            catalog_version: cached.catalog_version.clone(),
+            sequence: cached.sequence,
+            issued_at: cached.issued_at.clone(),
+            oss_sha256: cached.oss_sha256.clone(),
+            skills_sha256: cached.skills_sha256.clone(),
+            industry_solutions_sha256: cached.industry_solutions_sha256.clone(),
+            public_key_b64: cached.public_key_b64.clone(),
+            signature_b64: cached.signature_b64.clone(),
+        };
+        let msg = manifest.canonical_signing_bytes();
         UnparsedPublicKey::new(&ED25519, &pk_bytes)
             .verify(&msg, &sig_bytes)
             .ok()?;
@@ -2209,6 +2216,23 @@ impl CommandBus {
         let issued_at = body["issued_at"].as_str().unwrap_or("").trim().to_string();
         let reported_oss_sha = body["oss_sha256"].as_str().unwrap_or("").trim().to_string();
         let reported_sk_sha = body["skills_sha256"].as_str().unwrap_or("").trim().to_string();
+        let industry_solutions_sha256 = body["industry_solutions_sha256"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let schema_str = body["schema"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if industry_solutions_sha256.is_some() {
+                    "wpmmcc.official.catalog.v2".to_string()
+                } else {
+                    "wpmmcc.official.catalog.v1".to_string()
+                }
+            });
         let pub_b64 = body["public_key_b64"].as_str().unwrap_or("").trim().to_string();
         let sig_b64 = body["signature_b64"].as_str().unwrap_or("").trim().to_string();
 
@@ -2240,6 +2264,27 @@ impl CommandBus {
                 hint: "已丢弃异常快照并保持本地安全缓存。".into(),
                 retryable: false,
             });
+        }
+        if let Some(ref expected_sol_sha) = industry_solutions_sha256
+            && let Some(sol_arr) = body.get("industry_solutions").filter(|v| v.is_array())
+        {
+            let sol_val_bytes = serde_json::to_vec(sol_arr)
+                .map_err(|e| bad_req(format!("序列化行业解决方案目录失败: {e}")))?;
+            let parsed_sol: Vec<wpmmcc_protocol::IndustrySolutionItem> =
+                serde_json::from_slice(&sol_val_bytes)
+                    .map_err(|e| bad_req(format!("解析行业解决方案目录失败: {e}")))?;
+            let sol_typed_bytes = serde_json::to_vec(&parsed_sol)
+                .map_err(|e| bad_req(format!("序列化行业解决方案结构失败: {e}")))?;
+            if sha256_hex_bytes(&sol_val_bytes) != *expected_sol_sha
+                && sha256_hex_bytes(&sol_typed_bytes) != *expected_sol_sha
+            {
+                return Err(CommandError {
+                    code: ErrorCode::GuardrailSecretDetected,
+                    message: "官方目录快照行业解决方案 SHA-256 摘要不匹配，检测到传输篡改".into(),
+                    hint: "已丢弃异常快照并保持本地安全缓存。".into(),
+                    retryable: false,
+                });
+            }
         }
 
         // Pin or verify Ed25519 issuer public key
@@ -2276,13 +2321,18 @@ impl CommandBus {
         let sig_bytes = B64
             .decode(sig_b64.as_bytes())
             .map_err(|_| bad_req("官方目录签名 Base64 格式无效"))?;
-        let signing_msg = canonical_official_catalog_signing_bytes(
-            &catalog_version,
+        let manifest = OfficialCatalogSnapshotManifest {
+            schema: schema_str.clone(),
+            catalog_version: catalog_version.clone(),
             sequence,
-            &issued_at,
-            &computed_oss_sha,
-            &computed_sk_sha,
-        );
+            issued_at: issued_at.clone(),
+            oss_sha256: computed_oss_sha.clone(),
+            skills_sha256: computed_sk_sha.clone(),
+            industry_solutions_sha256: industry_solutions_sha256.clone(),
+            public_key_b64: pub_b64.clone(),
+            signature_b64: sig_b64.clone(),
+        };
+        let signing_msg = manifest.canonical_signing_bytes();
         UnparsedPublicKey::new(&ED25519, &pk_bytes)
             .verify(&signing_msg, &sig_bytes)
             .map_err(|_| CommandError {
@@ -2314,7 +2364,7 @@ impl CommandBus {
             .map_err(|e| bad_req(format!("反序列化 Skill 列表失败: {e}")))?;
 
         let cached = CachedOfficialCatalog {
-            schema: "wpmmcc.official.catalog.v1".into(),
+            schema: schema_str,
             catalog_version,
             sequence,
             issued_at,
@@ -2324,6 +2374,7 @@ impl CommandBus {
             signature_b64: sig_b64,
             oss_sha256: computed_oss_sha,
             skills_sha256: computed_sk_sha,
+            industry_solutions_sha256,
             oss_items,
             skill_items,
         };
@@ -4337,6 +4388,7 @@ impl CommandBus {
         self.load_integrations_store(path)
     }
 
+    #[cfg_attr(not(any(test, feature = "mock-suite")), allow(dead_code))]
     pub(crate) fn save_integrations_store_pub(&self, path: &Path, input: &GlobalIntegrationsSaveInput) -> Result<GlobalIntegrationsView, CommandError> {
         self.save_integrations_store(path, input)
     }
@@ -5196,6 +5248,194 @@ mod tests {
                 ErrorCode::CorruptTrustStore
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_official_curated_catalog_v2_and_industry_solutions_install_end_to_end() {
+        use axum::{Json, Router, routing::get};
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tokio::net::TcpListener;
+        use wpmmcc_protocol::{IndustrySolutionInstallReq, IndustrySolutionItem};
+
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-v2-cat-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("v2cat")));
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = B64.encode(kp.public_key().as_ref());
+
+        let oss_items = json!([
+            {
+                "id": 9001,
+                "slug": "metabase-bi",
+                "name": "metabase/metabase",
+                "url": "https://github.com/metabase/metabase",
+                "homepage": "https://metabase.com",
+                "primary_category": "data-bi",
+                "subcategory": "bi",
+                "cat": "数据与 BI",
+                "sub": "BI 看板",
+                "delivery_form": "cli_desktop_tool",
+                "tier": "curated",
+                "recommended_preset": "clean-linux",
+                "default_port": 3000,
+                "health_path": "/api/health",
+                "license": "AGPL-3.0",
+                "lang": "Clojure",
+                "stars": 40000,
+                "pushed_at": "2026-12-01T00:00:00Z",
+                "tags": "bi,analytics",
+                "desc": "Open-source BI platform",
+                "status": "active",
+                "updated_by": "admin",
+                "updated_at": "2026-12-01T00:00:00Z"
+            }
+        ]);
+        let skill_md = "---\nname: v2-bi-helper\n---\n# BI Helper\nQuery read-only metrics safely.\n";
+        let skill_sha = sha256_hex_bytes(skill_md.as_bytes());
+        let skill_items = json!([
+            {
+                "id": "sk_v2_bi",
+                "slug": "v2-bi-helper",
+                "name": "BI Helper",
+                "kind": "skill_md",
+                "source_tier": "official_curated",
+                "primary_category": "data-bi",
+                "subcategory": "bi",
+                "category_id": "data-bi",
+                "category_name": "数据与 BI",
+                "publisher": "wpmmcc",
+                "url": "https://github.com/wpmmcc/skills/v2-bi-helper",
+                "description": "Read-only BI query assistant",
+                "install_cmd": "",
+                "skill_markdown": skill_md,
+                "compatible_agents": ["claude-code"],
+                "content_sha256": skill_sha,
+                "lifecycle_state": "active",
+                "can_publish": true,
+                "updated_by": "admin",
+                "updated_at": "2026-12-01T00:00:00Z"
+            }
+        ]);
+        let solutions = vec![IndustrySolutionItem {
+            solution_id: "sol_v2_bi".into(),
+            slug: "data-analytics-bi".into(),
+            industry_key: "data-analytics-bi".into(),
+            name: "数据分析与 BI 套件".into(),
+            summary: "Metabase + BI Helper Skill + 示例工作流".into(),
+            oss_project_ids: vec!["metabase-bi".into()],
+            skill_ids: vec!["sk_v2_bi".into()],
+            sample_workflow_json: Some(r#"{"nodes":[{"id":"start","kind":"trigger_manual"}]}"#.into()),
+            status: "active".into(),
+            version: "2.0.0".into(),
+            updated_by: "admin".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        }];
+
+        let oss_sha = sha256_hex_bytes(&serde_json::to_vec(&oss_items).unwrap());
+        let sk_sha = sha256_hex_bytes(&serde_json::to_vec(&skill_items).unwrap());
+        let sol_sha = sha256_hex_bytes(&serde_json::to_vec(&solutions).unwrap());
+
+        let mut manifest = OfficialCatalogSnapshotManifest {
+            schema: "wpmmcc.official.catalog.v2".into(),
+            catalog_version: "2026.12.19-v2".into(),
+            sequence: 12,
+            issued_at: "2026-12-19T00:00:00Z".into(),
+            oss_sha256: oss_sha.clone(),
+            skills_sha256: sk_sha.clone(),
+            industry_solutions_sha256: Some(sol_sha.clone()),
+            public_key_b64: pub_b64.clone(),
+            signature_b64: String::new(),
+        };
+        let sig = kp.sign(&manifest.canonical_signing_bytes());
+        manifest.signature_b64 = B64.encode(sig.as_ref());
+
+        let payload = json!({
+            "ok": true,
+            "schema": manifest.schema,
+            "catalog_version": manifest.catalog_version,
+            "sequence": manifest.sequence,
+            "issued_at": manifest.issued_at,
+            "oss_sha256": oss_sha,
+            "skills_sha256": sk_sha,
+            "industry_solutions_sha256": sol_sha,
+            "public_key_b64": pub_b64,
+            "signature_b64": manifest.signature_b64,
+            "oss_items": oss_items,
+            "skill_items": skill_items,
+            "industry_solutions": solutions,
+        });
+
+        let app = Router::new().route(
+            "/v1/meta/catalog/snapshot",
+            get(move || {
+                let body = payload.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let api_url = format!("http://{addr}");
+
+        // 1. OssCatalogSearch MUST verify wpmmcc-official-catalog-v2 snapshot cleanly!
+        let oss_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssCatalogSearch {
+                    query: Some("metabase".into()),
+                    category: None,
+                    delivery_form: None,
+                    api_base_url: Some(api_url.clone()),
+                    force_sync: Some(true),
+                    page: Some(1),
+                    page_size: Some(10),
+                },
+            )
+            .await;
+        assert!(oss_res.ok, "OssCatalogSearch must accept v2 signed snapshot: {:?}", oss_res.error);
+        assert_eq!(oss_res.data.as_ref().unwrap()["total"].as_u64(), Some(1));
+        assert!(
+            bus.load_cached_official_catalog()
+                .and_then(|c| c.industry_solutions_sha256)
+                .as_deref()
+                == Some(sol_sha.as_str())
+        );
+
+        // 2. CatalogIndustrySolutionsInstall MUST succeed against the same v2 snapshot (mount skill + import workflow)!
+        let inst_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CatalogIndustrySolutionsInstall {
+                    req: IndustrySolutionInstallReq {
+                        workspace_id: "personal".into(),
+                        solution_id: "sol_v2_bi".into(),
+                        target_host_id: None,
+                        target_agents: vec!["claude-code".into()],
+                        install_sample_workflow: true,
+                        api_base_url: Some(api_url),
+                    },
+                },
+            )
+            .await;
+        assert!(inst_res.ok, "CatalogIndustrySolutionsInstall failed: {:?}", inst_res.error);
+        let d = inst_res.data.unwrap();
+        assert_eq!(
+            d["mounted_skills"],
+            json!(["sk_v2_bi"]),
+            "warnings: {:?}",
+            d["warnings"]
+        );
+        assert!(d["imported_workflow_id"].as_str().is_some());
 
         let _ = fs::remove_dir_all(&tmp);
     }

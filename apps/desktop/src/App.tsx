@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Lock, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
@@ -357,6 +357,9 @@ export default function App() {
   const [connectOrgError, setConnectOrgError] = useState<string | null>(null);
   const [appsPrefillTemplateId, setAppsPrefillTemplateId] = useState<string | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
+  const handleVaultStatusChanged = useCallback((st: VaultStatusDto) => {
+    setVaultStatus(st);
+  }, []);
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
   const [vaultModalErrorCode, setVaultModalErrorCode] = useState<string | null>(null);
@@ -1679,7 +1682,7 @@ export default function App() {
                 onProjectsChanged={() => void loadProjects()}
                 renderDiagSummary={(rep) => <DiagnosticsExportSummary report={rep} />}
                 vaultStatus={vaultStatus}
-                onVaultStatusChanged={(st) => setVaultStatus(st)}
+                onVaultStatusChanged={handleVaultStatusChanged}
               />
             )}
 

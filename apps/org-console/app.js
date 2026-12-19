@@ -224,6 +224,7 @@ const tabs = [
   ["backups", "备份与恢复", "audit_read", { backup_id: "备份", created_at: "时间", size_bytes: "字节", sha256: "SHA-256" }],
   ["vault", "加密保险库", "policy_configure", { secret_id: "凭据编号", scope_kind: "作用域", target_id: "目标编号", label: "标签", auth_kind: "认证方式", host_key_sha256: "主机指纹 Pin", created_by: "创建人", updated_at: "更新时间" }],
   ["host-grants", "主机与堡垒机授权", "policy_configure", { grant_id: "授权编号", subject_type: "主体类型", subject_id: "主体编号", host_id: "主机编号", allowed_actions: "允许操作", allowed_port_ranges: "允许端口段", allowed_domains: "允许域名", status: "状态", updated_at: "更新时间" }],
+  ["mcp-gateway", "MCP 网关与授权", "policy_configure", { conn_id: "连接编号", platform_id: "平台", display_name: "显示名称", transport_mode: "传输方式", endpoint_url: "网关地址", vault_secret_id: "凭据编号", status: "状态", updated_at: "更新时间" }],
   ["audit-logs", "审计", "audit_read", { created_at: "时间", actor_id: "操作人", action: "操作", target_id: "对象", outcome: "结果", detail: "详情" }],
   ["policy", "策略与授权", "policy_configure", {}],
 ];
@@ -240,6 +241,7 @@ async function refresh(requested = current) {
     || (id === "templates" && (can("template_author_internal") || can("template_approve_internal")))
     || (id === "vault" && can("host_manage"))
     || (id === "host-grants" && (can("host_manage") || can("bastion_use")))
+    || (id === "mcp-gateway" && (can("host_manage") || can("mcp_gateway_use")))
     || (id === "policy" && can("license_renew")));
   $("#identity").textContent = `${me.organization_id} · ${me.member.display_name} · ${me.member.role}`;
   const tab = available.find(([key]) => key === requested) || available[0];
@@ -584,17 +586,158 @@ async function refresh(requested = current) {
     return `共 ${grants.length} 条主机授权记录`;
   }
 
+  if (key === "mcp-gateway") {
+    const canManageGw = !restricted && (can("policy_configure") || can("host_manage"));
+    const isAdminOrOwner = can("policy_configure") || can("host_manage");
+    if (canManageGw) {
+      const transportSel = select("transport_mode", [
+        ["official_remote_http", "官方远程 HTTPS (official_remote_http)"],
+        ["self_hosted_container", "自部署 MCP 容器 (self_hosted_container)"],
+        ["org_mcp_gateway", "内部 MCP 网关 (org_mcp_gateway)"],
+      ]);
+      const vaultSelInput = element("input");
+      vaultSelInput.placeholder = "可选：org_vault_secrets 中的 secret_id";
+      actionForm("mcp-conn-form", [
+        ["platform_id", "平台标识（如 feishu / github）"],
+        ["display_name", "显示名称"],
+        ["transport_mode", "传输方式", transportSel],
+        ["endpoint_url", "MCP Endpoint URL"],
+        ["vault_secret_id", "保险库凭据编号", vaultSelInput, true],
+      ], "登记 MCP 网关连接", async body => {
+        await api("mcp-gateway/connections", {
+          platform_id: body.platform_id.trim(),
+          display_name: body.display_name.trim(),
+          transport_mode: body.transport_mode,
+          endpoint_url: body.endpoint_url.trim(),
+          vault_secret_id: body.vault_secret_id?.trim() || undefined,
+          status: "active",
+        });
+        $("#mcp-conn-form").reset();
+        return refresh("mcp-gateway");
+      });
+
+      const subjTypeSel = select("subject_type", [["member", "成员 (member)"], ["department", "部门 (department)"]]);
+      const accessSel = select("access_mode", [["read_only", "只读 (read_only)"], ["read_write", "读写 (read_write)"]]);
+      const toolsInput = element("input");
+      toolsInput.placeholder = "逗号分隔，如 search_issues,get_doc（留空默认允许对应模式工具）";
+      actionForm("mcp-grant-form", [
+        ["conn_id", "网关连接编号 (conn_id)"],
+        ["subject_type", "主体类型", subjTypeSel],
+        ["subject_id", "成员或部门编号"],
+        ["access_mode", "访问级别", accessSel],
+        ["allowed_tools", "工具白名单（可选）", toolsInput, true],
+      ], "授予成员/部门 MCP 权限", async body => {
+        const splitCsv = raw => (raw || "").split(",").map(s => s.trim()).filter(Boolean);
+        await api("mcp-gateway/grants", {
+          conn_id: body.conn_id.trim(),
+          subject_type: body.subject_type,
+          subject_id: body.subject_id.trim(),
+          access_mode: body.access_mode,
+          allowed_tools: splitCsv(body.allowed_tools),
+        });
+        $("#mcp-grant-form").reset();
+        return refresh("mcp-gateway");
+      });
+    }
+
+    const connData = await api("mcp-gateway/connections");
+    const conns = connData.connections || [];
+    const grantQuery = isAdminOrOwner ? "mcp-gateway/grants?include_revoked=1" : "mcp-gateway/grants";
+    const grantData = await api(grantQuery);
+    const grants = grantData.grants || [];
+
+    const connHeading = element("h3", `组织 MCP 网关连接 (${conns.length})`);
+    $("#rows").append(connHeading);
+    if (conns.length) {
+      const cTable = element("table");
+      cTable.id = "mcp-connections-table";
+      const head = cTable.createTHead().insertRow();
+      for (const label of [...Object.values(columns), "操作"]) head.append(element("th", label));
+      const tbody = cTable.createTBody();
+      for (const c of conns) {
+        const row = tbody.insertRow();
+        const cells = [
+          c.conn_id,
+          c.platform_id,
+          c.display_name,
+          c.transport_mode,
+          c.endpoint_url || "—",
+          c.vault_secret_id || "—",
+          c.status,
+          c.updated_at,
+        ];
+        for (const v of cells) row.insertCell().textContent = v;
+        const actions = element("div");
+        actions.className = "controls";
+        if (canManageGw) {
+          actions.append(button("删除连接", async () => {
+            if (!confirm(`确认删除 MCP 网关连接 ${c.conn_id}？所有关联成员授权将同步失效。`)) return "已取消。";
+            await api(`mcp-gateway/connections/${encodeURIComponent(c.conn_id)}`, undefined, "DELETE");
+            return refresh("mcp-gateway");
+          }, true));
+        }
+        row.insertCell().append(actions);
+      }
+      $("#rows").append(cTable);
+    } else {
+      $("#rows").append(element("p", "暂无已登记的组织 MCP 网关连接"));
+    }
+
+    const grantHeading = element("h3", `成员与部门 MCP 访问授权 (${grants.length})`);
+    $("#rows").append(grantHeading);
+    if (grants.length) {
+      const gTable = element("table");
+      gTable.id = "mcp-grants-table";
+      const head = gTable.createTHead().insertRow();
+      for (const label of ["授权编号", "连接编号", "主体类型", "主体编号", "权限模式", "工具白名单", "策略版本", "状态", "操作"]) {
+        head.append(element("th", label));
+      }
+      const tbody = gTable.createTBody();
+      for (const g of grants) {
+        const row = tbody.insertRow();
+        const cells = [
+          g.grant_id,
+          g.conn_id,
+          g.subject_type,
+          g.subject_id,
+          g.access_mode,
+          (g.allowed_tools || []).join(", ") || "*",
+          `v${g.policy_version}`,
+          g.revoked_at ? `已撤销 (${g.revoked_at})` : "有效",
+        ];
+        for (const v of cells) row.insertCell().textContent = v;
+        const actions = element("div");
+        actions.className = "controls";
+        if (canManageGw && !g.revoked_at) {
+          actions.append(button("撤销授权", async () => {
+            if (!confirm(`确认立即撤销 MCP 授权 ${g.grant_id}？`)) return "已取消。";
+            await api(`mcp-gateway/grants/${encodeURIComponent(g.grant_id)}`, undefined, "DELETE");
+            return refresh("mcp-gateway");
+          }, true));
+        }
+        row.insertCell().append(actions);
+      }
+      $("#rows").append(gTable);
+    } else {
+      $("#rows").append(element("p", "暂无 MCP 访问授权记录"));
+    }
+    return `共 ${conns.length} 个 MCP 连接，${grants.length} 条 MCP 访问授权`;
+  }
+
   if (key === "audit-logs") {
     const auditData = await api("audit-logs");
     const allLogs = auditData.audit_logs || [];
     const bastionLogs = allLogs.filter(l => String(l.action || "").startsWith("bastion."));
     const vaultLogs = allLogs.filter(l => String(l.action || "").startsWith("vault."));
+    const mcpLogs = allLogs.filter(l => String(l.action || "").startsWith("mcp_gateway."));
     const summary = element("div");
     summary.className = "summary-bar";
     for (const [text, cls] of [
       [`全部事件 ${allLogs.length}`, "badge"],
       [`堡垒机审计 ${bastionLogs.length}`, "badge allow"],
+      [`MCP 网关审计 ${mcpLogs.length}`, "badge allow"],
       [`保险库审计 ${vaultLogs.length}`, "badge"],
+      [`MCP 拒绝 ${mcpLogs.filter(l => l.outcome === "deny").length}`, "badge deny"],
       [`堡垒机拒绝 ${bastionLogs.filter(l => l.outcome === "deny").length}`, "badge deny"],
     ]) {
       const b = element("span", text);
