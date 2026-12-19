@@ -173,10 +173,10 @@ async fn admin_upload_pre_body_gate(
     state: &CloudState,
     headers: &HeaderMap,
 ) -> Result<(), CloudError> {
-    let _ = admin::verify_admin_role(
+    let _ = verify_catalog_governance_role(
         state,
         headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
     .await?;
     Ok(())
@@ -339,6 +339,11 @@ pub struct AdminPublishOfficialReq {
     pub license: Option<String>,
     #[serde(default)]
     pub upstream_url: Option<String>,
+    /// Phase 3 (T08): optional target status (`draft` | `pending_review`) for 3-role governance.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub submit_for_review: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -981,13 +986,12 @@ pub async fn admin_publish_official_template(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_role(
+    let actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
-    .await?
-    .actor;
+    .await?;
     let mut root: serde_json::Value = serde_json::from_slice(&body)?;
     drop(body);
     let raw_bundle_json = root
@@ -1010,6 +1014,8 @@ pub async fn admin_publish_official_template(
         tags,
         license,
         upstream_url,
+        status: req_status,
+        submit_for_review,
     } = req;
     let meta = normalize_template_meta(
         primary_category.as_deref(),
@@ -1039,6 +1045,8 @@ pub async fn admin_publish_official_template(
         meta,
         &pkg_bytes,
         parsed_bundle.as_ref(),
+        req_status.as_deref(),
+        submit_for_review.unwrap_or(false),
     )
     .await
 }
@@ -1048,13 +1056,12 @@ pub async fn admin_upload_official_template(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_role(
+    let actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
-    .await?
-    .actor;
+    .await?;
 
     let slug = header_decoded(&headers, "X-Template-Slug")
         .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Slug 请求头".to_string()))?;
@@ -1062,6 +1069,9 @@ pub async fn admin_upload_official_template(
     let profile = header_decoded(&headers, "X-Template-Profile").unwrap_or_else(|| "web".to_string());
     let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
     let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
+    let req_status = header_decoded(&headers, "X-Template-Status");
+    let submit_for_review = header_decoded(&headers, "X-Template-Submit-For-Review")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
     let meta = extract_meta_from_headers(&headers)?;
     let validation_bundle = parse_validation_bundle_header(&headers)?;
 
@@ -1076,6 +1086,8 @@ pub async fn admin_upload_official_template(
         meta,
         &body,
         validation_bundle.as_ref(),
+        req_status.as_deref(),
+        submit_for_review,
     )
     .await
 }
@@ -1086,13 +1098,13 @@ pub async fn admin_publish_official_version(
     AxumPath(tpl_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_role(
+    let authed = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
-    .await?
-    .actor;
+    .await?;
+    let actor = authed.actor.clone();
     let (raw_version, raw_changelog, pkg_bytes, validation_bundle, _rollout) =
         extract_version_upload_payload(&headers, body)?;
     let version = raw_version.trim();
@@ -1145,6 +1157,13 @@ pub async fn admin_publish_official_version(
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = Utc::now().to_rfc3339();
 
+    let is_author_draft = authed.role == CatalogGovernanceRole::TemplateAuthor;
+    let (target_status, target_review_status, promote_latest) = if is_author_draft {
+        ("draft", "draft", target.status != "active")
+    } else {
+        ("active", "approved", true)
+    };
+
     let rec = NewTemplateVersionRecord {
         version_id: &version_id,
         tpl_id: &tpl_id,
@@ -1152,12 +1171,12 @@ pub async fn admin_publish_official_version(
         file_path: &stored_ref,
         package_sha256: &pkg_sha,
         changelog,
-        status: "active",
-        review_status: "approved",
+        status: target_status,
+        review_status: target_review_status,
         security_scan_json: &scan_json,
         created_at: &now,
         admin_actor: Some(&actor),
-        promote_latest: true,
+        promote_latest,
     };
 
     if let Err(err) = persist_new_template_version(&state, &rec).await {
@@ -1170,11 +1189,18 @@ pub async fn admin_publish_official_version(
         return Err(err);
     }
 
+    if is_author_draft {
+        record_official_template_submission(&state, &tpl_id, &authed.actor, &authed.admin_id, &now)
+            .await?;
+    }
+
     state.metrics.inc_templates_uploaded();
     tracing::info!(
         template_id = %tpl_id,
         version = %version,
         actor = %actor,
+        role = %authed.role.as_str(),
+        status = %target_status,
         is_official = true,
         "template.version.published"
     );
@@ -1187,12 +1213,13 @@ pub async fn admin_publish_official_version(
         "primary_category": target.primary_category,
         "category": target.category,
         "tags": target.tags,
-        "latest_version": version,
+        "latest_version": if promote_latest { version } else { target.latest_version.as_str() },
         "version": version,
         "changelog": changelog,
         "package_sha256": pkg_sha,
-        "status": "active",
-        "review_status": "approved",
+        "status": target_status,
+        "review_status": target_review_status,
+        "submitted_by": actor,
         "scan_report": scan_report
     })))
 }
@@ -1515,7 +1542,7 @@ async fn publish_template_bytes(
 #[allow(clippy::too_many_arguments)]
 async fn publish_official_template_bytes(
     state: &CloudState,
-    actor: &str,
+    authed: &AuthedCatalogActor,
     slug: &str,
     name: &str,
     profile: &str,
@@ -1524,7 +1551,10 @@ async fn publish_official_template_bytes(
     meta: NormalizedTemplateMeta,
     pkg_bytes: &[u8],
     validation_bundle: Option<&ParsedValidationBundle>,
+    requested_status: Option<&str>,
+    submit_for_review: bool,
 ) -> Result<Json<serde_json::Value>, CloudError> {
+    let actor = authed.actor.as_str();
     let slug = slug.trim();
     let name = name.trim();
     let profile = profile.trim();
@@ -1538,6 +1568,47 @@ async fn publish_official_template_bytes(
     }
     validate_semver(version)?;
     validate_profile_slug(profile)?;
+
+    let req_st = requested_status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let (effective_status, effective_review_status, record_governance) = match authed.role {
+        CatalogGovernanceRole::TemplateAuthor => {
+            if req_st.as_deref() == Some("active") {
+                return Err(CloudError::Forbidden(
+                    "作者角色仅可创建或更新官方模板草稿/提审，禁止直接发布上架 (active)"
+                        .to_string(),
+                ));
+            }
+            let st = if submit_for_review || req_st.as_deref() == Some("pending_review") {
+                "pending_review"
+            } else if req_st.is_none() || req_st.as_deref() == Some("draft") {
+                "draft"
+            } else {
+                return Err(CloudError::BadRequest(
+                    "作者仅可指定 status = draft 或 pending_review".to_string(),
+                ));
+            };
+            (st, st, true)
+        }
+        CatalogGovernanceRole::SuperAdmin => match req_st.as_deref() {
+            Some("draft") => ("draft", "draft", true),
+            Some("pending_review") => ("pending_review", "pending_review", true),
+            None if submit_for_review => ("pending_review", "pending_review", true),
+            None | Some("active") => ("active", "approved", false),
+            Some(other) => {
+                return Err(CloudError::BadRequest(format!(
+                    "不支持的官方模板初始状态 `{other}`"
+                )));
+            }
+        },
+        _ => {
+            return Err(CloudError::Forbidden(
+                "仅官方模板作者或超级管理员可创建官方模板草稿".to_string(),
+            ));
+        }
+    };
 
     let pkg_sha = sha256_hex_bytes(pkg_bytes);
     enforce_trusted_validation_bundle(
@@ -1585,11 +1656,11 @@ async fn publish_official_template_bytes(
         profile,
         visibility: "free_public",
         version,
-        status: "active",
+        status: effective_status,
         file_path: &stored_ref,
         package_sha256: &pkg_sha,
         description,
-        review_status: "approved",
+        review_status: effective_review_status,
         security_scan_json: &scan_json,
         is_official: true,
         primary_category: &meta.primary_category,
@@ -1612,12 +1683,19 @@ async fn publish_official_template_bytes(
         return Err(err);
     }
 
+    if record_governance {
+        record_official_template_submission(state, &tpl_id, &authed.actor, &authed.admin_id, &now)
+            .await?;
+    }
+
     state.metrics.inc_templates_uploaded();
     tracing::info!(
         template_id = %tpl_id,
         slug = %slug,
         version = %version,
         actor = %actor,
+        role = %authed.role.as_str(),
+        status = %effective_status,
         is_official = true,
         "template.official.published"
     );
@@ -1634,8 +1712,9 @@ async fn publish_official_template_bytes(
         "upstream_url": meta.upstream_url,
         "latest_version": version,
         "package_sha256": pkg_sha,
-        "status": "active",
-        "review_status": "approved",
+        "status": effective_status,
+        "review_status": effective_review_status,
+        "submitted_by": actor,
         "scan_report": scan_report
     })))
 }
@@ -2785,10 +2864,10 @@ pub async fn admin_suspend_template(
     headers: HeaderMap,
     AxumPath(tpl_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_role(
+    let actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
     )
     .await?
     .actor;
@@ -2950,10 +3029,10 @@ pub async fn admin_promote_template_version(
     AxumPath((tpl_id, version)): AxumPath<(String, String)>,
     Query(q): Query<PromoteGrayQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_role(
+    let actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
     )
     .await?
     .actor;
@@ -4727,10 +4806,14 @@ pub async fn admin_orphan_storage_cleanup(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = admin::verify_admin_role(
+    let authed = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
 
@@ -4881,6 +4964,1269 @@ pub async fn admin_orphan_storage_cleanup(
         "orphan_keys": orphan_keys,
         "deleted_count": deleted_keys.len(),
         "deleted_keys": deleted_keys
+    })))
+}
+
+// ============================================================================
+// Phase 3 (T08): Official Public Catalog 3-Role Governance
+//   template_author -> template_reviewer -> template_publisher (+ super_admin)
+//   billing_admin is strictly 403 FORBIDDEN across all template/catalog routes.
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogGovernanceRole {
+    SuperAdmin,
+    BillingAdmin,
+    TemplateAuthor,
+    TemplateReviewer,
+    TemplatePublisher,
+}
+
+impl CatalogGovernanceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "super_admin",
+            Self::BillingAdmin => "billing_admin",
+            Self::TemplateAuthor => "template_author",
+            Self::TemplateReviewer => "template_reviewer",
+            Self::TemplatePublisher => "template_publisher",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "super_admin" => Some(Self::SuperAdmin),
+            "billing_admin" => Some(Self::BillingAdmin),
+            "template_author" => Some(Self::TemplateAuthor),
+            "template_reviewer" => Some(Self::TemplateReviewer),
+            "template_publisher" => Some(Self::TemplatePublisher),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthedCatalogActor {
+    pub admin_id: String,
+    pub actor: String,
+    pub role: CatalogGovernanceRole,
+    pub auth_method: &'static str,
+}
+
+pub(crate) fn ensure_governance_tables_sqlite(conn: &rusqlite::Connection) -> Result<(), CloudError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS admin_governance_roles (
+            admin_user_id TEXT PRIMARY KEY REFERENCES admin_users(id) ON DELETE CASCADE,
+            governance_role TEXT NOT NULL CHECK (governance_role IN ('template_author', 'template_reviewer', 'template_publisher')),
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS official_template_governance (
+            template_id TEXT PRIMARY KEY REFERENCES templates(id) ON DELETE CASCADE,
+            submitted_by TEXT NOT NULL,
+            submitted_admin_id TEXT NOT NULL,
+            reviewed_by TEXT,
+            reviewed_admin_id TEXT,
+            reviewed_at TEXT,
+            published_by TEXT,
+            published_admin_id TEXT,
+            published_at TEXT,
+            approved_version TEXT,
+            approved_sha256 TEXT,
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+async fn ensure_governance_tables_pg(pg: &crate::pg_store::PgMirrorStore) -> Result<(), CloudError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS admin_governance_roles (
+            admin_user_id TEXT PRIMARY KEY REFERENCES admin_users(id) ON DELETE CASCADE,
+            governance_role TEXT NOT NULL CHECK (governance_role IN ('template_author', 'template_reviewer', 'template_publisher')),
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pg.pool())
+    .await
+    .map_err(|e| CloudError::Internal(format!("初始化管理角色表失败: {e}")))?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS official_template_governance (
+            template_id TEXT PRIMARY KEY REFERENCES templates(id) ON DELETE CASCADE,
+            submitted_by TEXT NOT NULL,
+            submitted_admin_id TEXT NOT NULL,
+            reviewed_by TEXT,
+            reviewed_admin_id TEXT,
+            reviewed_at TEXT,
+            published_by TEXT,
+            published_admin_id TEXT,
+            published_at TEXT,
+            approved_version TEXT,
+            approved_sha256 TEXT,
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .execute(pg.pool())
+    .await
+    .map_err(|e| CloudError::Internal(format!("初始化模板治理表失败: {e}")))?;
+    Ok(())
+}
+
+async fn lookup_governance_role_override(
+    state: &CloudState,
+    admin_user_id: &str,
+) -> Result<Option<CatalogGovernanceRole>, CloudError> {
+    if admin_user_id == "bootstrap" || admin_user_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let raw: Option<String> = if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        sqlx::query_scalar(
+            "SELECT governance_role FROM admin_governance_roles WHERE admin_user_id = $1",
+        )
+        .bind(admin_user_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取管理员治理角色失败: {e}")))?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        ensure_governance_tables_sqlite(&conn)?;
+        conn.query_row(
+            "SELECT governance_role FROM admin_governance_roles WHERE admin_user_id = ?1",
+            params![admin_user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+    Ok(raw.as_deref().and_then(CatalogGovernanceRole::parse))
+}
+
+pub async fn verify_catalog_governance_role(
+    state: &CloudState,
+    headers: &HeaderMap,
+    allowed_roles: &[CatalogGovernanceRole],
+) -> Result<AuthedCatalogActor, CloudError> {
+    let base = admin::verify_admin_role(
+        state,
+        headers,
+        &[
+            AdminRole::SuperAdmin,
+            AdminRole::BillingAdmin,
+            AdminRole::TemplateReviewer,
+        ],
+    )
+    .await?;
+
+    let effective_role = match base.role {
+        AdminRole::SuperAdmin => CatalogGovernanceRole::SuperAdmin,
+        AdminRole::BillingAdmin => CatalogGovernanceRole::BillingAdmin,
+        AdminRole::TemplateReviewer => lookup_governance_role_override(state, &base.admin_id)
+            .await?
+            .unwrap_or(CatalogGovernanceRole::TemplateReviewer),
+    };
+
+    if !allowed_roles.contains(&effective_role) {
+        return Err(CloudError::Forbidden(format!(
+            "当前管理员角色 `{}` 无权执行此操作",
+            effective_role.as_str()
+        )));
+    }
+
+    Ok(AuthedCatalogActor {
+        admin_id: base.admin_id,
+        actor: base.actor,
+        role: effective_role,
+        auth_method: base.auth_method,
+    })
+}
+
+async fn record_official_template_submission(
+    state: &CloudState,
+    template_id: &str,
+    submitted_by: &str,
+    submitted_admin_id: &str,
+    now: &str,
+) -> Result<(), CloudError> {
+    if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        sqlx::query(
+            "INSERT INTO official_template_governance (
+                template_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, published_by, published_admin_id, published_at,
+                approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES ($1, $2, $3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', $4)
+             ON CONFLICT (template_id) DO UPDATE SET
+                submitted_by = EXCLUDED.submitted_by,
+                submitted_admin_id = EXCLUDED.submitted_admin_id,
+                reviewed_by = NULL,
+                reviewed_admin_id = NULL,
+                reviewed_at = NULL,
+                approved_version = NULL,
+                approved_sha256 = NULL,
+                rejection_reason = '',
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(template_id)
+        .bind(submitted_by)
+        .bind(submitted_admin_id)
+        .bind(now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("写入模板治理记录失败: {e}")))?;
+        return Ok(());
+    }
+    let conn = state.db.conn.lock().expect("db lock");
+    ensure_governance_tables_sqlite(&conn)?;
+    conn.execute(
+        "INSERT INTO official_template_governance (
+            template_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+            reviewed_at, published_by, published_admin_id, published_at,
+            approved_version, approved_sha256, rejection_reason, updated_at
+         ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', ?4)
+         ON CONFLICT(template_id) DO UPDATE SET
+            submitted_by = excluded.submitted_by,
+            submitted_admin_id = excluded.submitted_admin_id,
+            reviewed_by = NULL,
+            reviewed_admin_id = NULL,
+            reviewed_at = NULL,
+            approved_version = NULL,
+            approved_sha256 = NULL,
+            rejection_reason = '',
+            updated_at = excluded.updated_at",
+        params![template_id, submitted_by, submitted_admin_id, now],
+    )?;
+    Ok(())
+}
+
+/// Wrapper for `POST /v1/admin/admin-users` supporting additive `template_author` & `template_publisher` roles (T08).
+pub async fn admin_create_admin_user_with_governance(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<admin::CreateAdminUserReq>,
+) -> Result<Response, CloudError> {
+    let parsed_role = CatalogGovernanceRole::parse(&req.role).ok_or_else(|| {
+        CloudError::BadRequest(
+            "管理员角色仅支持 super_admin / billing_admin / template_author / template_reviewer / template_publisher"
+                .to_string(),
+        )
+    })?;
+    if !matches!(
+        parsed_role,
+        CatalogGovernanceRole::TemplateAuthor | CatalogGovernanceRole::TemplatePublisher
+    ) {
+        return admin::create_admin_user(State(state), headers, Json(req))
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    let authed = admin::verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let email = auth::normalize_email(&req.email)?;
+    if req.password.len() < 6 {
+        return Err(CloudError::BadRequest(
+            "管理员密码长度至少需要 6 个字符".to_string(),
+        ));
+    }
+    let pw_hash = auth::hash_password(&req.password)?;
+    let totp = req
+        .totp_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let admin_id = format!("adm_usr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now_str = Utc::now().to_rfc3339();
+    let gov_role_str = parsed_role.as_str();
+
+    if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        let mut item = pg
+            .create_admin_user(
+                &admin_id,
+                &email,
+                &pw_hash,
+                "template_reviewer",
+                totp.as_deref(),
+                &now_str,
+                &authed.actor,
+            )
+            .await?;
+        sqlx::query(
+            "INSERT INTO admin_governance_roles (admin_user_id, governance_role, updated_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (admin_user_id) DO UPDATE SET
+               governance_role = EXCLUDED.governance_role,
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&admin_id)
+        .bind(gov_role_str)
+        .bind(&now_str)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("写入管理员治理角色失败: {e}")))?;
+        item.role = gov_role_str.to_string();
+        return Ok(Json(serde_json::json!({ "ok": true, "admin_user": item })).into_response());
+    }
+
+    let mut conn = state.db.conn.lock().expect("db lock");
+    ensure_governance_tables_sqlite(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM admin_users WHERE email = ?1",
+            params![email],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if exists {
+        return Err(CloudError::Conflict("该管理员邮箱已存在".to_string()));
+    }
+    tx.execute(
+        "INSERT INTO admin_users (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'template_reviewer', ?4, 'active', ?5, ?5)",
+        params![admin_id, email, pw_hash, totp, now_str],
+    )?;
+    tx.execute(
+        "INSERT INTO admin_governance_roles (admin_user_id, governance_role, updated_at)
+         VALUES (?1, ?2, ?3)",
+        params![admin_id, gov_role_str, now_str],
+    )?;
+    admin::insert_sqlite_audit_log(
+        &tx,
+        &authed.actor,
+        "admin_user.create",
+        &admin_id,
+        &serde_json::json!({ "email": email, "role": gov_role_str }),
+    )?;
+    tx.commit()?;
+
+    let item = admin::AdminAccountItem {
+        id: admin_id,
+        email,
+        role: gov_role_str.to_string(),
+        status: "active".to_string(),
+        has_totp: totp.is_some(),
+        created_at: now_str.clone(),
+        updated_at: now_str,
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "admin_user": item })).into_response())
+}
+
+/// Wrapper for `GET /v1/admin/admin-users` overlaying effective governance roles (`template_author`/`template_publisher`).
+pub async fn admin_list_admin_users_with_governance(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<Response, CloudError> {
+    let resp = admin::list_admin_users(State(state.clone()), headers)
+        .await?
+        .into_response();
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 2 * 1024 * 1024)
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取管理员列表响应失败: {e}")))?;
+    let mut val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(arr) = val.get_mut("admin_users").and_then(|v| v.as_array_mut()) {
+        for entry in arr.iter_mut() {
+            if let Some(uid) = entry.get("id").and_then(|v| v.as_str())
+                && let Some(override_role) = lookup_governance_role_override(&state, uid).await?
+            {
+                entry["role"] = serde_json::json!(override_role.as_str());
+            }
+        }
+    }
+    Ok((parts.status, Json(val)).into_response())
+}
+
+/// Wrapper for `POST /v1/admin/auth/login` returning effective 3-role governance role.
+pub async fn admin_login_with_governance(
+    State(state): State<CloudState>,
+    Json(req): Json<admin::AdminLoginReq>,
+) -> Result<Response, CloudError> {
+    let resp = admin::admin_login(State(state.clone()), Json(req))
+        .await?
+        .into_response();
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取管理员登录响应失败: {e}")))?;
+    let mut val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(admin_id) = val.get("admin_id").and_then(|v| v.as_str())
+        && let Some(override_role) = lookup_governance_role_override(&state, admin_id).await?
+    {
+        val["role"] = serde_json::json!(override_role.as_str());
+    }
+    Ok((parts.status, Json(val)).into_response())
+}
+
+/// Wrapper for `GET /v1/admin/auth/me` returning effective 3-role governance role.
+pub async fn admin_me_with_governance(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::BillingAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_id": authed.admin_id,
+        "email": authed.actor,
+        "role": authed.role.as_str(),
+        "auth_method": authed.auth_method
+    })))
+}
+
+#[derive(Debug, Clone)]
+struct TemplateGovernanceRow {
+    submitted_by: String,
+    submitted_admin_id: String,
+    reviewed_by: Option<String>,
+    published_by: Option<String>,
+    approved_version: Option<String>,
+    approved_sha256: Option<String>,
+}
+
+async fn load_template_governance_map(
+    state: &CloudState,
+) -> Result<std::collections::HashMap<String, TemplateGovernanceRow>, CloudError> {
+    let mut map = std::collections::HashMap::new();
+    if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT template_id, submitted_by, submitted_admin_id, reviewed_by, published_by, approved_version, approved_sha256
+             FROM official_template_governance",
+        )
+        .fetch_all(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("加载模板治理状态失败: {e}")))?;
+        for (tid, sub_by, sub_id, rev_by, pub_by, app_ver, app_sha) in rows {
+            map.insert(
+                tid,
+                TemplateGovernanceRow {
+                    submitted_by: sub_by,
+                    submitted_admin_id: sub_id,
+                    reviewed_by: rev_by,
+                    published_by: pub_by,
+                    approved_version: app_ver,
+                    approved_sha256: app_sha,
+                },
+            );
+        }
+        return Ok(map);
+    }
+    let conn = state.db.conn.lock().expect("db lock");
+    ensure_governance_tables_sqlite(&conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT template_id, submitted_by, submitted_admin_id, reviewed_by, published_by, approved_version, approved_sha256
+         FROM official_template_governance",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            TemplateGovernanceRow {
+                submitted_by: r.get(1)?,
+                submitted_admin_id: r.get(2)?,
+                reviewed_by: r.get(3)?,
+                published_by: r.get(4)?,
+                approved_version: r.get(5)?,
+                approved_sha256: r.get(6)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (tid, gov) = row?;
+        map.insert(tid, gov);
+    }
+    Ok(map)
+}
+
+/// `GET /v1/admin/templates` enriched with 3-role governance provenance (author/reviewer/publisher).
+pub async fn admin_list_templates_with_governance(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Query(q): Query<admin::AdminTemplatesQuery>,
+) -> Result<Response, CloudError> {
+    let _authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
+    )
+    .await?;
+    let resp = admin::list_templates(State(state.clone()), headers, Query(q))
+        .await?
+        .into_response();
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024)
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取模板列表响应失败: {e}")))?;
+    let mut val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let gov_map = load_template_governance_map(&state).await?;
+    if let Some(arr) = val.get_mut("templates").and_then(|v| v.as_array_mut()) {
+        for item in arr.iter_mut() {
+            if let Some(tid) = item.get("id").and_then(|v| v.as_str())
+                && let Some(gov) = gov_map.get(tid)
+            {
+                item["submitted_by"] = serde_json::json!(gov.submitted_by);
+                item["submitted_admin_id"] = serde_json::json!(gov.submitted_admin_id);
+                item["reviewed_by"] = serde_json::json!(gov.reviewed_by);
+                item["published_by"] = serde_json::json!(gov.published_by);
+                item["approved_version"] = serde_json::json!(gov.approved_version);
+                item["approved_sha256"] = serde_json::json!(gov.approved_sha256);
+            }
+        }
+    }
+    Ok((parts.status, Json(val)).into_response())
+}
+
+/// `POST /v1/admin/templates/{id}/submit-review` (T08 Author stage: draft/rejected -> pending_review).
+pub async fn admin_submit_template_for_review(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
+    )
+    .await?;
+    let now = Utc::now().to_rfc3339();
+
+    let (latest_version, pkg_sha) = if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT status, latest_version, package_sha256 FROM templates WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(&tpl_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("查询模板状态失败: {e}")))?;
+        let Some((cur_status, ver, sha)) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if !matches!(cur_status.as_str(), "draft" | "rejected" | "pending_review") {
+            return Err(CloudError::Conflict(format!(
+                "当前状态 `{cur_status}` 不可提交审核，仅草稿或已驳回修订可提交审核"
+            )));
+        }
+        sqlx::query(
+            "UPDATE templates SET status = 'pending_review', review_status = 'pending_review', rejection_reason = '', updated_at = $2 WHERE id = $1",
+        )
+        .bind(&tpl_id)
+        .bind(&now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("更新模板待审状态失败: {e}")))?;
+        record_official_template_submission(&state, &tpl_id, &authed.actor, &authed.admin_id, &now)
+            .await?;
+        pg.admin_insert_audit_log(
+            &authed.actor,
+            "template.governance.submit_review",
+            &tpl_id,
+            &serde_json::json!({ "version": ver, "package_sha256": sha }),
+        )
+        .await?;
+        (ver, sha)
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        ensure_governance_tables_sqlite(&conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT status, latest_version, package_sha256 FROM templates WHERE id = ?1 AND status != 'deleted'",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((cur_status, ver, sha)) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if !matches!(cur_status.as_str(), "draft" | "rejected" | "pending_review") {
+            return Err(CloudError::Conflict(format!(
+                "当前状态 `{cur_status}` 不可提交审核，仅草稿或已驳回修订可提交审核"
+            )));
+        }
+        tx.execute(
+            "UPDATE templates SET status = 'pending_review', review_status = 'pending_review', rejection_reason = '', updated_at = ?2 WHERE id = ?1",
+            params![tpl_id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO official_template_governance (
+                template_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, published_by, published_admin_id, published_at,
+                approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES (?1, ?2, ?3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', ?4)
+             ON CONFLICT(template_id) DO UPDATE SET
+                submitted_by = excluded.submitted_by,
+                submitted_admin_id = excluded.submitted_admin_id,
+                reviewed_by = NULL,
+                reviewed_admin_id = NULL,
+                reviewed_at = NULL,
+                approved_version = NULL,
+                approved_sha256 = NULL,
+                rejection_reason = '',
+                updated_at = excluded.updated_at",
+            params![tpl_id, authed.actor, authed.admin_id, now],
+        )?;
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            "template.governance.submit_review",
+            &tpl_id,
+            &serde_json::json!({ "version": ver, "package_sha256": sha }),
+        )?;
+        tx.commit()?;
+        (ver, sha)
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "status": "pending_review",
+        "review_status": "pending_review",
+        "version": latest_version,
+        "package_sha256": pkg_sha,
+        "submitted_by": authed.actor,
+    })))
+}
+
+fn is_self_review(submitted_by: &str, submitted_admin_id: &str, reviewer: &AuthedCatalogActor) -> bool {
+    if !submitted_by.trim().is_empty() && submitted_by.eq_ignore_ascii_case(&reviewer.actor) {
+        return true;
+    }
+    if !submitted_admin_id.trim().is_empty()
+        && submitted_admin_id == reviewer.admin_id
+        && reviewer.admin_id != "bootstrap"
+    {
+        return true;
+    }
+    false
+}
+
+/// `POST /v1/admin/templates/{id}/review` (T08 Reviewer stage).
+/// - Enforces `submitted_by != reviewer_id` (`403 SELF_REVIEW_FORBIDDEN`).
+/// - Reviewer NEVER directly activates onto the live public catalog: `approve` transitions to `approved_pending_publish`.
+/// - `reject` requires a non-empty reason and sets `status = 'rejected'`.
+pub async fn admin_review_template_governed(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    Json(req): Json<admin::ReviewTemplateReq>,
+) -> Result<Response, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateReviewer],
+    )
+    .await?;
+    let action = req.action.trim().to_ascii_lowercase();
+    let reason = req.reason.clone().unwrap_or_default().trim().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    if action == "suspend" {
+        if authed.role != CatalogGovernanceRole::SuperAdmin {
+            return Err(CloudError::Forbidden(
+                "审核员无权直接下架模板，请由发布管理员执行紧急下架".to_string(),
+            ));
+        }
+        return admin::review_template(State(state), headers, AxumPath(tpl_id), Json(req))
+            .await
+            .map(IntoResponse::into_response);
+    }
+    if !matches!(action.as_str(), "approve" | "reject") {
+        return Err(CloudError::BadRequest(format!(
+            "不支持的模板审核动作: {action}（仅支持 approve / reject / suspend）"
+        )));
+    }
+
+    let (is_official, cur_status, latest_version, pkg_sha, gov_opt) = if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        let tpl_row: Option<(bool, String, String, String)> = sqlx::query_as(
+            "SELECT is_official, status, latest_version, package_sha256 FROM templates WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(&tpl_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("查询待审模板失败: {e}")))?;
+        let Some((is_off, st, ver, sha)) = tpl_row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let gov_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT submitted_by, submitted_admin_id FROM official_template_governance WHERE template_id = $1",
+        )
+        .bind(&tpl_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("查询模板治理记录失败: {e}")))?;
+        (is_off, st, ver, sha, gov_row)
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        ensure_governance_tables_sqlite(&conn)?;
+        let tpl_row: Option<(bool, String, String, String)> = conn
+            .query_row(
+                "SELECT is_official, status, latest_version, package_sha256 FROM templates WHERE id = ?1 AND status != 'deleted'",
+                params![tpl_id],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((is_off, st, ver, sha)) = tpl_row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let gov_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT submitted_by, submitted_admin_id FROM official_template_governance WHERE template_id = ?1",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        (is_off, st, ver, sha, gov_row)
+    };
+
+    if let Some((ref sub_by, ref sub_id)) = gov_opt
+        && is_self_review(sub_by, sub_id, &authed)
+    {
+        return Err(CloudError::SelfReviewForbidden(
+            "SELF_REVIEW_FORBIDDEN: 审核员不得审核本人提交的模板修订".to_string(),
+        ));
+    }
+
+    // Legacy non-official community moderation by SuperAdmin keeps existing active/suspended semantics.
+    let use_three_role_staging =
+        is_official || gov_opt.is_some() || authed.role == CatalogGovernanceRole::TemplateReviewer;
+    if !use_three_role_staging {
+        return admin::review_template(State(state), headers, AxumPath(tpl_id), Json(req))
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    if action == "approve" && !matches!(cur_status.as_str(), "draft" | "pending_review") {
+        return Err(CloudError::Conflict(format!(
+            "当前模板状态 `{cur_status}` 不可执行审核通过，须为 draft 或 pending_review"
+        )));
+    }
+    if action == "reject" && reason.is_empty() {
+        return Err(CloudError::BadRequest("驳回模板必须填写明确原因".to_string()));
+    }
+
+    let (next_status, next_review, approved_ver, approved_sha, effective_reason) =
+        if action == "approve" {
+            (
+                "approved_pending_publish",
+                "approved_pending_publish",
+                Some(latest_version.as_str()),
+                Some(pkg_sha.as_str()),
+                "",
+            )
+        } else {
+            ("rejected", "rejected", None, None, reason.as_str())
+        };
+
+    if let Some(pg) = &state.pg_store {
+        sqlx::query(
+            "UPDATE templates SET status = $2, review_status = $3, rejection_reason = $4, updated_at = $5 WHERE id = $1",
+        )
+        .bind(&tpl_id)
+        .bind(next_status)
+        .bind(next_review)
+        .bind(effective_reason)
+        .bind(&now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("更新模板审核状态失败: {e}")))?;
+        sqlx::query(
+            "INSERT INTO official_template_governance (
+                template_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $6)
+             ON CONFLICT (template_id) DO UPDATE SET
+                reviewed_by = EXCLUDED.reviewed_by,
+                reviewed_admin_id = EXCLUDED.reviewed_admin_id,
+                reviewed_at = EXCLUDED.reviewed_at,
+                approved_version = EXCLUDED.approved_version,
+                approved_sha256 = EXCLUDED.approved_sha256,
+                rejection_reason = EXCLUDED.rejection_reason,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&tpl_id)
+        .bind(gov_opt.as_ref().map(|g| g.0.as_str()).unwrap_or("legacy_system"))
+        .bind(gov_opt.as_ref().map(|g| g.1.as_str()).unwrap_or("legacy_system"))
+        .bind(&authed.actor)
+        .bind(&authed.admin_id)
+        .bind(&now)
+        .bind(approved_ver)
+        .bind(approved_sha)
+        .bind(effective_reason)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("更新模板治理记录失败: {e}")))?;
+        pg.admin_insert_audit_log(
+            &authed.actor,
+            &format!("template.governance.review_{action}"),
+            &tpl_id,
+            &serde_json::json!({
+                "status": next_status,
+                "approved_version": approved_ver,
+                "approved_sha256": approved_sha,
+                "reason": effective_reason
+            }),
+        )
+        .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE templates SET status = ?2, review_status = ?3, rejection_reason = ?4, updated_at = ?5 WHERE id = ?1",
+            params![tpl_id, next_status, next_review, effective_reason, now],
+        )?;
+        tx.execute(
+            "INSERT INTO official_template_governance (
+                template_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?6)
+             ON CONFLICT(template_id) DO UPDATE SET
+                reviewed_by = excluded.reviewed_by,
+                reviewed_admin_id = excluded.reviewed_admin_id,
+                reviewed_at = excluded.reviewed_at,
+                approved_version = excluded.approved_version,
+                approved_sha256 = excluded.approved_sha256,
+                rejection_reason = excluded.rejection_reason,
+                updated_at = excluded.updated_at",
+            params![
+                tpl_id,
+                gov_opt.as_ref().map(|g| g.0.as_str()).unwrap_or("legacy_system"),
+                gov_opt.as_ref().map(|g| g.1.as_str()).unwrap_or("legacy_system"),
+                authed.actor,
+                authed.admin_id,
+                now,
+                approved_ver,
+                approved_sha,
+                effective_reason,
+            ],
+        )?;
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            &format!("template.governance.review_{action}"),
+            &tpl_id,
+            &serde_json::json!({
+                "status": next_status,
+                "approved_version": approved_ver,
+                "approved_sha256": approved_sha,
+                "reason": effective_reason
+            }),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "status": next_status,
+        "review_status": next_review,
+        "rejection_reason": effective_reason,
+        "reviewed_by": authed.actor,
+        "approved_version": approved_ver,
+        "approved_sha256": approved_sha,
+        "requires_publisher_release": action == "approve",
+    }))
+    .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PublishApprovedTemplateReq {
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/admin/templates/{id}/publish` (T08 Publisher stage).
+/// Publishes ONLY an already-approved (`approved_pending_publish`) revision matching `expected_sha256`/`expected_version`.
+pub async fn admin_publish_approved_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
+    )
+    .await?;
+    let req: PublishApprovedTemplateReq = if body.is_empty() {
+        PublishApprovedTemplateReq::default()
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let exp_sha = req
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exp_ver = req
+        .expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if exp_sha.is_none() && exp_ver.is_none() {
+        return Err(CloudError::BadRequest(
+            "发布上架必须提供 expected_sha256 或 expected_version 以核验已批准修订".to_string(),
+        ));
+    }
+    let reason = req.reason.as_deref().unwrap_or("").trim().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    let (latest_version, pkg_sha) = if let Some(pg) = &state.pg_store {
+        ensure_governance_tables_pg(pg).await?;
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT status, latest_version, package_sha256 FROM templates WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(&tpl_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("查询待发布模板失败: {e}")))?;
+        let Some((cur_status, ver, sha)) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if cur_status != "approved_pending_publish" {
+            return Err(CloudError::Conflict(format!(
+                "仅已通过独立审核 (approved_pending_publish) 的模板才可发布上架，当前状态为 `{cur_status}`"
+            )));
+        }
+        let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT submitted_by, reviewed_by, approved_version, approved_sha256 FROM official_template_governance WHERE template_id = $1",
+        )
+        .bind(&tpl_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("查询模板治理记录失败: {e}")))?;
+        let Some((sub_by, rev_by, app_ver, app_sha)) = gov else {
+            return Err(CloudError::Conflict("缺少独立审核记录，禁止发布上架".to_string()));
+        };
+        let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(CloudError::Conflict("缺少独立审核人签名，禁止发布上架".to_string()));
+        };
+        if reviewer.eq_ignore_ascii_case(&sub_by) {
+            return Err(CloudError::SelfReviewForbidden(
+                "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止发布".to_string(),
+            ));
+        }
+        if let Some(want_sha) = exp_sha
+            && (!sha.eq_ignore_ascii_case(want_sha)
+                || app_sha.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(want_sha)))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_DIGEST_MISMATCH: expected_sha256 与已批准修订摘要不一致".to_string(),
+            ));
+        }
+        if let Some(want_ver) = exp_ver
+            && (ver != want_ver || app_ver.as_deref() != Some(want_ver))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_VERSION_MISMATCH: expected_version 与已批准版本号不一致".to_string(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE templates SET status = 'active', review_status = 'approved', rejection_reason = '', updated_at = $2 WHERE id = $1 AND status = 'approved_pending_publish'",
+        )
+        .bind(&tpl_id)
+        .bind(&now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("发布模板上架失败: {e}")))?;
+        sqlx::query(
+            "UPDATE official_template_governance SET published_by = $2, published_admin_id = $3, published_at = $4, updated_at = $4 WHERE template_id = $1",
+        )
+        .bind(&tpl_id)
+        .bind(&authed.actor)
+        .bind(&authed.admin_id)
+        .bind(&now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("写入模板发布审计失败: {e}")))?;
+        pg.admin_insert_audit_log(
+            &authed.actor,
+            "template.governance.publish",
+            &tpl_id,
+            &serde_json::json!({
+                "version": ver,
+                "package_sha256": sha,
+                "submitted_by": sub_by,
+                "reviewed_by": reviewer,
+                "reason": reason
+            }),
+        )
+        .await?;
+        (ver, sha)
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        ensure_governance_tables_sqlite(&conn)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT status, latest_version, package_sha256 FROM templates WHERE id = ?1 AND status != 'deleted'",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((cur_status, ver, sha)) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if cur_status != "approved_pending_publish" {
+            return Err(CloudError::Conflict(format!(
+                "仅已通过独立审核 (approved_pending_publish) 的模板才可发布上架，当前状态为 `{cur_status}`"
+            )));
+        }
+        let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT submitted_by, reviewed_by, approved_version, approved_sha256 FROM official_template_governance WHERE template_id = ?1",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((sub_by, rev_by, app_ver, app_sha)) = gov else {
+            return Err(CloudError::Conflict("缺少独立审核记录，禁止发布上架".to_string()));
+        };
+        let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(CloudError::Conflict("缺少独立审核人签名，禁止发布上架".to_string()));
+        };
+        if reviewer.eq_ignore_ascii_case(&sub_by) {
+            return Err(CloudError::SelfReviewForbidden(
+                "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止发布".to_string(),
+            ));
+        }
+        if let Some(want_sha) = exp_sha
+            && (!sha.eq_ignore_ascii_case(want_sha)
+                || app_sha.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(want_sha)))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_DIGEST_MISMATCH: expected_sha256 与已批准修订摘要不一致".to_string(),
+            ));
+        }
+        if let Some(want_ver) = exp_ver
+            && (ver != want_ver || app_ver.as_deref() != Some(want_ver))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_VERSION_MISMATCH: expected_version 与已批准版本号不一致".to_string(),
+            ));
+        }
+        let changed = tx.execute(
+            "UPDATE templates SET status = 'active', review_status = 'approved', rejection_reason = '', updated_at = ?2 WHERE id = ?1 AND status = 'approved_pending_publish'",
+            params![tpl_id, now],
+        )?;
+        if changed != 1 {
+            return Err(CloudError::Conflict("模板发布状态冲突，未提交变更".to_string()));
+        }
+        tx.execute(
+            "UPDATE official_template_governance SET published_by = ?2, published_admin_id = ?3, published_at = ?4, updated_at = ?4 WHERE template_id = ?1",
+            params![tpl_id, authed.actor, authed.admin_id, now],
+        )?;
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            "template.governance.publish",
+            &tpl_id,
+            &serde_json::json!({
+                "version": ver,
+                "package_sha256": sha,
+                "submitted_by": sub_by,
+                "reviewed_by": reviewer,
+                "reason": reason
+            }),
+        )?;
+        tx.commit()?;
+        (ver, sha)
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "status": "active",
+        "review_status": "approved",
+        "version": latest_version,
+        "package_sha256": pkg_sha,
+        "published_by": authed.actor,
+    })))
+}
+
+/// `POST /v1/admin/templates/{id}/unsuspend` restricted to Publisher / SuperAdmin (T08).
+pub async fn admin_unsuspend_template_governed(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    body: Bytes,
+) -> Result<Response, CloudError> {
+    let _authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
+    )
+    .await?;
+    admin::unsuspend_template(State(state), headers, AxumPath(tpl_id), body)
+        .await
+        .map(IntoResponse::into_response)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RollbackTemplateReq {
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/admin/templates/{id}/rollback` (T08 Publisher emergency delist / rollback with full audit).
+pub async fn admin_rollback_official_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
+    )
+    .await?;
+    let req: RollbackTemplateReq = if body.is_empty() {
+        RollbackTemplateReq::default()
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("发布管理员紧急回滚/下架")
+        .to_string();
+    let now = Utc::now().to_rfc3339();
+
+    if let Some(target_ver) = req.target_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pg) = &state.pg_store {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT file_path, package_sha256 FROM template_versions WHERE template_id = $1 AND version = $2",
+            )
+            .bind(&tpl_id)
+            .bind(target_ver)
+            .fetch_optional(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("查询历史版本失败: {e}")))?;
+            let Some((fp, sha)) = row else {
+                return Err(CloudError::NotFound(format!("未找到历史版本 `{target_ver}`")));
+            };
+            sqlx::query(
+                "UPDATE templates SET latest_version = $2, file_path = $3, package_sha256 = $4, updated_at = $5 WHERE id = $1 AND status != 'deleted'",
+            )
+            .bind(&tpl_id)
+            .bind(target_ver)
+            .bind(&fp)
+            .bind(&sha)
+            .bind(&now)
+            .execute(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("回滚模板版本失败: {e}")))?;
+            pg.admin_insert_audit_log(
+                &authed.actor,
+                "template.governance.rollback",
+                &tpl_id,
+                &serde_json::json!({ "target_version": target_ver, "package_sha256": sha, "reason": reason }),
+            )
+            .await?;
+        } else {
+            let mut conn = state.db.conn.lock().expect("db lock");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT file_path, package_sha256 FROM template_versions WHERE template_id = ?1 AND version = ?2",
+                    params![tpl_id, target_ver],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((fp, sha)) = row else {
+                return Err(CloudError::NotFound(format!("未找到历史版本 `{target_ver}`")));
+            };
+            tx.execute(
+                "UPDATE templates SET latest_version = ?2, file_path = ?3, package_sha256 = ?4, updated_at = ?5 WHERE id = ?1 AND status != 'deleted'",
+                params![tpl_id, target_ver, fp, sha, now],
+            )?;
+            admin::insert_sqlite_audit_log(
+                &tx,
+                &authed.actor,
+                "template.governance.rollback",
+                &tpl_id,
+                &serde_json::json!({ "target_version": target_ver, "package_sha256": sha, "reason": reason }),
+            )?;
+            tx.commit()?;
+        }
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "template_id": tpl_id,
+            "action": "rollback",
+            "latest_version": target_ver,
+            "reason": reason,
+            "actor": authed.actor,
+        })));
+    }
+
+    // Emergency delist when no target_version is supplied.
+    if let Some(pg) = &state.pg_store {
+        pg.admin_review_template(&tpl_id, "suspend", "suspended", "suspended", &reason, &authed.actor)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE templates SET status = 'suspended', review_status = 'suspended', rejection_reason = ?2, updated_at = ?3 WHERE id = ?1 AND status != 'deleted'",
+            params![tpl_id, reason, now],
+        )?;
+        if changed == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            "template.governance.emergency_delist",
+            &tpl_id,
+            &serde_json::json!({ "status": "suspended", "reason": reason }),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "action": "emergency_delist",
+        "status": "suspended",
+        "reason": reason,
+        "actor": authed.actor,
     })))
 }
 

@@ -1560,6 +1560,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "backup_list",
   "backup_plan_list",
   "fade_workspace_list",
+  "fade_workspace_probe_org_info",
   "fade_app_list",
   "fade_template_catalog_query",
   "fade_task_queue_list",
@@ -2304,6 +2305,53 @@ export async function fetchRemoteLogs(
       profile_name: params.profileName ?? null,
       service_id: params.serviceId,
       tail: params.tail ?? 80,
+    },
+  });
+}
+
+export interface FadeOrgInfoProbeDto {
+  ok: boolean;
+  org_server_url: string;
+  organization_id: string | null;
+  organization_name: string | null;
+  org_instance_id: string;
+  public_key_b64: string;
+  public_key_fingerprint: string;
+  initialized: boolean;
+  license_state: string;
+  license_active: boolean;
+}
+
+export async function probeFadeOrgInfo(
+  orgServerUrl: string
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(null, {
+    command: "fade_workspace_probe_org_info",
+    params: {
+      org_server_url: orgServerUrl.trim(),
+    },
+  });
+}
+
+export async function acceptFadeOrgInviteAndConnect(params: {
+  orgServerUrl: string;
+  inviteCode: string;
+  loginHandle: string;
+  displayName?: string | null;
+  password: string;
+  deviceLabel?: string | null;
+  requestOfflineLease?: boolean | null;
+}): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(null, {
+    command: "fade_workspace_accept_invite_and_connect",
+    params: {
+      org_server_url: params.orgServerUrl.trim(),
+      invite_code: params.inviteCode.trim(),
+      login_handle: params.loginHandle.trim(),
+      display_name: params.displayName?.trim() || null,
+      password: params.password,
+      device_label: params.deviceLabel?.trim() || null,
+      request_offline_lease: params.requestOfflineLease ?? true,
     },
   });
 }

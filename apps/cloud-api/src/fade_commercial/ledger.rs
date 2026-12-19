@@ -30,9 +30,10 @@ const LICENSE_SQL: &str =
 #[derive(Clone, Debug)]
 enum OrderKind {
     InstanceAnnual {
-        seat_count: Option<u32>,
+        period_years: i64,
     },
-    SeatAddon {
+    /// Legacy historical read-only / refund support only; new seat add-on checkouts are retired (O01).
+    LegacySeatAddon {
         add_seats: u32,
     },
 }
@@ -41,13 +42,8 @@ pub(super) enum Request<'a> {
     Checkout {
         instance: &'a str,
         order: &'a str,
-        seat_count: Option<u32>,
-        amount_cents: i64,
-    },
-    SeatAddonCheckout {
-        instance: &'a str,
-        order: &'a str,
-        add_seats: u32,
+        period_years: i64,
+        license_action: &'a str,
         amount_cents: i64,
     },
     Settle {
@@ -88,15 +84,12 @@ impl<'a> Request<'a> {
 
     fn resolve_order(&self, buyer: &str, row: Option<OrderRow>) -> Result<(String, Option<OrderKind>), CloudError> {
         match *self {
-            Self::Checkout { instance, seat_count, .. } => {
-                Ok((instance.to_owned(), Some(OrderKind::InstanceAnnual { seat_count })))
-            }
-            Self::SeatAddonCheckout { instance, add_seats, .. } => {
-                Ok((instance.to_owned(), Some(OrderKind::SeatAddon { add_seats })))
+            Self::Checkout { instance, period_years, .. } => {
+                Ok((instance.to_owned(), Some(OrderKind::InstanceAnnual { period_years })))
             }
             Self::Activate { instance, .. } => Ok((instance.to_owned(), None)),
             Self::Settle { .. } | Self::Refund { .. } => {
-                let (owner, sku, _status, amount, currency, refunded, meta_seat_count) =
+                let (owner, sku, status, amount, currency, refunded, meta_seat_count) =
                     row.ok_or_else(|| CloudError::NotFound("订单不存在".into()))?;
                 if owner != buyer {
                     return Err(CloudError::Forbidden("无权操作他人订单".into()));
@@ -105,23 +98,34 @@ impl<'a> Request<'a> {
                     .strip_prefix("org_instance_annual:")
                     .filter(|id| valid_instance(id))
                 {
-                    let seats_u32 = meta_seat_count
-                        .and_then(|s| u32::try_from(s).ok())
-                        .filter(|&s| (1..=MAX_ORG_INSTANCE_SEATS).contains(&s));
-                    if meta_seat_count.is_some() && seats_u32.is_none() {
-                        return Err(CloudError::Conflict("订单席位元数据异常".into()));
+                    if let Some(legacy_seats) = meta_seat_count {
+                        let seats_u32 = u32::try_from(legacy_seats)
+                            .ok()
+                            .filter(|&s| (1..=MAX_ORG_INSTANCE_SEATS).contains(&s))
+                            .ok_or_else(|| CloudError::Conflict("订单席位元数据异常".into()))?;
+                        let exp = SANDBOX_INSTANCE_CENTS + i64::from(seats_u32) * SANDBOX_SEAT_CENTS;
+                        (id.to_owned(), OrderKind::InstanceAnnual { period_years: 1 }, exp)
+                    } else if amount > 0
+                        && amount % SANDBOX_INSTANCE_CENTS == 0
+                        && (1..=MAX_NODE_LICENSE_YEARS).contains(&(amount / SANDBOX_INSTANCE_CENTS))
+                    {
+                        let period_years = amount / SANDBOX_INSTANCE_CENTS;
+                        (id.to_owned(), OrderKind::InstanceAnnual { period_years }, amount)
+                    } else {
+                        (id.to_owned(), OrderKind::InstanceAnnual { period_years: 1 }, SANDBOX_INSTANCE_CENTS)
                     }
-                    let exp = SANDBOX_INSTANCE_CENTS
-                        + seats_u32.map(|s| i64::from(s) * SANDBOX_SEAT_CENTS).unwrap_or(0);
-                    (id.to_owned(), OrderKind::InstanceAnnual { seat_count: seats_u32 }, exp)
                 } else if let Some((id, add_seats)) = parse_seat_addon_sku(&sku) {
+                    if matches!(self, Self::Settle { .. }) && status == "pending" {
+                        return Err(CloudError::FadeSeatSkuRetired(
+                            "官网仅按独立组织后台节点授权，不再售卖成员席位配额".into(),
+                        ));
+                    }
                     let exp = i64::from(add_seats) * SANDBOX_SEAT_CENTS;
-                    (id.to_owned(), OrderKind::SeatAddon { add_seats }, exp)
+                    (id.to_owned(), OrderKind::LegacySeatAddon { add_seats }, exp)
                 } else {
-                    return Err(CloudError::BadRequest("非组织后台实例授权订单".into()));
+                    return Err(CloudError::BadRequest("非组织后台节点授权订单".into()));
                 };
 
-                let status = _status;
                 let expected_refund = if status == "refunded" { amount } else { 0 };
                 if amount <= 0 || refunded != expected_refund {
                     return Err(CloudError::Conflict("退款金额与订单状态不一致".into()));
@@ -154,25 +158,12 @@ struct Audit {
 enum Write {
     Checkout {
         order: String,
-        seat_count: Option<u32>,
-        amount_cents: i64,
-    },
-    SeatAddonCheckout {
-        order: String,
-        add_seats: u32,
         amount_cents: i64,
     },
     Grant {
         cert: Box<SignedOrgInstanceLicense>,
         count: i64,
-        seat_limit: u32,
-        nonce: String,
-        trade: String,
-    },
-    SeatAddonGrant {
-        seat_order_id: String,
-        cert: Box<SignedOrgInstanceLicense>,
-        new_seat_limit: u32,
+        seat_limit: Option<u32>,
         nonce: String,
         trade: String,
     },
@@ -183,7 +174,7 @@ enum Write {
     Refund {
         order: String,
     },
-    SeatAddonRefund {
+    LegacySeatAddonRefund {
         seat_order_id: String,
         cert: Box<SignedOrgInstanceLicense>,
         new_seat_limit: u32,
@@ -244,13 +235,17 @@ fn decide(
     }
     let now = Utc::now();
     match request {
-        Request::Checkout { order, seat_count, amount_cents, .. } => Ok(Decision {
+        Request::Checkout { order, period_years, license_action, amount_cents, .. } => Ok(Decision {
             response: json!({
                 "ok": true,
                 "order_id": order,
                 "org_instance_id": instance,
                 "sku": "org_instance_annual",
-                "seat_count": seat_count,
+                "license_model": "node_only",
+                "license_action": license_action,
+                "period_years": period_years,
+                "seat_count": null,
+                "seat_limit": null,
                 "amount_cents": amount_cents,
                 "currency": "USD",
                 "provider": "sandbox",
@@ -258,59 +253,16 @@ fn decide(
             }),
             write: Some(Write::Checkout {
                 order: order.into(),
-                seat_count,
                 amount_cents,
             }),
             audit: None,
         }),
-        Request::SeatAddonCheckout { order, add_seats, amount_cents, .. } => {
-            let Some((_, _, _, prior, _, expiry, _, _, _, cur_seat_limit)) = current else {
-                return Err(CloudError::NotFound("实例许可证不存在，请先购买实例授权".into()));
-            };
-            if !matches!(prior.as_str(), "issued" | "activated")
-                || !chrono::DateTime::parse_from_rfc3339(&expiry).is_ok_and(|date| date > now)
-            {
-                return Err(CloudError::Conflict("实例授权已退款或过期，请先购买或续费实例授权".into()));
-            }
-            let current_seat_limit = cur_seat_limit
-                .and_then(|s| u32::try_from(s).ok())
-                .filter(|&s| s >= 1)
-                .unwrap_or(DEFAULT_ORG_INSTANCE_SEATS);
-            let projected_seat_limit = current_seat_limit
-                .checked_add(add_seats)
-                .filter(|&s| s <= MAX_ORG_INSTANCE_SEATS)
-                .ok_or_else(|| CloudError::BadRequest("组织席位总数超出上限".into()))?;
-            Ok(Decision {
-                response: json!({
-                    "ok": true,
-                    "order_id": order,
-                    "org_instance_id": instance,
-                    "sku": "org_seat_addon",
-                    "seat_count": add_seats,
-                    "current_seat_limit": current_seat_limit,
-                    "projected_seat_limit": projected_seat_limit,
-                    "amount_cents": amount_cents,
-                    "currency": "USD",
-                    "provider": "sandbox",
-                    "buyer_grants_org_admin": false,
-                }),
-                write: Some(Write::SeatAddonCheckout {
-                    order: order.into(),
-                    add_seats,
-                    amount_cents,
-                }),
-                audit: None,
-            })
-        }
         Request::Settle { order, notification, trade } => match order_kind {
-            Some(OrderKind::SeatAddon { add_seats }) => {
-                let Some((_, id, base_order_id, prior, count, expiry, raw, _, at, cur_seat_limit)) = current else {
-                    return Err(CloudError::Conflict("增购席位订单缺少有效实例授权记录".into()));
-                };
-                if !matches!(prior.as_str(), "issued" | "activated") {
-                    return Err(CloudError::Conflict("实例授权状态异常，无法增购席位".into()));
-                }
+            Some(OrderKind::LegacySeatAddon { add_seats }) => {
                 if status == "paid" {
+                    let Some((_, id, base_order_id, prior, count, expiry, raw, _, at, cur_seat_limit)) = current else {
+                        return Err(CloudError::Conflict("历史席位订单缺少实例授权记录".into()));
+                    };
                     let verified = buyer_license_json(
                         (
                             id.clone(),
@@ -333,6 +285,7 @@ fn decide(
                             "org_instance_id": instance,
                             "added_seats": add_seats,
                             "seat_limit": verified["seat_limit"],
+                            "license_model": verified["license_model"],
                             "included_features": verified["included_features"],
                             "renewed_count": count,
                             "expires_at": expiry,
@@ -343,70 +296,11 @@ fn decide(
                         audit: None,
                     });
                 }
-                if !chrono::DateTime::parse_from_rfc3339(&expiry).is_ok_and(|date| date > now) {
-                    return Err(CloudError::Conflict("实例授权已过期，无法结算增购席位".into()));
-                }
-                let prev_seats = cur_seat_limit
-                    .and_then(|s| u32::try_from(s).ok())
-                    .filter(|&s| s >= 1)
-                    .unwrap_or(DEFAULT_ORG_INSTANCE_SEATS);
-                let new_seat_limit = prev_seats
-                    .checked_add(add_seats)
-                    .filter(|&s| s <= MAX_ORG_INSTANCE_SEATS)
-                    .ok_or_else(|| CloudError::BadRequest("组织席位总数超出上限".into()))?;
-                let features = build_v2_features();
-                let cert = SignedOrgInstanceLicense::sign_with_keypair(
-                    OrgInstanceLicensePayload {
-                        schema_version: 2,
-                        license_id: id.clone(),
-                        order_id: base_order_id,
-                        org_instance_id: instance.into(),
-                        organization_id: None,
-                        plan_sku: "org_instance_annual".into(),
-                        buyer_grants_org_admin: false,
-                        issued_at: now.to_rfc3339(),
-                        expires_at: expiry.clone(),
-                        seat_limit: Some(new_seat_limit),
-                        included_features: features.clone(),
-                    },
-                    &state.official_template_signing_key,
-                )
-                .map_err(CloudError::Internal)?;
-                Ok(Decision {
-                    response: json!({
-                        "ok": true,
-                        "idempotent_duplicate": false,
-                        "license_id": id,
-                        "org_instance_id": instance,
-                        "event_kind": "seats_added",
-                        "added_seats": add_seats,
-                        "seat_limit": new_seat_limit,
-                        "included_features": features,
-                        "renewed_count": count,
-                        "expires_at": expiry,
-                        "signed_license": cert,
-                        "org_member_created": false,
-                    }),
-                    write: Some(Write::SeatAddonGrant {
-                        seat_order_id: order.into(),
-                        cert: Box::new(cert),
-                        new_seat_limit,
-                        nonce: format!("{order}:{notification}"),
-                        trade: trade.unwrap_or("sandbox_trade").into(),
-                    }),
-                    audit: Some(Audit {
-                        license: id,
-                        event: "seats_added",
-                        detail: json!({
-                            "order_id": order,
-                            "added_seats": add_seats,
-                            "seat_limit": new_seat_limit,
-                        })
-                        .to_string(),
-                    }),
-                })
+                Err(CloudError::FadeSeatSkuRetired(
+                    "官网仅按独立组织后台节点授权，不再售卖成员席位配额".into(),
+                ))
             }
-            Some(OrderKind::InstanceAnnual { seat_count }) => {
+            Some(OrderKind::InstanceAnnual { period_years }) => {
                 if status == "paid" {
                     let Some((_, id, previous, prior, count, expiry, raw, _, at, cur_seat_limit)) = current else {
                         return Err(CloudError::Conflict("已结算订单缺少授权记录".into()));
@@ -435,6 +329,7 @@ fn decide(
                             "license_id": id,
                             "org_instance_id": instance,
                             "renewed_count": count,
+                            "license_model": verified["license_model"],
                             "seat_limit": verified["seat_limit"],
                             "included_features": verified["included_features"],
                             "signed_license": verified["signed_license"],
@@ -444,30 +339,30 @@ fn decide(
                         audit: None,
                     });
                 }
-                let (id, anchor, count, event, prev_seat_limit) = match current {
-                    Some((_, id, _, prior, count, expiry, _, _, _, prev_seats)) if prior != "revoked_refunded" => {
+                let (id, anchor, count, event) = match current {
+                    Some((_, id, _, prior, count, expiry, _, _, _, _)) if prior != "revoked_refunded" => {
                         if !matches!(prior.as_str(), "issued" | "activated" | "expired") || count < 0 {
                             return Err(CloudError::Conflict("原授权状态异常，无法续费".into()));
                         }
                         let expiry = chrono::DateTime::parse_from_rfc3339(&expiry)
                             .map_err(|_| CloudError::Conflict("原授权到期时间无效".into()))?;
                         let next = count.checked_add(1).ok_or_else(|| CloudError::Conflict("续费次数异常".into()))?;
-                        (id, expiry.with_timezone(&Utc).max(now), next, "renewed", prev_seats)
+                        (id, expiry.with_timezone(&Utc).max(now), next, "renewed")
                     }
                     _ => (
                         format!("flic_{}", &Uuid::new_v4().simple().to_string()[..14]),
                         now,
                         0,
                         "issued",
-                        None,
                     ),
                 };
-                let effective_seat_limit = seat_count
-                    .or_else(|| prev_seat_limit.and_then(|s| u32::try_from(s).ok()).filter(|&s| s >= 1))
-                    .unwrap_or(DEFAULT_ORG_INSTANCE_SEATS);
+                // O01: Pure Node License — official portal NEVER issues a member seat cap.
                 let features = build_v2_features();
+                let days = 365_i64
+                    .checked_mul(period_years.clamp(1, MAX_NODE_LICENSE_YEARS))
+                    .ok_or_else(|| CloudError::Conflict("授权期限超出范围".into()))?;
                 let expiry = anchor
-                    .checked_add_signed(Duration::days(365))
+                    .checked_add_signed(Duration::days(days))
                     .ok_or_else(|| CloudError::Conflict("授权期限超出范围".into()))?
                     .to_rfc3339();
                 let cert = SignedOrgInstanceLicense::sign_with_keypair(
@@ -481,7 +376,7 @@ fn decide(
                         buyer_grants_org_admin: false,
                         issued_at: now.to_rfc3339(),
                         expires_at: expiry.clone(),
-                        seat_limit: Some(effective_seat_limit),
+                        seat_limit: None,
                         included_features: features.clone(),
                     },
                     &state.official_template_signing_key,
@@ -495,7 +390,8 @@ fn decide(
                         "org_instance_id": instance,
                         "event_kind": event,
                         "renewed_count": count,
-                        "seat_limit": effective_seat_limit,
+                        "license_model": "node_only",
+                        "seat_limit": null,
                         "included_features": features,
                         "expires_at": expiry,
                         "signed_license": cert,
@@ -504,7 +400,7 @@ fn decide(
                     write: Some(Write::Grant {
                         cert: Box::new(cert),
                         count,
-                        seat_limit: effective_seat_limit,
+                        seat_limit: None,
                         nonce: format!("{order}:{notification}"),
                         trade: trade.unwrap_or("sandbox_trade").into(),
                     }),
@@ -514,13 +410,15 @@ fn decide(
                         detail: json!({
                             "order_id": order,
                             "expires_at": expiry,
-                            "seat_limit": effective_seat_limit,
+                            "license_model": "node_only",
+                            "seat_limit": null,
+                            "period_years": period_years,
                         })
                         .to_string(),
                     }),
                 })
             }
-            None => Err(CloudError::BadRequest("非组织后台实例授权订单".into())),
+            None => Err(CloudError::BadRequest("非组织后台节点授权订单".into())),
         },
         Request::Activate { license, key, .. } => {
             let Some((_, id, _, prior, _, expiry, _, pinned, activated, _)) =
@@ -556,7 +454,7 @@ fn decide(
             })
         }
         Request::Refund { order } => match order_kind {
-            Some(OrderKind::SeatAddon { add_seats }) => {
+            Some(OrderKind::LegacySeatAddon { add_seats }) => {
                 let duplicate = status == "refunded";
                 if duplicate {
                     let cur_status = current
@@ -578,7 +476,7 @@ fn decide(
                 let Some((_, id, base_order_id, prior, _, expiry, _, _, _, cur_seat_limit)) =
                     current.filter(|row| matches!(row.3.as_str(), "issued" | "activated"))
                 else {
-                    return Err(CloudError::Conflict("当前实例授权状态不允许退回席位增购订单".into()));
+                    return Err(CloudError::Conflict("当前实例授权状态不允许退回历史席位增购订单".into()));
                 };
                 let prev_seats = cur_seat_limit
                     .and_then(|s| u32::try_from(s).ok())
@@ -612,7 +510,7 @@ fn decide(
                         "seat_limit": new_seat_limit,
                         "idempotent_duplicate": false,
                     }),
-                    write: Some(Write::SeatAddonRefund {
+                    write: Some(Write::LegacySeatAddonRefund {
                         seat_order_id: order.into(),
                         cert: Box::new(cert),
                         new_seat_limit,
@@ -752,30 +650,11 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
     let run = |sql: &str, args: &[&dyn rusqlite::ToSql]| one(tx.execute(sql, args)? as u64);
     match decision.write {
         None => return Ok(Json(decision.response)),
-        Some(Write::Checkout { order: id, seat_count, amount_cents }) => {
+        Some(Write::Checkout { order: id, amount_cents }) => {
             run(
                 "INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,created_at)
                  VALUES (?1,?2,?3,?4,'USD',0,'pending','sandbox',?5)",
                 params![id, buyer, format!("org_instance_annual:{instance}"), amount_cents, now],
-            )?;
-            if let Some(seats) = seat_count {
-                run(
-                    "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
-                     VALUES (?1, 'org_instance_annual', ?2, NULL, ?3, '[]', NULL, ?4)",
-                    params![id, instance, i64::from(seats), now],
-                )?;
-            }
-        }
-        Some(Write::SeatAddonCheckout { order: id, add_seats, amount_cents }) => {
-            run(
-                "INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,created_at)
-                 VALUES (?1,?2,?3,?4,'USD',0,'pending','sandbox',?5)",
-                params![id, buyer, format!("org_seat_addon:{instance}:{add_seats}"), amount_cents, now],
-            )?;
-            run(
-                "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
-                 VALUES (?1, 'org_seat_addon', ?2, NULL, ?3, '[]', NULL, ?4)",
-                params![id, instance, i64::from(add_seats), now],
             )?;
         }
         Some(Write::Grant { cert, count, seat_limit, nonce, trade }) => {
@@ -786,6 +665,7 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
                  WHERE order_id=?3 AND status='pending'",
                 params![now, trade, p.order_id],
             )?;
+            let seat_db: Option<i64> = seat_limit.map(i64::from);
             run(
                 GRANT,
                 params![
@@ -793,29 +673,11 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
                     p.order_id,
                     buyer,
                     instance,
-                    i64::from(seat_limit),
+                    seat_db,
                     serde_json::to_string(&cert)?,
                     p.expires_at,
                     count,
                     p.issued_at
-                ],
-            )?;
-        }
-        Some(Write::SeatAddonGrant { seat_order_id, cert, new_seat_limit, nonce, trade }) => {
-            run(NONCE, params![nonce, seat_order_id, now])?;
-            run(
-                "UPDATE billing_orders SET status='paid',paid_at=?1,provider_trade_no=?2
-                 WHERE order_id=?3 AND status='pending'",
-                params![now, trade, seat_order_id],
-            )?;
-            run(
-                UPDATE_SEATS,
-                params![
-                    i64::from(new_seat_limit),
-                    serde_json::to_string(&cert)?,
-                    now,
-                    instance,
-                    buyer
                 ],
             )?;
         }
@@ -828,7 +690,7 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
             )?;
             run(REVOKE, params![now, id, buyer, instance])?;
         }
-        Some(Write::SeatAddonRefund { seat_order_id, cert, new_seat_limit }) => {
+        Some(Write::LegacySeatAddonRefund { seat_order_id, cert, new_seat_limit }) => {
             run(
                 "UPDATE billing_orders SET status='refunded',refunded_amount_cents=amount_cents,refunded_at=?1
                  WHERE order_id=?2 AND status='paid'",
@@ -900,7 +762,7 @@ async fn postgres(
     let now = Utc::now().to_rfc3339();
     match decision.write {
         None => return Ok(Json(decision.response)),
-        Some(Write::Checkout { order: id, seat_count, amount_cents }) => {
+        Some(Write::Checkout { order: id, amount_cents }) => {
             let amount_i32 = i32::try_from(amount_cents)
                 .map_err(|_| CloudError::BadRequest("订单金额超出允许范围".into()))?;
             one(
@@ -917,58 +779,12 @@ async fn postgres(
                 .map_err(pg_error)?
                 .rows_affected(),
             )?;
-            if let Some(seats) = seat_count {
-                one(
-                    sqlx::query(
-                        "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
-                         VALUES ($1, 'org_instance_annual', $2, NULL, $3, '[]', NULL, $4)",
-                    )
-                    .bind(&id)
-                    .bind(&instance)
-                    .bind(i64::from(seats))
-                    .bind(&now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(pg_error)?
-                    .rows_affected(),
-                )?;
-            }
-        }
-        Some(Write::SeatAddonCheckout { order: id, add_seats, amount_cents }) => {
-            let amount_i32 = i32::try_from(amount_cents)
-                .map_err(|_| CloudError::BadRequest("订单金额超出允许范围".into()))?;
-            one(
-                sqlx::query(
-                    "INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,created_at)
-                     VALUES ($1,$2,$3,$4,'USD',0,'pending','sandbox',clock_timestamp())",
-                )
-                .bind(&id)
-                .bind(buyer)
-                .bind(format!("org_seat_addon:{instance}:{add_seats}"))
-                .bind(amount_i32)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg_error)?
-                .rows_affected(),
-            )?;
-            one(
-                sqlx::query(
-                    "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
-                     VALUES ($1, 'org_seat_addon', $2, NULL, $3, '[]', NULL, $4)",
-                )
-                .bind(&id)
-                .bind(&instance)
-                .bind(i64::from(add_seats))
-                .bind(&now)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg_error)?
-                .rows_affected(),
-            )?;
         }
         Some(Write::Grant { cert, count, seat_limit, nonce, trade }) => {
             let p = &cert.payload;
-            let seat_i32 = i32::try_from(seat_limit)
+            let seat_i32: Option<i32> = seat_limit
+                .map(i32::try_from)
+                .transpose()
                 .map_err(|_| CloudError::BadRequest("席位数量超出允许范围".into()))?;
             one(
                 sqlx::query(NONCE)
@@ -1003,44 +819,6 @@ async fn postgres(
                     .bind(&p.expires_at)
                     .bind(count)
                     .bind(&p.issued_at)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(pg_error)?
-                    .rows_affected(),
-            )?;
-        }
-        Some(Write::SeatAddonGrant { seat_order_id, cert, new_seat_limit, nonce, trade }) => {
-            let seat_i32 = i32::try_from(new_seat_limit)
-                .map_err(|_| CloudError::BadRequest("席位数量超出允许范围".into()))?;
-            one(
-                sqlx::query(NONCE)
-                    .bind(nonce)
-                    .bind(&seat_order_id)
-                    .bind(&now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(pg_error)?
-                    .rows_affected(),
-            )?;
-            one(
-                sqlx::query(
-                    "UPDATE billing_orders SET status='paid',paid_at=clock_timestamp(),provider_trade_no=$1
-                     WHERE order_id=$2 AND status='pending'",
-                )
-                .bind(trade)
-                .bind(&seat_order_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg_error)?
-                .rows_affected(),
-            )?;
-            one(
-                sqlx::query(UPDATE_SEATS)
-                    .bind(seat_i32)
-                    .bind(serde_json::to_string(&cert)?)
-                    .bind(&now)
-                    .bind(&instance)
-                    .bind(buyer)
                     .execute(&mut *tx)
                     .await
                     .map_err(pg_error)?
@@ -1084,7 +862,7 @@ async fn postgres(
                     .rows_affected(),
             )?;
         }
-        Some(Write::SeatAddonRefund { seat_order_id, cert, new_seat_limit }) => {
+        Some(Write::LegacySeatAddonRefund { seat_order_id, cert, new_seat_limit }) => {
             let seat_i32 = i32::try_from(new_seat_limit)
                 .map_err(|_| CloudError::BadRequest("席位数量超出允许范围".into()))?;
             one(

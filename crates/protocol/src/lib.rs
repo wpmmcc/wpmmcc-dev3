@@ -4507,9 +4507,24 @@ pub enum CommandRequest {
         prefer_remote_download: Option<bool>,
     },
     FadeWorkspaceList,
+    FadeWorkspaceProbeOrgInfo {
+        org_server_url: String,
+    },
     FadeWorkspaceConnectOrg {
         org_server_url: String,
         login_handle: String,
+        password: String,
+        #[serde(default)]
+        device_label: Option<String>,
+        #[serde(default)]
+        request_offline_lease: Option<bool>,
+    },
+    FadeWorkspaceAcceptInviteAndConnect {
+        org_server_url: String,
+        invite_code: String,
+        login_handle: String,
+        #[serde(default)]
+        display_name: Option<String>,
         password: String,
         #[serde(default)]
         device_label: Option<String>,
@@ -4872,6 +4887,18 @@ pub enum CommandRequest {
     },
     OrgTemplateReview {
         req: OrgTemplateReviewReq,
+        /// T02: Explicit review decision (`"approve"` | `"reject"`).
+        #[serde(default)]
+        decision: Option<String>,
+        /// T02: Expected version string from the exact reviewed row.
+        #[serde(default)]
+        expected_version: Option<String>,
+        /// T02: Expected 64-hex SHA-256 digest from the exact reviewed row.
+        #[serde(default)]
+        expected_sha256: Option<String>,
+        /// T03: Explicit opt-in required to widen template visibility scope.
+        #[serde(default)]
+        allow_scope_escalation: bool,
     },
     OrgTemplatePolicyUpdate {
         workspace_id: String,
@@ -5190,7 +5217,9 @@ const DESC_MOCK_SERVICES_CONTROL: CommandDescriptor = desc("mock.services.contro
 const DESC_INTEGRATIONS_VERIFY: CommandDescriptor = desc("settings.integrations.verify", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.integrations_verify.v2", "wpmmcc.res.integrations_verify.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_BACKUP_RESTORE: CommandDescriptor = desc("backup.restore", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.backup_restore.v2", "wpmmcc.res.backup_restore.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_LIST: CommandDescriptor = desc("fade.workspace.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_workspace_list.v2", "wpmmcc.res.fade_workspace_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_PROBE_ORG_INFO: CommandDescriptor = desc("fade.workspace.probe_org_info", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_workspace_probe_org_info.v2", "wpmmcc.res.fade_org_info.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_CONNECT_ORG: CommandDescriptor = desc("fade.workspace.connect_org", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_workspace_connect_org.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_WORKSPACE_ACCEPT_INVITE_AND_CONNECT: CommandDescriptor = desc("fade.workspace.accept_invite_and_connect", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.fade_workspace_accept_invite_and_connect.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_SWITCH: CommandDescriptor = desc("fade.workspace.switch", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.fade_workspace_switch.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_DISCONNECT: CommandDescriptor = desc("fade.workspace.disconnect", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_workspace_disconnect.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_FADE_REVOCATION_SYNC: CommandDescriptor = desc("fade.revocation.sync", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_revocation_sync.v2", "wpmmcc.res.fade_revocation_sync.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
@@ -5440,7 +5469,9 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_INTEGRATIONS_VERIFY,
     DESC_BACKUP_RESTORE,
     DESC_FADE_WORKSPACE_LIST,
+    DESC_FADE_WORKSPACE_PROBE_ORG_INFO,
     DESC_FADE_WORKSPACE_CONNECT_ORG,
+    DESC_FADE_WORKSPACE_ACCEPT_INVITE_AND_CONNECT,
     DESC_FADE_WORKSPACE_SWITCH,
     DESC_FADE_WORKSPACE_DISCONNECT,
     DESC_FADE_REVOCATION_SYNC,
@@ -5693,7 +5724,11 @@ impl CommandRequest {
             Self::IntegrationVerify { .. } => &DESC_INTEGRATIONS_VERIFY,
             Self::BackupRestore { .. } => &DESC_BACKUP_RESTORE,
             Self::FadeWorkspaceList => &DESC_FADE_WORKSPACE_LIST,
+            Self::FadeWorkspaceProbeOrgInfo { .. } => &DESC_FADE_WORKSPACE_PROBE_ORG_INFO,
             Self::FadeWorkspaceConnectOrg { .. } => &DESC_FADE_WORKSPACE_CONNECT_ORG,
+            Self::FadeWorkspaceAcceptInviteAndConnect { .. } => {
+                &DESC_FADE_WORKSPACE_ACCEPT_INVITE_AND_CONNECT
+            }
             Self::FadeWorkspaceSwitch { .. } => &DESC_FADE_WORKSPACE_SWITCH,
             Self::FadeWorkspaceDisconnect { .. } => &DESC_FADE_WORKSPACE_DISCONNECT,
             Self::FadeRevocationSync { .. } => &DESC_FADE_REVOCATION_SYNC,
@@ -5842,6 +5877,7 @@ impl CommandRequest {
             | Self::TunnelRouteList
             | Self::BackupList
             | Self::FadeWorkspaceList
+            | Self::FadeWorkspaceProbeOrgInfo { .. }
             | Self::FadeAppList { .. }
             | Self::FadeTemplateCatalogQuery { .. }
             | Self::FadeTaskQueueList { .. }
@@ -5950,6 +5986,7 @@ impl CommandRequest {
             | Self::AdeTaskAssign { .. }
             | Self::IntegrationVerify { .. }
             | Self::FadeWorkspaceSwitch { .. }
+            | Self::FadeWorkspaceAcceptInviteAndConnect { .. }
             | Self::VaultUnlock { .. }
             | Self::VaultLock
             | Self::AdeTaskClaim { .. }
@@ -6498,7 +6535,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 247);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 249);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7298,10 +7335,22 @@ mod tests {
                 prefer_remote_download: None,
             },
             CommandRequest::FadeWorkspaceList,
+            CommandRequest::FadeWorkspaceProbeOrgInfo {
+                org_server_url: "https://org.example.com".into(),
+            },
             CommandRequest::FadeWorkspaceConnectOrg {
                 org_server_url: "http://127.0.0.1:9901".into(),
                 login_handle: "alice".into(),
                 password: "pw".into(),
+                device_label: None,
+                request_offline_lease: Some(true),
+            },
+            CommandRequest::FadeWorkspaceAcceptInviteAndConnect {
+                org_server_url: "https://org.example.com".into(),
+                invite_code: "inv_demo_code".into(),
+                login_handle: "alice".into(),
+                display_name: Some("Alice".into()),
+                password: "sample-invite-value".into(),
                 device_label: None,
                 request_offline_lease: Some(true),
             },
@@ -7690,6 +7739,10 @@ mod tests {
                     visible_department_ids: vec!["dept_rd".into()],
                     visible_member_ids: vec![],
                 },
+                decision: Some("approve".into()),
+                expected_version: Some("1.0.0".into()),
+                expected_sha256: None,
+                allow_scope_escalation: false,
             },
             CommandRequest::OrgTemplatePolicyUpdate {
                 workspace_id: "org_ws_1_1".into(),

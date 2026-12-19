@@ -603,8 +603,13 @@ export interface AdminOverviewResponse extends AdminOverviewData {
 export interface AdminTemplateItem extends PortalTemplateItem {
   owner_email?: string;
   rejection_reason?: string | null;
+  submitted_by?: string | null;
+  submitted_admin_id?: string | null;
   reviewed_by?: string | null;
   reviewed_at?: string | null;
+  published_by?: string | null;
+  approved_version?: string | null;
+  approved_sha256?: string | null;
 }
 
 export interface AdminUserItem {
@@ -1129,7 +1134,9 @@ export async function uploadBinaryTemplate(
 export async function adminUploadOfficialTemplate(
   apiBase: string,
   creds: AdminCredentials | string,
-  params: Omit<UploadBinaryTemplateParams, "visibility">
+  params: Omit<UploadBinaryTemplateParams, "visibility"> & {
+    status?: "draft" | "pending_review" | "active";
+  }
 ): Promise<PublishTemplateResp> {
   if (typeof creds === "string" ? !creds.trim() : !creds.secret.trim()) {
     throw new Error("请先输入 X-Admin-Secret 管理员密钥");
@@ -1137,6 +1144,7 @@ export async function adminUploadOfficialTemplate(
   const bodyBuffer = await toBinaryBody(params.data);
   const headers: Record<string, string> = {
     ...buildTemplateMetadataHeaders(params),
+    ...(params.status?.trim() ? { "X-Template-Status": encodeHeaderValue(params.status) } : {}),
     ...(typeof creds === "string" ? { Authorization: `Bearer ${creds.trim()}` } : buildAdminHeaders(creds)),
   };
 
@@ -2010,7 +2018,7 @@ export async function updateSharedProjectMemberPermissions(
 }
 
 
-// FADE (F08-01 ~ F08-05) + Phase 2D (Decision #21): Instance License + Account Seats
+// Phase 3 O01 (Confirmed Decision D2): Pure Organization Backend Node License (no seat billing)
 export const ORG_LICENSE_V2_FEATURE_LABELS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "mcp_gateway", label: "组织 MCP 网关" },
   { id: "bastion", label: "堡垒机代理" },
@@ -2019,14 +2027,17 @@ export const ORG_LICENSE_V2_FEATURE_LABELS: ReadonlyArray<{ id: string; label: s
   { id: "org_templates", label: "组织模板库" },
 ];
 
+export type FadeOrgLicenseAction = "purchase" | "renew" | "migrate";
+
 export interface FadeOrgInstanceCheckoutResp {
   ok: boolean;
   order_id: string;
   org_instance_id: string;
   sku: string;
-  seat_count?: number | null;
-  current_seat_limit?: number | null;
-  projected_seat_limit?: number | null;
+  license_model?: "node_only" | string;
+  period_years?: number;
+  license_action?: FadeOrgLicenseAction | string;
+  seat_limit?: number | null;
   amount_cents: number;
   currency: BillingCurrency;
   provider: string;
@@ -2039,8 +2050,8 @@ export interface FadeOrgInstanceSettleResp {
   license_id: string;
   org_instance_id: string;
   event_kind?: string;
+  license_model?: "node_only" | string;
   renewed_count: number;
-  added_seats?: number | null;
   seat_limit?: number | null;
   included_features?: string[];
   expires_at?: string;
@@ -2056,6 +2067,8 @@ export interface FadeOrgInstanceRecord {
   activated_at?: string | null;
   expires_at: string;
   renewed_count: number;
+  license_model?: "node_only" | "legacy_v1_node" | "legacy_seat_bound" | string;
+  legacy_readonly_verified?: boolean;
   seat_limit?: number | null;
   included_features?: string[];
   buyer_has_org_login: boolean;
@@ -2079,15 +2092,25 @@ export async function checkoutFadeOrgInstance(
   token: string,
   orgInstanceId: string,
   provider: PaymentProvider = "sandbox",
-  seatCount?: number
+  options?: {
+    periodYears?: number;
+    licenseAction?: FadeOrgLicenseAction;
+  }
 ): Promise<FadeOrgInstanceCheckoutResp> {
   const payload: Record<string, unknown> = {
     org_instance_id: orgInstanceId,
     sku: "org_instance_annual",
     provider,
   };
-  if (typeof seatCount === "number" && Number.isFinite(seatCount) && seatCount >= 1) {
-    payload.seat_count = Math.floor(seatCount);
+  if (
+    typeof options?.periodYears === "number" &&
+    Number.isFinite(options.periodYears) &&
+    options.periodYears >= 1
+  ) {
+    payload.period_years = Math.min(5, Math.floor(options.periodYears));
+  }
+  if (options?.licenseAction) {
+    payload.license_action = options.licenseAction;
   }
   return apiRequest<FadeOrgInstanceCheckoutResp>(
     apiBase,
@@ -2096,32 +2119,6 @@ export async function checkoutFadeOrgInstance(
     {
       method: "POST",
       body: JSON.stringify(payload),
-    }
-  );
-}
-
-export async function checkoutFadeOrgInstanceSeats(
-  apiBase: string,
-  token: string,
-  orgInstanceId: string,
-  seatCount: number,
-  provider: PaymentProvider = "sandbox"
-): Promise<FadeOrgInstanceCheckoutResp> {
-  if (!Number.isFinite(seatCount) || seatCount < 1) {
-    throw new Error("增购组织账号席位数至少为 1");
-  }
-  return apiRequest<FadeOrgInstanceCheckoutResp>(
-    apiBase,
-    "/v1/fade/org-instances/seats/checkout",
-    token,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        org_instance_id: orgInstanceId,
-        seat_count: Math.floor(seatCount),
-        sku: "org_seat_addon",
-        provider,
-      }),
     }
   );
 }
@@ -2193,15 +2190,21 @@ export type ReconciledOrder = Pick<BillingOrderItem,
 export function billingOrderGroup(sku: string) {
   switch (sku.split(":", 1)[0]) {
     case "org_instance_annual":
-    case "org_seat_addon": return "instances";
+    case "org_node_annual":
+    case "org_node":
+      return "instances";
     case "traffic_topup":
     case "traffic_topup_gb":
-    case "relay_topup_1tb_3usd": return "traffic";
+    case "relay_topup_1tb_3usd":
+      return "traffic";
+    case "org_seat_addon":
     case "project_modular":
     case "membership_annual_15usd":
     case "app_host":
-    case "seat": return "legacy";
-    default: return "unknown";
+    case "seat":
+      return "legacy";
+    default:
+      return "unknown";
   }
 }
 
@@ -2248,12 +2251,16 @@ export interface FadeOrgInstanceRefundResp {
 }
 
 export interface FadePublicOrgTemplateItem {
+  submission_id?: string | null;
   public_template_id: string | null;
   name: string;
   resource_kind: string;
   version: string;
   visibility: string;
   published_at: string;
+  historical_metadata_only?: boolean;
+  downloadable?: boolean;
+  installable?: boolean;
 }
 
 export async function refundFadeOrgInstanceOrder(
@@ -2273,10 +2280,22 @@ export async function refundFadeOrgInstanceOrder(
 
 export async function fetchApprovedPublicOrgTemplates(
   apiBase: string
-): Promise<{ ok: boolean; public_templates: FadePublicOrgTemplateItem[] }> {
-  return apiRequest<{ ok: boolean; public_templates: FadePublicOrgTemplateItem[] }>(
+): Promise<{
+  ok: boolean;
+  submission_channel_disabled?: boolean;
+  historical_archive_only?: boolean;
+  public_templates: FadePublicOrgTemplateItem[];
+  submissions?: FadePublicOrgTemplateItem[];
+}> {
+  return apiRequest<{
+    ok: boolean;
+    submission_channel_disabled?: boolean;
+    historical_archive_only?: boolean;
+    public_templates: FadePublicOrgTemplateItem[];
+    submissions?: FadePublicOrgTemplateItem[];
+  }>(
     apiBase,
-    "/v1/org-templates/public-submissions",
+    "/v1/fade/public-submissions",
     null
   );
 }
@@ -2329,6 +2348,13 @@ export interface OfficialCatalogOssItem {
   status: string;
   updated_by?: string;
   updated_at?: string;
+  submitted_by?: string | null;
+  reviewed_by?: string | null;
+  published_by?: string | null;
+  approved_version?: string | null;
+  approved_sha256?: string | null;
+  rejection_reason?: string | null;
+  digest_sha256?: string | null;
 }
 
 export interface OfficialCatalogSkillItem {
@@ -2352,6 +2378,12 @@ export interface OfficialCatalogSkillItem {
   can_publish: boolean;
   updated_by?: string;
   updated_at?: string;
+  submitted_by?: string | null;
+  reviewed_by?: string | null;
+  published_by?: string | null;
+  approved_version?: string | null;
+  approved_sha256?: string | null;
+  rejection_reason?: string | null;
 }
 
 export interface IndustrySolutionItem {
@@ -2367,6 +2399,13 @@ export interface IndustrySolutionItem {
   version: string;
   updated_by?: string;
   updated_at?: string;
+  submitted_by?: string | null;
+  reviewed_by?: string | null;
+  published_by?: string | null;
+  approved_version?: string | null;
+  approved_sha256?: string | null;
+  rejection_reason?: string | null;
+  digest_sha256?: string | null;
 }
 
 export interface McpPlatformConnectorItem {
@@ -2770,6 +2809,141 @@ export async function adminDeleteOfficialSkillItem(
     `/v1/admin/catalog/skills/${encodeURIComponent(id)}`,
     bearer,
     { method: "DELETE" },
+    extraHeaders
+  );
+}
+
+// ============================================================================
+// Phase 3 T08: Official Template & Official Catalog 3-Role Governance Helpers
+// ============================================================================
+
+export async function adminSubmitTemplateForReview(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  templateId: string
+): Promise<{ ok: boolean; template_id: string; status: string; submitted_by: string }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/templates/${encodeURIComponent(templateId)}/submit-review`,
+    bearer,
+    { method: "POST", body: JSON.stringify({}) },
+    extraHeaders
+  );
+}
+
+export async function adminPublishApprovedTemplate(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  templateId: string,
+  payload: {
+    expected_sha256?: string;
+    expected_version?: string;
+    reason?: string;
+  }
+): Promise<{
+  ok: boolean;
+  template_id: string;
+  status: string;
+  version: string;
+  package_sha256: string;
+  published_by: string;
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/templates/${encodeURIComponent(templateId)}/publish`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminRollbackOfficialTemplate(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  templateId: string,
+  payload?: { target_version?: string; reason?: string }
+): Promise<{ ok: boolean; template_id: string; status: string; published_by?: string }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/templates/${encodeURIComponent(templateId)}/rollback`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload ?? {}) },
+    extraHeaders
+  );
+}
+
+export type OfficialCatalogGovernanceKind = "oss" | "skill" | "industry_solution";
+
+export async function adminSubmitOfficialCatalogForReview(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  kind: OfficialCatalogGovernanceKind,
+  id: string | number
+): Promise<{ ok: boolean; kind: string; item_id: string; status: string; submitted_by: string }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/official-catalog/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}/submit-review`,
+    bearer,
+    { method: "POST", body: JSON.stringify({}) },
+    extraHeaders
+  );
+}
+
+export async function adminReviewOfficialCatalogItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  kind: OfficialCatalogGovernanceKind,
+  id: string | number,
+  payload: { action: "approve" | "reject"; reason?: string }
+): Promise<{
+  ok: boolean;
+  kind: string;
+  item_id: string;
+  status: string;
+  reviewed_by: string;
+  approved_sha256?: string | null;
+  approved_version?: string | null;
+  requires_publisher_release?: boolean;
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/official-catalog/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}/review`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminPublishOfficialCatalogItem(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  kind: OfficialCatalogGovernanceKind,
+  id: string | number,
+  payload: {
+    action?: "publish" | "delist" | "rollback";
+    expected_sha256?: string;
+    expected_version?: string;
+    reason?: string;
+  }
+): Promise<{
+  ok: boolean;
+  kind: string;
+  item_id: string;
+  status: string;
+  sequence: number;
+  published_by: string;
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/official-catalog/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}/publish`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
     extraHeaders
   );
 }

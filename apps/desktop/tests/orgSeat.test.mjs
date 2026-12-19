@@ -50,7 +50,7 @@ test("readCurrentOrgId / writeCurrentOrgId persist wpmmcc.current_org_id", () =>
   });
 });
 
-test("OrgSeatPanel SSR exposes seat/org switcher chrome", () => {
+test("OrgSeatPanel SSR exposes read-only legacy org migration view (O01/O02)", () => {
   const html = withLocalStorage({}, () =>
     renderToStaticMarkup(
       createElement(
@@ -61,10 +61,7 @@ test("OrgSeatPanel SSR exposes seat/org switcher chrome", () => {
     )
   );
   assert.ok(html.includes('data-testid="org-seat-panel"'));
-  assert.ok(html.includes('data-testid="org-current-id-input"'));
-  assert.ok(html.includes("组织 / 席位"));
-  assert.ok(html.includes("创建组织"));
-  assert.ok(html.includes("$15") || html.includes("席位"));
+  assert.ok(!html.includes("创建组织"), "O02/O04: legacy cloud org creation must stay removed");
 });
 
 test("AccountView mounts OrgSeatPanel", () => {
@@ -73,34 +70,23 @@ test("AccountView mounts OrgSeatPanel", () => {
   assert.match(src, /<OrgSeatPanel/);
 });
 
-test("OrgSeatPanel dispatches cloud_org_list / cloud_org_create", () => {
+test("OrgSeatPanel dispatches read-only cloud_org_list and never cloud_org_create (O02/O04)", () => {
   const src = readFileSync(
     new URL("../src/components/OrgSeatPanel.tsx", import.meta.url),
     "utf8"
   );
   assert.match(src, /command:\s*"cloud_org_list"/);
-  assert.match(src, /command:\s*"cloud_org_create"/);
+  assert.doesNotMatch(src, /command:\s*"cloud_org_create"/);
   assert.match(src, /wpmmcc\.current_org_id/);
 });
 
-test("SkillsView org catalog/import commands and panel testids", () => {
+test("SkillsView strictly isolates independent org skills from legacy cloud org catalog (O04)", () => {
   const src = readFileSync(new URL("../src/views/SkillsView.tsx", import.meta.url), "utf8");
-  assert.match(src, /readCurrentOrgId/);
-  assert.match(src, /command:\s*"cloud_org_skill_catalog"/);
-  assert.match(src, /command:\s*"cloud_org_skill_import"/);
-  assert.match(src, /data-testid="org-skills-panel"/);
-  assert.match(src, /data-testid="org-skills-org-id"/);
-
-  const html = withLocalStorage({ "wpmmcc.current_org_id": "org_demo" }, () =>
-    renderToStaticMarkup(
-      createElement(I18nProvider, { initialLocale: "zh" }, createElement(SkillsView, {
-        projectDir: "/tmp/p",
-        refreshToken: 0,
-      }))
-    )
-  );
-  assert.ok(html.includes('data-testid="org-skills-panel"'));
-  assert.ok(html.includes('data-testid="org-skills-org-id"'));
+  assert.doesNotMatch(src, /readCurrentOrgId/);
+  assert.doesNotMatch(src, /command:\s*"cloud_org_skill_catalog"/);
+  assert.doesNotMatch(src, /command:\s*"cloud_org_skill_import"/);
+  assert.match(src, /command:\s*"fade_template_catalog_query"/);
+  assert.match(src, /data-testid="skills-scope-official-section"/);
 });
 
 test("RemoteDeployPanel org Staging/P2P block uses cloud_org_p2p_expose", () => {

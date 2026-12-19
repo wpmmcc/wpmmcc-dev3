@@ -1500,6 +1500,10 @@ async fn p2d_org_v4_streaming_templates_413_sign_dept_visibility_and_official_vs
                     visible_department_ids: vec![dept_a.clone()],
                     visible_member_ids: vec![],
                 },
+                decision: Some("approve".into()),
+                expected_version: Some("1.2.0".into()),
+                expected_sha256: Some(archive_sha.clone()),
+                allow_scope_escalation: false,
             },
         )
         .await;
@@ -1649,48 +1653,64 @@ async fn p2d_license_v1_signature_preservation_and_v2_seat_limit_enforcement() {
     tampered.payload.seat_limit = Some(999);
     assert!(tampered.verify_signature(Some(&pub_b64)).is_err());
 
-    // 2. v2 license with seat_limit = 2 enforces 403 ORG_SEAT_LIMIT_REACHED on 3rd member
+    // 2. O01 node-only licensing: legacy v2 cert's `seat_limit = 2` is verified as historical
+    // metadata and does NOT block member #3; optional local Owner `internal_member_soft_cap`
+    // enforces `403 ORG_INTERNAL_MEMBER_CAP_REACHED` when configured.
     let tmp = TempDirGuard::new("seats");
     if let Some((org, init_dept)) =
         try_spawn_real_org_server(&tmp.0, "oinst_seats_2", "org_seats_2", Some(2), "Core").await
     {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        // Owner already holds seat #1; member #2 succeeds
-        let m2 = client
-            .post(format!("{}/v1/org/members", org.base_url))
-            .bearer_auth(&org.owner_token)
-            .json(&json!({
-                "login_handle": "seat2@org_seats_2.invalid",
-                "display_name": "Seat Two",
-                "password": "DevPassword123!",
-                "role": "developer",
-                "department_id": init_dept,
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            m2.status().is_success(),
-            "2nd member within seat_limit=2 must succeed, got {}",
-            m2.status()
-        );
+        // Owner holds #1; member #2 and #3 both succeed under O01 node-only licensing
+        for (idx, handle) in [
+            (2, "seat2@org_seats_2.invalid"),
+            (3, "seat3@org_seats_2.invalid"),
+        ] {
+            let m = client
+                .post(format!("{}/v1/org/members", org.base_url))
+                .bearer_auth(&org.owner_token)
+                .json(&json!({
+                    "login_handle": handle,
+                    "display_name": format!("Member {idx}"),
+                    "password": "sample-member-value-123",
+                    "role": "developer",
+                    "department_id": init_dept,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                m.status().is_success(),
+                "O01 node-only license must not block member #{idx} on legacy seat_limit=2, got {}",
+                m.status()
+            );
+        }
 
-        // Member #3 exceeds seat_limit=2 -> 403 ORG_SEAT_LIMIT_REACHED
-        let m3 = client
+        // Local Owner may optionally set `internal_member_soft_cap = 3` -> member #4 blocked
+        let cap_resp = client
+            .put(format!("{}/v1/org/policy/member-cap", org.base_url))
+            .bearer_auth(&org.owner_token)
+            .json(&json!({ "internal_member_soft_cap": 3 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_resp.status(), StatusCode::OK);
+
+        let m4 = client
             .post(format!("{}/v1/org/members", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
-                "login_handle": "seat3@org_seats_2.invalid",
-                "display_name": "Seat Three",
-                "password": "DevPassword123!",
+                "login_handle": "seat4@org_seats_2.invalid",
+                "display_name": "Member 4",
+                "password": "sample-member-value-123",
                 "role": "developer",
                 "department_id": init_dept,
             }))
             .send()
             .await
             .unwrap();
-        assert_eq!(m3.status(), StatusCode::FORBIDDEN);
-        let m3_body: Value = m3.json().await.unwrap();
-        assert_eq!(m3_body["code"], "ORG_SEAT_LIMIT_REACHED");
+        assert_eq!(m4.status(), StatusCode::FORBIDDEN);
+        let m4_body: Value = m4.json().await.unwrap();
+        assert_eq!(m4_body["code"], "ORG_INTERNAL_MEMBER_CAP_REACHED");
     }
 }

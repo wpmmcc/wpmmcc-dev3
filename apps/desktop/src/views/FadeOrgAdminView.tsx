@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Building2,
   CheckCircle2,
   ExternalLink,
+  FileSearch,
   GitBranch,
   HardDrive,
+  Layers,
+  Lock,
   Network,
   RefreshCw,
   ShieldCheck,
-  Upload,
   Users,
   XCircle,
 } from "lucide-react";
@@ -16,34 +18,25 @@ import ConfirmL3Modal from "../components/ConfirmL3Modal";
 import {
   syncFadeRevocation,
   type FadeOrgMemberGrantDto,
+  type FadeOrgRole,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
 import { useI18n } from "../i18n";
-import { OFFICIAL_CLOUD_API_BASE_URL, dispatch } from "../services/bridge";
+import { dispatch } from "../services/bridge";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 
-interface Props {
-  activeWorkspace: FadeWorkspaceDto;
-  memberGrant: FadeOrgMemberGrantDto | null;
-  onWorkspaceChanged: () => void;
-}
+export type FadeOrgMemberGrantWithCapsDto = FadeOrgMemberGrantDto & {
+  effective_actions?: string[];
+};
 
-interface OrgServerInfoDto {
-  seat_limit?: number | null;
-  active_members_count?: number | null;
-  max_template_bytes?: number | null;
-  storage_backend?: string | null;
-  license_state?: string | null;
-  license_expires_at?: string | null;
-  departments_count?: number | null;
-}
-
-interface OrgTemplateQueueItemDto {
+export interface OrgTemplateQueueItemDto {
   template_id: string;
   name: string;
   resource_kind: string;
   visibility?: string;
   latest_version?: string;
+  archive_sha256?: string | null;
   approved_internal?: boolean;
   review_status?: string;
   size_bytes?: number;
@@ -53,15 +46,40 @@ interface OrgTemplateQueueItemDto {
   summary?: string;
 }
 
+interface OrgServerInfoDto {
+  active_members_count?: number | null;
+  max_template_bytes?: number | null;
+  storage_backend?: string | null;
+  license_state?: string | null;
+  license_expires_at?: string | null;
+  departments_count?: number | null;
+}
+
+export type VisibilityScope = "all_members" | "departments" | "members";
+
+interface RowReviewDraft {
+  overrideAudience: boolean;
+  visibility_mode: VisibilityScope;
+  deptIdsText: string;
+  memberIdsText: string;
+  allowScopeEscalation: boolean;
+  reviewNote: string;
+}
+
 type PendingOrgL3Action =
   | {
       kind: "review";
       template_id: string;
       template_name: string;
       approved: boolean;
-      visibility_mode: "all_members" | "departments" | "members";
+      decision: "approve" | "reject";
+      expected_version: string | null;
+      expected_sha256: string | null;
+      visibility_mode: VisibilityScope | null;
       visible_department_ids: string[];
       visible_member_ids: string[];
+      allow_scope_escalation: boolean;
+      audience_summary: string;
       review_note: string | null;
     }
   | {
@@ -72,31 +90,249 @@ type PendingOrgL3Action =
       s3_prefix: string | null;
     };
 
+interface Props {
+  activeWorkspace: FadeWorkspaceDto;
+  memberGrant: FadeOrgMemberGrantWithCapsDto | null;
+  onWorkspaceChanged: () => void;
+  /** Optional initial queue items for deterministic SSR tests. */
+  initialOrgTemplates?: OrgTemplateQueueItemDto[];
+}
+
+const ROLE_DEFAULT_ACTIONS: Record<FadeOrgRole, readonly string[]> = {
+  owner: [
+    "project_create",
+    "project_read_meta",
+    "member_and_device_manage",
+    "policy_configure",
+    "license_renew",
+    "revoke_member_or_device",
+    "audit_read",
+    "backup_create",
+    "backup_restore",
+    "template_use_public",
+    "template_use_org_private",
+    "template_approve_internal",
+    "template_submit_public",
+    "bastion_use",
+    "mcp_gateway_use",
+    "workflow_manage",
+    "workflow_run",
+    "tunnel_manage",
+    "git_manage",
+  ],
+  admin: [
+    "project_read_meta",
+    "member_and_device_manage",
+    "policy_configure",
+    "revoke_member_or_device",
+    "audit_read",
+    "template_use_public",
+    "template_use_org_private",
+    "template_approve_internal",
+    "mcp_gateway_use",
+    "workflow_manage",
+    "tunnel_manage",
+    "git_manage",
+  ],
+  developer: [
+    "project_read_meta",
+    "project_source_read",
+    "project_dev_write",
+    "project_test_preview",
+    "template_use_public",
+    "template_use_org_private",
+    "agent_use",
+    "mcp_gateway_use",
+    "workflow_manage",
+    "workflow_run",
+    "git_manage",
+  ],
+  operator: [
+    "project_read_meta",
+    "host_manage",
+    "app_operate",
+    "remote_deploy_staging",
+    "template_use_public",
+    "template_use_org_private",
+    "bastion_use",
+    "mcp_gateway_use",
+    "workflow_run",
+    "tunnel_manage",
+  ],
+  tester: [
+    "project_read_meta",
+    "project_test_preview",
+    "template_use_public",
+    "template_use_org_private",
+    "bastion_use",
+    "mcp_gateway_use",
+    "workflow_run",
+  ],
+  viewer: ["project_read_meta"],
+};
+
+/**
+ * O03: Resolve effective actions from server-computed `effective_actions` when present,
+ * otherwise compute the exact `(role defaults ∪ extra_actions) \ denied_actions` set.
+ */
+export function resolveMemberEffectiveActions(
+  memberGrant: FadeOrgMemberGrantWithCapsDto | null
+): Set<string> {
+  if (!memberGrant || memberGrant.status !== "active") {
+    return new Set<string>();
+  }
+  if (Array.isArray(memberGrant.effective_actions)) {
+    return new Set(memberGrant.effective_actions);
+  }
+  const denied = new Set(memberGrant.denied_actions ?? []);
+  const out = new Set<string>();
+  for (const act of ROLE_DEFAULT_ACTIONS[memberGrant.role] ?? []) {
+    if (!denied.has(act)) out.add(act);
+  }
+  for (const act of memberGrant.extra_actions ?? []) {
+    if (!denied.has(act)) out.add(act);
+  }
+  return out;
+}
+
+export function normalizeVisibilityMode(raw?: string | null): VisibilityScope {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "departments") return "departments";
+  if (clean === "members") return "members";
+  return "all_members";
+}
+
+function parseIdList(raw: string): string[] {
+  return [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+}
+
+function formatAudienceSummary(
+  vis: VisibilityScope,
+  depts: readonly string[],
+  members: readonly string[]
+): string {
+  if (vis === "departments") {
+    return `departments [${depts.join(", ") || "-"}]`;
+  }
+  if (vis === "members") {
+    return `members [${members.join(", ") || "-"}]`;
+  }
+  return "all_members";
+}
+
+/**
+ * T03: Pure scope-widening detector matching org-server's escalation rule.
+ */
+export function isAudienceScopeWidening(
+  prevVis: VisibilityScope,
+  prevDepts: readonly string[],
+  prevMembers: readonly string[],
+  nextVis: VisibilityScope,
+  nextDepts: readonly string[],
+  nextMembers: readonly string[]
+): boolean {
+  if (prevVis === "all_members") {
+    return false;
+  }
+  if (nextVis === "all_members") {
+    return true;
+  }
+  if (prevVis === "members" && nextVis === "departments") {
+    return true;
+  }
+  if (prevVis === "departments" && nextVis === "departments") {
+    const prevSet = new Set(prevDepts);
+    return nextDepts.some((d) => !prevSet.has(d));
+  }
+  if (prevVis === "members" && nextVis === "members") {
+    const prevSet = new Set(prevMembers);
+    return nextMembers.some((m) => !prevSet.has(m));
+  }
+  // Switching from departments to arbitrary member IDs may include members outside previous departments
+  if (prevVis === "departments" && nextVis === "members") {
+    return nextMembers.length > 0;
+  }
+  return false;
+}
+
+export function buildRowReviewDraft(tpl: OrgTemplateQueueItemDto): RowReviewDraft {
+  return {
+    overrideAudience: false,
+    visibility_mode: normalizeVisibilityMode(tpl.visibility),
+    deptIdsText: (tpl.visible_department_ids ?? []).join(", "),
+    memberIdsText: (tpl.visible_member_ids ?? []).join(", "),
+    allowScopeEscalation: false,
+    reviewNote: "",
+  };
+}
+
+/**
+ * T02/T03: Build a deterministic, version- & digest-locked `org_template_review` payload
+ * from the exact template row and its row-local review draft.
+ */
+export function buildOrgTemplateReviewPayload(params: {
+  workspaceId: string;
+  tpl: OrgTemplateQueueItemDto;
+  draft: RowReviewDraft;
+  approved: boolean;
+}) {
+  const { workspaceId, tpl, draft, approved } = params;
+  const decision: "approve" | "reject" = approved ? "approve" : "reject";
+  const prevVis = normalizeVisibilityMode(tpl.visibility);
+  const prevDepts = tpl.visible_department_ids ?? [];
+  const prevMembers = tpl.visible_member_ids ?? [];
+
+  const nextDepts =
+    draft.overrideAudience && draft.visibility_mode === "departments"
+      ? parseIdList(draft.deptIdsText)
+      : [];
+  const nextMembers =
+    draft.overrideAudience && draft.visibility_mode === "members"
+      ? parseIdList(draft.memberIdsText)
+      : [];
+
+  return {
+    req: {
+      workspace_id: workspaceId,
+      template_id: tpl.template_id,
+      approved,
+      review_note: draft.reviewNote.trim() || null,
+      visibility_mode: draft.overrideAudience ? draft.visibility_mode : null,
+      visible_department_ids: nextDepts,
+      visible_member_ids: nextMembers,
+    },
+    decision,
+    expected_version: tpl.latest_version?.trim() || null,
+    expected_sha256: tpl.archive_sha256?.trim() || null,
+    allow_scope_escalation: draft.overrideAudience ? draft.allowScopeEscalation : false,
+    audience_summary: draft.overrideAudience
+      ? formatAudienceSummary(draft.visibility_mode, nextDepts, nextMembers)
+      : formatAudienceSummary(prevVis, prevDepts, prevMembers),
+  };
+}
+
 export default function FadeOrgAdminView({
   activeWorkspace,
   memberGrant,
   onWorkspaceChanged,
+  initialOrgTemplates,
 }: Props) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [tplName, setTplName] = useState("org-internal-service-starter");
   const [tplVersion, setTplVersion] = useState("1.0.0");
   const [lastCreatedTplId, setLastCreatedTplId] = useState("");
-  const [cloudReviewApiUrl, setCloudReviewApiUrl] = useState(OFFICIAL_CLOUD_API_BASE_URL);
 
   const [orgInfo, setOrgInfo] = useState<OrgServerInfoDto | null>(null);
-  const [orgTemplates, setOrgTemplates] = useState<OrgTemplateQueueItemDto[]>([]);
+  const [orgTemplates, setOrgTemplates] = useState<OrgTemplateQueueItemDto[]>(
+    initialOrgTemplates ?? []
+  );
   const [reloadTick, setReloadTick] = useState(0);
 
-  // Per-review editor state
-  const [reviewVisibility, setReviewVisibility] = useState<"all_members" | "departments" | "members">(
-    "all_members"
-  );
-  const [reviewDeptIds, setReviewDeptIds] = useState("");
-  const [reviewMemberIds, setReviewMemberIds] = useState("");
-  const [reviewNote, setReviewNote] = useState("");
+  // T02/T03: Strictly per-row review drafts (NEVER a shared global `all_members` selector!)
+  const [rowDrafts, setRowDrafts] = useState<Record<string, RowReviewDraft>>({});
 
   // Policy editor state (default 2 GiB = 2147483648)
   const [policyMaxBytes, setPolicyMaxBytes] = useState("2147483648");
@@ -109,6 +345,44 @@ export default function FadeOrgAdminView({
 
   const isOrgWorkspace = activeWorkspace.workspace_type === "organization";
   const orgBaseUrl = activeWorkspace.org_server_url?.replace(/\/+$/, "") ?? "";
+  const licenseExpired = activeWorkspace.license_state === "expired_restricted";
+
+  const effectiveActions = useMemo(
+    () => resolveMemberEffectiveActions(memberGrant),
+    [memberGrant]
+  );
+  const effectiveActionsSorted = useMemo(
+    () => [...effectiveActions].sort(),
+    [effectiveActions]
+  );
+
+  // O03 capability gates
+  const canAuthorTemplate =
+    !licenseExpired && effectiveActions.has("template_author_internal");
+  const canApproveTemplate =
+    !licenseExpired && effectiveActions.has("template_approve_internal");
+  const canConfigurePolicy =
+    !licenseExpired && effectiveActions.has("policy_configure");
+  const canManageMembers = effectiveActions.has("member_and_device_manage");
+  const canManageGit = effectiveActions.has("git_manage");
+  const canManageTunnels = effectiveActions.has("tunnel_manage");
+  const canManageBackups =
+    effectiveActions.has("backup_create") || effectiveActions.has("backup_restore");
+  const canReadAudit = effectiveActions.has("audit_read");
+  const canAccessTemplatesConsole =
+    effectiveActions.has("template_approve_internal") ||
+    effectiveActions.has("template_author_internal") ||
+    effectiveActions.has("template_use_org_private");
+
+  const capabilityDisabledHint = (capability: string, checkExpiry = false): string | undefined => {
+    if (checkExpiry && licenseExpired) {
+      return t("fadeOrgActionLicenseExpired");
+    }
+    if (!effectiveActions.has(capability)) {
+      return t("fadeOrgActionRequiresCap", { capability });
+    }
+    return undefined;
+  };
 
   useEffect(() => {
     if (!isOrgWorkspace) return;
@@ -173,6 +447,22 @@ export default function FadeOrgAdminView({
     );
   }
 
+  const getRowDraft = (tpl: OrgTemplateQueueItemDto): RowReviewDraft =>
+    rowDrafts[tpl.template_id] ?? buildRowReviewDraft(tpl);
+
+  const patchRowDraft = (
+    tpl: OrgTemplateQueueItemDto,
+    patch: Partial<RowReviewDraft>
+  ) => {
+    setRowDrafts((prev) => ({
+      ...prev,
+      [tpl.template_id]: {
+        ...(prev[tpl.template_id] ?? buildRowReviewDraft(tpl)),
+        ...patch,
+      },
+    }));
+  };
+
   const handleSyncRevocation = async () => {
     setBusy(true);
     setErrorMsg(null);
@@ -180,7 +470,7 @@ export default function FadeOrgAdminView({
     try {
       const res = await syncFadeRevocation(activeWorkspace.workspace_id);
       if (!res.ok) {
-        setErrorMsg(`${res.error?.code ?? "REVOCATION_SYNC_FAILED"}: ${res.error?.message ?? ""}`);
+        setErrorMsg(formatHumanErrorText(res.error ?? "REVOCATION_SYNC_FAILED", locale));
       } else {
         setStatusMsg(`revocation_sync: workspace=${activeWorkspace.workspace_id}`);
         onWorkspaceChanged();
@@ -190,46 +480,36 @@ export default function FadeOrgAdminView({
     }
   };
 
-  const handleOrgTemplateAction = async (
-    action: "create" | "approve_internal" | "submit_public_package"
-  ) => {
+  const handleCreateOrgTemplateDraft = async () => {
+    if (!canAuthorTemplate) return;
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const targetId = lastCreatedTplId.trim() || null;
-      if ((action === "approve_internal" || action === "submit_public_package") && !targetId) {
-        setErrorMsg("INVALID_PARAMS: template_id required");
-        return;
-      }
       const res = await dispatch(null, {
         command: "fade_org_template_manage",
         params: {
           workspace_id: activeWorkspace.workspace_id,
-          action,
-          template_id: targetId,
-          name: action === "create" ? tplName.trim() : null,
-          version: action === "create" ? tplVersion.trim() : null,
+          action: "create",
+          template_id: lastCreatedTplId.trim() || null,
+          name: tplName.trim(),
+          version: tplVersion.trim() || "1.0.0",
           resource_kind: "app_template",
-          summary: `${tplName.trim()} (${tplVersion.trim()})`,
-          cloud_api_url: action === "submit_public_package" ? cloudReviewApiUrl.trim() : null,
+          summary: `${tplName.trim()} (${tplVersion.trim() || "1.0.0"})`,
+          cloud_api_url: null,
         },
       });
       if (!res.ok) {
-        setErrorMsg(`${res.error?.code ?? "ORG_TPL_DENIED"}: ${res.error?.message ?? ""}`);
+        setErrorMsg(formatHumanErrorText(res.error ?? "ORG_TPL_DENIED", locale));
       } else {
-        if (
-          action === "create" &&
-          res.data &&
-          typeof res.data === "object" &&
-          "template_id" in res.data
-        ) {
+        if (res.data && typeof res.data === "object" && "template_id" in res.data) {
           const createdId = String((res.data as { template_id?: string }).template_id ?? "");
           if (createdId) {
             setLastCreatedTplId(createdId);
           }
         }
-        setStatusMsg(`${action}: ${lastCreatedTplId || tplName.trim()}@${tplVersion.trim()}`);
+        setStatusMsg(`create: ${lastCreatedTplId || tplName.trim()}@${tplVersion.trim()}`);
+        setReloadTick((n) => n + 1);
       }
     } finally {
       setBusy(false);
@@ -257,10 +537,14 @@ export default function FadeOrgAdminView({
               visible_department_ids: pendingL3.visible_department_ids,
               visible_member_ids: pendingL3.visible_member_ids,
             },
+            decision: pendingL3.decision,
+            expected_version: pendingL3.expected_version,
+            expected_sha256: pendingL3.expected_sha256,
+            allow_scope_escalation: pendingL3.allow_scope_escalation,
           },
         });
         if (!res.ok) {
-          setErrorMsg(`${res.error?.code ?? "ORG_TPL_REVIEW_FAILED"}: ${res.error?.message ?? ""}`);
+          setErrorMsg(formatHumanErrorText(res.error ?? "ORG_TPL_REVIEW_FAILED", locale));
         } else {
           setStatusMsg(
             t("orgTplReviewedOk", {
@@ -283,7 +567,7 @@ export default function FadeOrgAdminView({
           },
         });
         if (!res.ok) {
-          setErrorMsg(`${res.error?.code ?? "ORG_POLICY_FAILED"}: ${res.error?.message ?? ""}`);
+          setErrorMsg(formatHumanErrorText(res.error ?? "ORG_POLICY_FAILED", locale));
         } else {
           setStatusMsg(t("orgTplPolicySavedOk"));
           setReloadTick((n) => n + 1);
@@ -295,30 +579,66 @@ export default function FadeOrgAdminView({
     }
   };
 
-  const requestTemplateReviewL3 = (templateId: string, templateName: string, approved: boolean) => {
-    const visible_department_ids =
-      reviewVisibility === "departments"
-        ? reviewDeptIds.split(",").map((s) => s.trim()).filter(Boolean)
-        : [];
-    const visible_member_ids =
-      reviewVisibility === "members"
-        ? reviewMemberIds.split(",").map((s) => s.trim()).filter(Boolean)
-        : [];
+  const requestTemplateReviewL3 = (tpl: OrgTemplateQueueItemDto, approved: boolean) => {
+    if (!canApproveTemplate) return;
+    const draft = getRowDraft(tpl);
+    const prevVis = normalizeVisibilityMode(tpl.visibility);
+    const prevDepts = tpl.visible_department_ids ?? [];
+    const prevMembers = tpl.visible_member_ids ?? [];
+
+    if (draft.overrideAudience) {
+      const nextDepts = parseIdList(draft.deptIdsText);
+      const nextMembers = parseIdList(draft.memberIdsText);
+      if (
+        (draft.visibility_mode === "departments" && nextDepts.length === 0) ||
+        (draft.visibility_mode === "members" && nextMembers.length === 0)
+      ) {
+        setErrorMsg(t("fadeOrgReviewAudienceRequiredErr"));
+        return;
+      }
+      const widening = isAudienceScopeWidening(
+        prevVis,
+        prevDepts,
+        prevMembers,
+        draft.visibility_mode,
+        nextDepts,
+        nextMembers
+      );
+      if (approved && widening && !draft.allowScopeEscalation) {
+        setErrorMsg(t("fadeOrgReviewNeedEscalateConfirmHint"));
+        return;
+      }
+    }
+
+    const built = buildOrgTemplateReviewPayload({
+      workspaceId: activeWorkspace.workspace_id,
+      tpl,
+      draft,
+      approved,
+    });
+    setErrorMsg(null);
     setPendingL3({
       kind: "review",
-      template_id: templateId,
-      template_name: templateName,
+      template_id: tpl.template_id,
+      template_name: tpl.name,
       approved,
-      visibility_mode: reviewVisibility,
-      visible_department_ids,
-      visible_member_ids,
-      review_note: reviewNote.trim() || null,
+      decision: built.decision,
+      expected_version: built.expected_version,
+      expected_sha256: built.expected_sha256,
+      visibility_mode: built.req.visibility_mode,
+      visible_department_ids: built.req.visible_department_ids,
+      visible_member_ids: built.req.visible_member_ids,
+      allow_scope_escalation: built.allow_scope_escalation,
+      audience_summary: built.audience_summary,
+      review_note: built.req.review_note,
     });
   };
 
   const requestPolicyUpdateL3 = () => {
+    if (!canConfigurePolicy) return;
     const parsedBytes = Number(policyMaxBytes.trim());
-    const maxBytes = Number.isFinite(parsedBytes) && parsedBytes > 0 ? Math.floor(parsedBytes) : 2147483648;
+    const maxBytes =
+      Number.isFinite(parsedBytes) && parsedBytes > 0 ? Math.floor(parsedBytes) : 2147483648;
     setPendingL3({
       kind: "policy",
       max_template_bytes: maxBytes,
@@ -328,8 +648,79 @@ export default function FadeOrgAdminView({
     });
   };
 
-  const seatLimit = orgInfo?.seat_limit ?? 25;
-  const activeSeats = orgInfo?.active_members_count ?? 1;
+  const activeMembersCount = orgInfo?.active_members_count ?? null;
+  const authorHint = capabilityDisabledHint("template_author_internal", true);
+  const approveHint = capabilityDisabledHint("template_approve_internal", true);
+  const policyHint = capabilityDisabledHint("policy_configure", true);
+
+  const deepLinks = [
+    {
+      id: "members",
+      hash: "#members",
+      testId: "fade-org-gov-members-link",
+      icon: Users,
+      title: t("fadeOrgGovMembersTitle"),
+      desc: t("fadeOrgGovMembersDesc"),
+      linkLabel: t("fadeOrgGovMembersLinkLabel"),
+      allowed: canManageMembers,
+      capability: "member_and_device_manage",
+    },
+    {
+      id: "git",
+      hash: "#git",
+      testId: "fade-org-gov-git-link",
+      icon: GitBranch,
+      title: t("gitOrgRepoTitle"),
+      desc: `${t("gitBranchProtectionLabel")} · ${t("gitMergeApprovalLabel")}`,
+      linkLabel: `${t("gitPlatformOrgGitea")} (#git)`,
+      allowed: canManageGit,
+      capability: "git_manage",
+    },
+    {
+      id: "tunnels",
+      hash: "#tunnels",
+      testId: "fade-org-gov-tunnel-link",
+      icon: Network,
+      title: t("tunnelTitle"),
+      desc: t("tunnelModeSshCaddy"),
+      linkLabel: `${t("tunnelModeCf")} (#tunnels)`,
+      allowed: canManageTunnels,
+      capability: "tunnel_manage",
+    },
+    {
+      id: "backups",
+      hash: "#backups",
+      testId: "fade-org-gov-backup-link",
+      icon: HardDrive,
+      title: t("backupPlanTitle"),
+      desc: t("backupPlanOrgOwnershipBadge"),
+      linkLabel: `${t("backupPlanOrgOwnershipBadge")} (#backups)`,
+      allowed: canManageBackups,
+      capability: "backup_create",
+    },
+    {
+      id: "audit",
+      hash: "#audit",
+      testId: "fade-org-gov-audit-link",
+      icon: FileSearch,
+      title: t("fadeOrgGovAuditTitle"),
+      desc: t("fadeOrgGovAuditDesc"),
+      linkLabel: t("fadeOrgGovAuditLinkLabel"),
+      allowed: canReadAudit,
+      capability: "audit_read",
+    },
+    {
+      id: "templates",
+      hash: "#templates",
+      testId: "fade-org-gov-templates-link",
+      icon: Layers,
+      title: t("fadeOrgGovTemplatesTitle"),
+      desc: t("fadeOrgGovTemplatesDesc"),
+      linkLabel: t("fadeOrgGovTemplatesLinkLabel"),
+      allowed: canAccessTemplatesConsole,
+      capability: "template_use_org_private",
+    },
+  ];
 
   return (
     <div data-testid="fade-org-admin-workbench" className="space-y-4">
@@ -365,7 +756,7 @@ export default function FadeOrgAdminView({
         />
 
         <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
-          <div className="rounded-xl border border-ink-200 bg-ink-50/70 p-3 space-y-1">
+          <div className="space-y-1 rounded-xl border border-ink-200 bg-ink-50/70 p-3">
             <div className="text-[11px] text-ink-500">{t("fadeOrgInstanceLabel")}</div>
             <div className="font-mono font-semibold text-ink-900">
               {activeWorkspace.org_instance_id ?? "-"}
@@ -375,7 +766,7 @@ export default function FadeOrgAdminView({
             </div>
           </div>
 
-          <div className="rounded-xl border border-ink-200 bg-ink-50/70 p-3 space-y-1">
+          <div className="space-y-1 rounded-xl border border-ink-200 bg-ink-50/70 p-3">
             <div className="text-[11px] text-ink-500">{t("fadeOrgRoleLabel")}</div>
             <div className="flex items-center gap-2 font-semibold text-ink-900">
               <span>{activeWorkspace.active_member_login ?? "-"}</span>
@@ -386,7 +777,7 @@ export default function FadeOrgAdminView({
             </div>
           </div>
 
-          <div className="rounded-xl border border-ink-200 bg-ink-50/70 p-3 space-y-1">
+          <div className="space-y-1 rounded-xl border border-ink-200 bg-ink-50/70 p-3">
             <div className="text-[11px] text-ink-500">{t("fadeOrgPolicyVerLabel")}</div>
             <div className="flex flex-wrap items-center gap-1.5 font-mono font-semibold text-ink-900">
               <span>{`v${activeWorkspace.policy_version}`}</span>
@@ -411,7 +802,7 @@ export default function FadeOrgAdminView({
       {errorMsg && (
         <div
           data-testid="fade-org-error-banner"
-          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 font-mono text-xs text-rose-800"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800"
         >
           {errorMsg}
         </div>
@@ -426,6 +817,33 @@ export default function FadeOrgAdminView({
         </div>
       )}
 
+      {/* O01: Node License & Included Capabilities (NO seat add-on purchase button or seat quota billing!) */}
+      <Panel>
+        <PanelHeader
+          title={t("fadeOrgNodeLicenseTitle")}
+          desc={t("fadeOrgNodeLicenseDesc")}
+        />
+        <div data-testid="fade-org-node-license-panel" className="space-y-3 px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={activeWorkspace.license_state === "active" ? "good" : "warn"}>
+              {activeWorkspace.license_state}
+            </Badge>
+            {activeMembersCount !== null && (
+              <Badge tone="neutral">
+                {t("fadeOrgActiveMembersInfo", { count: activeMembersCount })}
+              </Badge>
+            )}
+            {orgInfo?.license_expires_at && (
+              <Badge tone="neutral">{orgInfo.license_expires_at}</Badge>
+            )}
+          </div>
+          <div className="rounded-xl border border-ink-200 bg-ink-50/70 px-3 py-2 text-ink-800">
+            {t("commercialIncludedFeaturesLabel")}
+          </div>
+        </div>
+      </Panel>
+
+      {/* O03: Current Member Grants & Effective Capabilities + D3 Org-Private Template Draft */}
       <Panel>
         <div className="space-y-3 px-4 py-4 text-xs">
           <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-amber-950">
@@ -434,15 +852,18 @@ export default function FadeOrgAdminView({
           </div>
           <div className="flex items-start gap-2 rounded-xl border border-ink-200 bg-ink-50 p-3 text-ink-800">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
-            <span>{t("fadeOrgPrivateTplNote")}</span>
+            <span>{t("fadeOrgPrivateOnlyD3Note")}</span>
           </div>
 
           {memberGrant && (
             <div
               data-testid="fade-org-member-grants"
-              className="rounded-xl border border-ink-200 bg-white p-3 font-mono text-[11px] text-ink-700 space-y-1"
+              className="space-y-1 rounded-xl border border-ink-200 bg-white p-3 font-mono text-[11px] text-ink-700"
             >
               <div>{`member_status=${memberGrant.status} · role=${memberGrant.role}`}</div>
+              <div data-testid="fade-org-effective-actions">
+                {`${t("fadeOrgEffectiveCapsLabel")}=[${effectiveActionsSorted.join(", ")}]`}
+              </div>
               <div>{`granted_projects=[${memberGrant.granted_project_ids.join(", ")}]`}</div>
               <div>{`export_authorized=[${memberGrant.export_authorized_project_ids.join(", ")}]`}</div>
               <div>{`granted_hosts=[${memberGrant.granted_host_ids.join(", ")}]`}</div>
@@ -457,207 +878,294 @@ export default function FadeOrgAdminView({
                 type="text"
                 value={tplName}
                 onChange={(e) => setTplName(e.target.value)}
+                disabled={!canAuthorTemplate}
                 placeholder="template-name"
-                className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
               />
               <input
                 type="text"
                 value={tplVersion}
                 onChange={(e) => setTplVersion(e.target.value)}
+                disabled={!canAuthorTemplate}
                 placeholder="1.0.0"
-                className="w-24 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                className="w-24 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
               />
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={busy}
-                onClick={() => void handleOrgTemplateAction("create")}
+                data-testid="fade-org-tpl-create-btn"
+                disabled={busy || !canAuthorTemplate}
+                title={authorHint}
+                onClick={() => void handleCreateOrgTemplateDraft()}
               >
-                <span>org.template.create (private)</span>
+                <span>{t("fadeOrgCreatePrivateTplBtn")}</span>
               </Button>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={lastCreatedTplId}
-                onChange={(e) => setLastCreatedTplId(e.target.value)}
-                placeholder="otpl_id"
-                className="w-40 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-              />
-              <input
-                type="text"
-                value={cloudReviewApiUrl}
-                onChange={(e) => setCloudReviewApiUrl(e.target.value)}
-                placeholder="https://api.wpmmcc.dev"
-                className="min-w-[180px] flex-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="fade-org-tpl-approve-btn"
-                disabled={busy}
-                onClick={() => void handleOrgTemplateAction("approve_internal")}
+            {authorHint && (
+              <p
+                data-testid="fade-org-tpl-create-cap-hint"
+                className="flex items-center gap-1.5 text-[11px] text-ink-500"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>{t("fadeOrgTplApproveInternalBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="fade-org-tpl-submit-public-btn"
-                disabled={busy}
-                onClick={() => void handleOrgTemplateAction("submit_public_package")}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{t("fadeOrgTplSubmitPublicBtn")}</span>
-              </Button>
-            </div>
-          </div>
-        </div>
-      </Panel>
-
-      {/* Commercial Model: Instance License + Account Seats */}
-      <Panel>
-        <PanelHeader
-          title={t("commercialOrgInstanceSeatsTitle")}
-          desc={t("commercialOrgInstanceSeatsDesc")}
-          action={
-            <a
-              href={consoleUrl ? `${consoleUrl}#billing` : `${OFFICIAL_CLOUD_API_BASE_URL}/billing`}
-              target="_blank"
-              rel="noreferrer"
-              data-testid="fade-org-add-seats-btn"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
-            >
-              <Users className="h-3.5 w-3.5" />
-              <span>{t("commercialAddSeatsBtn")}</span>
-            </a>
-          }
-        />
-        <div data-testid="fade-org-commercial-seats-panel" className="space-y-3 px-4 py-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone="good">{t("commercialSeatLimitLabel", { limit: seatLimit })}</Badge>
-            <Badge tone="accent">{`${activeSeats} / ${seatLimit}`}</Badge>
-            {orgInfo?.license_expires_at && (
-              <Badge tone="neutral">{orgInfo.license_expires_at}</Badge>
+                <Lock className="h-3 w-3 shrink-0" />
+                <span>{authorHint}</span>
+              </p>
             )}
           </div>
-          <div className="rounded-xl border border-ink-200 bg-ink-50/70 px-3 py-2 text-ink-800">
-            {t("commercialIncludedFeaturesLabel")}
-          </div>
-          <div className="grid gap-2 md:grid-cols-2">
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950">
-              {t("commercialLegacyRetiredNotice")}
-            </div>
-            <div className="rounded-xl border border-ink-200 bg-white px-3 py-2 text-[11px] text-ink-700">
-              {t("commercialLegacyPreservedNotice")}
-            </div>
-          </div>
         </div>
       </Panel>
 
-      {/* Org Template Admin Review Queue + Visibility Scope */}
+      {/* T02/T03: Org Template Review Queue — per-row version/digest lock & original audience preservation */}
       <Panel>
         <PanelHeader
-          title={t("orgTplVisibilityLabel")}
-          desc={t("orgTplSubmitTitle")}
+          title={t("fadeOrgTemplateReviewQueueTitle")}
+          desc={t("fadeOrgTemplateReviewQueueDesc")}
           action={<Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>}
         />
         <div data-testid="fade-org-template-review-queue" className="space-y-3 px-4 py-3 text-xs">
-          <div className="grid gap-3 md:grid-cols-4">
-            <Field label={t("orgTplVisibilityLabel")}>
-              <select
-                value={reviewVisibility}
-                onChange={(e) =>
-                  setReviewVisibility(e.target.value as "all_members" | "departments" | "members")
-                }
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                <option value="all_members">{t("orgTplVisibilityAll")}</option>
-                <option value="departments">{t("orgTplVisibilityDepts")}</option>
-                <option value="members">{t("orgTplVisibilityMembers")}</option>
-              </select>
-            </Field>
-            <Field label={t("orgTplVisibilityDepts")}>
-              <input
-                type="text"
-                value={reviewDeptIds}
-                onChange={(e) => setReviewDeptIds(e.target.value)}
-                disabled={reviewVisibility !== "departments"}
-                placeholder="dept-eng, dept-ops"
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
-              />
-            </Field>
-            <Field label={t("orgTplVisibilityMembers")}>
-              <input
-                type="text"
-                value={reviewMemberIds}
-                onChange={(e) => setReviewMemberIds(e.target.value)}
-                disabled={reviewVisibility !== "members"}
-                placeholder="member-01, member-02"
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
-              />
-            </Field>
-            <Field label="Review Note">
-              <input
-                type="text"
-                value={reviewNote}
-                onChange={(e) => setReviewNote(e.target.value)}
-                placeholder="verified by template_admin"
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
-              />
-            </Field>
-          </div>
+          {approveHint && (
+            <div
+              data-testid="fade-org-review-cap-hint"
+              className="flex items-center gap-1.5 rounded-xl border border-ink-200 bg-ink-50 px-3 py-2 text-[11px] text-ink-600"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0 text-ink-500" />
+              <span>{approveHint}</span>
+            </div>
+          )}
 
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             {orgTemplates.length === 0 ? (
               <div className="rounded-xl border border-dashed border-ink-200 px-3 py-4 text-center text-ink-500">
                 {t("tplScopeThisOrgBadge")} (0)
               </div>
             ) : (
-              orgTemplates.map((tpl) => (
-                <div
-                  key={tpl.template_id}
-                  data-testid={`org-tpl-review-item-${tpl.template_id}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-white px-3 py-2.5"
-                >
-                  <div className="space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-ink-900">{tpl.name}</span>
-                      <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
-                      <Badge tone={tpl.approved_internal ? "good" : "neutral"}>
-                        {tpl.review_status ?? (tpl.approved_internal ? "approved" : "pending_review")}
-                      </Badge>
-                      <Badge tone="neutral">{tpl.visibility ?? "all_members"}</Badge>
+              orgTemplates.map((tpl) => {
+                const draft = getRowDraft(tpl);
+                const prevVis = normalizeVisibilityMode(tpl.visibility);
+                const prevDepts = tpl.visible_department_ids ?? [];
+                const prevMembers = tpl.visible_member_ids ?? [];
+                const nextDepts = parseIdList(draft.deptIdsText);
+                const nextMembers = parseIdList(draft.memberIdsText);
+                const scopeWidening =
+                  draft.overrideAudience &&
+                  isAudienceScopeWidening(
+                    prevVis,
+                    prevDepts,
+                    prevMembers,
+                    draft.visibility_mode,
+                    nextDepts,
+                    nextMembers
+                  );
+                const statusLabel =
+                  tpl.review_status ?? (tpl.approved_internal ? "approved" : "pending_review");
+                const alreadyDecided = statusLabel !== "pending_review";
+                const lockedVersion = tpl.latest_version ?? "1.0.0";
+                const lockedShaShort = tpl.archive_sha256
+                  ? `${tpl.archive_sha256.slice(0, 12)}...`
+                  : "-";
+                const originalAudienceStr = formatAudienceSummary(prevVis, prevDepts, prevMembers);
+                const requestedAudienceStr = formatAudienceSummary(
+                  draft.visibility_mode,
+                  nextDepts,
+                  nextMembers
+                );
+                const approveDisabledReason =
+                  approveHint ??
+                  (alreadyDecided
+                    ? t("fadeOrgReviewAlreadyDecidedHint", { status: statusLabel })
+                    : scopeWidening && !draft.allowScopeEscalation
+                      ? t("fadeOrgReviewNeedEscalateConfirmHint")
+                      : undefined);
+                const rejectDisabledReason =
+                  approveHint ??
+                  (alreadyDecided
+                    ? t("fadeOrgReviewAlreadyDecidedHint", { status: statusLabel })
+                    : undefined);
+
+                return (
+                  <div
+                    key={tpl.template_id}
+                    data-testid={`org-tpl-review-item-${tpl.template_id}`}
+                    className="space-y-2.5 rounded-xl border border-ink-200 bg-white px-3.5 py-3"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-ink-900">{tpl.name}</span>
+                          <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                          <Badge tone={statusLabel === "approved" ? "good" : "neutral"}>
+                            {statusLabel}
+                          </Badge>
+                          <Badge tone="neutral">{originalAudienceStr}</Badge>
+                        </div>
+                        <div
+                          data-testid={`org-tpl-review-lock-${tpl.template_id}`}
+                          className="font-mono text-[10px] text-ink-600"
+                          title={tpl.archive_sha256 ?? undefined}
+                        >
+                          {t("fadeOrgReviewVersionLocked", {
+                            version: lockedVersion,
+                            sha: lockedShaShort,
+                          })}
+                        </div>
+                        <div className="font-mono text-[10px] text-ink-500">
+                          {`${tpl.template_id} · ${tpl.resource_kind} · ${tpl.size_bytes ?? 0}B · ${tpl.storage_backend ?? "org_server_disk"}`}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          data-testid={`org-tpl-review-approve-${tpl.template_id}`}
+                          disabled={busy || Boolean(approveDisabledReason)}
+                          title={approveDisabledReason}
+                          onClick={() => requestTemplateReviewL3(tpl, true)}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>{t("orgTplReviewApproveBtn")}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`org-tpl-review-reject-${tpl.template_id}`}
+                          disabled={busy || Boolean(rejectDisabledReason)}
+                          title={rejectDisabledReason}
+                          onClick={() => requestTemplateReviewL3(tpl, false)}
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>{t("orgTplReviewRejectBtn")}</span>
+                        </Button>
+                      </div>
                     </div>
-                    <div className="font-mono text-[10px] text-ink-500">
-                      {`${tpl.template_id} · ${tpl.resource_kind} · v${tpl.latest_version ?? "1.0.0"} · ${tpl.size_bytes ?? 0}B · ${tpl.storage_backend ?? "org_server_disk"}`}
+
+                    {/* Per-row review note & explicit opt-in audience override (preserves original audience by default!) */}
+                    <div className="space-y-2 rounded-lg border border-ink-100 bg-ink-50/60 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          data-testid={`org-tpl-review-audience-${tpl.template_id}`}
+                          className="text-[11px] font-medium text-ink-700"
+                        >
+                          {t("fadeOrgReviewOriginalAudience", { scope: originalAudienceStr })}
+                        </span>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-700">
+                          <input
+                            type="checkbox"
+                            data-testid={`org-tpl-override-audience-${tpl.template_id}`}
+                            checked={draft.overrideAudience}
+                            disabled={!canApproveTemplate || alreadyDecided}
+                            onChange={(e) =>
+                              patchRowDraft(tpl, {
+                                overrideAudience: e.target.checked,
+                                allowScopeEscalation: false,
+                              })
+                            }
+                          />
+                          <span>{t("fadeOrgReviewModifyScopeToggle")}</span>
+                        </label>
+                      </div>
+
+                      <div className="grid gap-2 md:grid-cols-2">
+                        <Field label={t("fadeOrgReviewNoteLabel")}>
+                          <input
+                            type="text"
+                            data-testid={`org-tpl-review-note-${tpl.template_id}`}
+                            value={draft.reviewNote}
+                            disabled={!canApproveTemplate || alreadyDecided}
+                            onChange={(e) => patchRowDraft(tpl, { reviewNote: e.target.value })}
+                            placeholder={t("fadeOrgReviewNotePlaceholder")}
+                            className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                          />
+                        </Field>
+                      </div>
+
+                      {draft.overrideAudience && (
+                        <div className="space-y-2 border-t border-ink-200 pt-2">
+                          <div className="grid gap-2 md:grid-cols-3">
+                            <Field label={t("orgTplVisibilityLabel")}>
+                              <select
+                                data-testid={`org-tpl-row-visibility-${tpl.template_id}`}
+                                value={draft.visibility_mode}
+                                onChange={(e) =>
+                                  patchRowDraft(tpl, {
+                                    visibility_mode: e.target.value as VisibilityScope,
+                                    allowScopeEscalation: false,
+                                  })
+                                }
+                                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                              >
+                                <option value="all_members">{t("orgTplVisibilityAll")}</option>
+                                <option value="departments">{t("orgTplVisibilityDepts")}</option>
+                                <option value="members">{t("orgTplVisibilityMembers")}</option>
+                              </select>
+                            </Field>
+                            {draft.visibility_mode === "departments" && (
+                              <Field label={t("orgTplVisibilityDepts")}>
+                                <input
+                                  type="text"
+                                  value={draft.deptIdsText}
+                                  onChange={(e) =>
+                                    patchRowDraft(tpl, {
+                                      deptIdsText: e.target.value,
+                                      allowScopeEscalation: false,
+                                    })
+                                  }
+                                  placeholder="dept-eng, dept-ops"
+                                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                                />
+                              </Field>
+                            )}
+                            {draft.visibility_mode === "members" && (
+                              <Field label={t("orgTplVisibilityMembers")}>
+                                <input
+                                  type="text"
+                                  value={draft.memberIdsText}
+                                  onChange={(e) =>
+                                    patchRowDraft(tpl, {
+                                      memberIdsText: e.target.value,
+                                      allowScopeEscalation: false,
+                                    })
+                                  }
+                                  placeholder="member-01, member-02"
+                                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                                />
+                              </Field>
+                            )}
+                          </div>
+
+                          {scopeWidening && (
+                            <div
+                              data-testid={`org-tpl-scope-diff-${tpl.template_id}`}
+                              className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950"
+                            >
+                              <div className="font-semibold">
+                                {t("fadeOrgReviewScopeDiffTitle")}
+                              </div>
+                              <div className="font-mono">
+                                {t("fadeOrgReviewScopeDiffDetail", {
+                                  before: originalAudienceStr,
+                                  after: requestedAudienceStr,
+                                })}
+                              </div>
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`org-tpl-confirm-escalation-${tpl.template_id}`}
+                                  checked={draft.allowScopeEscalation}
+                                  onChange={(e) =>
+                                    patchRowDraft(tpl, {
+                                      allowScopeEscalation: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("fadeOrgReviewEscalateConfirmLabel")}</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      size="sm"
-                      data-testid={`org-tpl-review-approve-${tpl.template_id}`}
-                      disabled={busy}
-                      onClick={() => requestTemplateReviewL3(tpl.template_id, tpl.name, true)}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{t("orgTplReviewApproveBtn")}</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid={`org-tpl-review-reject-${tpl.template_id}`}
-                      disabled={busy}
-                      onClick={() => requestTemplateReviewL3(tpl.template_id, tpl.name, false)}
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      <span>{t("orgTplReviewRejectBtn")}</span>
-                    </Button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -665,28 +1173,27 @@ export default function FadeOrgAdminView({
 
       {/* Org Template 2 GiB Size & Storage Backend Policy */}
       <Panel>
-        <PanelHeader
-          title={t("orgTplPolicyTitle")}
-          desc={t("orgTplSizeLimitHint")}
-        />
+        <PanelHeader title={t("orgTplPolicyTitle")} desc={t("orgTplSizeLimitHint")} />
         <div data-testid="fade-org-template-policy-panel" className="space-y-3 px-4 py-3 text-xs">
           <div className="grid gap-3 md:grid-cols-2">
             <Field label={t("orgTplMaxSizeLabel")}>
               <input
                 type="number"
                 value={policyMaxBytes}
+                disabled={!canConfigurePolicy}
                 onChange={(e) => setPolicyMaxBytes(e.target.value)}
                 placeholder="2147483648"
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
               />
             </Field>
             <Field label={t("orgTplStorageBackendLabel")}>
               <select
                 value={policyBackend}
+                disabled={!canConfigurePolicy}
                 onChange={(e) =>
                   setPolicyBackend(e.target.value as "org_server_disk" | "org_s3_oss")
                 }
-                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
               >
                 <option value="org_server_disk">{t("orgTplStorageDisk")}</option>
                 <option value="org_s3_oss">{t("orgTplStorageS3")}</option>
@@ -699,27 +1206,41 @@ export default function FadeOrgAdminView({
                 <input
                   type="text"
                   value={policyS3Bucket}
+                  disabled={!canConfigurePolicy}
                   onChange={(e) => setPolicyS3Bucket(e.target.value)}
                   placeholder="org-templates-bucket"
-                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
                 />
               </Field>
               <Field label="S3 Prefix">
                 <input
                   type="text"
                   value={policyS3Prefix}
+                  disabled={!canConfigurePolicy}
                   onChange={(e) => setPolicyS3Prefix(e.target.value)}
                   placeholder="templates/"
-                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs disabled:opacity-50"
                 />
               </Field>
             </div>
           )}
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {policyHint ? (
+              <span
+                data-testid="fade-org-policy-cap-hint"
+                className="inline-flex items-center gap-1 text-[11px] text-ink-500"
+              >
+                <Lock className="h-3 w-3 shrink-0" />
+                <span>{policyHint}</span>
+              </span>
+            ) : (
+              <span />
+            )}
             <Button
               size="sm"
               data-testid="fade-org-policy-update-btn"
-              disabled={busy}
+              disabled={busy || !canConfigurePolicy}
+              title={policyHint}
               onClick={requestPolicyUpdateL3}
             >
               <HardDrive className="h-3.5 w-3.5" />
@@ -729,7 +1250,7 @@ export default function FadeOrgAdminView({
         </div>
       </Panel>
 
-      {/* Quick Org Governance Console Links: Git Governance, CF/Reverse Tunnel Grants & Backup Escrow */}
+      {/* Deep-Link Governance Console Routes (#members, #git, #tunnels, #backups, #audit, #templates) */}
       <Panel>
         <PanelHeader
           title={t("fadeOrgConsoleHint")}
@@ -739,68 +1260,45 @@ export default function FadeOrgAdminView({
           data-testid="fade-org-governance-links-panel"
           className="grid gap-3 px-4 py-3 text-xs md:grid-cols-3"
         >
-          <div className="rounded-xl border border-ink-200 bg-white p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-ink-900">
-              <GitBranch className="h-3.5 w-3.5 text-accent" />
-              <span>{t("gitOrgRepoTitle")}</span>
-            </div>
-            <p className="text-[11px] text-ink-600">{t("gitBranchProtectionLabel")}</p>
-            <p className="text-[11px] text-ink-600">{t("gitMergeApprovalLabel")}</p>
-            {consoleUrl && (
-              <a
-                href={`${consoleUrl}#git`}
-                target="_blank"
-                rel="noreferrer"
-                data-testid="fade-org-gov-git-link"
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+          {deepLinks.map((item) => {
+            const Icon = item.icon;
+            const disabledTip = item.allowed
+              ? undefined
+              : t("fadeOrgActionRequiresCap", { capability: item.capability });
+            return (
+              <div
+                key={item.id}
+                className="space-y-1.5 rounded-xl border border-ink-200 bg-white p-3"
               >
-                <ExternalLink className="h-3 w-3" />
-                <span>{t("gitPlatformOrgGitea")}</span>
-              </a>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-ink-200 bg-white p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-ink-900">
-              <Network className="h-3.5 w-3.5 text-accent" />
-              <span>{t("tunnelTitle")}</span>
-            </div>
-            <p className="text-[11px] text-ink-600">{t("tunnelModeSshCaddy")}</p>
-            {consoleUrl && (
-              <a
-                href={`${consoleUrl}#tunnels`}
-                target="_blank"
-                rel="noreferrer"
-                data-testid="fade-org-gov-tunnel-link"
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
-              >
-                <ExternalLink className="h-3 w-3" />
-                <span>{t("tunnelModeCf")}</span>
-              </a>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-ink-200 bg-white p-3 space-y-1.5">
-            <div className="flex items-center gap-1.5 font-semibold text-ink-900">
-              <HardDrive className="h-3.5 w-3.5 text-accent" />
-              <span>{t("backupPlanTitle")}</span>
-            </div>
-            <Badge tone="warn">{t("backupPlanOrgOwnershipBadge")}</Badge>
-            {consoleUrl && (
-              <div>
-                <a
-                  href={`${consoleUrl}#backups`}
-                  target="_blank"
-                  rel="noreferrer"
-                  data-testid="fade-org-gov-backup-link"
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  <span>{t("backupPlanOrgOwnershipBadge")}</span>
-                </a>
+                <div className="flex items-center gap-1.5 font-semibold text-ink-900">
+                  <Icon className="h-3.5 w-3.5 text-accent" />
+                  <span>{item.title}</span>
+                </div>
+                <p className="text-[11px] text-ink-600">{item.desc}</p>
+                {consoleUrl && item.allowed ? (
+                  <a
+                    href={`${consoleUrl}${item.hash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    data-testid={item.testId}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>{item.linkLabel}</span>
+                  </a>
+                ) : (
+                  <span
+                    data-testid={`${item.testId}-disabled`}
+                    title={disabledTip}
+                    className="inline-flex items-center gap-1 text-[11px] text-ink-400"
+                  >
+                    <Lock className="h-3 w-3 shrink-0" />
+                    <span>{disabledTip ?? item.linkLabel}</span>
+                  </span>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })}
         </div>
       </Panel>
 
@@ -813,7 +1311,12 @@ export default function FadeOrgAdminView({
         }
         description={
           pendingL3?.kind === "review"
-            ? t("orgTplReviewConfirmDesc")
+            ? `${t("orgTplReviewConfirmDesc")} (${t("fadeOrgReviewConfirmLockDetail", {
+                decision: pendingL3.decision,
+                version: pendingL3.expected_version ?? "-",
+                sha: pendingL3.expected_sha256 ? pendingL3.expected_sha256.slice(0, 12) : "-",
+                audience: pendingL3.audience_summary,
+              })})`
             : t("orgTplSizeLimitHint")
         }
         danger={pendingL3?.kind === "review" && !pendingL3.approved}

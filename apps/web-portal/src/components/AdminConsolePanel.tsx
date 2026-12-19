@@ -21,8 +21,10 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  adminPublishApprovedTemplate,
   adminRefundOrder,
   adminReloadRegistry,
+  adminSubmitTemplateForReview,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
@@ -59,7 +61,12 @@ interface Props {
 
 type AdminTab = "overview" | "templates" | "catalog" | "users" | "orders" | "audit";
 type AdminAuthMode = "bootstrap" | "session";
-type AdminRole = "super_admin" | "billing_admin" | "template_reviewer";
+type AdminRole =
+  | "super_admin"
+  | "billing_admin"
+  | "template_author"
+  | "template_reviewer"
+  | "template_publisher";
 
 interface AdminMeResponse {
   ok: boolean;
@@ -114,7 +121,11 @@ export function getAdminRoleCapabilities(
       canAuditLogs: false,
     };
   }
-  if (normalized === "template_reviewer") {
+  if (
+    normalized === "template_reviewer" ||
+    normalized === "template_author" ||
+    normalized === "template_publisher"
+  ) {
     return {
       canOverview: true,
       canTemplates: true,
@@ -134,6 +145,111 @@ export function getAdminRoleCapabilities(
     canOrders: false,
     canAuditLogs: false,
   };
+}
+
+export interface TemplateGovernanceCapabilities {
+  canAuthor: boolean;
+  canSubmitReview: boolean;
+  canReview: boolean;
+  canPublish: boolean;
+  canDelist: boolean;
+}
+
+export function getTemplateGovernanceCapabilities(
+  role: string | null | undefined
+): TemplateGovernanceCapabilities {
+  const normalized = (role || "").trim().toLowerCase();
+  if (normalized === "super_admin") {
+    return {
+      canAuthor: true,
+      canSubmitReview: true,
+      canReview: true,
+      canPublish: true,
+      canDelist: true,
+    };
+  }
+  if (normalized === "template_author") {
+    return {
+      canAuthor: true,
+      canSubmitReview: true,
+      canReview: false,
+      canPublish: false,
+      canDelist: false,
+    };
+  }
+  if (normalized === "template_reviewer") {
+    return {
+      canAuthor: false,
+      canSubmitReview: false,
+      canReview: true,
+      canPublish: false,
+      canDelist: false,
+    };
+  }
+  if (normalized === "template_publisher") {
+    return {
+      canAuthor: false,
+      canSubmitReview: false,
+      canReview: false,
+      canPublish: true,
+      canDelist: true,
+    };
+  }
+  return {
+    canAuthor: false,
+    canSubmitReview: false,
+    canReview: false,
+    canPublish: false,
+    canDelist: false,
+  };
+}
+
+export function governanceStageMeta(status: string | null | undefined): {
+  label: string;
+  className: string;
+} {
+  switch ((status || "").trim().toLowerCase()) {
+    case "draft":
+      return {
+        label: "草稿",
+        className: "bg-slate-100 text-slate-700 border border-slate-200",
+      };
+    case "pending_review":
+    case "pending":
+    case "quarantined":
+      return {
+        label: "待审核",
+        className: "bg-amber-50 text-amber-800 border border-amber-200",
+      };
+    case "approved_pending_publish":
+      return {
+        label: "已批准待发布",
+        className: "bg-sky-50 text-sky-800 border border-sky-200",
+      };
+    case "active":
+      return {
+        label: "已上架",
+        className: "bg-emerald-100 text-emerald-800 border border-emerald-200",
+      };
+    case "rejected":
+      return {
+        label: "已驳回",
+        className: "bg-rose-50 text-rose-700 border border-rose-200",
+      };
+    case "suspended":
+    case "delisted":
+    case "deprecated":
+    case "quarantined_security":
+      return {
+        label: "已下架",
+        className: "bg-rose-100 text-rose-800 border border-rose-200",
+      };
+    default:
+      return {
+        label: status || "未知状态",
+        className: "bg-slate-100 text-slate-700",
+      };
+  }
 }
 
 function isTabPermitted(tab: AdminTab, caps: AdminRoleCapabilities): boolean {
@@ -272,6 +388,7 @@ export default function AdminConsolePanel({
   const [officialDescription, setOfficialDescription] = useState("");
   const [officialFile, setOfficialFile] = useState<File | null>(null);
   const [officialEvidence, setOfficialEvidence] = useState<File | null>(null);
+  const [officialInitialStage, setOfficialInitialStage] = useState<"draft" | "pending_review">("draft");
   const [officialFileKey, setOfficialFileKey] = useState(0);
   const [busyOfficialUpload, setBusyOfficialUpload] = useState(false);
 
@@ -290,6 +407,7 @@ export default function AdminConsolePanel({
 
   const currentCreds: AdminCredentials = { secret, totp };
   const caps = getAdminRoleCapabilities(adminRole);
+  const govCaps = getTemplateGovernanceCapabilities(adminRole);
 
   interface ResolvedAuthContext {
     mode: AdminAuthMode;
@@ -532,10 +650,10 @@ export default function AdminConsolePanel({
       onNotify("请先通过管理员账号登录会话。", "error");
       return;
     }
-    if (!caps.canTemplates) {
+    if (!caps.canTemplates || !govCaps.canAuthor) {
       handleRbacActionError(
         new Error("403 FORBIDDEN"),
-        "当前角色无权发布官方模板"
+        "仅作者（template_author）或超级管理员可创建/上传官方模板草稿"
       );
       return;
     }
@@ -544,7 +662,7 @@ export default function AdminConsolePanel({
       return;
     }
     if (!officialFile) {
-      onNotify("请选择要发布的官方 .tplpkg / .tar.zst 模板包。", "error");
+      onNotify("请选择要上传的官方 .tplpkg / .tar.zst 模板包。", "error");
       return;
     }
     setBusyOfficialUpload(true);
@@ -562,6 +680,7 @@ export default function AdminConsolePanel({
           tags: officialTags.trim() || undefined,
           license: officialLicense.trim() || undefined,
           upstream_url: officialUpstreamUrl.trim() || undefined,
+          status: officialInitialStage,
           validationBundle,
           data: officialFile,
         }
@@ -574,15 +693,63 @@ export default function AdminConsolePanel({
         await onRefreshTemplates();
       }
       onNotify(
-        `已发布官方免费系统模板 ${resp.template_id}（v${
+        `已创建官方模板 ${resp.template_id}（v${
           resp.latest_version || officialVersion.trim()
-        }）。`,
+        } · 当前状态：${officialInitialStage === "pending_review" ? "待审核" : "草稿"}，须经独立审核与发布员签发后上架）。`,
         "success"
       );
     } catch (err) {
-      handleRbacActionError(err, "发布官方系统模板失败");
+      handleRbacActionError(err, "上传官方模板草稿失败");
     } finally {
       setBusyOfficialUpload(false);
+    }
+  };
+
+  const handleSubmitTemplateForReview = async (tplId: string) => {
+    try {
+      const authArg = authMode === "session" && sessionToken ? sessionToken : currentCreds;
+      await adminSubmitTemplateForReview(apiBase, authArg, tplId);
+      await loadAllAdminData(activeAuthContext(), true);
+      onNotify(`模板 ${tplId} 已提交独立审核（状态：待审核）。`, "success");
+    } catch (err) {
+      handleRbacActionError(err, "提交模板审核失败");
+    }
+  };
+
+  const handlePublishApprovedTemplate = async (tpl: AdminTemplateItem) => {
+    try {
+      const authArg = authMode === "session" && sessionToken ? sessionToken : currentCreds;
+      const expectedSha = tpl.approved_sha256 || tpl.package_sha256 || undefined;
+      const expectedVer = tpl.approved_version || tpl.latest_version || undefined;
+      await adminPublishApprovedTemplate(apiBase, authArg, tpl.id, {
+        expected_sha256: expectedSha,
+        expected_version: expectedVer,
+        reason: reviewReason.trim() || adminReason.trim() || undefined,
+      });
+      setReviewReason("");
+      await loadAllAdminData(activeAuthContext(), true);
+      if (onRefreshTemplates) {
+        await onRefreshTemplates();
+      }
+      onNotify(`模板 ${tpl.id} 已通过发布员核验摘要并正式上架（已上架）。`, "success");
+    } catch (err) {
+      handleRbacActionError(err, "发布上架失败");
+    }
+  };
+
+  const handleEmergencyDelistTemplate = async (tplId: string) => {
+    try {
+      await adminPost(`/v1/admin/templates/${encodeURIComponent(tplId)}/suspend`, {
+        reason: reviewReason.trim() || adminReason.trim() || "发布员执行紧急下架",
+      });
+      setReviewReason("");
+      await loadAllAdminData(activeAuthContext(), true);
+      if (onRefreshTemplates) {
+        await onRefreshTemplates();
+      }
+      onNotify(`模板 ${tplId} 已执行紧急下架（已下架）。`, "info");
+    } catch (err) {
+      handleRbacActionError(err, "紧急下架失败");
     }
   };
 
@@ -590,6 +757,10 @@ export default function AdminConsolePanel({
     tplId: string,
     action: TemplateReviewAction
   ) => {
+    if (action === "reject" && !reviewReason.trim()) {
+      onNotify("驳回模板必须填写明确的审核驳回原因。", "error");
+      return;
+    }
     try {
       await adminPost(`/v1/admin/templates/${encodeURIComponent(tplId)}/review`, {
         action,
@@ -600,7 +771,12 @@ export default function AdminConsolePanel({
       if (onRefreshTemplates) {
         await onRefreshTemplates();
       }
-      onNotify(`模板 ${tplId} 已执行审核动作：${action}`, "success");
+      onNotify(
+        action === "approve"
+          ? `模板 ${tplId} 已审核通过（状态：已批准待发布），等待发布员核验上架。`
+          : `模板 ${tplId} 已执行审核动作：${action}`,
+        "success"
+      );
     } catch (err) {
       handleRbacActionError(err, "模板审核操作失败");
     }
@@ -1158,24 +1334,62 @@ export default function AdminConsolePanel({
             </div>
           )}
 
-          {/* 2. Official Template Publishing & Security Review Queue */}
+          {/* 2. Official Template 3-Role Governance & Security Review Queue (T08) */}
           {activeTab === "templates" && caps.canTemplates && (
             <div className="space-y-4">
-              {/* Official System Template Upload Form */}
+              {/* T08 3-Role Governance Workflow Banner */}
+              <div
+                data-testid="admin-template-governance-banner"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 text-[11px] text-indigo-950"
+              >
+                <div className="space-y-0.5">
+                  <div className="font-semibold">
+                    官方公共模板三权治理流（T08）：草稿 → 待审核 → 已批准待发布 → 已上架 / 已下架
+                  </div>
+                  <div className="text-indigo-800/90">
+                    作者（template_author）仅可创建草稿并提交审核；独立审核员（template_reviewer）禁止自审且不可直接上架；发布员（template_publisher）核验已批准摘要后执行发布上架或紧急下架。
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  <span className={`rounded-full px-2 py-0.5 ${govCaps.canAuthor ? "bg-emerald-100 text-emerald-800 font-semibold" : "bg-white text-slate-400"}`}>
+                    作者编撰: {govCaps.canAuthor ? "允许" : "只读"}
+                  </span>
+                  <span className={`rounded-full px-2 py-0.5 ${govCaps.canReview ? "bg-emerald-100 text-emerald-800 font-semibold" : "bg-white text-slate-400"}`}>
+                    独立审核: {govCaps.canReview ? "允许" : "无权"}
+                  </span>
+                  <span className={`rounded-full px-2 py-0.5 ${govCaps.canPublish ? "bg-emerald-100 text-emerald-800 font-semibold" : "bg-white text-slate-400"}`}>
+                    发布/下架: {govCaps.canPublish ? "允许" : "无权"}
+                  </span>
+                </div>
+              </div>
+
+              {/* Official System Template Draft Upload Form (Author / SuperAdmin only) */}
+              {govCaps.canAuthor && (
               <div className="space-y-3 rounded-2xl border border-sky-200 bg-white p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                       <UploadCloud className="h-4 w-4 text-sky-600" />
-                      <span>发布官方免费系统模板 (.tplpkg)</span>
+                      <span>创建官方系统模板草稿 (.tplpkg)</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-500">
-                      以官方系统身份直传 .tplpkg 并自动标记 is_official: true 与 free_public，立即供所有端侧免登录检索与 CDN 获取。
+                      上传官方 .tplpkg 进入「草稿」或「待审核」状态，须由独立审核员复核并通过发布员核验 SHA-256 摘要后才对外上架。
                     </p>
                   </div>
-                  <span className="rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
-                    POST /v1/admin/templates/upload
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={officialInitialStage}
+                      onChange={(e) => setOfficialInitialStage(e.target.value as "draft" | "pending_review")}
+                      aria-label="上传初始治理状态"
+                      className="rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-semibold text-sky-900"
+                    >
+                      <option value="draft">保存为草稿 (draft)</option>
+                      <option value="pending_review">保存并直接提交审核 (pending_review)</option>
+                    </select>
+                    <span className="rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
+                      POST /v1/admin/templates/upload
+                    </span>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
@@ -1303,48 +1517,73 @@ export default function AdminConsolePanel({
                     <UploadCloud className="h-3.5 w-3.5" />
                     {busyOfficialUpload
                       ? "官方模板上传中..."
-                      : "发布官方免费系统模板"}
+                      : officialInitialStage === "pending_review"
+                      ? "上传并提交审核"
+                      : "保存官方模板草稿"}
                   </button>
                 </div>
               </div>
+              )}
 
-              {/* Security Scan & Review Queue */}
+              {/* Security Scan & 3-Role Governance Queue */}
               <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
-                      模板安全扫描与人工审核队列
+                      模板安全扫描与三权治理队列
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      可查看 .tplpkg 自动安全扫描结果（security_scan_json），执行 Approve / Reject / Suspend。
+                      按当前角色权限展示操作：提交审核 / 审核通过 / 驳回 / 发布上架 / 紧急下架。
                     </p>
                   </div>
                   <input
                     value={reviewReason}
                     onChange={(e) => setReviewReason(e.target.value)}
-                    placeholder="可选审核意见 / 驳回或下架原因"
-                    className="w-72 rounded-lg border border-slate-200 px-3 py-1.5"
+                    placeholder="审核意见 / 驳回原因（驳回必填）或下架备注"
+                    className="w-80 rounded-lg border border-slate-200 px-3 py-1.5"
                   />
                 </div>
 
                 {templates.length === 0 ? (
-                  <p className="text-slate-500">暂无待审或已上架模板。</p>
+                  <p className="text-slate-500">暂无草稿、待审或已上架模板。</p>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full border-collapse text-left">
                       <thead>
                         <tr className="border-b border-slate-200 text-[11px] text-slate-500">
                           <th className="py-2 pr-3 font-medium">模板 ID / Slug</th>
-                          <th className="py-2 pr-3 font-medium">名称 & 作者</th>
+                          <th className="py-2 pr-3 font-medium">名称 & 溯源</th>
                           <th className="py-2 pr-3 font-medium">可见性</th>
-                          <th className="py-2 pr-3 font-medium">分发 / 审核状态</th>
+                          <th className="py-2 pr-3 font-medium">治理阶段状态</th>
                           <th className="py-2 pr-3 font-medium">安全扫描</th>
-                          <th className="py-2 text-right font-medium">审核处置</th>
+                          <th className="py-2 text-right font-medium">角色门禁操作</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {templates.map((tpl) => {
                           const scan = parseSecurityScan(tpl.security_scan_json);
+                          const stage = governanceStageMeta(tpl.status);
+                          const isSelfSubmission = Boolean(
+                            tpl.submitted_by &&
+                              adminActor &&
+                              tpl.submitted_by.trim().toLowerCase() ===
+                                adminActor.trim().toLowerCase()
+                          );
+                          const canSubmitItem =
+                            govCaps.canSubmitReview &&
+                            (tpl.status === "draft" || tpl.status === "rejected");
+                          const canReviewItem =
+                            govCaps.canReview &&
+                            (tpl.status === "pending_review" ||
+                              tpl.status === "quarantined" ||
+                              tpl.review_status === "pending_review");
+                          const canPublishItem =
+                            govCaps.canPublish &&
+                            tpl.status === "approved_pending_publish";
+                          const canDelistItem =
+                            govCaps.canDelist && tpl.status === "active";
+                          const canUnsuspendItem =
+                            govCaps.canDelist && tpl.status === "suspended";
                           return (
                             <tr key={tpl.id} className="hover:bg-slate-50">
                               <td className="py-2.5 pr-3 font-mono">
@@ -1375,6 +1614,13 @@ export default function AdminConsolePanel({
                                   {tpl.owner_email || tpl.owner_user_id}
                                   {tpl.license ? ` · ${tpl.license}` : ""}
                                 </div>
+                                {(tpl.submitted_by || tpl.reviewed_by || tpl.published_by) && (
+                                  <div className="mt-0.5 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-500">
+                                    {tpl.submitted_by && <span>作者:{tpl.submitted_by}</span>}
+                                    {tpl.reviewed_by && <span>审核:{tpl.reviewed_by}</span>}
+                                    {tpl.published_by && <span>发布:{tpl.published_by}</span>}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-2.5 pr-3">
                                 <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium">
@@ -1384,20 +1630,20 @@ export default function AdminConsolePanel({
                               <td className="py-2.5 pr-3">
                                 <div className="flex flex-wrap gap-1">
                                   <span
-                                    className={`rounded px-2 py-0.5 text-[10px] ${
-                                      tpl.status === "suspended"
-                                        ? "bg-rose-100 font-semibold text-rose-800"
-                                        : "bg-slate-100"
-                                    }`}
+                                    data-testid={`admin-tpl-stage-${tpl.id}`}
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${stage.className}`}
                                   >
-                                    status: {tpl.status}
+                                    {stage.label}
                                   </span>
-                                  {tpl.review_status && (
-                                    <span className="rounded bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                                      review: {tpl.review_status}
-                                    </span>
-                                  )}
+                                  <span className="rounded bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                                    {tpl.status}
+                                  </span>
                                 </div>
+                                {tpl.approved_sha256 && (
+                                  <div className="mt-0.5 font-mono text-[10px] text-sky-700">
+                                    sha256:{tpl.approved_sha256.slice(0, 12)}…
+                                  </div>
+                                )}
                                 {(tpl.rejection_reason || tpl.review_reason) && (
                                   <div className="mt-1 text-[10px] text-rose-600">
                                     原因：{tpl.rejection_reason || tpl.review_reason}
@@ -1433,25 +1679,58 @@ export default function AdminConsolePanel({
                               </td>
                               <td className="py-2.5 text-right">
                                 <div className="inline-flex flex-wrap justify-end gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleTemplateReview(tpl.id, "approve")
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
-                                  >
-                                    <CheckCircle2 className="h-3 w-3" /> 通过
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleTemplateReview(tpl.id, "reject")
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
-                                  >
-                                    <XCircle className="h-3 w-3" /> 驳回
-                                  </button>
-                                  {tpl.status === "suspended" ? (
+                                  {canSubmitItem && (
+                                    <button
+                                      type="button"
+                                      data-testid={`admin-tpl-submit-review-${tpl.id}`}
+                                      onClick={() => void handleSubmitTemplateForReview(tpl.id)}
+                                      className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                                    >
+                                      提交审核
+                                    </button>
+                                  )}
+                                  {canReviewItem && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isSelfSubmission}
+                                        title={
+                                          isSelfSubmission
+                                            ? "禁止自审（SELF_REVIEW_FORBIDDEN）：提交人不得审核本人作品"
+                                            : "审核通过并推进至已批准待发布"
+                                        }
+                                        data-testid={`admin-tpl-approve-${tpl.id}`}
+                                        onClick={() =>
+                                          void handleTemplateReview(tpl.id, "approve")
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-40"
+                                      >
+                                        <CheckCircle2 className="h-3 w-3" /> 审核通过
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isSelfSubmission}
+                                        data-testid={`admin-tpl-reject-${tpl.id}`}
+                                        onClick={() =>
+                                          void handleTemplateReview(tpl.id, "reject")
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                                      >
+                                        <XCircle className="h-3 w-3" /> 驳回
+                                      </button>
+                                    </>
+                                  )}
+                                  {canPublishItem && (
+                                    <button
+                                      type="button"
+                                      data-testid={`admin-tpl-publish-${tpl.id}`}
+                                      onClick={() => void handlePublishApprovedTemplate(tpl)}
+                                      className="inline-flex items-center gap-1 rounded-md bg-sky-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-800"
+                                    >
+                                      发布上架
+                                    </button>
+                                  )}
+                                  {canUnsuspendItem && (
                                     <button
                                       type="button"
                                       onClick={() => void handleTemplateUnsuspend(tpl.id)}
@@ -1459,15 +1738,15 @@ export default function AdminConsolePanel({
                                     >
                                       <Unlock className="h-3 w-3" /> 解封恢复 (Unsuspend)
                                     </button>
-                                  ) : (
+                                  )}
+                                  {canDelistItem && (
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        void handleTemplateReview(tpl.id, "suspend")
-                                      }
+                                      data-testid={`admin-tpl-delist-${tpl.id}`}
+                                      onClick={() => void handleEmergencyDelistTemplate(tpl.id)}
                                       className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                                     >
-                                      <Ban className="h-3 w-3" /> 下架
+                                      <Ban className="h-3 w-3" /> 紧急下架
                                     </button>
                                   )}
                                 </div>
@@ -1950,39 +2229,57 @@ export default function AdminConsolePanel({
             </div>
 
             <div className="mt-4 flex justify-end gap-2 border-t border-slate-200 pt-3">
-              <button
-                type="button"
-                onClick={() => {
-                  void handleTemplateReview(inspectScanTpl.id, "approve");
-                  setInspectScanTpl(null);
-                }}
-                className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700"
-              >
-                审核通过
-              </button>
-              {inspectScanTpl.status === "suspended" ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleTemplateUnsuspend(inspectScanTpl.id);
-                    setInspectScanTpl(null);
-                  }}
-                  className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700"
-                >
-                  解封恢复 (Unsuspend)
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void handleTemplateReview(inspectScanTpl.id, "suspend");
-                    setInspectScanTpl(null);
-                  }}
-                  className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700"
-                >
-                  立即下架
-                </button>
-              )}
+              {govCaps.canReview &&
+                (inspectScanTpl.status === "pending_review" ||
+                  inspectScanTpl.status === "quarantined") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleTemplateReview(inspectScanTpl.id, "approve");
+                      setInspectScanTpl(null);
+                    }}
+                    className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-700"
+                  >
+                    审核通过
+                  </button>
+                )}
+              {govCaps.canPublish &&
+                inspectScanTpl.status === "approved_pending_publish" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handlePublishApprovedTemplate(inspectScanTpl);
+                      setInspectScanTpl(null);
+                    }}
+                    className="rounded-lg bg-sky-700 px-3 py-1.5 font-semibold text-white hover:bg-sky-800"
+                  >
+                    发布上架
+                  </button>
+                )}
+              {govCaps.canDelist &&
+                (inspectScanTpl.status === "suspended" ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleTemplateUnsuspend(inspectScanTpl.id);
+                      setInspectScanTpl(null);
+                    }}
+                    className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700"
+                  >
+                    解封恢复 (Unsuspend)
+                  </button>
+                ) : inspectScanTpl.status === "active" ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleEmergencyDelistTemplate(inspectScanTpl.id);
+                      setInspectScanTpl(null);
+                    }}
+                    className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-700"
+                  >
+                    紧急下架
+                  </button>
+                ) : null)}
               <button
                 type="button"
                 onClick={() => setInspectScanTpl(null)}

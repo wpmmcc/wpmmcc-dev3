@@ -1189,7 +1189,9 @@ impl CommandBus {
                     | CommandRequest::IntegrationVerify { .. }
                     | CommandRequest::BackupRestore { .. }
                     | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                     | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                    | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
                     | CommandRequest::FadeWorkspaceSwitch { .. }
                     | CommandRequest::FadeWorkspaceDisconnect { .. }
                     | CommandRequest::FadeRevocationSync { .. }
@@ -5732,7 +5734,9 @@ impl CommandBus {
                     | CommandRequest::IntegrationVerify { .. }
                     | CommandRequest::BackupRestore { .. }
                     | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                     | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                    | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
                     | CommandRequest::FadeWorkspaceSwitch { .. }
                     | CommandRequest::FadeWorkspaceDisconnect { .. }
                     | CommandRequest::FadeRevocationSync { .. }
@@ -21953,6 +21957,10 @@ mod tests {
                     visible_department_ids: vec!["dept_rd".into()],
                     visible_member_ids: vec![],
                 },
+                decision: Some("approve".into()),
+                expected_version: Some("1.0.0".into()),
+                expected_sha256: None,
+                allow_scope_escalation: false,
             },
             CommandRequest::OrgTemplatePolicyUpdate {
                 workspace_id: "org_ws_1_1".into(),

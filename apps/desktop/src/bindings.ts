@@ -1281,9 +1281,19 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	backup_id: string,
 	target_dir?: string | null,
 	prefer_remote_download?: boolean | null,
-} } | { command: "fade_workspace_list" } | { command: "fade_workspace_connect_org"; params: {
+} } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
+	org_server_url: string,
+} } | { command: "fade_workspace_connect_org"; params: {
 	org_server_url: string,
 	login_handle: string,
+	password: string,
+	device_label?: string | null,
+	request_offline_lease?: boolean | null,
+} } | { command: "fade_workspace_accept_invite_and_connect"; params: {
+	org_server_url: string,
+	invite_code: string,
+	login_handle: string,
+	display_name?: string | null,
 	password: string,
 	device_label?: string | null,
 	request_offline_lease?: boolean | null,
@@ -1501,6 +1511,14 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	req: OrgTemplateSubmitReq_Deserialize,
 } } | { command: "org_template_review"; params: {
 	req: OrgTemplateReviewReq_Deserialize,
+	/**  T02: Explicit review decision (`"approve"` | `"reject"`). */
+	decision?: string | null,
+	/**  T02: Expected version string from the exact reviewed row. */
+	expected_version?: string | null,
+	/**  T02: Expected 64-hex SHA-256 digest from the exact reviewed row. */
+	expected_sha256?: string | null,
+	/**  T03: Explicit opt-in required to widen template visibility scope. */
+	allow_scope_escalation?: boolean,
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Deserialize,
@@ -2266,9 +2284,19 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	backup_id: string,
 	target_dir: string | null,
 	prefer_remote_download: boolean | null,
-} } | { command: "fade_workspace_list" } | { command: "fade_workspace_connect_org"; params: {
+} } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
+	org_server_url: string,
+} } | { command: "fade_workspace_connect_org"; params: {
 	org_server_url: string,
 	login_handle: string,
+	password: string,
+	device_label: string | null,
+	request_offline_lease: boolean | null,
+} } | { command: "fade_workspace_accept_invite_and_connect"; params: {
+	org_server_url: string,
+	invite_code: string,
+	login_handle: string,
+	display_name: string | null,
 	password: string,
 	device_label: string | null,
 	request_offline_lease: boolean | null,
@@ -2486,6 +2514,14 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	req: OrgTemplateSubmitReq_Serialize,
 } } | { command: "org_template_review"; params: {
 	req: OrgTemplateReviewReq_Serialize,
+	/**  T02: Explicit review decision (`"approve"` | `"reject"`). */
+	decision: string | null,
+	/**  T02: Expected version string from the exact reviewed row. */
+	expected_version: string | null,
+	/**  T02: Expected 64-hex SHA-256 digest from the exact reviewed row. */
+	expected_sha256: string | null,
+	/**  T03: Explicit opt-in required to widen template visibility scope. */
+	allow_scope_escalation: boolean,
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Serialize,

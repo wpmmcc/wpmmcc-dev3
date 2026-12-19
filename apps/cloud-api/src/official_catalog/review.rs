@@ -18,9 +18,9 @@ use uuid::Uuid;
 
 use crate::{
     CloudError, CloudState,
-    admin::{AdminRole, verify_admin_role},
     pg_store::PgMirrorStore,
     storage::sha256_hex,
+    templates::{CatalogGovernanceRole, verify_catalog_governance_role},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -312,10 +312,15 @@ pub async fn admin_list_review_pool(
     headers: HeaderMap,
     Query(q): Query<AdminReviewPoolQuery>,
 ) -> std::result::Result<impl IntoResponse, CloudError> {
-    let _admin = verify_admin_role(
+    let _admin = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
 
@@ -444,12 +449,17 @@ pub async fn admin_promote_review_pool_item(
     AxumPath((source, ordinal)): AxumPath<(String, i64)>,
     body: Option<Json<AdminPromoteReviewPoolReq>>,
 ) -> std::result::Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
+    let reviewer_staging = admin_actor.role == CatalogGovernanceRole::TemplateReviewer;
 
     let src = source.trim();
     if !matches!(src, "oss" | "skill") {
@@ -490,6 +500,12 @@ pub async fn admin_promote_review_pool_item(
     }
 
     if let Some(pg) = &state.pg_store {
+        if reviewer_staging {
+            return Err(CloudError::Forbidden(
+                "T08 三权分离：审核员无权直接发布审核池条目至线上公共目录，请由发布员（template_publisher）复核并执行上架"
+                    .into(),
+            ));
+        }
         let resp = pg
             .promote_catalog_review_item(src, ordinal, primary, sub, form, req.description.as_deref(), &admin_actor.actor)
             .await?;
@@ -548,7 +564,12 @@ pub async fn admin_promote_review_pool_item(
 
     let now = Utc::now().to_rfc3339();
     let cat_label = super::primary_category_label(primary);
-    let promoted_id: String = if src == "oss" {
+    let target_status = if reviewer_staging {
+        "approved_pending_publish"
+    } else {
+        "active"
+    };
+    let (promoted_id, promoted_digest): (String, String) = if src == "oss" {
         let description = req
             .description
             .as_deref()
@@ -596,7 +617,7 @@ pub async fn admin_promote_review_pool_item(
                 category_label, subcategory_label, delivery_form, tier,
                 recommended_preset, default_port, health_path, license, lang,
                 stars, tags, description, status, updated_by, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, 'L2', 'node-ts', 3000, '/health', '', '', 0, 'review-pool', ?10, 'active', ?11, ?12)",
+             ) VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, 'L2', 'node-ts', 3000, '/health', '', '', 0, 'review-pool', ?10, ?11, ?12, ?13)",
             params![
                 next_id,
                 unique_slug,
@@ -608,11 +629,26 @@ pub async fn admin_promote_review_pool_item(
                 cat_label,
                 form,
                 description,
+                target_status,
                 admin_actor.actor,
                 now
             ],
         )?;
-        next_id.to_string()
+        let digest =
+            super::compute_oss_digest_sha256(item.name.trim(), url, primary, form, &description);
+        let promoted_str = next_id.to_string();
+        if reviewer_staging {
+            super::record_catalog_review_staging_sqlite(
+                &conn,
+                "oss",
+                &promoted_str,
+                &admin_actor,
+                "1",
+                &digest,
+                &now,
+            )?;
+        }
+        (promoted_str, digest)
     } else {
         let kind = item.kind.trim();
         if !super::VALID_SKILL_KINDS.contains(&kind) {
@@ -676,13 +712,14 @@ pub async fn admin_promote_review_pool_item(
             "gemini-cli",
             "cursor",
         ])?;
+        let can_publish_flag: i64 = if reviewer_staging { 0 } else { 1 };
         conn.execute(
             "INSERT INTO official_skill_catalog (
                 id, slug, name, kind, source_tier, primary_category, subcategory,
                 category_label, publisher, url, description, install_cmd,
                 skill_markdown, compatible_agents_json, content_sha256,
                 lifecycle_state, can_publish, updated_by, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 'official_curated', ?5, ?6, ?7, 'wpmmcc Review Pool', ?8, ?9, ?10, ?11, ?12, ?13, 'active', 1, ?14, ?15)",
+             ) VALUES (?1, ?2, ?3, ?4, 'official_curated', ?5, ?6, ?7, 'wpmmcc Review Pool', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 skill_id,
                 unique_slug,
@@ -697,19 +734,72 @@ pub async fn admin_promote_review_pool_item(
                 md,
                 agents_json,
                 sha,
+                target_status,
+                can_publish_flag,
                 admin_actor.actor,
                 now
             ],
         )?;
-        skill_id
+        if reviewer_staging {
+            super::record_catalog_review_staging_sqlite(
+                &conn,
+                "skill",
+                &skill_id,
+                &admin_actor,
+                "1",
+                &sha,
+                &now,
+            )?;
+        }
+        (skill_id, sha)
     };
 
     conn.execute(
         "UPDATE fade_catalog_review_v1
-         SET disposition = 'duplicate', reason = 'promoted_to_official', matched_source = ?1
-         WHERE source = ?2 AND ordinal = ?3",
-        params![format!("official:{promoted_id}"), src, ordinal],
+         SET disposition = 'duplicate', reason = ?1, matched_source = ?2
+         WHERE source = ?3 AND ordinal = ?4",
+        params![
+            if reviewer_staging {
+                "approved_pending_publish"
+            } else {
+                "promoted_to_official"
+            },
+            format!("official:{promoted_id}"),
+            src,
+            ordinal
+        ],
     )?;
+
+    if reviewer_staging {
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, 'catalog.review_pool.stage_approved', ?3, ?4, ?5)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                admin_actor.actor,
+                promoted_id,
+                json!({
+                    "source": src,
+                    "ordinal": ordinal,
+                    "url": url,
+                    "status": "approved_pending_publish",
+                    "digest_sha256": promoted_digest,
+                })
+                .to_string(),
+                now
+            ],
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "promoted_id": promoted_id,
+            "source": src,
+            "status": "approved_pending_publish",
+            "requires_publisher_release": true,
+            "digest_sha256": promoted_digest,
+            "approved_version": "1",
+        })));
+    }
+
     let (_, seq, _) = super::bump_catalog_sequence(&conn)?;
     let _ = conn.execute(
         "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
@@ -718,7 +808,7 @@ pub async fn admin_promote_review_pool_item(
             format!("aud_{}", Uuid::new_v4().simple()),
             admin_actor.actor,
             promoted_id,
-            json!({"source": src, "ordinal": ordinal, "url": url, "sequence": seq}).to_string(),
+            json!({"source": src, "ordinal": ordinal, "url": url, "sequence": seq, "digest_sha256": promoted_digest}).to_string(),
             now
         ],
     );
@@ -727,7 +817,9 @@ pub async fn admin_promote_review_pool_item(
         "ok": true,
         "promoted_id": promoted_id,
         "source": src,
+        "status": "active",
         "sequence": seq,
+        "digest_sha256": promoted_digest,
     })))
 }
 

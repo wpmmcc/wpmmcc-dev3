@@ -1941,7 +1941,10 @@ pub(crate) async fn provision_cf_route(
 
     let route_id = format!("ocfr_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = state.now_rfc3339();
-    let conn = state.conn.lock().expect("db");
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法开启 CF 路由写入事务");
+    };
     if let Err(e) = conn.execute(
         "INSERT INTO org_cf_routes (route_id, grant_id, member_id, hostname, target_url, tunnel_id, status, revoked_at, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
@@ -1959,14 +1962,19 @@ pub(crate) async fn provision_cf_route(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string());
     }
 
-    state.write_audit(
+    if let Err(r) = state.write_audit_checked(
         &conn,
         &caller.member.member_id,
         "cf.route_provision",
         &route_id,
         "allow",
         format!("hostname={hostname}, target={target_url}, status={status}"),
-    );
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "提交 CF 路由事务失败");
+    }
 
     ok_json(json!({
         "ok": true,

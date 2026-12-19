@@ -25,7 +25,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use ring::signature::KeyPair;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -38,6 +38,7 @@ use crate::{
     CloudError, CloudState,
     admin::{AdminRole, verify_admin_role},
     storage::sha256_hex,
+    templates::{AuthedCatalogActor, CatalogGovernanceRole, verify_catalog_governance_role},
 };
 
 pub const VALID_PRIMARY_CATEGORIES: &[(&str, &str)] = &[
@@ -148,13 +149,30 @@ pub fn init_sqlite_official_catalog_tables(conn: &Connection) -> rusqlite::Resul
             oss_project_ids_json TEXT NOT NULL DEFAULT '[]',
             skill_ids_json TEXT NOT NULL DEFAULT '[]',
             sample_workflow_json TEXT,
-            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft', 'active', 'delisted')),
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft', 'pending_review', 'approved_pending_publish', 'rejected', 'active', 'delisted')),
             version TEXT NOT NULL DEFAULT '1.0.0',
             updated_by TEXT NOT NULL DEFAULT 'system',
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_official_industry_solutions_status
             ON official_industry_solutions (status, industry_key);
+        CREATE TABLE IF NOT EXISTS official_catalog_governance (
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            submitted_by TEXT NOT NULL,
+            submitted_admin_id TEXT NOT NULL,
+            reviewed_by TEXT,
+            reviewed_admin_id TEXT,
+            reviewed_at TEXT,
+            published_by TEXT,
+            published_admin_id TEXT,
+            published_at TEXT,
+            approved_version TEXT,
+            approved_sha256 TEXT,
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (kind, item_id)
+        );
         CREATE TABLE IF NOT EXISTS official_mcp_connectors (
             platform_id TEXT PRIMARY KEY,
             region TEXT NOT NULL CHECK(region IN ('cn', 'global')),
@@ -1681,20 +1699,26 @@ pub async fn search_public_skill_catalog(
 }
 
 // ============================================================================
-// Admin Console Governance Endpoints (SuperAdmin & TemplateReviewer RBAC)
+// Admin Console Governance Endpoints (Phase 3 T08: 3-Role Separation)
+//   Author (template_author) -> Reviewer (template_reviewer) -> Publisher (template_publisher)
 // ============================================================================
 
 pub async fn admin_list_oss_catalog(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _admin = verify_admin_role(
+    let _admin = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
-    let (ver, seq, updated_at, items) = if let Some(pg) = &state.pg_store {
+    let (ver, seq, updated_at, mut items) = if let Some(pg) = &state.pg_store {
         let (ver, seq, updated_at) = pg.read_official_catalog_meta().await?;
         let items = pg.load_official_oss_rows(true).await?;
         (ver, seq, updated_at, items)
@@ -1704,6 +1728,7 @@ pub async fn admin_list_oss_catalog(
         let items = load_oss_rows(&conn, true)?;
         (ver, seq, updated_at, items)
     };
+    enrich_catalog_items_with_governance(&state, "oss", &mut items).await?;
     Ok(Json(json!({
         "ok": true,
         "catalog_version": ver,
@@ -1713,7 +1738,7 @@ pub async fn admin_list_oss_catalog(
     })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AdminUpsertOssReq {
     #[serde(default)]
     pub id: Option<i64>,
@@ -1753,10 +1778,10 @@ pub async fn admin_upsert_oss_item(
     headers: HeaderMap,
     Json(req): Json<AdminUpsertOssReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
     .await?;
 
@@ -1777,116 +1802,164 @@ pub async fn admin_upsert_oss_item(
     if !matches!(tier, "L1" | "L2" | "L3" | "L4") {
         return Err(CloudError::BadRequest("探测等级须为 L1 / L2 / L3 / L4".into()));
     }
-    let status = req.status.as_deref().unwrap_or("active").trim();
-    if !matches!(status, "active" | "delisted") {
-        return Err(CloudError::BadRequest("状态须为 active 或 delisted".into()));
-    }
+    let raw_status = req.status.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (status, track_governance) = match admin_actor.role {
+        CatalogGovernanceRole::TemplateAuthor => match raw_status {
+            Some("active") => {
+                return Err(CloudError::Forbidden(
+                    "作者角色仅可创建或更新草稿/提审，严禁直接发布上架 (active)".into(),
+                ));
+            }
+            None | Some("draft") => ("draft", true),
+            Some("pending_review") => ("pending_review", true),
+            Some(other) => {
+                return Err(CloudError::BadRequest(format!(
+                    "作者仅可指定状态 draft 或 pending_review，收到 `{other}`"
+                )));
+            }
+        },
+        CatalogGovernanceRole::SuperAdmin => match raw_status {
+            None | Some("active") => ("active", false),
+            Some("draft") => ("draft", true),
+            Some("pending_review") => ("pending_review", true),
+            Some("delisted") => ("delisted", false),
+            Some(other) => {
+                return Err(CloudError::BadRequest(format!(
+                    "状态须为 draft / pending_review / active / delisted，收到 `{other}`"
+                )));
+            }
+        },
+        _ => return Err(CloudError::Forbidden("当前角色无权编辑开源目录".into())),
+    };
+
+    let digest_sha256 = compute_oss_digest_sha256(name, url, primary, form, req.description.trim());
+    let now = Utc::now().to_rfc3339();
 
     if let Some(pg) = &state.pg_store {
+        let mut pg_req = req.clone();
+        pg_req.status = Some(status.to_string());
         let (next_id, seq) = pg
-            .admin_upsert_official_oss(&req, &admin_actor.actor)
+            .admin_upsert_official_oss(&pg_req, &admin_actor.actor)
             .await?;
+        if track_governance {
+            record_catalog_submission(&state, "oss", &next_id.to_string(), &admin_actor, &now)
+                .await?;
+        }
         return Ok(Json(json!({
             "ok": true,
             "id": next_id,
             "status": status,
+            "digest_sha256": digest_sha256,
+            "submitted_by": admin_actor.actor,
             "sequence": seq,
         })));
     }
 
-    let conn = state.db.conn.lock().expect("db");
-    let next_id: i64 = match req.id {
-        Some(id) if id > 0 => id,
-        _ => conn
-            .query_row("SELECT COALESCE(MAX(id), 1000) + 1 FROM official_oss_catalog", [], |r| {
-                r.get(0)
-            })
-            .unwrap_or(1001),
+    let (next_id, seq) = {
+        let conn = state.db.conn.lock().expect("db");
+        let next_id: i64 = match req.id {
+            Some(id) if id > 0 => id,
+            _ => conn
+                .query_row("SELECT COALESCE(MAX(id), 1000) + 1 FROM official_oss_catalog", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(1001),
+        };
+        let slug = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let cat_label = primary_category_label(primary);
+        let sub = req.subcategory.as_deref().unwrap_or("general").trim();
+        let sub_label = req.subcategory_label.as_deref().unwrap_or(cat_label).trim();
+
+        conn.execute(
+            "INSERT INTO official_oss_catalog (
+                id, slug, name, url, homepage, primary_category, subcategory,
+                category_label, subcategory_label, delivery_form, tier,
+                recommended_preset, default_port, health_path, license, lang,
+                stars, tags, description, status, updated_by, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+             ON CONFLICT(id) DO UPDATE SET
+                slug = excluded.slug,
+                name = excluded.name,
+                url = excluded.url,
+                homepage = excluded.homepage,
+                primary_category = excluded.primary_category,
+                subcategory = excluded.subcategory,
+                category_label = excluded.category_label,
+                subcategory_label = excluded.subcategory_label,
+                delivery_form = excluded.delivery_form,
+                tier = excluded.tier,
+                recommended_preset = excluded.recommended_preset,
+                default_port = excluded.default_port,
+                health_path = excluded.health_path,
+                license = excluded.license,
+                lang = excluded.lang,
+                stars = excluded.stars,
+                tags = excluded.tags,
+                description = excluded.description,
+                status = excluded.status,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at",
+            params![
+                next_id,
+                format!("{slug}-{next_id}"),
+                name,
+                url,
+                req.homepage.as_deref().unwrap_or("").trim(),
+                primary,
+                sub,
+                cat_label,
+                sub_label,
+                form,
+                tier,
+                req.recommended_preset.as_deref().unwrap_or("node-ts").trim(),
+                req.default_port.unwrap_or(if form == "cli_desktop_tool" { 0 } else { 3000 }),
+                req.health_path.as_deref().unwrap_or("/health").trim(),
+                req.license.as_deref().unwrap_or_default().trim(),
+                req.lang.as_deref().unwrap_or("").trim(),
+                req.stars.unwrap_or(0),
+                req.tags.as_deref().unwrap_or("").trim(),
+                req.description.trim(),
+                status,
+                admin_actor.actor,
+                now
+            ],
+        )?;
+
+        let seq = if status == "active" || status == "delisted" {
+            bump_catalog_sequence(&conn)?.1
+        } else {
+            read_catalog_meta(&conn)?.1
+        };
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, 'catalog.oss.upsert', ?3, ?4, ?5)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                admin_actor.actor,
+                next_id.to_string(),
+                json!({"name": name, "url": url, "status": status, "primary_category": primary, "delivery_form": form, "sequence": seq}).to_string(),
+                now
+            ],
+        );
+        (next_id, seq)
     };
-    let slug = name
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
-    let cat_label = primary_category_label(primary);
-    let sub = req.subcategory.as_deref().unwrap_or("general").trim();
-    let sub_label = req.subcategory_label.as_deref().unwrap_or(cat_label).trim();
-    let now = Utc::now().to_rfc3339();
 
-    conn.execute(
-        "INSERT INTO official_oss_catalog (
-            id, slug, name, url, homepage, primary_category, subcategory,
-            category_label, subcategory_label, delivery_form, tier,
-            recommended_preset, default_port, health_path, license, lang,
-            stars, tags, description, status, updated_by, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
-         ON CONFLICT(id) DO UPDATE SET
-            slug = excluded.slug,
-            name = excluded.name,
-            url = excluded.url,
-            homepage = excluded.homepage,
-            primary_category = excluded.primary_category,
-            subcategory = excluded.subcategory,
-            category_label = excluded.category_label,
-            subcategory_label = excluded.subcategory_label,
-            delivery_form = excluded.delivery_form,
-            tier = excluded.tier,
-            recommended_preset = excluded.recommended_preset,
-            default_port = excluded.default_port,
-            health_path = excluded.health_path,
-            license = excluded.license,
-            lang = excluded.lang,
-            stars = excluded.stars,
-            tags = excluded.tags,
-            description = excluded.description,
-            status = excluded.status,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-        params![
-            next_id,
-            format!("{slug}-{next_id}"),
-            name,
-            url,
-            req.homepage.as_deref().unwrap_or("").trim(),
-            primary,
-            sub,
-            cat_label,
-            sub_label,
-            form,
-            tier,
-            req.recommended_preset.as_deref().unwrap_or("node-ts").trim(),
-            req.default_port.unwrap_or(if form == "cli_desktop_tool" { 0 } else { 3000 }),
-            req.health_path.as_deref().unwrap_or("/health").trim(),
-            req.license.as_deref().unwrap_or_default().trim(),
-            req.lang.as_deref().unwrap_or("").trim(),
-            req.stars.unwrap_or(0),
-            req.tags.as_deref().unwrap_or("").trim(),
-            req.description.trim(),
-            status,
-            admin_actor.actor,
-            now
-        ],
-    )?;
-
-    let (_, seq, _) = bump_catalog_sequence(&conn)?;
-    let _ = conn.execute(
-        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
-         VALUES (?1, ?2, 'catalog.oss.upsert', ?3, ?4, ?5)",
-        params![
-            format!("aud_{}", Uuid::new_v4().simple()),
-            admin_actor.actor,
-            next_id.to_string(),
-            json!({"name": name, "url": url, "primary_category": primary, "delivery_form": form, "sequence": seq}).to_string(),
-            now
-        ],
-    );
+    if track_governance {
+        record_catalog_submission(&state, "oss", &next_id.to_string(), &admin_actor, &now).await?;
+    }
 
     Ok(Json(json!({
         "ok": true,
         "id": next_id,
         "status": status,
+        "digest_sha256": digest_sha256,
+        "submitted_by": admin_actor.actor,
         "sequence": seq,
     })))
 }
@@ -1904,10 +1977,10 @@ pub async fn admin_update_oss_status(
     AxumPath(id): AxumPath<i64>,
     Json(req): Json<AdminCatalogStatusReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
     )
     .await?;
     let st = req.status.trim();
@@ -1985,13 +2058,18 @@ pub async fn admin_list_skill_catalog(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _admin = verify_admin_role(
+    let _admin = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
-    let (ver, seq, updated_at, items) = if let Some(pg) = &state.pg_store {
+    let (ver, seq, updated_at, mut items) = if let Some(pg) = &state.pg_store {
         let (ver, seq, updated_at) = pg.read_official_catalog_meta().await?;
         let items = pg.load_official_skill_rows(true).await?;
         (ver, seq, updated_at, items)
@@ -2001,6 +2079,7 @@ pub async fn admin_list_skill_catalog(
         let items = load_skill_rows(&conn, true)?;
         (ver, seq, updated_at, items)
     };
+    enrich_catalog_items_with_governance(&state, "skill", &mut items).await?;
     Ok(Json(json!({
         "ok": true,
         "catalog_version": ver,
@@ -2039,10 +2118,10 @@ pub async fn admin_upsert_skill_item(
     headers: HeaderMap,
     Json(req): Json<AdminUpsertSkillReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
     .await?;
 
@@ -2076,15 +2155,49 @@ pub async fn admin_upsert_skill_item(
             req.install_cmd.trim()
         )
     });
-    let req_state = req.lifecycle_state.as_deref().unwrap_or("active").trim();
-    let (can_pub, effective_state, gates_passed, gate_failures) =
-        verify_skill_supply_chain_gates(req.url.trim(), req.install_cmd.trim(), &md, req_state);
-    if !can_pub && req_state == "active" {
+    let raw_req_state = req.lifecycle_state.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (requested_gov_state, track_governance) = match admin_actor.role {
+        CatalogGovernanceRole::TemplateAuthor => match raw_req_state {
+            Some("active") => {
+                return Err(CloudError::Forbidden(
+                    "作者角色仅可创建或更新 Skill 草稿/提审，严禁直接发布上架 (active)".into(),
+                ));
+            }
+            None | Some("draft") => ("draft", true),
+            Some("pending_review") => ("pending_review", true),
+            Some(other) => {
+                return Err(CloudError::BadRequest(format!(
+                    "作者仅可指定 lifecycle_state 为 draft 或 pending_review，收到 `{other}`"
+                )));
+            }
+        },
+        CatalogGovernanceRole::SuperAdmin => match raw_req_state {
+            None | Some("active") => ("active", false),
+            Some("draft") => ("draft", true),
+            Some("pending_review") => ("pending_review", true),
+            Some(other) => (other, false),
+        },
+        _ => return Err(CloudError::Forbidden("当前角色无权编辑 Skill 目录".into())),
+    };
+
+    let gate_check_state = if matches!(requested_gov_state, "draft" | "pending_review") {
+        "active"
+    } else {
+        requested_gov_state
+    };
+    let (gate_ok, gate_state, gates_passed, gate_failures) =
+        verify_skill_supply_chain_gates(req.url.trim(), req.install_cmd.trim(), &md, gate_check_state);
+    if !gate_ok && matches!(requested_gov_state, "active" | "draft" | "pending_review") {
         return Err(CloudError::BadRequest(format!(
             "Skill 未通过官方六道供应链防投毒门禁: {}",
             gate_failures.join("; ")
         )));
     }
+    let (can_pub, effective_state) = if matches!(requested_gov_state, "draft" | "pending_review") {
+        (false, requested_gov_state.to_string())
+    } else {
+        (gate_ok, gate_state)
+    };
 
     let sha = sha256_hex(md.as_bytes());
     let id = req
@@ -2130,79 +2243,94 @@ pub async fn admin_upsert_skill_item(
                 &admin_actor.actor,
             )
             .await?;
+        if track_governance {
+            record_catalog_submission(&state, "skill", &id, &admin_actor, &now).await?;
+        }
         return Ok(Json(json!({
             "ok": true,
             "id": id,
             "content_sha256": sha,
             "can_publish": can_pub,
             "lifecycle_state": effective_state,
+            "submitted_by": admin_actor.actor,
             "gates_passed": gates_passed,
             "sequence": seq,
         })));
     }
 
-    let conn = state.db.conn.lock().expect("db");
-    conn.execute(
-        "INSERT INTO official_skill_catalog (
-            id, slug, name, kind, source_tier, primary_category, subcategory,
-            category_label, publisher, url, description, install_cmd,
-            skill_markdown, compatible_agents_json, content_sha256,
-            lifecycle_state, can_publish, updated_by, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-         ON CONFLICT(id) DO UPDATE SET
-            slug = excluded.slug,
-            name = excluded.name,
-            kind = excluded.kind,
-            source_tier = excluded.source_tier,
-            primary_category = excluded.primary_category,
-            subcategory = excluded.subcategory,
-            category_label = excluded.category_label,
-            publisher = excluded.publisher,
-            url = excluded.url,
-            description = excluded.description,
-            install_cmd = excluded.install_cmd,
-            skill_markdown = excluded.skill_markdown,
-            compatible_agents_json = excluded.compatible_agents_json,
-            content_sha256 = excluded.content_sha256,
-            lifecycle_state = excluded.lifecycle_state,
-            can_publish = excluded.can_publish,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-        params![
-            id,
-            slug,
-            name,
-            kind,
-            req.source_tier.as_deref().unwrap_or("official_curated").trim(),
-            primary,
-            req.subcategory.as_deref().unwrap_or("general").trim(),
-            cat_label,
-            req.publisher.trim(),
-            req.url.trim(),
-            req.description.trim(),
-            req.install_cmd.trim(),
-            md,
-            agents_json,
-            sha,
-            effective_state,
-            i64::from(can_pub),
-            admin_actor.actor,
-            now
-        ],
-    )?;
+    let seq = {
+        let conn = state.db.conn.lock().expect("db");
+        conn.execute(
+            "INSERT INTO official_skill_catalog (
+                id, slug, name, kind, source_tier, primary_category, subcategory,
+                category_label, publisher, url, description, install_cmd,
+                skill_markdown, compatible_agents_json, content_sha256,
+                lifecycle_state, can_publish, updated_by, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(id) DO UPDATE SET
+                slug = excluded.slug,
+                name = excluded.name,
+                kind = excluded.kind,
+                source_tier = excluded.source_tier,
+                primary_category = excluded.primary_category,
+                subcategory = excluded.subcategory,
+                category_label = excluded.category_label,
+                publisher = excluded.publisher,
+                url = excluded.url,
+                description = excluded.description,
+                install_cmd = excluded.install_cmd,
+                skill_markdown = excluded.skill_markdown,
+                compatible_agents_json = excluded.compatible_agents_json,
+                content_sha256 = excluded.content_sha256,
+                lifecycle_state = excluded.lifecycle_state,
+                can_publish = excluded.can_publish,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                slug,
+                name,
+                kind,
+                req.source_tier.as_deref().unwrap_or("official_curated").trim(),
+                primary,
+                req.subcategory.as_deref().unwrap_or("general").trim(),
+                cat_label,
+                req.publisher.trim(),
+                req.url.trim(),
+                req.description.trim(),
+                req.install_cmd.trim(),
+                md,
+                agents_json,
+                sha,
+                effective_state,
+                i64::from(can_pub),
+                admin_actor.actor,
+                now
+            ],
+        )?;
 
-    let (_, seq, _) = bump_catalog_sequence(&conn)?;
-    let _ = conn.execute(
-        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
-         VALUES (?1, ?2, 'catalog.skill.upsert', ?3, ?4, ?5)",
-        params![
-            format!("aud_{}", Uuid::new_v4().simple()),
-            admin_actor.actor,
-            id,
-            json!({"slug": slug, "kind": kind, "sha256": sha, "gates_passed": gates_passed, "sequence": seq}).to_string(),
-            now
-        ],
-    );
+        let seq = if can_pub {
+            bump_catalog_sequence(&conn)?.1
+        } else {
+            read_catalog_meta(&conn)?.1
+        };
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, 'catalog.skill.upsert', ?3, ?4, ?5)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                admin_actor.actor,
+                id,
+                json!({"slug": slug, "kind": kind, "sha256": sha, "lifecycle_state": effective_state, "gates_passed": gates_passed, "sequence": seq}).to_string(),
+                now
+            ],
+        );
+        seq
+    };
+
+    if track_governance {
+        record_catalog_submission(&state, "skill", &id, &admin_actor, &now).await?;
+    }
 
     Ok(Json(json!({
         "ok": true,
@@ -2210,6 +2338,7 @@ pub async fn admin_upsert_skill_item(
         "content_sha256": sha,
         "can_publish": can_pub,
         "lifecycle_state": effective_state,
+        "submitted_by": admin_actor.actor,
         "gates_passed": gates_passed,
         "sequence": seq,
     })))
@@ -2221,10 +2350,10 @@ pub async fn admin_update_skill_status(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AdminCatalogStatusReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
     )
     .await?;
     let st = req.status.trim();
@@ -2363,10 +2492,15 @@ pub async fn admin_list_industry_solutions(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _admin = verify_admin_role(
+    let _admin = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[
+            CatalogGovernanceRole::SuperAdmin,
+            CatalogGovernanceRole::TemplateAuthor,
+            CatalogGovernanceRole::TemplateReviewer,
+            CatalogGovernanceRole::TemplatePublisher,
+        ],
     )
     .await?;
     let (ver, seq, items) = if let Some(pg) = &state.pg_store {
@@ -2379,11 +2513,16 @@ pub async fn admin_list_industry_solutions(
         let items = load_industry_solution_rows(&conn, true)?;
         (ver, seq, items)
     };
+    let mut item_values: Vec<Value> = items
+        .into_iter()
+        .map(|it| serde_json::to_value(it).unwrap_or(Value::Null))
+        .collect();
+    enrich_catalog_items_with_governance(&state, "industry_solution", &mut item_values).await?;
     Ok(Json(json!({
         "ok": true,
         "catalog_version": ver,
         "sequence": seq,
-        "items": items,
+        "items": item_values,
     })))
 }
 
@@ -2478,9 +2617,9 @@ fn validate_industry_solution_req(
         }
     };
     let status = req.status.as_deref().unwrap_or("draft").trim();
-    if !matches!(status, "draft" | "active" | "delisted") {
+    if !matches!(status, "draft" | "pending_review" | "active" | "delisted") {
         return Err(CloudError::BadRequest(
-            "行业解决方案状态须为 draft / active / delisted".into(),
+            "行业解决方案状态须为 draft / pending_review / active / delisted".into(),
         ));
     }
     let version = req
@@ -2580,19 +2719,35 @@ pub async fn admin_upsert_industry_solution(
     headers: HeaderMap,
     Json(req): Json<AdminUpsertIndustrySolutionReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
     )
     .await?;
-    let val = validate_industry_solution_req(&req)?;
+    let mut val = validate_industry_solution_req(&req)?;
+    if admin_actor.role == CatalogGovernanceRole::TemplateAuthor {
+        if val.status == "active" || val.status == "delisted" {
+            return Err(CloudError::Forbidden(
+                "作者角色仅可创建或更新行业方案草稿/提审，严禁直接发布上架".into(),
+            ));
+        }
+        if val.status != "pending_review" {
+            val.status = "draft".to_string();
+        }
+    }
     let require_active = val.status == "active";
+    let track_governance = matches!(val.status.as_str(), "draft" | "pending_review");
+    let now = Utc::now().to_rfc3339();
 
     if let Some(pg) = &state.pg_store {
         let (item, seq) = pg
             .admin_upsert_industry_solution(&val, require_active, &admin_actor.actor)
             .await?;
+        if track_governance {
+            record_catalog_submission(&state, "industry_solution", &val.solution_id, &admin_actor, &now)
+                .await?;
+        }
         return Ok(Json(json!({
             "ok": true,
             "item": item,
@@ -2600,73 +2755,83 @@ pub async fn admin_upsert_industry_solution(
         })));
     }
 
-    let conn = state.db.conn.lock().expect("db");
-    verify_sqlite_solution_refs(&conn, &val.oss_project_ids, &val.skill_ids, require_active)?;
-    let oss_json = serde_json::to_string(&val.oss_project_ids)?;
-    let skill_json = serde_json::to_string(&val.skill_ids)?;
-    let now = Utc::now().to_rfc3339();
+    let (seq, item) = {
+        let conn = state.db.conn.lock().expect("db");
+        verify_sqlite_solution_refs(&conn, &val.oss_project_ids, &val.skill_ids, require_active)?;
+        let oss_json = serde_json::to_string(&val.oss_project_ids)?;
+        let skill_json = serde_json::to_string(&val.skill_ids)?;
 
-    conn.execute(
-        "INSERT INTO official_industry_solutions (
-            solution_id, slug, industry_key, name, summary,
-            oss_project_ids_json, skill_ids_json, sample_workflow_json,
-            status, version, updated_by, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(solution_id) DO UPDATE SET
-            slug = excluded.slug,
-            industry_key = excluded.industry_key,
-            name = excluded.name,
-            summary = excluded.summary,
-            oss_project_ids_json = excluded.oss_project_ids_json,
-            skill_ids_json = excluded.skill_ids_json,
-            sample_workflow_json = excluded.sample_workflow_json,
-            status = excluded.status,
-            version = excluded.version,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-        params![
-            val.solution_id,
-            val.slug,
-            val.industry_key,
-            val.name,
-            val.summary,
-            oss_json,
-            skill_json,
-            val.sample_workflow_json,
-            val.status,
-            val.version,
-            admin_actor.actor,
-            now
-        ],
-    )?;
+        conn.execute(
+            "INSERT INTO official_industry_solutions (
+                solution_id, slug, industry_key, name, summary,
+                oss_project_ids_json, skill_ids_json, sample_workflow_json,
+                status, version, updated_by, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(solution_id) DO UPDATE SET
+                slug = excluded.slug,
+                industry_key = excluded.industry_key,
+                name = excluded.name,
+                summary = excluded.summary,
+                oss_project_ids_json = excluded.oss_project_ids_json,
+                skill_ids_json = excluded.skill_ids_json,
+                sample_workflow_json = excluded.sample_workflow_json,
+                status = excluded.status,
+                version = excluded.version,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at",
+            params![
+                val.solution_id,
+                val.slug,
+                val.industry_key,
+                val.name,
+                val.summary,
+                oss_json,
+                skill_json,
+                val.sample_workflow_json,
+                val.status,
+                val.version,
+                admin_actor.actor,
+                now
+            ],
+        )?;
 
-    let (_, seq, _) = bump_catalog_sequence(&conn)?;
-    let _ = conn.execute(
-        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
-         VALUES (?1, ?2, 'catalog.industry_solution.upsert', ?3, ?4, ?5)",
-        params![
-            format!("aud_{}", Uuid::new_v4().simple()),
-            admin_actor.actor,
-            val.solution_id,
-            json!({"slug": val.slug, "industry_key": val.industry_key, "status": val.status, "sequence": seq}).to_string(),
-            now
-        ],
-    );
+        let seq = if val.status == "active" || val.status == "delisted" {
+            bump_catalog_sequence(&conn)?.1
+        } else {
+            read_catalog_meta(&conn)?.1
+        };
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, 'catalog.industry_solution.upsert', ?3, ?4, ?5)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                admin_actor.actor,
+                val.solution_id,
+                json!({"slug": val.slug, "industry_key": val.industry_key, "status": val.status, "sequence": seq}).to_string(),
+                now
+            ],
+        );
 
-    let item = IndustrySolutionItem {
-        solution_id: val.solution_id,
-        slug: val.slug,
-        industry_key: val.industry_key,
-        name: val.name,
-        summary: val.summary,
-        oss_project_ids: val.oss_project_ids,
-        skill_ids: val.skill_ids,
-        sample_workflow_json: val.sample_workflow_json,
-        status: val.status,
-        version: val.version,
-        updated_by: admin_actor.actor,
-        updated_at: now,
+        let item = IndustrySolutionItem {
+            solution_id: val.solution_id.clone(),
+            slug: val.slug,
+            industry_key: val.industry_key,
+            name: val.name,
+            summary: val.summary,
+            oss_project_ids: val.oss_project_ids,
+            skill_ids: val.skill_ids,
+            sample_workflow_json: val.sample_workflow_json,
+            status: val.status,
+            version: val.version,
+            updated_by: admin_actor.actor.clone(),
+            updated_at: now.clone(),
+        };
+        (seq, item)
     };
+    if track_governance {
+        record_catalog_submission(&state, "industry_solution", &val.solution_id, &admin_actor, &now)
+            .await?;
+    }
     Ok(Json(json!({
         "ok": true,
         "item": item,
@@ -2687,10 +2852,10 @@ pub async fn admin_publish_industry_solution(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<AdminPublishIndustrySolutionReq>>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let admin_actor = verify_admin_role(
+    let admin_actor = verify_catalog_governance_role(
         &state,
         &headers,
-        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
     )
     .await?;
     let target_status = body
@@ -2880,5 +3045,842 @@ pub async fn list_mcp_connectors(
         "ok": true,
         "total": items.len(),
         "items": items,
+    })))
+}
+
+// ============================================================================
+// Phase 3 (T08): Official Catalog 3-Role Governance
+//   POST /v1/admin/official-catalog/{kind}/{id}/submit-review  (Author / SuperAdmin)
+//   POST /v1/admin/official-catalog/{kind}/{id}/review         (Reviewer / SuperAdmin; no self-review)
+//   POST /v1/admin/official-catalog/{kind}/{id}/publish        (Publisher / SuperAdmin; digest/version verified)
+// ============================================================================
+
+pub(crate) fn compute_oss_digest_sha256(
+    name: &str,
+    url: &str,
+    primary_category: &str,
+    delivery_form: &str,
+    description: &str,
+) -> String {
+    let canonical = format!(
+        "oss-v1\n{}\n{}\n{}\n{}\n{}",
+        name.trim(),
+        url.trim(),
+        primary_category.trim(),
+        delivery_form.trim(),
+        description.trim()
+    );
+    sha256_hex(canonical.as_bytes())
+}
+
+pub(crate) fn compute_solution_digest_sha256(
+    solution_id: &str,
+    version: &str,
+    name: &str,
+    summary: &str,
+    oss_json: &str,
+    skill_json: &str,
+) -> String {
+    let canonical = format!(
+        "solution-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+        solution_id.trim(),
+        version.trim(),
+        name.trim(),
+        summary.trim(),
+        oss_json.trim(),
+        skill_json.trim()
+    );
+    sha256_hex(canonical.as_bytes())
+}
+
+fn normalize_catalog_kind(raw: &str) -> Result<&'static str, CloudError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "oss" => Ok("oss"),
+        "skill" | "skills" => Ok("skill"),
+        "industry_solution" | "industry-solution" | "industry_solutions" | "industry-solutions" => {
+            Ok("industry_solution")
+        }
+        other => Err(CloudError::BadRequest(format!(
+            "不支持的官方目录类型 `{other}`（须为 oss / skill / industry_solution）"
+        ))),
+    }
+}
+
+fn ensure_catalog_governance_table_sqlite(conn: &Connection) -> Result<(), CloudError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS official_catalog_governance (
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            submitted_by TEXT NOT NULL,
+            submitted_admin_id TEXT NOT NULL,
+            reviewed_by TEXT,
+            reviewed_admin_id TEXT,
+            reviewed_at TEXT,
+            published_by TEXT,
+            published_admin_id TEXT,
+            published_at TEXT,
+            approved_version TEXT,
+            approved_sha256 TEXT,
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (kind, item_id)
+        );",
+    )?;
+    Ok(())
+}
+
+async fn ensure_catalog_governance_table_pg(
+    pg: &crate::pg_store::PgMirrorStore,
+) -> Result<(), CloudError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS official_catalog_governance (
+            kind TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            submitted_by TEXT NOT NULL,
+            submitted_admin_id TEXT NOT NULL,
+            reviewed_by TEXT,
+            reviewed_admin_id TEXT,
+            reviewed_at TEXT,
+            published_by TEXT,
+            published_admin_id TEXT,
+            published_at TEXT,
+            approved_version TEXT,
+            approved_sha256 TEXT,
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (kind, item_id)
+        )",
+    )
+    .execute(pg.pool())
+    .await
+    .map_err(|e| CloudError::Internal(format!("初始化官方目录治理表失败: {e}")))?;
+    Ok(())
+}
+
+pub(crate) async fn record_catalog_submission(
+    state: &CloudState,
+    kind: &str,
+    item_id: &str,
+    actor: &AuthedCatalogActor,
+    now: &str,
+) -> Result<(), CloudError> {
+    if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        sqlx::query(
+            "INSERT INTO official_catalog_governance (
+                kind, item_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, published_by, published_admin_id, published_at,
+                approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', $5)
+             ON CONFLICT (kind, item_id) DO UPDATE SET
+                submitted_by = EXCLUDED.submitted_by,
+                submitted_admin_id = EXCLUDED.submitted_admin_id,
+                reviewed_by = NULL,
+                reviewed_admin_id = NULL,
+                reviewed_at = NULL,
+                approved_version = NULL,
+                approved_sha256 = NULL,
+                rejection_reason = '',
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(kind)
+        .bind(item_id)
+        .bind(&actor.actor)
+        .bind(&actor.admin_id)
+        .bind(now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("保存官方目录提审记录失败: {e}")))?;
+        return Ok(());
+    }
+    let conn = state.db.conn.lock().expect("db");
+    ensure_catalog_governance_table_sqlite(&conn)?;
+    conn.execute(
+        "INSERT INTO official_catalog_governance (
+            kind, item_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+            reviewed_at, published_by, published_admin_id, published_at,
+            approved_version, approved_sha256, rejection_reason, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', ?5)
+         ON CONFLICT(kind, item_id) DO UPDATE SET
+            submitted_by = excluded.submitted_by,
+            submitted_admin_id = excluded.submitted_admin_id,
+            reviewed_by = NULL,
+            reviewed_admin_id = NULL,
+            reviewed_at = NULL,
+            approved_version = NULL,
+            approved_sha256 = NULL,
+            rejection_reason = '',
+            updated_at = excluded.updated_at",
+        params![kind, item_id, actor.actor, actor.admin_id, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_catalog_review_staging_sqlite(
+    conn: &Connection,
+    kind: &str,
+    item_id: &str,
+    reviewer: &AuthedCatalogActor,
+    approved_version: &str,
+    approved_sha256: &str,
+    now: &str,
+) -> Result<(), CloudError> {
+    ensure_catalog_governance_table_sqlite(conn)?;
+    conn.execute(
+        "INSERT INTO official_catalog_governance (
+            kind, item_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+            reviewed_at, approved_version, approved_sha256, rejection_reason, updated_at
+         ) VALUES (?1, ?2, 'review_pool', 'review_pool', ?3, ?4, ?5, ?6, ?7, '', ?5)
+         ON CONFLICT(kind, item_id) DO UPDATE SET
+            reviewed_by = excluded.reviewed_by,
+            reviewed_admin_id = excluded.reviewed_admin_id,
+            reviewed_at = excluded.reviewed_at,
+            approved_version = excluded.approved_version,
+            approved_sha256 = excluded.approved_sha256,
+            rejection_reason = '',
+            updated_at = excluded.updated_at",
+        params![
+            kind,
+            item_id,
+            reviewer.actor,
+            reviewer.admin_id,
+            now,
+            approved_version,
+            approved_sha256
+        ],
+    )?;
+    Ok(())
+}
+
+async fn enrich_catalog_items_with_governance(
+    state: &CloudState,
+    kind: &str,
+    items: &mut [Value],
+) -> Result<(), CloudError> {
+    type GovInfo = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let mut gov_map: std::collections::HashMap<String, GovInfo> = std::collections::HashMap::new();
+    if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = sqlx::query_as(
+            "SELECT item_id, submitted_by, reviewed_by, published_by, approved_version, approved_sha256, rejection_reason
+             FROM official_catalog_governance WHERE kind = $1",
+        )
+        .bind(kind)
+        .fetch_all(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取官方目录治理元数据失败: {e}")))?;
+        for (id, sub, rev, pub_by, app_ver, app_sha, rej) in rows {
+            gov_map.insert(id, (sub, rev, pub_by, app_ver, app_sha, rej));
+        }
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        ensure_catalog_governance_table_sqlite(&conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT item_id, submitted_by, reviewed_by, published_by, approved_version, approved_sha256, rejection_reason
+             FROM official_catalog_governance WHERE kind = ?1",
+        )?;
+        let rows = stmt.query_map(params![kind], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                ),
+            ))
+        })?;
+        for row in rows {
+            let (id, info) = row?;
+            gov_map.insert(id, info);
+        }
+    }
+
+    for item in items.iter_mut() {
+        let item_id = if kind == "oss" {
+            item.get("id").and_then(|v| v.as_i64()).map(|n| n.to_string())
+        } else if kind == "industry_solution" {
+            item.get("solution_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        } else {
+            item.get("id").and_then(|v| v.as_str()).map(str::to_string)
+        };
+        if kind == "oss" {
+            let digest = compute_oss_digest_sha256(
+                item["name"].as_str().unwrap_or(""),
+                item["url"].as_str().unwrap_or(""),
+                item["primary_category"].as_str().unwrap_or(""),
+                item["delivery_form"].as_str().unwrap_or(""),
+                item["desc"].as_str().unwrap_or(""),
+            );
+            item["digest_sha256"] = json!(digest);
+        } else if kind == "industry_solution" {
+            let oss_j = serde_json::to_string(&item["oss_project_ids"]).unwrap_or_else(|_| "[]".into());
+            let sk_j = serde_json::to_string(&item["skill_ids"]).unwrap_or_else(|_| "[]".into());
+            let digest = compute_solution_digest_sha256(
+                item["solution_id"].as_str().unwrap_or(""),
+                item["version"].as_str().unwrap_or("1.0.0"),
+                item["name"].as_str().unwrap_or(""),
+                item["summary"].as_str().unwrap_or(""),
+                &oss_j,
+                &sk_j,
+            );
+            item["digest_sha256"] = json!(digest);
+        }
+        if let Some(id_str) = item_id
+            && let Some((sub, rev, pub_by, app_ver, app_sha, rej)) = gov_map.get(&id_str)
+        {
+            item["submitted_by"] = json!(sub);
+            item["reviewed_by"] = json!(rev);
+            item["published_by"] = json!(pub_by);
+            item["approved_version"] = json!(app_ver);
+            item["approved_sha256"] = json!(app_sha);
+            if !rej.is_empty() {
+                item["rejection_reason"] = json!(rej);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct CatalogItemSnapshot {
+    canonical_id: String,
+    status: String,
+    version: String,
+    digest_sha256: String,
+}
+
+fn load_catalog_item_snapshot_sqlite(
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+) -> Result<Option<CatalogItemSnapshot>, CloudError> {
+    match kind {
+        "oss" => {
+            let num_id = id
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| CloudError::BadRequest(format!("无效的开源项目 ID `{id}`")))?;
+            let row: Option<(String, String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT name, url, primary_category, delivery_form, description, status
+                     FROM official_oss_catalog WHERE id = ?1",
+                    params![num_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|(name, url, pcat, form, desc, st)| CatalogItemSnapshot {
+                canonical_id: num_id.to_string(),
+                status: st,
+                version: "1.0.0".to_string(),
+                digest_sha256: compute_oss_digest_sha256(&name, &url, &pcat, &form, &desc),
+            }))
+        }
+        "skill" => {
+            let row: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT id, lifecycle_state, content_sha256
+                     FROM official_skill_catalog WHERE id = ?1 OR slug = ?1",
+                    params![id.trim()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(cid, st, sha)| CatalogItemSnapshot {
+                canonical_id: cid,
+                status: st,
+                version: "1.0.0".to_string(),
+                digest_sha256: sha,
+            }))
+        }
+        "industry_solution" => {
+            let row: Option<(String, String, String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT solution_id, status, version, name, summary, oss_project_ids_json, skill_ids_json
+                     FROM official_industry_solutions WHERE solution_id = ?1 OR slug = ?1",
+                    params![id.trim()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(|(cid, st, ver, name, summary, oss_j, sk_j)| {
+                let digest = compute_solution_digest_sha256(&cid, &ver, &name, &summary, &oss_j, &sk_j);
+                CatalogItemSnapshot {
+                    canonical_id: cid,
+                    status: st,
+                    version: ver,
+                    digest_sha256: digest,
+                }
+            }))
+        }
+        _ => Err(CloudError::BadRequest(format!("不支持的目录类型 `{kind}`"))),
+    }
+}
+
+fn update_catalog_item_state_sqlite(
+    conn: &Connection,
+    kind: &str,
+    canonical_id: &str,
+    next_status: &str,
+    actor: &str,
+    now: &str,
+) -> Result<(), CloudError> {
+    let changed = match kind {
+        "oss" => {
+            let num_id = canonical_id
+                .parse::<i64>()
+                .map_err(|_| CloudError::BadRequest("无效的开源项目 ID".into()))?;
+            conn.execute(
+                "UPDATE official_oss_catalog SET status = ?1, updated_by = ?2, updated_at = ?3 WHERE id = ?4",
+                params![next_status, actor, now, num_id],
+            )?
+        }
+        "skill" => {
+            let can_pub = i64::from(next_status == "active");
+            conn.execute(
+                "UPDATE official_skill_catalog SET lifecycle_state = ?1, can_publish = ?2, updated_by = ?3, updated_at = ?4 WHERE id = ?5",
+                params![next_status, can_pub, actor, now, canonical_id],
+            )?
+        }
+        "industry_solution" => conn.execute(
+            "UPDATE official_industry_solutions SET status = ?1, updated_by = ?2, updated_at = ?3 WHERE solution_id = ?4",
+            params![next_status, actor, now, canonical_id],
+        )?,
+        _ => return Err(CloudError::BadRequest(format!("不支持的目录类型 `{kind}`"))),
+    };
+    if changed == 0 {
+        return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{canonical_id}")));
+    }
+    Ok(())
+}
+
+/// `POST /v1/admin/official-catalog/{kind}/{id}/submit-review` (T08 Author stage).
+pub async fn admin_submit_official_catalog_for_review(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath((raw_kind, id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateAuthor],
+    )
+    .await?;
+    let kind = normalize_catalog_kind(&raw_kind)?;
+    let now = Utc::now().to_rfc3339();
+
+    if state.pg_store.is_some() {
+        return Err(CloudError::ServiceUnavailable(
+            "PostgreSQL 治理提审需使用同步迁移后的 SQLite/PG 账本".into(),
+        ));
+    }
+
+    let snap = {
+        let conn = state.db.conn.lock().expect("db");
+        ensure_catalog_governance_table_sqlite(&conn)?;
+        let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, &id)? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        if !matches!(snap.status.as_str(), "draft" | "rejected" | "pending_review") {
+            return Err(CloudError::Conflict(format!(
+                "当前状态 `{}` 不可提交审核，仅 draft 或 rejected 条目可提审",
+                snap.status
+            )));
+        }
+        update_catalog_item_state_sqlite(&conn, kind, &snap.canonical_id, "pending_review", &authed.actor, &now)?;
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, 'catalog.governance.submit_review', ?3, ?4, ?5)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                authed.actor,
+                format!("{kind}:{}", snap.canonical_id),
+                json!({"kind": kind, "digest_sha256": snap.digest_sha256, "version": snap.version}).to_string(),
+                now
+            ],
+        );
+        snap
+    };
+    record_catalog_submission(&state, kind, &snap.canonical_id, &authed, &now).await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "kind": kind,
+        "id": snap.canonical_id,
+        "status": "pending_review",
+        "version": snap.version,
+        "digest_sha256": snap.digest_sha256,
+        "submitted_by": authed.actor,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewOfficialCatalogReq {
+    pub action: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/admin/official-catalog/{kind}/{id}/review` (T08 Reviewer stage).
+/// Enforces `submitted_by != reviewer` (`403 SELF_REVIEW_FORBIDDEN`) and NEVER directly activates!
+pub async fn admin_review_official_catalog_item(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath((raw_kind, id)): AxumPath<(String, String)>,
+    Json(req): Json<ReviewOfficialCatalogReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplateReviewer],
+    )
+    .await?;
+    let kind = normalize_catalog_kind(&raw_kind)?;
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "approve" | "reject") {
+        return Err(CloudError::BadRequest(
+            "目录审核动作仅支持 approve 或 reject".into(),
+        ));
+    }
+    let reason = req.reason.as_deref().unwrap_or("").trim().to_string();
+    if action == "reject" && reason.is_empty() {
+        return Err(CloudError::BadRequest("驳回目录条目必须填写明确原因".into()));
+    }
+    if state.pg_store.is_some() {
+        return Err(CloudError::ServiceUnavailable(
+            "PostgreSQL 治理审核需使用同步迁移后的 SQLite/PG 账本".into(),
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+
+    let conn = state.db.conn.lock().expect("db");
+    ensure_catalog_governance_table_sqlite(&conn)?;
+    let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, &id)? else {
+        return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+    };
+
+    let gov: Option<(String, String)> = conn
+        .query_row(
+            "SELECT submitted_by, submitted_admin_id FROM official_catalog_governance WHERE kind = ?1 AND item_id = ?2",
+            params![kind, snap.canonical_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((ref sub_by, ref sub_id)) = gov
+        && (sub_by.eq_ignore_ascii_case(&authed.actor)
+            || (!sub_id.trim().is_empty() && sub_id == &authed.admin_id && authed.admin_id != "bootstrap"))
+    {
+        return Err(CloudError::SelfReviewForbidden(
+            "SELF_REVIEW_FORBIDDEN: 审核员不得审核本人提交的官方目录修订".into(),
+        ));
+    }
+
+    if action == "approve" && !matches!(snap.status.as_str(), "draft" | "pending_review") {
+        return Err(CloudError::Conflict(format!(
+            "当前状态 `{}` 不可执行审核通过，须为 draft 或 pending_review",
+            snap.status
+        )));
+    }
+
+    let (next_status, app_ver, app_sha, eff_reason) = if action == "approve" {
+        (
+            "approved_pending_publish",
+            Some(snap.version.as_str()),
+            Some(snap.digest_sha256.as_str()),
+            "",
+        )
+    } else {
+        ("rejected", None, None, reason.as_str())
+    };
+
+    update_catalog_item_state_sqlite(&conn, kind, &snap.canonical_id, next_status, &authed.actor, &now)?;
+    conn.execute(
+        "INSERT INTO official_catalog_governance (
+            kind, item_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+            reviewed_at, approved_version, approved_sha256, rejection_reason, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?7)
+         ON CONFLICT(kind, item_id) DO UPDATE SET
+            reviewed_by = excluded.reviewed_by,
+            reviewed_admin_id = excluded.reviewed_admin_id,
+            reviewed_at = excluded.reviewed_at,
+            approved_version = excluded.approved_version,
+            approved_sha256 = excluded.approved_sha256,
+            rejection_reason = excluded.rejection_reason,
+            updated_at = excluded.updated_at",
+        params![
+            kind,
+            snap.canonical_id,
+            gov.as_ref().map(|g| g.0.as_str()).unwrap_or("legacy_system"),
+            gov.as_ref().map(|g| g.1.as_str()).unwrap_or("legacy_system"),
+            authed.actor,
+            authed.admin_id,
+            now,
+            app_ver,
+            app_sha,
+            eff_reason
+        ],
+    )?;
+    let _ = conn.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            authed.actor,
+            format!("catalog.governance.review_{action}"),
+            format!("{kind}:{}", snap.canonical_id),
+            json!({
+                "kind": kind,
+                "status": next_status,
+                "approved_version": app_ver,
+                "approved_sha256": app_sha,
+                "reason": eff_reason
+            })
+            .to_string(),
+            now
+        ],
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "kind": kind,
+        "id": snap.canonical_id,
+        "status": next_status,
+        "reviewed_by": authed.actor,
+        "approved_version": app_ver,
+        "approved_sha256": app_sha,
+        "rejection_reason": eff_reason,
+        "requires_publisher_release": action == "approve",
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PublishOfficialCatalogReq {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/admin/official-catalog/{kind}/{id}/publish` (T08 Publisher stage).
+/// Publishes ONLY an already-approved (`approved_pending_publish`) catalog item matching `expected_sha256`/`expected_version`,
+/// or performs emergency delist/rollback with full audit and Ed25519 snapshot sequence bump.
+pub async fn admin_publish_official_catalog_item(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath((raw_kind, id)): AxumPath<(String, String)>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_catalog_governance_role(
+        &state,
+        &headers,
+        &[CatalogGovernanceRole::SuperAdmin, CatalogGovernanceRole::TemplatePublisher],
+    )
+    .await?;
+    let kind = normalize_catalog_kind(&raw_kind)?;
+    let req: PublishOfficialCatalogReq = if body.is_empty() {
+        PublishOfficialCatalogReq::default()
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("publish")
+        .to_ascii_lowercase();
+    if !matches!(action.as_str(), "publish" | "delist" | "rollback") {
+        return Err(CloudError::BadRequest(
+            "目录发布动作仅支持 publish / delist / rollback".into(),
+        ));
+    }
+    if state.pg_store.is_some() {
+        return Err(CloudError::ServiceUnavailable(
+            "PostgreSQL 治理发布需使用同步迁移后的 SQLite/PG 账本".into(),
+        ));
+    }
+    let reason = req.reason.as_deref().unwrap_or("").trim().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    let conn = state.db.conn.lock().expect("db");
+    ensure_catalog_governance_table_sqlite(&conn)?;
+    let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, &id)? else {
+        return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+    };
+
+    if matches!(action.as_str(), "delist" | "rollback") {
+        let next_status = if kind == "skill" { "deprecated" } else { "delisted" };
+        update_catalog_item_state_sqlite(&conn, kind, &snap.canonical_id, next_status, &authed.actor, &now)?;
+        let (_, seq, _) = bump_catalog_sequence(&conn)?;
+        let _ = conn.execute(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                format!("aud_{}", Uuid::new_v4().simple()),
+                authed.actor,
+                format!("catalog.governance.{action}"),
+                format!("{kind}:{}", snap.canonical_id),
+                json!({"kind": kind, "status": next_status, "reason": reason, "sequence": seq}).to_string(),
+                now
+            ],
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": kind,
+            "id": snap.canonical_id,
+            "action": action,
+            "status": next_status,
+            "sequence": seq,
+            "published_by": authed.actor,
+        })));
+    }
+
+    let exp_sha = req
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exp_ver = req
+        .expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if exp_sha.is_none() && exp_ver.is_none() {
+        return Err(CloudError::BadRequest(
+            "发布上架必须提供 expected_sha256 或 expected_version 以核验已批准修订".into(),
+        ));
+    }
+    if snap.status != "approved_pending_publish" {
+        return Err(CloudError::Conflict(format!(
+            "仅已通过独立审核 (approved_pending_publish) 的目录条目才可发布上架，当前状态为 `{}`",
+            snap.status
+        )));
+    }
+
+    let gov: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT submitted_by, reviewed_by, approved_version, approved_sha256
+             FROM official_catalog_governance WHERE kind = ?1 AND item_id = ?2",
+            params![kind, snap.canonical_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((sub_by, rev_by, app_ver, app_sha)) = gov else {
+        return Err(CloudError::Conflict("缺少独立审核记录，禁止发布上架".into()));
+    };
+    let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err(CloudError::Conflict("缺少独立审核人签名，禁止发布上架".into()));
+    };
+    if reviewer.eq_ignore_ascii_case(&sub_by) {
+        return Err(CloudError::SelfReviewForbidden(
+            "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止发布".into(),
+        ));
+    }
+    if let Some(want_sha) = exp_sha
+        && (!snap.digest_sha256.eq_ignore_ascii_case(want_sha)
+            || app_sha.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(want_sha)))
+    {
+        return Err(CloudError::Conflict(
+            "REVISION_DIGEST_MISMATCH: expected_sha256 与已批准修订摘要不一致".into(),
+        ));
+    }
+    if let Some(want_ver) = exp_ver
+        && (snap.version != want_ver || app_ver.as_deref() != Some(want_ver))
+    {
+        return Err(CloudError::Conflict(
+            "REVISION_VERSION_MISMATCH: expected_version 与已批准版本号不一致".into(),
+        ));
+    }
+
+    if kind == "industry_solution" {
+        let refs: Option<(String, String)> = conn
+            .query_row(
+                "SELECT oss_project_ids_json, skill_ids_json FROM official_industry_solutions WHERE solution_id = ?1",
+                params![snap.canonical_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((oss_raw, sk_raw)) = refs {
+            let oss_ids: Vec<String> = serde_json::from_str(&oss_raw).unwrap_or_default();
+            let skill_ids: Vec<String> = serde_json::from_str(&sk_raw).unwrap_or_default();
+            verify_sqlite_solution_refs(&conn, &oss_ids, &skill_ids, true)?;
+        }
+    }
+
+    update_catalog_item_state_sqlite(&conn, kind, &snap.canonical_id, "active", &authed.actor, &now)?;
+    conn.execute(
+        "UPDATE official_catalog_governance SET published_by = ?3, published_admin_id = ?4, published_at = ?5, updated_at = ?5 WHERE kind = ?1 AND item_id = ?2",
+        params![kind, snap.canonical_id, authed.actor, authed.admin_id, now],
+    )?;
+    let (_, seq, _) = bump_catalog_sequence(&conn)?;
+    let _ = conn.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, 'catalog.governance.publish', ?3, ?4, ?5)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            authed.actor,
+            format!("{kind}:{}", snap.canonical_id),
+            json!({
+                "kind": kind,
+                "version": snap.version,
+                "digest_sha256": snap.digest_sha256,
+                "submitted_by": sub_by,
+                "reviewed_by": reviewer,
+                "reason": reason,
+                "sequence": seq
+            })
+            .to_string(),
+            now
+        ],
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "kind": kind,
+        "id": snap.canonical_id,
+        "status": "active",
+        "version": snap.version,
+        "digest_sha256": snap.digest_sha256,
+        "sequence": seq,
+        "published_by": authed.actor,
     })))
 }

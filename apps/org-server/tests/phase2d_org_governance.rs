@@ -293,7 +293,10 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
         .json()
         .await
         .unwrap();
-    assert_eq!(info["seat_limit"], 2);
+    assert_eq!(info["license_model"], "node_only");
+    assert!(info["seat_limit"].is_null());
+    assert_eq!(info["legacy_license_seat_limit"], 2);
+    assert!(info["internal_member_soft_cap"].is_null());
     assert_eq!(info["active_members_count"], 1);
     assert_eq!(info["max_template_bytes"], 2_147_483_648i64);
 
@@ -323,7 +326,9 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
         .unwrap()
         .to_string();
 
-    // 2. Seat Limit Enforcement: 2nd active member succeeds, 3rd returns 403 ORG_SEAT_LIMIT_REACHED
+    // 2. O01 Node-Only Licensing + Optional Local Owner Soft Cap:
+    // Legacy v2 cert's `seat_limit=2` is read-only historical metadata and NOT enforced.
+    // Org Owner can optionally configure local `internal_member_soft_cap = 2` via local policy.
     let dev1: Value = client
         .post(format!("{base}/v1/org/members"))
         .bearer_auth(&owner_tok)
@@ -343,7 +348,20 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
     assert_eq!(dev1["ok"], true);
     let dev1_id = dev1["member"]["member_id"].as_str().unwrap().to_string();
 
-    let over_seat = client
+    // Configure optional local Owner internal_member_soft_cap = 2
+    assert_eq!(
+        client
+            .put(format!("{base}/v1/org/policy/member-cap"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({"internal_member_soft_cap": 2}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let over_cap = client
         .post(format!("{base}/v1/org/members"))
         .bearer_auth(&owner_tok)
         .json(&json!({
@@ -355,13 +373,13 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
         .send()
         .await
         .unwrap();
-    assert_eq!(over_seat.status(), StatusCode::FORBIDDEN);
+    assert_eq!(over_cap.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        over_seat.json::<Value>().await.unwrap()["code"],
-        "ORG_SEAT_LIMIT_REACHED"
+        over_cap.json::<Value>().await.unwrap()["code"],
+        "ORG_INTERNAL_MEMBER_CAP_REACHED"
     );
 
-    // Invitation accept also enforces seat_limit
+    // Invitation accept also honors local Owner soft cap
     let inv: Value = client
         .post(format!("{base}/v1/org/invitations"))
         .bearer_auth(&owner_tok)
@@ -387,10 +405,10 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
     assert_eq!(inv_over.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         inv_over.json::<Value>().await.unwrap()["code"],
-        "ORG_SEAT_LIMIT_REACHED"
+        "ORG_INTERNAL_MEMBER_CAP_REACHED"
     );
 
-    // Disable dev1 -> accept invitation succeeds -> re-enable dev1 fails with ORG_SEAT_LIMIT_REACHED
+    // Disable dev1 -> accept invitation succeeds -> re-enable dev1 fails with ORG_INTERNAL_MEMBER_CAP_REACHED
     assert_eq!(
         client
             .post(format!("{base}/v1/org/members/{dev1_id}/disable"))
@@ -420,10 +438,21 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
     assert_eq!(reenable_over.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         reenable_over.json::<Value>().await.unwrap()["code"],
-        "ORG_SEAT_LIMIT_REACHED"
+        "ORG_INTERNAL_MEMBER_CAP_REACHED"
     );
 
-    // Renew license with seat_limit = 5 -> re-enable dev1 succeeds!
+    // Clear local soft cap + verify legacy v2 license renewal still verifies cleanly -> re-enable dev1 succeeds!
+    assert_eq!(
+        client
+            .put(format!("{base}/v1/org/policy/member-cap"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({"internal_member_soft_cap": null}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     let lic_v2_5 = SignedOrgInstanceLicense::sign_with_keypair(
         OrgInstanceLicensePayload {
             schema_version: 2,
@@ -1258,7 +1287,9 @@ async fn seat_limit_streaming_templates_git_proxy_cf_tunnel_and_backup_escrow_e2
         .json()
         .await
         .unwrap();
-    assert_eq!(info_after_addon["seat_limit"], 10);
+    assert_eq!(info_after_addon["license_model"], "node_only");
+    assert!(info_after_addon["seat_limit"].is_null());
+    assert_eq!(info_after_addon["legacy_license_seat_limit"], 10);
 
     assert_eq!(
         client

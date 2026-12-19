@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Building2,
+  CalendarClock,
   CheckCircle2,
   Copy,
   FileText,
   Globe,
-  Plus,
   RefreshCw,
   RotateCcw,
   Server,
   Shield,
-  Users,
 } from "lucide-react";
 import {
   ORG_LICENSE_V2_FEATURE_LABELS,
   checkoutFadeOrgInstance,
-  checkoutFadeOrgInstanceSeats,
   confirmFadeActivation,
   fetchApprovedPublicOrgTemplates,
   fetchFadeReleaseCatalog,
@@ -26,6 +24,7 @@ import {
   refundFadeOrgInstanceOrder,
   settleFadeOrgInstanceOrder,
   type FadeOrgInstanceRecord,
+  type FadeOrgLicenseAction,
   type FadePublicOrgTemplateItem,
   type FadeReleaseCatalogItem,
 } from "../api";
@@ -36,12 +35,12 @@ interface Props {
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
-const SEAT_PRESETS = [5, 10, 25, 50, 100];
+const PERIOD_PRESETS_YEARS = [1, 2, 3];
 
 export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }: Props) {
   const [instanceIdInput, setInstanceIdInput] = useState("");
-  const [seatCountInput, setSeatCountInput] = useState<number>(10);
-  const [addonSeatsByInstance, setAddonSeatsByInstance] = useState<Record<string, number>>({});
+  const [periodYears, setPeriodYears] = useState<number>(1);
+  const [licenseAction, setLicenseAction] = useState<FadeOrgLicenseAction>("purchase");
   const sandbox = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(apiBase);
   const [instances, setInstances] = useState<FadeOrgInstanceRecord[]>([]);
   const [releases, setReleases] = useState<FadeReleaseCatalogItem[]>([]);
@@ -95,10 +94,10 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
       return;
     }
     if (!instanceIdInput.trim()) {
-      onNotify("请输入需要激活授权的组织后台实例标识 (org_instance_id)", "error");
+      onNotify("请输入需要激活授权的组织后台节点标识 (org_instance_id)", "error");
       return;
     }
-    const seats = Math.max(1, Math.floor(seatCountInput || 1));
+    const years = Math.min(5, Math.max(1, Math.floor(periodYears || 1)));
     setBusy(true);
     try {
       const co = await checkoutFadeOrgInstance(
@@ -106,7 +105,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         token,
         instanceIdInput.trim(),
         "sandbox",
-        seats
+        { periodYears: years, licenseAction }
       );
       const settled = await settleFadeOrgInstanceOrder(
         apiBase,
@@ -115,37 +114,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         `notif_${co.order_id}`
       );
       onNotify(
-        `组织后台实例 ${settled.org_instance_id} 授权已签发（许可证 ${settled.license_id}，席位上限 ${settled.seat_limit ?? seats}，购买者不自动生成组织成员账号）`,
-        "success"
-      );
-      await loadData();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddSeatsAndSettle = async (orgInstanceId: string) => {
-    if (!token) return;
-    const addSeats = Math.max(1, Math.floor(addonSeatsByInstance[orgInstanceId] || 5));
-    setBusy(true);
-    try {
-      const co = await checkoutFadeOrgInstanceSeats(
-        apiBase,
-        token,
-        orgInstanceId,
-        addSeats,
-        "sandbox"
-      );
-      const settled = await settleFadeOrgInstanceOrder(
-        apiBase,
-        token,
-        co.order_id,
-        `notif_${co.order_id}`
-      );
-      onNotify(
-        `实例 ${settled.org_instance_id} 已增购 ${addSeats} 个账号席位，当前席位上限更新为 ${settled.seat_limit ?? co.projected_seat_limit ?? "—"}`,
+        `组织后台节点 ${settled.org_instance_id} 授权已签发（许可证 ${settled.license_id} · 节点授权不限内部成员人数 · ${years} 年有效期 · 购买者不自动生成组织成员账号）`,
         "success"
       );
       await loadData();
@@ -175,7 +144,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
     try {
       await navigator.clipboard.writeText(raw);
       onNotify(
-        `已复制 ${inst.org_instance_id} 的 Ed25519 签名实例许可证 JSON，可前往独立 org-server 控制台导入激活`,
+        `已复制 ${inst.org_instance_id} 的 Ed25519 签名节点许可证 JSON，可前往独立 org-server 控制台导入激活`,
         "success"
       );
     } catch {
@@ -189,7 +158,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
     try {
       const res = await refundFadeOrgInstanceOrder(apiBase, token, orderId);
       onNotify(
-        `订单 ${res.order_id} 已退款，实例 ${orgInstanceId} 授权状态已更新为 ${res.instance_license_status}`,
+        `订单 ${res.order_id} 已退款，节点 ${orgInstanceId} 授权状态已更新为 ${res.instance_license_status}`,
         "info"
       );
       await loadData();
@@ -212,16 +181,16 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         <div>
           <div className="inline-flex items-center gap-2 rounded-full bg-indigo-100 px-3 py-1 text-xs font-semibold text-indigo-800 mb-2">
             <Building2 className="h-3.5 w-3.5" />
-            FADE 组织授权 · 实例授权 + 账号席位 / Instance License + Account Seats
+            纯节点商业授权 · 组织后台节点授权（不限内部成员人数）
           </div>
           <h3 className="text-lg font-bold text-slate-900">
-            组织后台实例（org-server）年度授权 + 账号席位 · 正式售价待确认
+            组织后台节点授权（不限内部成员人数）· 独立 org-server 节点年费 / 续费 / 迁移
           </h3>
           <p className="text-sm text-slate-600 mt-1">
-            组织版按「实例授权 + 账号席位」计费，不按项目数量、功能模块或应用运行主机收费。一个实例对应一个独立组织后台；官网购买者不因此获得组织管理员或成员登录身份，组织成员仅在独立部署的组织后台认证。授权到期后既有已部署业务不停服，仅限制新增变更。
+            官网仅按独立组织后台节点（org-server）与有效期计费，不再售卖成员席位配额，不按内部成员人数、项目数量或功能模块加价。一个授权绑定一个独立组织后台节点；官网购买者不因此获得组织管理员或成员登录身份，组织成员仅在独立部署的组织后台认证。授权到期后既有已部署业务不停服，仅限制新增变更。
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="fade-org-included-features">
-            <span className="text-xs font-semibold text-slate-700">实例内置全量组织能力：</span>
+            <span className="text-xs font-semibold text-slate-700">单节点全量包含组织能力：</span>
             {ORG_LICENSE_V2_FEATURE_LABELS.map((feat) => (
               <span
                 key={feat.id}
@@ -238,7 +207,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          刷新实例与版本目录
+          刷新节点与版本目录
         </button>
       </div>
 
@@ -246,7 +215,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         <div className="md:col-span-2 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
-              目标组织后台实例 ID（部署 org-server 后在 /v1/org/info 查看）
+              目标组织后台节点 ID（部署 org-server 后在 /v1/org/info 查看）
             </label>
             <div className="flex flex-wrap gap-2">
               <input
@@ -259,59 +228,60 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
               />
               <button
                 type="button"
-                disabled={busy || !sandbox || !token || !instanceIdInput.trim() || seatCountInput < 1}
+                disabled={busy || !sandbox || !token || !instanceIdInput.trim()}
                 onClick={() => void handlePurchaseAndSettle()}
                 data-testid="fade-org-instance-buy-btn"
                 className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               >
-                {busy ? "处理中..." : sandbox ? "沙箱签发 / 续费（不扣款）" : "正式销售尚未开放"}
+                {busy ? "处理中..." : sandbox ? "沙箱签发 / 续费节点授权（不扣款）" : "正式销售尚未开放"}
               </button>
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-                <Users className="h-3.5 w-3.5 text-indigo-600" />
-                账号席位上限（Account Seats）
+                <CalendarClock className="h-3.5 w-3.5 text-indigo-600" />
+                节点授权周期与操作类型（不限内部成员人数）
               </label>
-              <span className="text-[11px] text-slate-500">
-                包含：MCP 网关、堡垒机、工作流、Git 权限、组织模板
+              <span className="text-[11px] text-emerald-700 font-medium">
+                纯节点授权 · seat_limit: 不限
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {SEAT_PRESETS.map((preset) => (
+              {PERIOD_PRESETS_YEARS.map((years) => (
                 <button
-                  key={preset}
+                  key={years}
                   type="button"
-                  onClick={() => setSeatCountInput(preset)}
+                  onClick={() => setPeriodYears(years)}
+                  data-testid={`fade-org-period-${years}y`}
                   className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
-                    seatCountInput === preset
+                    periodYears === years
                       ? "border-indigo-600 bg-indigo-600 text-white"
                       : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                   }`}
                 >
-                  {preset} 席位
+                  {years} 年期节点授权
                 </button>
               ))}
-              <input
-                type="number"
-                min={1}
-                max={100000}
-                step={1}
-                value={seatCountInput}
-                onChange={(e) => setSeatCountInput(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
-                data-testid="fade-org-seat-count-input"
-                aria-label="组织账号席位数量"
-                className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-900"
-              />
+              <select
+                value={licenseAction}
+                onChange={(e) => setLicenseAction(e.target.value as FadeOrgLicenseAction)}
+                aria-label="节点授权业务类型"
+                data-testid="fade-org-license-action-select"
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800"
+              >
+                <option value="purchase">新购节点授权</option>
+                <option value="renew">存量节点续费</option>
+                <option value="migrate">节点迁移换绑</option>
+              </select>
             </div>
           </div>
 
           <p className="text-xs text-slate-500">
-            {!token ? "登录原官网账号可查询历史套餐。" : legacyCount === null
-              ? "历史套餐对账结果暂不可用。"
-              : `历史套餐共 ${legacyCount} 笔（保留至到期），不含实例授权和独立流量。`}
+            {!token ? "登录原官网账号可查询历史订单与存量只读证书。" : legacyCount === null
+              ? "历史套餐与旧版席位订单对账结果暂不可用。"
+              : `历史旧版套餐/席位订单共 ${legacyCount} 笔（只读留存供对账与查验，不再支持新增席位购买）。`}
           </p>
         </div>
 
@@ -327,13 +297,16 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
             已收录 {releases.length} 个跨系统架构目标（桌面客户端 {desktopReleaseCount} 项 / 独立组织后台 {orgServerReleaseCount} 项），覆盖 Windows / macOS / Linux × x64 / ARM64，支持协议版本兼容校验与升级回退，零依赖组织私有数据。
           </p>
           <div
-            className="border-t border-slate-100 pt-2 text-xs text-slate-600"
+            className="border-t border-slate-100 pt-2 text-xs text-slate-600 space-y-1"
             data-testid="fade-public-org-templates-card"
           >
-            <span className="inline-flex items-center gap-1 font-medium text-slate-800">
-              <Globe className="h-3.5 w-3.5 text-emerald-600" />
-              Q07 公开审核独立模板：{publicOrgTemplates.length} 项
-            </span>
+            <div className="inline-flex items-center gap-1 font-medium text-slate-800">
+              <Globe className="h-3.5 w-3.5 text-slate-500" />
+              历史组织公开投稿归档（只读元数据）：{publicOrgTemplates.length} 项
+            </div>
+            <p className="text-[11px] text-slate-500">
+              组织私库与官网公共目录严格隔离，已永久关闭组织联网投稿通道；历史归档记录仅作元数据留痕，不可下载或安装。
+            </p>
           </div>
         </div>
       </div>
@@ -341,12 +314,27 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
       {instances.length > 0 && (
         <div className="space-y-2" data-testid="fade-org-instances-list">
           {instances.map((inst) => {
-            const payload = (inst.signed_license as { payload?: { seat_limit?: number; included_features?: string[] } } | null)?.payload;
+            const payload = (
+              inst.signed_license as {
+                payload?: {
+                  schema_version?: number;
+                  seat_limit?: number | null;
+                  included_features?: string[];
+                };
+              } | null
+            )?.payload;
             const seatLimit = inst.seat_limit ?? payload?.seat_limit ?? null;
+            const licenseModel =
+              inst.license_model ??
+              (seatLimit !== null
+                ? "legacy_seat_bound"
+                : payload?.schema_version === 1
+                ? "legacy_v1_node"
+                : "node_only");
+            const isLegacyCert = licenseModel !== "node_only";
             const features = inst.included_features?.length
               ? inst.included_features
               : payload?.included_features ?? [];
-            const addonVal = addonSeatsByInstance[inst.org_instance_id] ?? 5;
             return (
               <div
                 key={inst.license_id}
@@ -359,11 +347,18 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
                     状态: {inst.status}
                   </span>
                   <span
-                    className="inline-flex items-center gap-1 rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800"
-                    data-testid={`fade-org-instance-seats-${inst.license_id}`}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold ${
+                      isLegacyCert
+                        ? "bg-amber-50 text-amber-800"
+                        : "bg-indigo-50 text-indigo-800"
+                    }`}
+                    data-testid={`fade-org-instance-model-${inst.license_id}`}
                   >
-                    <Users className="h-3 w-3" />
-                    席位上限: {seatLimit ?? "v1 不限/旧版"}
+                    {isLegacyCert
+                      ? seatLimit !== null
+                        ? `历史旧版证书（只读兼容 · 原记录席位 ${seatLimit}）`
+                        : "历史 v1 节点证书（只读兼容）"
+                      : "纯节点授权 · 不限内部成员人数"}
                   </span>
                   {features.length > 0 && (
                     <span className="text-[11px] text-slate-500">
@@ -377,56 +372,52 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {sandbox && token && (inst.status === "issued" || inst.status === "activated") && (
-                    <div className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50/70 px-2 py-0.5">
-                      <input
-                        type="number"
-                        min={1}
-                        max={100000}
-                        step={1}
-                        value={addonVal}
-                        onChange={(e) =>
-                          setAddonSeatsByInstance((prev) => ({
-                            ...prev,
-                            [inst.org_instance_id]: Math.max(1, Math.floor(Number(e.target.value) || 1)),
-                          }))
-                        }
-                        aria-label={`为 ${inst.org_instance_id} 增购席位数`}
-                        className="w-16 rounded border border-indigo-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleAddSeatsAndSettle(inst.org_instance_id)}
-                        data-testid={`fade-org-instance-add-seats-${inst.license_id}`}
-                        className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2 py-0.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                      >
-                        <Plus className="h-3 w-3" />
-                        增购席位
-                      </button>
-                    </div>
-                  )}
                   {sandbox && token && inst.status === "issued" && (
-                    <form className="flex flex-wrap gap-2" onSubmit={async (event) => {
-                      event.preventDefault();
-                      const form = new FormData(event.currentTarget);
-                      const key = String(form.get("publicKey") ?? "").trim();
-                      const proof = String(form.get("proof") ?? "").trim();
-                      if (!key || !proof || !window.confirm(`确认将 ${inst.org_instance_id} 绑定至组织公钥 ${key}？请先与管理员核对。`)) return;
-                      setBusy(true);
-                      try {
-                        await confirmFadeActivation(apiBase, token, inst, key, proof);
-                        await loadData();
-                        onNotify("已确认实例公钥绑定。", "success");
-                      } catch (error) {
-                        onNotify(error instanceof Error ? error.message : String(error), "error");
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}>
-                      <input required name="publicKey" aria-label="组织公钥" placeholder="org_public_key_b64" maxLength={44} />
-                      <input required name="proof" aria-label="激活证明" placeholder="activation_signature_b64" maxLength={88} />
-                      <button type="submit" disabled={busy}>确认绑定实例</button>
+                    <form
+                      className="flex flex-wrap gap-2"
+                      onSubmit={async (event) => {
+                        event.preventDefault();
+                        const form = new FormData(event.currentTarget);
+                        const key = String(form.get("publicKey") ?? "").trim();
+                        const proof = String(form.get("proof") ?? "").trim();
+                        if (
+                          !key ||
+                          !proof ||
+                          !window.confirm(
+                            `确认将 ${inst.org_instance_id} 绑定至组织公钥 ${key}？请先与管理员核对。`
+                          )
+                        ) {
+                          return;
+                        }
+                        setBusy(true);
+                        try {
+                          await confirmFadeActivation(apiBase, token, inst, key, proof);
+                          await loadData();
+                          onNotify("已确认节点实例公钥绑定。", "success");
+                        } catch (error) {
+                          onNotify(error instanceof Error ? error.message : String(error), "error");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <input
+                        required
+                        name="publicKey"
+                        aria-label="组织公钥"
+                        placeholder="org_public_key_b64"
+                        maxLength={44}
+                      />
+                      <input
+                        required
+                        name="proof"
+                        aria-label="激活证明"
+                        placeholder="activation_signature_b64"
+                        maxLength={88}
+                      />
+                      <button type="submit" disabled={busy}>
+                        确认绑定实例
+                      </button>
                     </form>
                   )}
                   <button

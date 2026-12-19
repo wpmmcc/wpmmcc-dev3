@@ -1176,7 +1176,9 @@ impl CommandBus {
         matches!(
             req,
             CommandRequest::FadeWorkspaceList
+                | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                 | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
                 | CommandRequest::FadeWorkspaceSwitch { .. }
                 | CommandRequest::FadeWorkspaceDisconnect { .. }
                 | CommandRequest::FadeRevocationSync { .. }
@@ -1987,13 +1989,31 @@ impl CommandBus {
                         }
                     }
                 }
+                let enriched_grants: BTreeMap<String, Value> = reg
+                    .member_grants
+                    .iter()
+                    .map(|(ws_id, grant)| {
+                        let mut val = serde_json::to_value(grant).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "effective_actions".to_string(),
+                                json!(Self::compute_effective_actions(grant)),
+                            );
+                        }
+                        (ws_id.clone(), val)
+                    })
+                    .collect();
                 Ok(json!({
                     "device_id": reg.device_id,
                     "active_workspace_id": reg.active_workspace_id,
                     "workspaces": reg.workspaces,
-                    "member_grants": reg.member_grants,
+                    "member_grants": enriched_grants,
                     "assets": assets,
                 }))
+            }
+
+            CommandRequest::FadeWorkspaceProbeOrgInfo { org_server_url } => {
+                self.probe_org_server_info(&org_server_url).await
             }
 
             CommandRequest::FadeWorkspaceConnectOrg {
@@ -2003,205 +2023,118 @@ impl CommandBus {
                 device_label,
                 request_offline_lease,
             } => {
-                let base = org_server_url.trim().trim_end_matches('/').to_string();
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(6))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                self.connect_org_workspace_inner(
+                    &mut reg,
+                    &org_server_url,
+                    &login_handle,
+                    &password,
+                    device_label,
+                    request_offline_lease,
+                )
+                .await
+            }
 
-                let login_resp = client
-                    .post(format!("{base}/v1/org/auth/login"))
-                    .json(&json!({
-                        "login_handle": login_handle.trim(),
-                        "password": password,
-                        "device_id": reg.device_id,
-                    }))
+            CommandRequest::FadeWorkspaceAcceptInviteAndConnect {
+                org_server_url,
+                invite_code,
+                login_handle,
+                display_name,
+                password,
+                device_label,
+                request_offline_lease,
+            } => {
+                let base = Self::normalize_org_server_url(&org_server_url)?;
+                let code = invite_code.trim();
+                if code.is_empty() {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        "邀请码不能为空",
+                        "请填写组织管理员发放的一次性邀请码。",
+                    ));
+                }
+                if password.len() < 8 {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        "新成员密码长度至少为 8 位",
+                        "请设置不少于 8 位的独立组织成员密码。",
+                    ));
+                }
+                let client = Self::build_org_http_client(&base, 8)?;
+                let mut accept_body = json!({
+                    "invite_code": code,
+                    "password": password,
+                });
+                if !login_handle.trim().is_empty() {
+                    accept_body["login_handle"] = json!(login_handle.trim());
+                }
+                if let Some(dn) = display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    accept_body["display_name"] = json!(dn);
+                }
+                let accept_resp = client
+                    .post(format!("{base}/v1/org/invitations/accept"))
+                    .json(&accept_body)
                     .send()
                     .await
                     .map_err(|e| {
                         fade_err(
                             ErrorCode::EnvUnavailable,
-                            format!("连接组织后台 `{base}` 失败: {e}"),
-                            "请确认组织后台地址可达。",
+                            format!("连接组织后台 `{base}` 接受邀请失败: {e}"),
+                            "请确认组织后台地址可达且网络畅通。",
                         )
                     })?;
-
-                let status = login_resp.status();
-                let body: Value = login_resp.json().await.unwrap_or_else(|_| json!({}));
-                if !status.is_success() {
+                let st = accept_resp.status();
+                let body: Value = accept_resp.json().await.unwrap_or_else(|_| json!({}));
+                if !st.is_success() {
+                    let srv_code = body.get("code").and_then(Value::as_str).unwrap_or("");
+                    let srv_msg = body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("接受组织邀请失败");
+                    let err_code = match st.as_u16() {
+                        400 => ErrorCode::InvalidParams,
+                        401 | 403 => ErrorCode::AuthScopeViolation,
+                        409 => ErrorCode::VersionConflict,
+                        404 => ErrorCode::ValidationFailed,
+                        _ => ErrorCode::EnvUnavailable,
+                    };
+                    let msg = if srv_code.is_empty() {
+                        srv_msg.to_string()
+                    } else {
+                        format!("{srv_code}: {srv_msg}")
+                    };
                     return Err(fade_err(
-                        ErrorCode::AuthScopeViolation,
-                        body.get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("组织独立成员登录失败")
-                            .to_string(),
-                        "官网购买者账号不可直接登录组织后台，请使用组织管理员创建的独立成员账号。",
+                        err_code,
+                        msg,
+                        "请核对一次性邀请码是否有效、未过期或未被使用。",
                     ));
                 }
-
-                let tok = body["access_token"].as_str().unwrap_or("").to_string();
-                let org_id = body["organization_id"].as_str().unwrap_or("").to_string();
-                let inst_id = body["org_instance_id"].as_str().unwrap_or("").to_string();
-                let org_name = body["organization_name"]
+                let accepted_handle = body["member"]["login_handle"]
                     .as_str()
-                    .unwrap_or("Organization")
-                    .to_string();
-                let org_pubkey = body["org_public_key_b64"].as_str().unwrap_or("").to_string();
-                let lic_state: FadeLicenseState =
-                    serde_json::from_value(body["license_state"].clone())
-                        .map_err(|_| fade_err(ErrorCode::AuthScopeViolation, "缺少有效的实例授权状态", ""))?;
-                let member: FadeOrgMemberGrant = serde_json::from_value(body["member"].clone())
-                    .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
-                let ws_id = FadeWorkspace::canonical_org_workspace_id(&inst_id, &org_id);
-                if body["ok"] != true || tok.trim().is_empty() || inst_id.trim().is_empty()
-                    || org_id.trim().is_empty() || member.member_id.trim().is_empty()
-                    || member.organization_id != org_id || member.org_instance_id != inst_id
-                    || member.status != "active" || org_pubkey.trim().is_empty()
-                    || reg.org_pubkeys.get(&ws_id).is_some_and(|key| key != &org_pubkey)
-                    || reg.member_grants.get(&ws_id).is_some_and(|old| old.member_id != member.member_id)
-                {
-                    return Err(fade_err(ErrorCode::AuthScopeViolation, "组织登录身份或已绑定的公钥不匹配", ""));
-                }
-                if reg.pending_revocations.contains_key(&ws_id) {
-                    return Err(fade_err(ErrorCode::AuthScopeViolation, "工作空间撤权未完成，禁止重新绑定", ""));
-                }
-
-                // Register device on org-server (`F02-05`)
-                let dev_resp = client
-                    .post(format!("{base}/v1/org/devices/register"))
-                    .bearer_auth(&tok)
-                    .json(&json!({
-                        "device_id": reg.device_id,
-                        "device_label": device_label.unwrap_or_else(|| "FADE Desktop Client".into()),
-                        "platform_os": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-                    }))
-                    .send()
-                    .await
-                    .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
-                if !dev_resp.status().is_success() {
-                    let err_b: Value = dev_resp.json().await.unwrap_or_else(|_| json!({}));
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| login_handle.trim());
+                if accepted_handle.is_empty() {
                     return Err(fade_err(
-                        ErrorCode::AuthScopeViolation,
-                        err_b["error"]
-                            .as_str()
-                            .unwrap_or("设备注册被组织后台拒绝")
-                            .to_string(),
-                        "请联系组织管理员检查设备授权或实例许可证状态。",
+                        ErrorCode::InvalidParams,
+                        "组织邀请接受后缺少成员登录账号",
+                        "请填写组织成员账号并重试。",
                     ));
                 }
-                let invalid_device = || fade_err(ErrorCode::AuthScopeViolation, "组织设备信息不完整", "");
-                let dev_json: Value = dev_resp.json().await.map_err(|_| invalid_device())?;
-                let dev_rec: FadeDeviceRecord =
-                    serde_json::from_value(dev_json["device"].clone()).map_err(|_| invalid_device())?;
-                if dev_rec.device_id != reg.device_id || dev_rec.member_id != member.member_id
-                    || dev_rec.organization_id != org_id || dev_rec.status != "active"
-                    || dev_json["ok"] != true
-                {
-                    return Err(invalid_device());
-                }
-
-                reg.offline_leases.remove(&ws_id);
-                let mut lease_exp: Option<String> = None;
-                let mut offline_ok = false;
-                if request_offline_lease.unwrap_or(true)
-                    && let Ok(l_resp) = client
-                        .post(format!("{base}/v1/org/offline-leases/issue"))
-                        .bearer_auth(&tok)
-                        .json(&json!({ "device_id": reg.device_id }))
-                        .send()
-                        .await
-                    && l_resp.status().is_success()
-                    && let Ok(l_val) = l_resp.json::<Value>().await
-                    && let Ok(lease) =
-                        serde_json::from_value::<SignedOrgOfflineLease>(l_val["offline_lease"].clone())
-                    && dev_rec.offline_lease_allowed
-                    && lease.verify_active_at(&org_pubkey, &ws_id, &member.member_id, &reg.device_id,
-                        &Utc::now().to_rfc3339()).is_ok()
-                {
-                    lease_exp = Some(lease.payload.expires_at.clone());
-                    offline_ok = true;
-                    reg.offline_leases.insert(ws_id.clone(), lease);
-                }
-
-                let ws = FadeWorkspace {
-                    workspace_id: ws_id.clone(),
-                    workspace_type: FadeWorkspaceType::Organization,
-                    display_name: org_name,
-                    organization_id: Some(org_id),
-                    org_instance_id: Some(inst_id),
-                    org_server_url: Some(base),
-                    department_id: member.department_id.clone(),
-                    active_member_id: Some(member.member_id.clone()),
-                    active_member_login: Some(member.login_handle.clone()),
-                    active_role: Some(member.role),
-                    device_id: reg.device_id.clone(),
-                    connection_state: FadeConnectionState::ActiveOnline,
-                    license_state: lic_state,
-                    offline_allowed: offline_ok,
-                    offline_lease_expires_at: lease_exp,
-                    policy_version: reg.workspaces.iter().find(|w| w.workspace_id == ws_id)
-                        .map_or(0, |w| w.policy_version),
-                    updated_at: Utc::now().to_rfc3339(),
-                };
-
-                reg.workspaces.retain(|w| w.workspace_id != ws_id);
-                reg.workspaces.push(ws.clone());
-                reg.org_tokens.insert(ws_id.clone(), tok);
-                reg.org_pubkeys.insert(ws_id.clone(), org_pubkey);
-                reg.member_grants.insert(ws_id.clone(), member);
-                reg.device_records.insert(ws_id.clone(), dev_rec);
-                reg.active_workspace_id = ws_id.clone();
-                let status = self.sync_org_workspace(&mut reg, &ws_id, None).await?;
-                if status["revoked"] == true || !matches!(reg.workspaces.last().map(|w| w.connection_state),
-                    Some(FadeConnectionState::ActiveOnline | FadeConnectionState::OfflineLeaseValid))
-                {
-                    return Err(fade_err(ErrorCode::AuthScopeViolation, "组织登录后未通过权限复核", ""));
-                }
-
-                // Sync authorized org projects metadata into this workspace partition
-                let mut part = self.load_workspace_partition(&ws_id)?;
-                if let Some(org_url) = ws.org_server_url.as_ref()
-                    && let Some(t) = reg.org_tokens.get(&ws_id)
-                    && let Ok(p_resp) = client
-                        .get(format!("{}/v1/org/projects", org_url))
-                        .bearer_auth(t)
-                        .send()
-                        .await
-                    && p_resp.status().is_success()
-                    && let Ok(p_val) = p_resp.json::<Value>().await
-                    && let Some(arr) = p_val["projects"].as_array()
-                {
-                    for item in arr {
-                        if let Ok(env) = serde_json::from_value::<FadeAssetEnvelope>(item.clone())
-                            && env.workspace_id == ws_id && env.organization_id == ws.organization_id
-                            && env.workspace_type == FadeWorkspaceType::Organization
-                            && env.asset_type == FadeAssetType::Project
-                            && Path::new(&env.asset_id).file_name() == Some(std::ffi::OsStr::new(&env.asset_id))
-                            && !part
-                                .projects
-                                .iter()
-                                .any(|p| p.envelope.asset_id == env.asset_id)
-                        {
-                            let pdir = self
-                                .fade_workspace_dir(&ws_id)
-                                .join("projects")
-                                .join(&env.asset_id);
-                            if !env.remote_only {
-                                fs::create_dir_all(&pdir).map_err(|_| fade_err(ErrorCode::InternalError, "无法建立组织项目目录", ""))?;
-                            }
-                            part.projects.push(FadeProjectRecord {
-                                envelope: env,
-                                project_dir: pdir.to_string_lossy().to_string(),
-                                source_app_id: None,
-                                source_version: None,
-                            });
-                        }
-                    }
-                    self.save_workspace_partition(&ws_id, &part)?;
-                }
-
-                Ok(json!({ "workspace": status["workspace"] }))
+                let connected = self
+                    .connect_org_workspace_inner(
+                        &mut reg,
+                        &base,
+                        accepted_handle,
+                        &password,
+                        device_label,
+                        request_offline_lease,
+                    )
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "member": body["member"],
+                    "workspace": connected["workspace"],
+                }))
             }
 
             CommandRequest::FadeWorkspaceSwitch { workspace_id } => {
@@ -4526,7 +4459,7 @@ impl CommandBus {
                 version,
                 resource_kind,
                 summary,
-                cloud_api_url,
+                cloud_api_url: _,
             } => {
                 // `B03` & `README.md` §4: Personal workspace strictly does NOT provide custom private template authoring/publishing!
                 if workspace_id.trim() == PERSONAL_WORKSPACE_ID {
@@ -4536,9 +4469,12 @@ impl CommandBus {
                         "请连接并切换至具备模板权限的组织工作空间。",
                     ));
                 }
+                // User Decision D3 (T09): Permanently disable org-to-official online public template submission!
+                if action.trim() == "submit_public_package" {
+                    return Self::fade_org_template_submit_public();
+                }
                 let needed = match action.trim() {
                     "approve_internal" => FadeAction::TemplateApproveInternal,
-                    "submit_public_package" => FadeAction::TemplateSubmitPublic,
                     _ => FadeAction::TemplateAuthorInternal,
                 };
                 let ws =
@@ -4551,7 +4487,7 @@ impl CommandBus {
                     .get(&ws.workspace_id)
                     .cloned()
                     .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
-                let client = reqwest::Client::new();
+                let client = Self::build_org_http_client(&url, 15)?;
 
                 match action.trim() {
                     "create" | "update_version" => {
@@ -4602,70 +4538,6 @@ impl CommandBus {
                         }
                         Ok(v)
                     }
-                    "submit_public_package" => {
-                        let tid = template_id
-                            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少 template_id", ""))?;
-                        let bundle_resp = client
-                            .post(format!(
-                                "{}/v1/org/templates/{tid}/public-bundle",
-                                url.trim_end_matches('/')
-                            ))
-                            .bearer_auth(&tok)
-                            .send()
-                            .await
-                            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
-                        let st = bundle_resp.status();
-                        let bundle_val: Value = bundle_resp.json().await.unwrap_or_else(|_| json!({}));
-                        if !st.is_success() {
-                            return Err(fade_err(
-                                ErrorCode::AuthScopeViolation,
-                                bundle_val["error"]
-                                    .as_str()
-                                    .unwrap_or("导出公开审批包失败")
-                                    .to_string(),
-                                "",
-                            ));
-                        }
-                        if let Some(cloud_base) = cloud_api_url.filter(|s| !s.trim().is_empty()) {
-                            let c_resp = client
-                                .post(format!(
-                                    "{}/v1/org-templates/public-submissions",
-                                    cloud_base.trim_end_matches('/')
-                                ))
-                                .json(&json!({
-                                    "public_submission_bundle": bundle_val["public_submission_bundle"],
-                                    "org_approval_signature_b64": bundle_val["org_approval_signature_b64"],
-                                    "org_public_key_b64": bundle_val["org_public_key_b64"],
-                                }))
-                                .send()
-                                .await
-                                .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
-                            if !c_resp.status().is_success() {
-                                return Err(fade_err(
-                                    if c_resp.status().is_server_error() {
-                                        ErrorCode::EnvUnavailable
-                                    } else {
-                                        ErrorCode::AuthScopeViolation
-                                    },
-                                    format!("官网未受理投稿（HTTP {}）", c_resp.status().as_u16()),
-                                    "",
-                                ));
-                            }
-                            let c_val: Value = c_resp.json().await.map_err(|_| {
-                                fade_err(ErrorCode::EnvUnavailable, "官网投稿响应无效", "")
-                            })?;
-                            if c_val["ok"] != true || c_val["status"] != "pending_review"
-                                || !c_val["submission_id"].as_str().is_some_and(|id| !id.trim().is_empty())
-                            {
-                                return Err(fade_err(ErrorCode::EnvUnavailable, "官网未确认投稿单", ""));
-                            }
-                            return Ok(json!({
-                                "org_bundle": bundle_val,
-                                "cloud_submission": c_val,
-                            }));
-                        }
-                        Ok(bundle_val)
-                    }
                     other => Err(fade_err(
                         ErrorCode::InvalidParams,
                         format!("不支持的组织模板操作: {other}"),
@@ -4677,8 +4549,23 @@ impl CommandBus {
             CommandRequest::OrgTemplateSubmit { req } => {
                 self.handle_org_template_submit(&reg, caller, &req).await
             }
-            CommandRequest::OrgTemplateReview { req } => {
-                self.handle_org_template_review(&reg, caller, &req).await
+            CommandRequest::OrgTemplateReview {
+                req,
+                decision,
+                expected_version,
+                expected_sha256,
+                allow_scope_escalation,
+            } => {
+                self.handle_org_template_review(
+                    &reg,
+                    caller,
+                    &req,
+                    decision.as_deref(),
+                    expected_version.as_deref(),
+                    expected_sha256.as_deref(),
+                    allow_scope_escalation,
+                )
+                .await
             }
             CommandRequest::OrgTemplatePolicyUpdate {
                 workspace_id,
@@ -5268,11 +5155,432 @@ impl CommandBus {
         }))
     }
 
+    /// User Decision D3 (`T09`): Org-to-official online public template submission is permanently disabled.
+    fn fade_org_template_submit_public() -> Result<Value, CommandError> {
+        Err(fade_err(
+            ErrorCode::AuthScopeViolation,
+            "410 ORG_PUBLIC_SUBMISSION_DISABLED: 组织私有模板已禁用向官网联网公开投稿（D3 边界策略）",
+            "组织私有模板仅限本组织内部使用；如需向官方目录贡献，请人工导出脱敏独立副本并在官方审核渠道单独提交。",
+        ))
+    }
+
+    fn compute_effective_actions(grant: &FadeOrgMemberGrant) -> Vec<FadeAction> {
+        const ALL_ACTIONS: &[FadeAction] = &[
+            FadeAction::ProjectCreate,
+            FadeAction::ProjectReadMeta,
+            FadeAction::ProjectSourceRead,
+            FadeAction::ProjectDevWrite,
+            FadeAction::ProjectTestPreview,
+            FadeAction::ProjectExport,
+            FadeAction::LocalRuntimeExec,
+            FadeAction::RemoteDeployStaging,
+            FadeAction::RemoteDeployProd,
+            FadeAction::HostManage,
+            FadeAction::AppOperate,
+            FadeAction::TemplateUsePublic,
+            FadeAction::TemplateUseOrgPrivate,
+            FadeAction::TemplateAuthorInternal,
+            FadeAction::TemplateApproveInternal,
+            FadeAction::TemplateSubmitPublic,
+            FadeAction::AgentUse,
+            FadeAction::AgentExtensionInstall,
+            FadeAction::BackupCreate,
+            FadeAction::BackupRestore,
+            FadeAction::MemberAndDeviceManage,
+            FadeAction::PolicyConfigure,
+            FadeAction::LicenseRenew,
+            FadeAction::RevokeMemberOrDevice,
+            FadeAction::AuditRead,
+            FadeAction::BastionUse,
+            FadeAction::McpGatewayUse,
+            FadeAction::WorkflowManage,
+            FadeAction::WorkflowRun,
+            FadeAction::TunnelManage,
+            FadeAction::GitManage,
+        ];
+        ALL_ACTIONS
+            .iter()
+            .copied()
+            .filter(|a| grant.has_action(*a))
+            .collect()
+    }
+
+    fn normalize_org_server_url(raw: &str) -> Result<String, CommandError> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+        {
+            return Err(fade_err(
+                ErrorCode::InvalidParams,
+                "组织后台地址格式无效（须以 http:// 或 https:// 开头）",
+                "请输入组织管理员提供的组织后台地址（例如 https://org.example.com）。",
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn build_org_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, CommandError> {
+        let lower = base_url.to_ascii_lowercase();
+        let is_loopback = lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("https://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("https://localhost")
+            || lower.starts_with("http://[::1]")
+            || lower.starts_with("https://[::1]");
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none());
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        builder
+            .build()
+            .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))
+    }
+
+    async fn probe_org_server_info(&self, org_server_url: &str) -> Result<Value, CommandError> {
+        let base = Self::normalize_org_server_url(org_server_url)?;
+        let client = Self::build_org_http_client(&base, 6)?;
+        let resp = client
+            .get(format!("{base}/v1/org/info"))
+            .send()
+            .await
+            .map_err(|e| {
+                fade_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("探测组织后台 `{base}` 身份信息失败: {e}"),
+                    "请检查组织后台地址是否可达，或联系组织管理员确认节点状态。",
+                )
+            })?;
+        let st = resp.status();
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !st.is_success() {
+            return Err(fade_err(
+                ErrorCode::EnvUnavailable,
+                body.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("无法读取组织节点身份信息")
+                    .to_string(),
+                "请确认地址指向有效的 wpmmcc 独立组织后台。",
+            ));
+        }
+        let org_instance_id = body
+            .get("org_instance_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let public_key_b64 = body
+            .get("org_public_key_b64")
+            .or_else(|| body.get("public_key_b64"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if org_instance_id.is_empty() || public_key_b64.is_empty() {
+            return Err(fade_err(
+                ErrorCode::ValidationFailed,
+                "目标节点未返回有效的组织实例标识或公钥，已拒绝信任",
+                "请核对地址是否为独立组织后台（org-server）。",
+            ));
+        }
+        let organization_id = body
+            .get("organization_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let organization_name = body
+            .get("organization_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let initialized = body
+            .get("initialized")
+            .and_then(Value::as_bool)
+            .unwrap_or(organization_id.is_some());
+        let license_state = body
+            .get("license_state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let license_active = body
+            .get("license_active")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| matches!(license_state.as_str(), "active" | "cloud_unreachable_grace"));
+        let fp_hex = sha256_bytes(public_key_b64.as_bytes());
+        let public_key_fingerprint = format!("sha256:{}", &fp_hex[..16]);
+
+        Ok(json!({
+            "ok": true,
+            "org_server_url": base,
+            "organization_id": organization_id,
+            "organization_name": organization_name,
+            "org_instance_id": org_instance_id,
+            "public_key_b64": public_key_b64,
+            "public_key_fingerprint": public_key_fingerprint,
+            "initialized": initialized,
+            "license_state": license_state,
+            "license_active": license_active,
+        }))
+    }
+
+    async fn connect_org_workspace_inner(
+        &self,
+        reg: &mut PersistedFadeRegistry,
+        org_server_url: &str,
+        login_handle: &str,
+        password: &str,
+        device_label: Option<String>,
+        request_offline_lease: Option<bool>,
+    ) -> Result<Value, CommandError> {
+        let base = Self::normalize_org_server_url(org_server_url)?;
+        let client = Self::build_org_http_client(&base, 6)?;
+
+        let login_resp = client
+            .post(format!("{base}/v1/org/auth/login"))
+            .json(&json!({
+                "login_handle": login_handle.trim(),
+                "password": password,
+                "device_id": reg.device_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                fade_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("连接组织后台 `{base}` 失败: {e}"),
+                    "请确认组织后台地址可达。",
+                )
+            })?;
+
+        let status = login_resp.status();
+        let body: Value = login_resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                body.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("组织独立成员登录失败")
+                    .to_string(),
+                "官网购买者账号不可直接登录组织后台，请使用组织管理员创建的独立成员账号。",
+            ));
+        }
+
+        let tok = body["access_token"].as_str().unwrap_or("").to_string();
+        let org_id = body["organization_id"].as_str().unwrap_or("").to_string();
+        let inst_id = body["org_instance_id"].as_str().unwrap_or("").to_string();
+        let org_name = body["organization_name"]
+            .as_str()
+            .unwrap_or("Organization")
+            .to_string();
+        let org_pubkey = body["org_public_key_b64"].as_str().unwrap_or("").to_string();
+        let lic_state: FadeLicenseState =
+            serde_json::from_value(body["license_state"].clone())
+                .map_err(|_| fade_err(ErrorCode::AuthScopeViolation, "缺少有效的实例授权状态", ""))?;
+        let member: FadeOrgMemberGrant = serde_json::from_value(body["member"].clone())
+            .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+        let ws_id = FadeWorkspace::canonical_org_workspace_id(&inst_id, &org_id);
+        if body["ok"] != true
+            || tok.trim().is_empty()
+            || inst_id.trim().is_empty()
+            || org_id.trim().is_empty()
+            || member.member_id.trim().is_empty()
+            || member.organization_id != org_id
+            || member.org_instance_id != inst_id
+            || member.status != "active"
+            || org_pubkey.trim().is_empty()
+            || reg.org_pubkeys.get(&ws_id).is_some_and(|key| key != &org_pubkey)
+            || reg
+                .member_grants
+                .get(&ws_id)
+                .is_some_and(|old| old.member_id != member.member_id)
+        {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "组织登录身份或已绑定的公钥不匹配",
+                "",
+            ));
+        }
+        if reg.pending_revocations.contains_key(&ws_id) {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "工作空间撤权未完成，禁止重新绑定",
+                "",
+            ));
+        }
+
+        // Register device on org-server (`F02-05`)
+        let dev_resp = client
+            .post(format!("{base}/v1/org/devices/register"))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "device_id": reg.device_id,
+                "device_label": device_label.unwrap_or_else(|| "FADE Desktop Client".into()),
+                "platform_os": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            }))
+            .send()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+        if !dev_resp.status().is_success() {
+            let err_b: Value = dev_resp.json().await.unwrap_or_else(|_| json!({}));
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                err_b["error"]
+                    .as_str()
+                    .unwrap_or("设备注册被组织后台拒绝")
+                    .to_string(),
+                "请联系组织管理员检查设备授权或实例许可证状态。",
+            ));
+        }
+        let invalid_device =
+            || fade_err(ErrorCode::AuthScopeViolation, "组织设备信息不完整", "");
+        let dev_json: Value = dev_resp.json().await.map_err(|_| invalid_device())?;
+        let dev_rec: FadeDeviceRecord =
+            serde_json::from_value(dev_json["device"].clone()).map_err(|_| invalid_device())?;
+        if dev_rec.device_id != reg.device_id
+            || dev_rec.member_id != member.member_id
+            || dev_rec.organization_id != org_id
+            || dev_rec.status != "active"
+            || dev_json["ok"] != true
+        {
+            return Err(invalid_device());
+        }
+
+        reg.offline_leases.remove(&ws_id);
+        let mut lease_exp: Option<String> = None;
+        let mut offline_ok = false;
+        if request_offline_lease.unwrap_or(true)
+            && let Ok(l_resp) = client
+                .post(format!("{base}/v1/org/offline-leases/issue"))
+                .bearer_auth(&tok)
+                .json(&json!({ "device_id": reg.device_id }))
+                .send()
+                .await
+            && l_resp.status().is_success()
+            && let Ok(l_val) = l_resp.json::<Value>().await
+            && let Ok(lease) =
+                serde_json::from_value::<SignedOrgOfflineLease>(l_val["offline_lease"].clone())
+            && dev_rec.offline_lease_allowed
+            && lease
+                .verify_active_at(
+                    &org_pubkey,
+                    &ws_id,
+                    &member.member_id,
+                    &reg.device_id,
+                    &Utc::now().to_rfc3339(),
+                )
+                .is_ok()
+        {
+            lease_exp = Some(lease.payload.expires_at.clone());
+            offline_ok = true;
+            reg.offline_leases.insert(ws_id.clone(), lease);
+        }
+
+        let ws = FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: org_name,
+            organization_id: Some(org_id),
+            org_instance_id: Some(inst_id),
+            org_server_url: Some(base),
+            department_id: member.department_id.clone(),
+            active_member_id: Some(member.member_id.clone()),
+            active_member_login: Some(member.login_handle.clone()),
+            active_role: Some(member.role),
+            device_id: reg.device_id.clone(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: lic_state,
+            offline_allowed: offline_ok,
+            offline_lease_expires_at: lease_exp,
+            policy_version: reg
+                .workspaces
+                .iter()
+                .find(|w| w.workspace_id == ws_id)
+                .map_or(0, |w| w.policy_version),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        reg.workspaces.retain(|w| w.workspace_id != ws_id);
+        reg.workspaces.push(ws.clone());
+        reg.org_tokens.insert(ws_id.clone(), tok);
+        reg.org_pubkeys.insert(ws_id.clone(), org_pubkey);
+        reg.member_grants.insert(ws_id.clone(), member);
+        reg.device_records.insert(ws_id.clone(), dev_rec);
+        reg.active_workspace_id = ws_id.clone();
+        let status = self.sync_org_workspace(reg, &ws_id, None).await?;
+        if status["revoked"] == true
+            || !matches!(
+                reg.workspaces.last().map(|w| w.connection_state),
+                Some(FadeConnectionState::ActiveOnline | FadeConnectionState::OfflineLeaseValid)
+            )
+        {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "组织登录后未通过权限复核",
+                "",
+            ));
+        }
+
+        // Sync authorized org projects metadata into this workspace partition
+        let mut part = self.load_workspace_partition(&ws_id)?;
+        if let Some(org_url) = ws.org_server_url.as_ref()
+            && let Some(t) = reg.org_tokens.get(&ws_id)
+            && let Ok(p_resp) = client
+                .get(format!("{}/v1/org/projects", org_url))
+                .bearer_auth(t)
+                .send()
+                .await
+            && p_resp.status().is_success()
+            && let Ok(p_val) = p_resp.json::<Value>().await
+            && let Some(arr) = p_val["projects"].as_array()
+        {
+            for item in arr {
+                if let Ok(env) = serde_json::from_value::<FadeAssetEnvelope>(item.clone())
+                    && env.workspace_id == ws_id
+                    && env.organization_id == ws.organization_id
+                    && env.workspace_type == FadeWorkspaceType::Organization
+                    && env.asset_type == FadeAssetType::Project
+                    && Path::new(&env.asset_id).file_name()
+                        == Some(std::ffi::OsStr::new(&env.asset_id))
+                    && !part
+                        .projects
+                        .iter()
+                        .any(|p| p.envelope.asset_id == env.asset_id)
+                {
+                    let pdir = self
+                        .fade_workspace_dir(&ws_id)
+                        .join("projects")
+                        .join(&env.asset_id);
+                    if !env.remote_only {
+                        fs::create_dir_all(&pdir).map_err(|_| {
+                            fade_err(ErrorCode::InternalError, "无法建立组织项目目录", "")
+                        })?;
+                    }
+                    part.projects.push(FadeProjectRecord {
+                        envelope: env,
+                        project_dir: pdir.to_string_lossy().to_string(),
+                        source_app_id: None,
+                        source_version: None,
+                    });
+                }
+            }
+            self.save_workspace_partition(&ws_id, &part)?;
+        }
+
+        Ok(json!({ "workspace": status["workspace"] }))
+    }
+
     async fn handle_org_template_review(
         &self,
         reg: &PersistedFadeRegistry,
         caller: &CallerContext,
         req: &OrgTemplateReviewReq,
+        decision: Option<&str>,
+        expected_version: Option<&str>,
+        expected_sha256: Option<&str>,
+        allow_scope_escalation: bool,
     ) -> Result<Value, CommandError> {
         if req.workspace_id.trim() == PERSONAL_WORKSPACE_ID {
             return Err(fade_err(
@@ -5302,45 +5610,128 @@ impl CommandBus {
             return Err(fade_err(ErrorCode::InvalidParams, "缺少 template_id", ""));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+        let effective_decision = match decision.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "approve" | "approved" => {
+                    if !req.approved {
+                        return Err(fade_err(
+                            ErrorCode::InvalidParams,
+                            "decision 与 approved 参数冲突",
+                            "",
+                        ));
+                    }
+                    "approve"
+                }
+                "reject" | "rejected" => {
+                    if req.approved {
+                        return Err(fade_err(
+                            ErrorCode::InvalidParams,
+                            "decision 与 approved 参数冲突",
+                            "",
+                        ));
+                    }
+                    "reject"
+                }
+                other => {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        format!("不支持的审核决策 `{other}`（仅支持 approve / reject）"),
+                        "",
+                    ));
+                }
+            },
+            None => {
+                if req.approved {
+                    "approve"
+                } else {
+                    "reject"
+                }
+            }
+        };
+
+        let client = Self::build_org_http_client(&org_url, 20)?;
 
         let review_url = format!(
             "{}/v1/org/templates/{tid}/review",
             org_url.trim_end_matches('/')
         );
+        let mut payload = serde_json::Map::new();
+        payload.insert("approved".to_string(), json!(req.approved));
+        payload.insert("decision".to_string(), json!(effective_decision));
+        payload.insert("review_note".to_string(), json!(req.review_note));
+        payload.insert(
+            "allow_scope_escalation".to_string(),
+            json!(allow_scope_escalation),
+        );
+        if let Some(ev) = expected_version.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("expected_version".to_string(), json!(ev));
+        }
+        if let Some(es) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("expected_sha256".to_string(), json!(es));
+        }
+        // T03 audience preservation: ONLY send visibility_mode / audience IDs when explicitly overriding;
+        // when `visibility_mode` is None, omit empty arrays so org-server preserves the original row's audience!
+        if let Some(vm) = req
+            .visibility_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload.insert("visibility_mode".to_string(), json!(vm));
+            if vm == "departments" || !req.visible_department_ids.is_empty() {
+                payload.insert(
+                    "visible_department_ids".to_string(),
+                    json!(req.visible_department_ids),
+                );
+            }
+            if vm == "members" || !req.visible_member_ids.is_empty() {
+                payload.insert(
+                    "visible_member_ids".to_string(),
+                    json!(req.visible_member_ids),
+                );
+            }
+        } else {
+            if !req.visible_department_ids.is_empty() {
+                payload.insert(
+                    "visible_department_ids".to_string(),
+                    json!(req.visible_department_ids),
+                );
+            }
+            if !req.visible_member_ids.is_empty() {
+                payload.insert(
+                    "visible_member_ids".to_string(),
+                    json!(req.visible_member_ids),
+                );
+            }
+        }
+
         let resp = client
             .post(&review_url)
             .bearer_auth(&tok)
-            .json(&json!({
-                "approved": req.approved,
-                "review_note": req.review_note,
-                "visibility_mode": req.visibility_mode,
-                "visible_department_ids": req.visible_department_ids,
-                "visible_member_ids": req.visible_member_ids,
-            }))
+            .json(&Value::Object(payload))
             .send()
             .await
             .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("组织模板审核请求失败: {e}"), ""))?;
         let st = resp.status();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         if !st.is_success() {
-            let code = if st.as_u16() == 400 {
-                ErrorCode::ValidationFailed
-            } else if st.as_u16() == 401 || st.as_u16() == 403 {
-                ErrorCode::AuthScopeViolation
-            } else {
-                ErrorCode::EnvUnavailable
+            let code = match st.as_u16() {
+                400 => ErrorCode::ValidationFailed,
+                401 | 403 => ErrorCode::AuthScopeViolation,
+                409 => ErrorCode::VersionConflict,
+                _ => ErrorCode::EnvUnavailable,
             };
-            return Err(fade_err(
-                code,
-                val["error"].as_str().unwrap_or("组织模板审核失败").to_string(),
-                "",
-            ));
+            let srv_code = val.get("code").and_then(Value::as_str).unwrap_or("");
+            let srv_err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("组织模板审核失败");
+            let msg = if srv_code.is_empty() {
+                srv_err.to_string()
+            } else {
+                format!("{srv_code}: {srv_err}")
+            };
+            return Err(fade_err(code, msg, ""));
         }
         let tpl = if val["template"].is_object() {
             val["template"].clone()
@@ -8347,6 +8738,10 @@ mod tests {
                         visible_department_ids: vec![],
                         visible_member_ids: vec![],
                     },
+                    decision: Some("approve".into()),
+                    expected_version: Some("1.0.0".into()),
+                    expected_sha256: Some(expected_sha.clone()),
+                    allow_scope_escalation: false,
                 },
             )
             .await;
@@ -8388,6 +8783,283 @@ mod tests {
         let tpls = cdata["templates"].as_array().unwrap();
         assert!(tpls.iter().any(|t| t["entry"]["template_id"] == "tpl_org_2d" && t["source_scope"] == "this_org"));
         assert!(tpls.iter().any(|t| t["entry"]["catalog_scope"] == "public_official" && t["source_scope"] == "official"));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn phase3_batch3_org_probe_invite_review_and_d3_disabled() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("p3b3_org_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &base,
+            Some("p3b3_org"),
+        ));
+        let bus_device_id = bus.load_fade_registry().unwrap().device_id;
+        let captured_review = Arc::new(std::sync::Mutex::new(Value::Null));
+        let cap_rev = Arc::clone(&captured_review);
+        let now = Utc::now().to_rfc3339();
+        let member_grant = FadeOrgMemberGrant {
+            member_id: "mem_invited_1".into(),
+            org_instance_id: "inst_b3_demo".into(),
+            organization_id: "org_b3_demo".into(),
+            login_handle: "invited_dev".into(),
+            display_name: "Invited Dev".into(),
+            department_id: Some("dept_eng".into()),
+            role: FadeOrgRole::Admin,
+            status: "active".into(),
+            extra_actions: vec![FadeAction::TemplateAuthorInternal],
+            denied_actions: vec![],
+            granted_project_ids: vec![],
+            export_authorized_project_ids: vec![],
+            granted_host_ids: vec![],
+            granted_app_ids: vec![],
+            authorized_device_ids: vec![bus_device_id.clone()],
+            policy_version: 2,
+            updated_at: now.clone(),
+        };
+        let member_for_accept = member_grant.clone();
+        let member_for_login = member_grant.clone();
+        let member_for_me = member_grant.clone();
+        let dev_id_for_reg = bus_device_id.clone();
+        let dev_id_for_me = bus_device_id.clone();
+        let now_for_dev = now.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/org/info",
+                get(|| async {
+                    axum::Json(json!({
+                        "ok": true,
+                        "service": "wpmmcc-org-server",
+                        "org_instance_id": "inst_b3_demo",
+                        "initialized": true,
+                        "organization_id": "org_b3_demo",
+                        "organization_name": "Acme Independent Org",
+                        "org_public_key_b64": "bW9ja19vcmdfcHVibGljX2tleV9iNjQ=",
+                        "license_state": "active",
+                    }))
+                }),
+            )
+            .route(
+                "/v1/org/invitations/accept",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let m = member_for_accept.clone();
+                    async move {
+                        assert_eq!(body["invite_code"], "inv_sample_code_123");
+                        axum::Json(json!({ "ok": true, "member": m }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/org/auth/login",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let m = member_for_login.clone();
+                    async move {
+                        assert_eq!(body["login_handle"], "invited_dev");
+                        axum::Json(json!({
+                            "ok": true,
+                            "access_token": "tok_b3_session",
+                            "organization_id": "org_b3_demo",
+                            "org_instance_id": "inst_b3_demo",
+                            "organization_name": "Acme Independent Org",
+                            "org_public_key_b64": "bW9ja19vcmdfcHVibGljX2tleV9iNjQ=",
+                            "license_state": "active",
+                            "member": m,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/org/devices/register",
+                post(move || {
+                    let did = dev_id_for_reg.clone();
+                    let ts = now_for_dev.clone();
+                    async move {
+                        axum::Json(json!({
+                            "ok": true,
+                            "device": {
+                                "device_id": did,
+                                "organization_id": "org_b3_demo",
+                                "member_id": "mem_invited_1",
+                                "device_label": "Desktop",
+                                "platform_os": "macos-aarch64",
+                                "status": "active",
+                                "local_exec_authorized": true,
+                                "offline_lease_allowed": false,
+                                "offline_lease_ttl_hours": 24,
+                                "last_seen_at": ts,
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/org/revocations/poll",
+                get(|| async { axum::Json(json!({ "ok": true, "revocations": [] })) }),
+            )
+            .route(
+                "/v1/org/auth/me",
+                get(move || {
+                    let m = member_for_me.clone();
+                    let did = dev_id_for_me.clone();
+                    async move {
+                        axum::Json(json!({
+                            "ok": true,
+                            "org_instance_id": "inst_b3_demo",
+                            "organization_id": "org_b3_demo",
+                            "device_id": did,
+                            "member": m,
+                            "license_state": "active",
+                            "offline_allowed": false,
+                            "policy_version": 2,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/org/projects",
+                get(|| async { axum::Json(json!({ "ok": true, "projects": [] })) }),
+            )
+            .route(
+                "/v1/org/templates/{id}/review",
+                post(move |AxumPath(id): AxumPath<String>, axum::Json(body): axum::Json<Value>| {
+                    let cap = Arc::clone(&cap_rev);
+                    async move {
+                        *cap.lock().unwrap() = body.clone();
+                        axum::Json(json!({
+                            "ok": true,
+                            "template_id": id,
+                            "approved_internal": body["approved"],
+                            "review_status": "approved",
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let org_url = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. U14 Probe Org Info
+        let probe = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeWorkspaceProbeOrgInfo {
+                    org_server_url: org_url.clone(),
+                },
+            )
+            .await;
+        assert!(probe.ok, "{:?}", probe.error);
+        let pdata = probe.data.unwrap();
+        assert_eq!(pdata["organization_name"], "Acme Independent Org");
+        assert_eq!(pdata["org_instance_id"], "inst_b3_demo");
+        assert_eq!(pdata["initialized"], true);
+        assert_eq!(pdata["license_active"], true);
+        assert!(pdata["public_key_fingerprint"].as_str().unwrap().starts_with("sha256:"));
+
+        // 2. U14 Accept Invite & Connect in one step
+        let accepted = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeWorkspaceAcceptInviteAndConnect {
+                    org_server_url: org_url.clone(),
+                    invite_code: "inv_sample_code_123".into(),
+                    login_handle: "invited_dev".into(),
+                    display_name: Some("Invited Dev".into()),
+                    password: "sample-invite-value".into(),
+                    device_label: Some("Desktop".into()),
+                    request_offline_lease: Some(false),
+                },
+            )
+            .await;
+        assert!(accepted.ok, "{:?}", accepted.error);
+        let ws_id = accepted.data.unwrap()["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. O03 FadeWorkspaceList exposes computed effective_actions on member_grants
+        let listed = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::FadeWorkspaceList)
+            .await;
+        assert!(listed.ok);
+        let eff = listed.data.unwrap()["member_grants"][&ws_id]["effective_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert!(eff.contains(&"template_approve_internal".to_string()));
+        assert!(eff.contains(&"template_author_internal".to_string()));
+        assert!(!eff.contains(&"backup_create".to_string()));
+
+        // 4. D3/T09 submit_public_package is disabled with 410 ORG_PUBLIC_SUBMISSION_DISABLED
+        let pub_sub = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeOrgTemplateManage {
+                    workspace_id: ws_id.clone(),
+                    action: "submit_public_package".into(),
+                    template_id: Some("tpl_1".into()),
+                    name: None,
+                    version: None,
+                    resource_kind: None,
+                    summary: None,
+                    cloud_api_url: Some("https://api.example.com".into()),
+                },
+            )
+            .await;
+        assert!(!pub_sub.ok);
+        let pub_err = pub_sub.error.unwrap().message;
+        assert!(pub_err.contains("410") && pub_err.contains("ORG_PUBLIC_SUBMISSION_DISABLED"));
+
+        // 5. T02/T03 OrgTemplateReview passes expected_version/expected_sha256/decision and preserves audience when visibility_mode is None
+        let rev = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OrgTemplateReview {
+                    req: OrgTemplateReviewReq {
+                        workspace_id: ws_id,
+                        template_id: "tpl_preserve".into(),
+                        approved: true,
+                        review_note: Some("checked".into()),
+                        visibility_mode: None,
+                        visible_department_ids: vec![],
+                        visible_member_ids: vec![],
+                    },
+                    decision: Some("approve".into()),
+                    expected_version: Some("2.1.0".into()),
+                    expected_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    allow_scope_escalation: false,
+                },
+            )
+            .await;
+        assert!(rev.ok, "{:?}", rev.error);
+        let sent = captured_review.lock().unwrap().clone();
+        assert_eq!(sent["decision"], "approve");
+        assert_eq!(sent["expected_version"], "2.1.0");
+        assert_eq!(sent["expected_sha256"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(sent["allow_scope_escalation"], false);
+        assert!(sent.get("visibility_mode").is_none(), "must preserve original audience");
+        assert!(sent.get("visible_department_ids").is_none(), "must not overwrite with empty array");
+        assert!(sent.get("visible_member_ids").is_none(), "must not overwrite with empty array");
 
         let _ = fs::remove_dir_all(base);
     }

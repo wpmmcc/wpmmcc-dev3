@@ -425,7 +425,7 @@ test("2D-UI-02: TemplatesView and SkillsView enforce Official vs ThisOrg scope s
   }
 });
 
-test("2D-UI-03: FadeOrgAdminView exposes commercial seats, org template review/policy, and governance links", () => {
+test("2D-UI-03: FadeOrgAdminView exposes pure node license, org template review/policy, and governance links (O01/T09)", () => {
   const personal = createDefaultPersonalWorkspace();
   const orgWs = makeOrgWorkspace();
   const ownerGrant = makeOwnerGrant();
@@ -451,8 +451,6 @@ test("2D-UI-03: FadeOrgAdminView exposes commercial seats, org template review/p
     );
     for (const tid of [
       "fade-org-admin-workbench",
-      "fade-org-commercial-seats-panel",
-      "fade-org-add-seats-btn",
       "fade-org-template-review-queue",
       "fade-org-template-policy-panel",
       "fade-org-policy-update-btn",
@@ -460,6 +458,7 @@ test("2D-UI-03: FadeOrgAdminView exposes commercial seats, org template review/p
     ]) {
       assert.ok(html.includes(`data-testid="${tid}"`), `FadeOrgAdminView(${locale}) missing ${tid}`);
     }
+    assert.ok(!html.includes('data-testid="fade-org-add-seats-btn"'), "O01: seat add-on button must stay removed");
     if (locale === "en") {
       assert.equal(CJK_RE.test(html), false, "EN FadeOrgAdminView leaked CJK");
     }
@@ -470,7 +469,7 @@ test("2D-UI-03: FadeOrgAdminView exposes commercial seats, org template review/p
   assert.ok(src.includes("org_template_policy_update"));
 });
 
-test("2D-WEB-01: Web Portal FadeOrgInstanceLicensePanel & BillingPanel expose Instance License + Account Seats", () => {
+test("2D-WEB-01: Web Portal FadeOrgInstanceLicensePanel & BillingPanel expose Pure Node License (O01/D2)", () => {
   const licHtml = renderToStaticMarkup(
     createElement(FadeOrgInstanceLicensePanel, {
       apiBase: "https://api.wpmmcc.dev",
@@ -482,13 +481,12 @@ test("2D-WEB-01: Web Portal FadeOrgInstanceLicensePanel & BillingPanel expose In
     "fade-org-instance-license-panel",
     "fade-org-included-features",
     "fade-org-instance-id-input",
-    "fade-org-seat-count-input",
     "fade-org-instance-buy-btn",
     "fade-release-distribution-card",
-    "fade-public-org-templates-card",
   ]) {
     assert.ok(licHtml.includes(`data-testid="${tid}"`), `FadeOrgInstanceLicensePanel missing ${tid}`);
   }
+  assert.ok(!licHtml.includes('data-testid="fade-org-seat-count-input"'), "O01: seat count selector must stay removed");
 
   const billingHtml = renderToStaticMarkup(
     createElement(BillingPanel, {
@@ -507,6 +505,6 @@ test("2D-WEB-01: Web Portal FadeOrgInstanceLicensePanel & BillingPanel expose In
     "utf8"
   );
   assert.ok(licSrc.includes("fade-org-instances-list"));
-  assert.ok(licSrc.includes("fade-org-instance-add-seats-"));
+  assert.ok(!licSrc.includes("fade-org-instance-add-seats-"), "O01: seat add-on controls must stay removed");
   assert.ok(licSrc.includes("seat_limit"));
 });

@@ -4793,6 +4793,10 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     visible_department_ids,
                     visible_member_ids,
                 },
+                decision: Some(if approved { "approve" } else { "reject" }.to_string()),
+                expected_version: None,
+                expected_sha256: None,
+                allow_scope_escalation: false,
             },
             OrgTemplateSub::PolicyUpdate {
                 workspace_id,

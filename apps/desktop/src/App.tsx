@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Copy, Lock, ShieldAlert, X } from "lucide-
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
 import {
+  acceptFadeOrgInviteAndConnect,
   dispatch,
   exportFallbackDiagnostics,
   extractErrorCode,
@@ -14,6 +15,7 @@ import {
   isOfficialCloudApiUrl,
   listPendingL3CliRequests,
   pickDirectory,
+  probeFadeOrgInfo,
   restartOwner,
   runHardwareDoctor,
   subscribeBusEvents,
@@ -27,6 +29,7 @@ import {
   type BusEvent,
   type CloudSessionInfoDto,
   type DiagnosticBundleReportDto,
+  type FadeOrgInfoProbeDto,
   type IndexedProjectDto,
   type OwnerStatusDto,
   type ProfileRuntimeInfo,
@@ -382,9 +385,14 @@ export default function App() {
   const [fadeWorkspaceAlerts, setFadeWorkspaceAlerts] = useState<FadeWorkspaceAlertDto[]>([]);
   const [fadeWorkspaceTaskCount, setFadeWorkspaceTaskCount] = useState<number>(0);
   const [connectOrgModalOpen, setConnectOrgModalOpen] = useState(false);
+  const [connectOrgMode, setConnectOrgMode] = useState<"invite" | "login">("login");
   const [connectOrgUrl, setConnectOrgUrl] = useState("");
+  const [connectOrgInviteCode, setConnectOrgInviteCode] = useState("");
+  const [connectOrgDisplayName, setConnectOrgDisplayName] = useState("");
   const [connectOrgLogin, setConnectOrgLogin] = useState("");
   const [connectOrgPassword, setConnectOrgPassword] = useState("");
+  const [connectOrgProbing, setConnectOrgProbing] = useState(false);
+  const [probedOrgInfo, setProbedOrgInfo] = useState<FadeOrgInfoProbeDto | null>(null);
   const [connectOrgBusy, setConnectOrgBusy] = useState(false);
   const [connectOrgError, setConnectOrgError] = useState<HumanizedError | null>(null);
   const [connectOrgCopiedDetail, setConnectOrgCopiedDetail] = useState(false);
@@ -690,8 +698,113 @@ export default function App() {
     setRefreshToken((n) => n + 1);
   };
 
+  const normalizedConnectOrgUrl = connectOrgUrl.trim().replace(/\/+$/, "");
+  const verifiedOrgForCurrentUrl =
+    probedOrgInfo && probedOrgInfo.org_server_url.replace(/\/+$/, "") === normalizedConnectOrgUrl
+      ? probedOrgInfo
+      : null;
+
+  const handleProbeOrgInfo = async (): Promise<FadeOrgInfoProbeDto | null> => {
+    if (!normalizedConnectOrgUrl) {
+      setConnectOrgError(
+        humanizeError(
+          {
+            code: "INVALID_PARAMS",
+            message: t("fadeWsOrgUrlPlaceholder"),
+          },
+          locale
+        )
+      );
+      return null;
+    }
+    setConnectOrgProbing(true);
+    setConnectOrgError(null);
+    try {
+      const res = await probeFadeOrgInfo(normalizedConnectOrgUrl);
+      if (!res.ok || !res.data || typeof res.data !== "object") {
+        setProbedOrgInfo(null);
+        setConnectOrgError(
+          humanizeError(
+            res.error ?? { code: "ENV_UNAVAILABLE", message: "" },
+            locale
+          )
+        );
+        return null;
+      }
+      const info = res.data as FadeOrgInfoProbeDto;
+      setProbedOrgInfo(info);
+      return info;
+    } finally {
+      setConnectOrgProbing(false);
+    }
+  };
+
   const handleConnectOrgSubmit = async () => {
-    if (!connectOrgUrl.trim() || !connectOrgLogin.trim() || !connectOrgPassword) {
+    if (connectOrgMode === "invite") {
+      if (!normalizedConnectOrgUrl) {
+        setConnectOrgError(
+          humanizeError(
+            { code: "INVALID_PARAMS", message: t("fadeWsInviteMissingFields") },
+            locale
+          )
+        );
+        return;
+      }
+      // Step 1: Ensure invited member verifies org identity + public key fingerprint first
+      if (!verifiedOrgForCurrentUrl) {
+        const probed = await handleProbeOrgInfo();
+        if (probed) {
+          setConnectOrgError(
+            humanizeError(
+              { code: "INVALID_PARAMS", message: t("fadeWsProbeFirstRequired") },
+              locale
+            )
+          );
+        }
+        return;
+      }
+      if (!connectOrgInviteCode.trim() || !connectOrgLogin.trim() || connectOrgPassword.length < 8) {
+        setConnectOrgError(
+          humanizeError(
+            { code: "INVALID_PARAMS", message: t("fadeWsInviteMissingFields") },
+            locale
+          )
+        );
+        return;
+      }
+      setConnectOrgBusy(true);
+      setConnectOrgError(null);
+      try {
+        const res = await acceptFadeOrgInviteAndConnect({
+          orgServerUrl: normalizedConnectOrgUrl,
+          inviteCode: connectOrgInviteCode,
+          loginHandle: connectOrgLogin,
+          displayName: connectOrgDisplayName,
+          password: connectOrgPassword,
+        });
+        if (!res.ok) {
+          setConnectOrgError(
+            humanizeError(
+              res.error ?? { code: "ORG_AUTH_DENIED", message: "" },
+              locale
+            )
+          );
+          return;
+        }
+        setConnectOrgPassword("");
+        setConnectOrgInviteCode("");
+        setConnectOrgDisplayName("");
+        setProbedOrgInfo(null);
+        setConnectOrgModalOpen(false);
+        await loadFadeWorkspaceState();
+        setRefreshToken((n) => n + 1);
+      } finally {
+        setConnectOrgBusy(false);
+      }
+      return;
+    }
+
+    if (!normalizedConnectOrgUrl || !connectOrgLogin.trim() || !connectOrgPassword) {
       setConnectOrgError(
         humanizeError(
           {
@@ -707,7 +820,7 @@ export default function App() {
     setConnectOrgError(null);
     try {
       const res = await connectFadeOrgWorkspace({
-        orgServerUrl: connectOrgUrl,
+        orgServerUrl: normalizedConnectOrgUrl,
         loginHandle: connectOrgLogin,
         password: connectOrgPassword,
       });
@@ -721,6 +834,7 @@ export default function App() {
         return;
       }
       setConnectOrgPassword("");
+      setProbedOrgInfo(null);
       setConnectOrgModalOpen(false);
       await loadFadeWorkspaceState();
       setRefreshToken((n) => n + 1);
@@ -747,7 +861,7 @@ export default function App() {
       ]);
       await handleSwitchFadeWorkspace(PERSONAL_WORKSPACE_ID);
     } else {
-      setDiagMessage(`${res.error?.code ?? "DISCONNECT_FAILED"}: ${res.error?.message ?? ""}`);
+      setDiagMessage(formatHumanErrorText(res.error ?? "DISCONNECT_FAILED", locale));
     }
   };
 
@@ -1998,6 +2112,11 @@ export default function App() {
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 onProjectsChanged={() => void loadProjects()}
+                onOpenConnectOrgModal={() => {
+                  setConnectOrgError(null);
+                  setProbedOrgInfo(null);
+                  setConnectOrgModalOpen(true);
+                }}
               />
             )}
 
@@ -2338,7 +2457,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md space-y-3 rounded-2xl border border-ink-200 bg-white p-5 shadow-2xl">
+          <div className="w-full max-w-lg space-y-3 rounded-2xl border border-ink-200 bg-white p-5 shadow-2xl">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-ink-900">{t("fadeWsConnectOrgBtn")}</h3>
               <button
@@ -2350,31 +2469,175 @@ export default function App() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {/* U14 Dual-Mode Tabs: Invite Code vs Existing Member Account */}
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-ink-100/80 p-1 text-xs">
+              <button
+                type="button"
+                data-testid="connect-org-mode-invite"
+                onClick={() => {
+                  setConnectOrgMode("invite");
+                  setConnectOrgError(null);
+                }}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  connectOrgMode === "invite"
+                    ? "bg-white text-ink-900 shadow-sm"
+                    : "text-ink-600 hover:text-ink-900"
+                }`}
+              >
+                {t("fadeWsModeInvite")}
+              </button>
+              <button
+                type="button"
+                data-testid="connect-org-mode-login"
+                onClick={() => {
+                  setConnectOrgMode("login");
+                  setConnectOrgError(null);
+                }}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  connectOrgMode === "login"
+                    ? "bg-white text-ink-900 shadow-sm"
+                    : "text-ink-600 hover:text-ink-900"
+                }`}
+              >
+                {t("fadeWsModeLogin")}
+              </button>
+            </div>
+
             <div className="space-y-2.5 text-xs">
-              <input
-                data-testid="connect-org-url-input"
-                type="text"
-                value={connectOrgUrl}
-                onChange={(e) => setConnectOrgUrl(e.target.value)}
-                placeholder={t("fadeWsOrgUrlPlaceholder")}
-                className="w-full rounded-lg border border-ink-200 px-3 py-2 font-mono text-xs"
-              />
-              <input
-                data-testid="connect-org-login-input"
-                type="text"
-                value={connectOrgLogin}
-                onChange={(e) => setConnectOrgLogin(e.target.value)}
-                placeholder={t("fadeWsLoginHandlePlaceholder")}
-                className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
-              />
-              <input
-                data-testid="connect-org-password-input"
-                type="password"
-                value={connectOrgPassword}
-                onChange={(e) => setConnectOrgPassword(e.target.value)}
-                placeholder={t("fadeWsPasswordPlaceholder")}
-                className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
-              />
+              {connectOrgMode === "invite" && (
+                <div className="text-[11px] font-medium text-ink-600">
+                  {t("fadeWsInviteStep1Label")}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <input
+                  data-testid="connect-org-url-input"
+                  type="text"
+                  value={connectOrgUrl}
+                  onChange={(e) => {
+                    setConnectOrgUrl(e.target.value);
+                    setConnectOrgError(null);
+                  }}
+                  placeholder={t("fadeWsOrgUrlPlaceholder")}
+                  className="flex-1 rounded-lg border border-ink-200 px-3 py-2 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="connect-org-probe-btn"
+                  disabled={connectOrgProbing || !normalizedConnectOrgUrl}
+                  onClick={() => void handleProbeOrgInfo()}
+                  className="shrink-0 rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 font-medium text-ink-800 hover:bg-ink-100 disabled:opacity-50"
+                >
+                  {connectOrgProbing ? t("fadeWsProbeOrgBusy") : t("fadeWsProbeOrgBtn")}
+                </button>
+              </div>
+
+              {verifiedOrgForCurrentUrl && (
+                <div
+                  data-testid="connect-org-verified-identity"
+                  className="space-y-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-[11px] text-emerald-950"
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span className="inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                      <span>{t("fadeWsVerifiedOrgTitle")}</span>
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        verifiedOrgForCurrentUrl.license_active
+                          ? "bg-emerald-100 text-emerald-900"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {verifiedOrgForCurrentUrl.license_active
+                        ? t("fadeWsVerifiedOrgLicenseOk")
+                        : t("fadeWsVerifiedOrgLicenseWarn")}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-emerald-800">{t("fadeWsVerifiedOrgName")}: </span>
+                    <span className="font-semibold">
+                      {verifiedOrgForCurrentUrl.organization_name ?? "-"}
+                    </span>
+                  </div>
+                  <div className="font-mono">
+                    <span className="text-emerald-800">{t("fadeWsVerifiedOrgInstance")}: </span>
+                    <span>{verifiedOrgForCurrentUrl.org_instance_id}</span>
+                  </div>
+                  <div className="font-mono">
+                    <span className="text-emerald-800">{t("fadeWsVerifiedOrgFingerprint")}: </span>
+                    <span>{verifiedOrgForCurrentUrl.public_key_fingerprint}</span>
+                  </div>
+                  {!verifiedOrgForCurrentUrl.initialized && (
+                    <div className="rounded bg-amber-100/80 px-2 py-1 text-amber-950">
+                      {t("fadeWsVerifiedOrgUninitWarn")}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {connectOrgMode === "invite" ? (
+                <>
+                  <div className="pt-1 text-[11px] font-medium text-ink-600">
+                    {t("fadeWsInviteStep2Label")}
+                  </div>
+                  <input
+                    data-testid="connect-org-invite-code-input"
+                    type="text"
+                    value={connectOrgInviteCode}
+                    onChange={(e) => setConnectOrgInviteCode(e.target.value)}
+                    placeholder={t("fadeWsInviteCodePlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 font-mono text-xs"
+                  />
+                  <input
+                    data-testid="connect-org-login-input"
+                    type="text"
+                    value={connectOrgLogin}
+                    onChange={(e) => setConnectOrgLogin(e.target.value)}
+                    placeholder={t("fadeWsLoginHandlePlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+                  />
+                  <input
+                    data-testid="connect-org-display-name-input"
+                    type="text"
+                    value={connectOrgDisplayName}
+                    onChange={(e) => setConnectOrgDisplayName(e.target.value)}
+                    placeholder={t("fadeWsDisplayNamePlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+                  />
+                  <input
+                    data-testid="connect-org-password-input"
+                    type="password"
+                    value={connectOrgPassword}
+                    onChange={(e) => setConnectOrgPassword(e.target.value)}
+                    placeholder={t("fadeWsNewPasswordPlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+                  />
+                  <div className="text-[11px] text-ink-500">{t("fadeWsPasswordMinLenHint")}</div>
+                </>
+              ) : (
+                <>
+                  <input
+                    data-testid="connect-org-login-input"
+                    type="text"
+                    value={connectOrgLogin}
+                    onChange={(e) => setConnectOrgLogin(e.target.value)}
+                    placeholder={t("fadeWsLoginHandlePlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+                  />
+                  <input
+                    data-testid="connect-org-password-input"
+                    type="password"
+                    value={connectOrgPassword}
+                    onChange={(e) => setConnectOrgPassword(e.target.value)}
+                    placeholder={t("fadeWsPasswordPlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
+                  />
+                </>
+              )}
+
               {connectOrgError && (
                 <div
                   data-testid="connect-org-error"
@@ -2428,11 +2691,15 @@ export default function App() {
               <button
                 type="button"
                 data-testid="connect-org-submit-btn"
-                disabled={connectOrgBusy}
+                disabled={connectOrgBusy || connectOrgProbing}
                 onClick={() => void handleConnectOrgSubmit()}
                 className="rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-white hover:bg-accent-strong disabled:opacity-50"
               >
-                {connectOrgBusy ? "..." : t("fadeWsConnectSubmit")}
+                {connectOrgBusy
+                  ? "..."
+                  : connectOrgMode === "invite"
+                    ? t("fadeWsAcceptInviteSubmit")
+                    : t("fadeWsConnectSubmit")}
               </button>
             </div>
           </div>

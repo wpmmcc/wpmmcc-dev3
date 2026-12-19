@@ -66,13 +66,19 @@ function skuTitle(sku: string): string {
   if (sku.startsWith("traffic_topup_gb:")) {
     return `跨设备通信独立流量包 (${sku.replace("traffic_topup_gb:", "")} GB)`;
   }
-  if (sku === "membership_annual_15usd") return "专业会员 Pro（历史年费包）";
+  if (sku === "membership_annual_15usd") return "专业会员 Pro（历史年费包 · 只读留存）";
   if (sku === "relay_topup_1tb_3usd") return "官方中转流量包（1 TB）";
   if (sku.startsWith("org_seat_addon:")) {
     const parts = sku.split(":");
-    return `FADE 组织账号席位增购 (+${parts[2] ?? "?"} 席位)`;
+    return `历史旧版组织账号席位增购 (+${parts[2] ?? "?"} 席位 · 已停售只读)`;
   }
-  if (sku.startsWith("org_instance_annual")) return "FADE 组织后台实例年度授权";
+  if (
+    sku.startsWith("org_instance_annual") ||
+    sku.startsWith("org_node_annual") ||
+    sku.startsWith("org_node")
+  ) {
+    return "组织后台节点授权（不限内部成员人数）";
+  }
   return sku;
 }
 
@@ -162,7 +168,7 @@ function BuyerBilling({
   const [legacyProfile, setLegacyProfile] = useState<PortalMe | null>(null);
   const orderGroups = useMemo(() => {
     const groups = {
-      instances: { title: "实例授权", rows: [] as BillingOrderItem[] },
+      instances: { title: "组织后台节点授权（不限成员人数）", rows: [] as BillingOrderItem[] },
       traffic: { title: "独立流量", rows: [] as BillingOrderItem[] },
       legacy: { title: "历史套餐（仅查询与收据）", rows: [] as BillingOrderItem[] },
       unknown: { title: "待核对订单", rows: [] as BillingOrderItem[] },
@@ -381,7 +387,7 @@ function BuyerBilling({
     <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
       <FadeOrgInstanceLicensePanel apiBase={apiBase} token={token} onNotify={onNotify} />
 
-      {/* Personal Free & Unlimited Banner (Decision #21) */}
+      {/* Personal Free & Unlimited Banner (O02 / B03) */}
       <div
         className="mb-6 rounded-xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50/60 to-white p-4"
         data-testid="personal-free-unlimited-banner"
@@ -390,10 +396,10 @@ function BuyerBilling({
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 mb-1.5">
               <Sparkles className="h-3.5 w-3.5" />
-              个人功能全免费不限量 · Personal Free & Unlimited
+              个人桌面版免登录免费不限量 · Personal Free Without Login
             </div>
             <p className="text-xs leading-relaxed text-slate-700">
-              个人版在项目协同、模板发布与获取、工作流编排、客户端加密 S3/WebDAV 备份、Git 集成、Cloudflare 隧道及 39 平台 MCP 连接上<strong>全面免费且不限次数</strong>；仅使用<strong>官方中继服务器转发流量</strong>时按量充值。旧版个人会员与项目席位/权限模块已下线新购，历史已购权益保留至到期或耗尽。
+              个人桌面版<strong>免登录、100% 免费且不限量</strong>（包含本地项目编排、官方公共模板检索与获取、工作流编排、客户端加密 S3/WebDAV 备份、Git 集成与平台 MCP 连接）。仅在可选使用<strong>官方中继服务器转发跨设备流量</strong>时按量充值；组织后台仅按独立节点授权、不售卖席位；旧版个人会员、项目权限包与组织席位增购均已停售，历史已购订单与权益只读保留至到期或耗尽。
             </p>
           </div>
           {legacyProfile && (legacyProfile.is_paid_member || (legacyProfile.relay_included_bytes ?? 0) > 0 || (legacyProfile.relay_topup_bytes ?? 0) > 0) && (
@@ -420,7 +426,7 @@ function BuyerBilling({
             官方中继流量充值与历史订单
           </h2>
           <p className="text-sm text-slate-500">
-            旧版个人共享项目席位与权限模块已下线新购，历史订单、电子收据与剩余流量配额继续保留。官方中继流量独立于组织实例授权。
+            个人桌面版免登录即可免费使用；如需可选官方中继跨设备转发流量可按量独立充值。历史订单、电子收据与存量旧版席位/套餐记录均只读留存。
           </p>
         </div>
 

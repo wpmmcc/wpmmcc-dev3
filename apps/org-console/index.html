@@ -9,11 +9,114 @@
 </head>
 <body>
 <main data-testid="org-console-root">
-  <header><strong>FADE / 组织管理</strong><span id="identity"></span><button hidden id="logout">退出登录</button></header>
+  <header>
+    <strong>FADE / 组织管理</strong>
+    <span id="identity"></span>
+    <button hidden id="setup-open-btn" type="button" class="secondary">节点开通向导</button>
+    <button hidden id="logout" type="button">退出登录</button>
+  </header>
   <p id="notice" role="status" aria-live="polite"></p>
+
+  <!-- U15: Role-Based First-Time Setup Wizard -->
+  <section hidden id="setup-wizard" data-testid="setup-wizard">
+    <div class="wizard-header">
+      <div>
+        <h1>组织节点首次开通向导</h1>
+        <p class="subtitle">纯节点授权模式（不限组织成员数量），按「部署人员 → 买方/部署人员 → 首任管理员」三步完成独立组织初始化。</p>
+      </div>
+      <div class="controls">
+        <span id="setup-status-badge" class="badge">检测节点状态…</span>
+        <button hidden id="setup-enter-login" type="button" class="secondary">进入登录 / 管理界面</button>
+      </div>
+    </div>
+
+    <ol class="wizard-steps" aria-label="开通步骤">
+      <li id="wizard-step-1-pill" class="step-pill"><strong>步骤 1</strong><span>部署人员 · 节点标识与公钥</span></li>
+      <li id="wizard-step-2-pill" class="step-pill"><strong>步骤 2</strong><span>买方/部署 · 激活节点许可证</span></li>
+      <li id="wizard-step-3-pill" class="step-pill"><strong>步骤 3</strong><span>首任管理员 · 初始化组织</span></li>
+    </ol>
+
+    <div class="wizard-grid">
+      <!-- Step 1: Deployer -->
+      <article class="panel-card" id="setup-step-1" data-step="1">
+        <h2>步骤 1（部署人员）：核对节点身份与安全访问地址</h2>
+        <p class="subtitle">将以下节点编号提供给买方在官网签发节点许可证，并将安全访问地址发给首任管理员。</p>
+        <div class="kv-list">
+          <div class="kv-row">
+            <div><small>节点实例编号 (org_instance_id)</small><code id="setup-instance-id" class="mono">—</code></div>
+            <button type="button" class="secondary" id="copy-instance-id">复制节点编号</button>
+          </div>
+          <div class="kv-row">
+            <div><small>实例公钥指纹 (SHA-256)</small><code id="setup-pubkey-fp" class="mono">—</code></div>
+            <button type="button" class="secondary" id="copy-pubkey">复制完整公钥</button>
+          </div>
+          <div class="kv-row">
+            <div><small>实例公钥 (Ed25519 Base64)</small><code id="setup-pubkey" class="mono">—</code></div>
+          </div>
+          <div class="kv-row">
+            <div><small>安全访问地址</small><code id="setup-safe-url" class="mono">—</code></div>
+            <button type="button" class="secondary" id="copy-safe-url">复制访问地址</button>
+          </div>
+        </div>
+      </article>
+
+      <!-- Step 2: Buyer / Deployer -->
+      <article class="panel-card" id="setup-step-2" data-step="2">
+        <h2>步骤 2（买方 / 部署人员）：激活官网签发的节点许可证</h2>
+        <p class="subtitle">粘贴官网签发的节点许可证 JSON 与部署令牌（ORG_BOOTSTRAP_TOKEN，至少 32 位）完成本节点绑定激活。</p>
+        <div id="setup-license-result" class="callout" hidden></div>
+        <form id="setup-activate-form" method="post" class="stack-form">
+          <label>ORG_BOOTSTRAP_TOKEN（至少 32 位，仅本次提交使用）
+            <input name="bootstrap_token" type="password" minlength="32" autocomplete="off" data-secret="1" required placeholder="输入部署环境变量中的初始化令牌">
+          </label>
+          <label class="wide">官网签发的节点许可证 JSON
+            <textarea name="signed_license" required placeholder='{"payload":{...},"issuer_public_key_b64":"...","signature_b64":"..."}'></textarea>
+          </label>
+          <div class="controls">
+            <button type="submit">激活节点许可证</button>
+          </div>
+        </form>
+      </article>
+
+      <!-- Step 3: First Org Admin -->
+      <article class="panel-card" id="setup-step-3" data-step="3">
+        <h2>步骤 3（首任管理员）：初始化独立组织与首管账号</h2>
+        <p class="subtitle">创建本组织的唯一根身份（独立于官网买方账号）。初始化完成后将自动关闭向导并进入登录界面。</p>
+        <form id="setup-bootstrap-form" method="post" class="stack-form">
+          <label>ORG_BOOTSTRAP_TOKEN（至少 32 位）
+            <input name="bootstrap_token" type="password" minlength="32" autocomplete="off" data-secret="1" required placeholder="与步骤 2 相同的初始化令牌">
+          </label>
+          <label>组织名称
+            <input name="organization_name" required placeholder="例如：星海研发中心">
+          </label>
+          <label>组织编号（可选，留空自动生成）
+            <input name="organization_id" placeholder="例如：org_acme">
+          </label>
+          <label>初始部门名称
+            <input name="initial_department_name" value="总部研发与运维部" required>
+          </label>
+          <label>首任管理员账号（本组织独立登录名）
+            <input name="first_admin_login" autocomplete="username" required placeholder="例如：owner@company.internal">
+          </label>
+          <label>首任管理员显示名称
+            <input name="first_admin_display_name" required placeholder="例如：组织所有者">
+          </label>
+          <label>首任管理员密码（至少 8 位）
+            <input name="first_admin_password" type="password" minlength="8" autocomplete="new-password" required>
+          </label>
+          <div class="controls">
+            <button type="submit">完成初始化并进入组织后台</button>
+          </div>
+        </form>
+      </article>
+    </div>
+  </section>
+
   <div class="pair" id="entry">
     <section>
-      <h1>登录组织后台</h1><p>请使用本组织的成员账号，官网账号不能登录。</p>
+      <h1>登录组织后台</h1>
+      <p>请使用本组织的成员账号，官网账号不能登录。</p>
+      <p id="target-hash-hint" class="subtitle" hidden></p>
       <form id="login" method="post">
         <label>成员账号<input name="login_handle" autocomplete="username" required></label>
         <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
@@ -21,7 +124,8 @@
       </form>
     </section>
     <section>
-      <h2>接受邀请</h2><p>请向组织管理员确认当前服务地址和邀请码。</p>
+      <h2>接受邀请</h2>
+      <p>请向组织管理员确认当前服务地址和邀请码。</p>
       <form id="accept" method="post">
         <label>一次性邀请码<input name="invite_code" autocomplete="off" required></label>
         <label>设置密码<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
@@ -29,11 +133,23 @@
       </form>
     </section>
   </div>
+
   <div hidden id="workspace">
     <nav aria-label="组织管理功能"></nav>
-    <section><h1 id="title"></h1><p id="section-subtitle" class="subtitle" hidden></p><div id="actions"></div><div id="rows"></div></section>
+    <section>
+      <h1 id="title"></h1>
+      <p id="section-subtitle" class="subtitle" hidden></p>
+      <div id="actions"></div>
+      <div id="rows"></div>
+    </section>
   </div>
-  <dialog id="result"><h2>操作结果</h2><p></p><button>关闭并清除</button></dialog>
+
+  <dialog id="result">
+    <h2>操作结果</h2>
+    <p></p>
+    <button type="button">关闭并清除</button>
+  </dialog>
+
   <dialog id="password-dialog">
     <h2>重置成员密码</h2>
     <p id="password-target"></p>
@@ -41,7 +157,46 @@
       <label>新密码（至少 8 位）<input name="new_password" type="password" autocomplete="new-password" minlength="8" required></label>
       <div class="controls">
         <button type="submit">确认重置</button>
-        <button type="button" id="password-cancel">取消</button>
+        <button type="button" id="password-cancel" class="secondary">取消</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- T02 / T03: Revision & Digest-Locked Template Review Dialog -->
+  <dialog id="template-review-dialog">
+    <h2>审核组织私有模板修订</h2>
+    <div id="template-review-meta" class="callout"></div>
+    <form id="template-review-form" method="post" class="stack-form">
+      <label>审核决定
+        <select name="decision" required>
+          <option value="approve">通过并发布该修订 (approve)</option>
+          <option value="reject">驳回该修订，保留既有已发布版本 (reject)</option>
+        </select>
+      </label>
+      <label>可见范围策略（默认严格保持原提交范围）
+        <select name="visibility_mode">
+          <option value="keep">保持原提交范围（推荐）</option>
+          <option value="all_members">本组织全员可见 (all_members)</option>
+          <option value="departments">仅指定部门 (departments)</option>
+          <option value="members">仅指定成员 (members)</option>
+        </select>
+      </label>
+      <label id="review-depts-wrap" hidden>目标部门编号（逗号分隔）
+        <input name="visible_department_ids" placeholder="dept_xxx,dept_yyy">
+      </label>
+      <label id="review-members-wrap" hidden>目标成员编号（逗号分隔）
+        <input name="visible_member_ids" placeholder="mem_xxx,mem_yyy">
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" name="allow_scope_escalation" value="1">
+        <span>如本次审核扩大了可见范围，我已核对受众差异并显式授权放宽 (allow_scope_escalation)</span>
+      </label>
+      <label class="wide">审核备注
+        <textarea name="review_note" placeholder="可选：记录核验结果或驳回原因"></textarea>
+      </label>
+      <div class="controls">
+        <button type="submit">确认提交审核</button>
+        <button type="button" id="template-review-cancel" class="secondary">取消</button>
       </div>
     </form>
   </dialog>

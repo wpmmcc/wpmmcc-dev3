@@ -78,6 +78,14 @@ pub enum CloudError {
     DirectAddDeprecated(String),
     #[error("旧版商业模式已下线: {0}")]
     LegacyModularRetired(String),
+    #[error("{0}")]
+    FadeSeatSkuRetired(String),
+    #[error("{0}")]
+    OrgPublicSubmissionDisabled(String),
+    #[error("{0}")]
+    LegacyCloudOrgMigrated(String),
+    #[error("{0}")]
+    SelfReviewForbidden(String),
     #[error("请求过于频繁: {0}")]
     TooManyRequests(String),
     #[error("上游网关错误: {0}")]
@@ -101,6 +109,12 @@ impl IntoResponse for CloudError {
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             Self::DirectAddDeprecated(_) => (StatusCode::GONE, "DIRECT_ADD_DEPRECATED"),
             Self::LegacyModularRetired(_) => (StatusCode::GONE, "FADE_LEGACY_MODULAR_RETIRED"),
+            Self::FadeSeatSkuRetired(_) => (StatusCode::GONE, "FADE_SEAT_SKU_RETIRED"),
+            Self::OrgPublicSubmissionDisabled(_) => {
+                (StatusCode::GONE, "ORG_PUBLIC_SUBMISSION_DISABLED")
+            }
+            Self::LegacyCloudOrgMigrated(_) => (StatusCode::GONE, "LEGACY_CLOUD_ORG_MIGRATED"),
+            Self::SelfReviewForbidden(_) => (StatusCode::FORBIDDEN, "SELF_REVIEW_FORBIDDEN"),
             Self::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BAD_GATEWAY"),
             Self::ServiceUnavailable(_) => {
@@ -993,7 +1007,7 @@ pub fn build_router(state: CloudState) -> Router {
         )
         .route(
             "/v1/admin/templates",
-            get(admin::list_templates).merge(
+            get(templates::admin_list_templates_with_governance).merge(
                 post(templates::admin_publish_official_template)
                     .layer(json_upload)
                     .layer(admin_upload_pre_body.clone()),
@@ -1105,10 +1119,35 @@ pub fn build_router(state: CloudState) -> Router {
             "/v1/admin/catalog/review-pool/{source}/{ordinal}/promote",
             post(official_catalog::review::admin_promote_review_pool_item),
         )
+        // Phase 3 T08: Official Catalog 3-Role Governance (author -> reviewer -> publisher)
+        .route(
+            "/v1/admin/official-catalog/{kind}/{id}/submit-review",
+            post(official_catalog::admin_submit_official_catalog_for_review),
+        )
+        .route(
+            "/v1/admin/official-catalog/{kind}/{id}/review",
+            post(official_catalog::admin_review_official_catalog_item),
+        )
+        .route(
+            "/v1/admin/official-catalog/{kind}/{id}/publish",
+            post(official_catalog::admin_publish_official_catalog_item),
+        )
         .route("/v1/catalog/mcp-connectors", get(official_catalog::list_mcp_connectors))
+        // Phase 3 T09 (User Decision D3): Org -> Official online submission permanently cut off;
+        // GET endpoints remain strictly read-only historical archive metadata.
+        .route(
+            "/v1/fade/public-submissions",
+            get(fade_commercial::list_approved_public_org_templates)
+                .post(fade_commercial::submit_org_template_for_public_review),
+        )
+        .route(
+            "/v1/admin/fade/public-submissions/{id}/decide",
+            post(fade_commercial::admin_decide_public_template_submission),
+        )
         .route("/v1/org-templates/public-submissions", get(fade_commercial::list_approved_public_org_templates).post(fade_commercial::submit_org_template_for_public_review))
         .route("/v1/admin/org-templates/public-submissions/{id}/decide", post(fade_commercial::admin_decide_public_template_submission))
-        .route("/v1/billing/checkout", post(billing::checkout))
+        // Phase 3 O01: Pure Node Licensing — intercept retired org_seat_addon SKU with 410 before billing::checkout
+        .route("/v1/billing/checkout", post(fade_commercial::checkout_billing_with_o01_guard))
         .route("/v1/billing/orders", get(billing::list_orders))
         .route(
             "/v1/billing/orders/{id}/receipt",
@@ -1157,13 +1196,14 @@ pub fn build_router(state: CloudState) -> Router {
             "/v1/cdn/templates/{id}/{version}",
             get(templates::cdn_download),
         )
-        // Admin RBAC/TOTP Console, Multi-Admin Auth & Ops Controls
-        .route("/v1/admin/auth/login", post(admin::admin_login))
-        .route("/v1/admin/auth/me", get(admin::admin_me))
+        // Admin RBAC/TOTP Console, Multi-Admin Auth (T08 3-Role Governance) & Ops Controls
+        .route("/v1/admin/auth/login", post(templates::admin_login_with_governance))
+        .route("/v1/admin/auth/me", get(templates::admin_me_with_governance))
         .route("/v1/admin/auth/logout", post(admin::admin_logout))
         .route(
             "/v1/admin/admin-users",
-            get(admin::list_admin_users).post(admin::create_admin_user),
+            get(templates::admin_list_admin_users_with_governance)
+                .post(templates::admin_create_admin_user_with_governance),
         )
         .route(
             "/v1/admin/admin-users/{id}/status",
@@ -1192,7 +1232,19 @@ pub fn build_router(state: CloudState) -> Router {
         )
         .route(
             "/v1/admin/templates/{id}/unsuspend",
-            post(admin::unsuspend_template),
+            post(templates::admin_unsuspend_template_governed),
+        )
+        .route(
+            "/v1/admin/templates/{id}/submit-review",
+            post(templates::admin_submit_template_for_review),
+        )
+        .route(
+            "/v1/admin/templates/{id}/publish",
+            post(templates::admin_publish_approved_template),
+        )
+        .route(
+            "/v1/admin/templates/{id}/rollback",
+            post(templates::admin_rollback_official_template),
         )
         .route(
             "/v1/admin/templates/{id}/versions/{version}/promote",
@@ -1201,7 +1253,7 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/admin/overview", get(admin::overview))
         .route(
             "/v1/admin/templates/{id}/review",
-            post(admin::review_template),
+            post(templates::admin_review_template_governed),
         )
         .route("/v1/admin/users", get(admin::list_users))
         .route(
@@ -16103,6 +16155,8 @@ mod tests {
             .unwrap();
         let rev_tok = rev_login["access_token"].as_str().unwrap().to_string();
 
+        // Phase 3 T08: template_reviewer can inspect /v1/admin/templates and run orphan-cleanup,
+        // but is strictly FORBIDDEN from authoring/directly publishing official templates (role separation).
         let tpl_bytes = make_spec_tplpkg("web", vec![]);
         let pub_off = client
             .post(format!("{base}/v1/admin/templates"))
@@ -16117,7 +16171,15 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(pub_off.status(), StatusCode::OK);
+        assert_eq!(pub_off.status(), StatusCode::FORBIDDEN);
+
+        let rev_list = client
+            .get(format!("{base}/v1/admin/templates"))
+            .bearer_auth(&rev_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev_list.status(), StatusCode::OK);
 
         let gc_dry = client
             .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
@@ -20132,14 +20194,15 @@ mod tests {
         handle.abort();
     }
 
-    /// Org seat commercial path: create org → invite seat holder → shared project /
-    /// skill / env / staging / p2p expose; unpaid users cannot create orgs.
+    /// Phase 3 O04: legacy cloud org creation (`POST /v1/organizations`) returns
+    /// `410 LEGACY_CLOUD_ORG_MIGRATED`, while pre-existing historical org containers
+    /// remain readable for legacy migration / read-only inspection.
     #[tokio::test]
     async fn org_seat_container_shared_skill_env_staging_and_p2p_expose() {
-        let (_dir, _state, base, handle) = spawn_cloud("org-seat").await;
+        let (_dir, state, base, handle) = spawn_cloud("org-seat").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let (_owner_uid, owner_tok) =
+        let (owner_uid, owner_tok) =
             register_and_pay(&client, &base, "org-owner@example.com", true).await;
         let (_member_uid, member_tok) =
             register_and_pay(&client, &base, "org-member@example.com", true).await;
@@ -20148,7 +20211,7 @@ mod tests {
         let (_free_uid, free_tok) =
             register_and_pay(&client, &base, "org-free@example.com", false).await;
 
-        // Decision #21: Personal users create $0 orgs and shared projects free of membership paywall.
+        // O04: creating new legacy cloud organizations is retired with 410 LEGACY_CLOUD_ORG_MIGRATED.
         let free_org_res = client
             .post(format!("{base}/v1/organizations"))
             .bearer_auth(&free_tok)
@@ -20156,33 +20219,50 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(free_org_res.status(), StatusCode::OK);
+        assert_eq!(free_org_res.status(), StatusCode::GONE);
         let free_org_json: serde_json::Value = free_org_res.json().await.unwrap();
-        let free_org_id = free_org_json["org_id"].as_str().unwrap();
-        let unpaid_proj = client
-            .post(format!("{base}/v1/shared-projects"))
-            .bearer_auth(&free_tok)
-            .json(&serde_json::json!({ "name": "Personal Free Proj", "org_id": free_org_id }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unpaid_proj.status(), StatusCode::OK);
+        assert_eq!(free_org_json["code"], "LEGACY_CLOUD_ORG_MIGRATED");
 
-        // Owner creates org ($0 container).
-        let created: serde_json::Value = client
+        let owner_org_res = client
             .post(format!("{base}/v1/organizations"))
             .bearer_auth(&owner_tok)
             .json(&serde_json::json!({ "name": "Acme Studio", "slug": "acme-studio" }))
             .send()
             .await
-            .unwrap()
-            .json()
+            .unwrap();
+        assert_eq!(owner_org_res.status(), StatusCode::GONE);
+        let owner_org_json: serde_json::Value = owner_org_res.json().await.unwrap();
+        assert_eq!(owner_org_json["code"], "LEGACY_CLOUD_ORG_MIGRATED");
+
+        // Personal free user can still create standalone shared projects without legacy cloud org creation.
+        let unpaid_proj = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&free_tok)
+            .json(&serde_json::json!({ "name": "Personal Free Proj" }))
+            .send()
             .await
             .unwrap();
-        assert_eq!(created["ok"], true);
-        assert_eq!(created["my_role"], "owner");
-        let org_id = created["org_id"].as_str().unwrap().to_string();
-        assert!(org_id.starts_with("org_"));
+        assert_eq!(unpaid_proj.status(), StatusCode::OK);
+
+        // Seed a historical pre-migration cloud organization directly in DB to verify
+        // legacy read-only inspection & migration compatibility remain intact.
+        let org_id = "org_legacy_acme_studio".to_string();
+        {
+            let conn = state.db.conn.lock().expect("db");
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO organizations (id, slug, name, owner_user_id, created_at)
+                 VALUES (?1, 'acme-studio', 'Acme Studio', ?2, ?3)",
+                rusqlite::params![&org_id, &owner_uid, &now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role, joined_at)
+                 VALUES (?1, ?2, 'owner', ?3)",
+                rusqlite::params![&org_id, &owner_uid, &now],
+            )
+            .unwrap();
+        }
 
         let listed: serde_json::Value = client
             .get(format!("{base}/v1/organizations"))

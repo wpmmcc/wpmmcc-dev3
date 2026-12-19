@@ -78,29 +78,12 @@ fn ensure_org_admin(
     Ok(role)
 }
 
-fn slugify(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = s.trim_matches('-');
-    if trimmed.is_empty() {
-        format!("org-{}", &Uuid::new_v4().simple().to_string()[..8])
-    } else {
-        trimmed.chars().take(48).collect()
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateOrgReq {
+    #[allow(dead_code)]
     pub name: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub slug: Option<String>,
 }
 
@@ -177,50 +160,13 @@ pub struct OrgItem {
 pub async fn create_organization(
     State(state): State<CloudState>,
     headers: HeaderMap,
-    Json(req): Json<CreateOrgReq>,
+    Json(_req): Json<CreateOrgReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers).await?;
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(CloudError::BadRequest("组织名称不能为空".to_string()));
-    }
-    let slug = req
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(slugify)
-        .unwrap_or_else(|| slugify(name));
-    let org_id = format!("org_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let now = Utc::now().to_rfc3339();
-
-    if let Some(pg) = &state.pg_store {
-        pg.create_organization(&authed.user_id, &org_id, &slug, name, &now)
-            .await?;
-    } else {
-        let mut conn = state.db.conn.lock().expect("db lock");
-        require_seat(&conn, &authed.user_id)?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO organizations (id, slug, name, owner_user_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![org_id, slug, name, authed.user_id, now],
-        )?;
-        tx.execute(
-            "INSERT INTO org_members (org_id, user_id, role, joined_at)
-             VALUES (?1, ?2, 'owner', ?3)",
-            params![org_id, authed.user_id, now],
-        )?;
-        tx.commit()?;
-    }
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "org_id": org_id,
-        "slug": slug,
-        "name": name,
-        "my_role": "owner"
-    })))
+    let _authed = auth::authenticate_required(&state, &headers).await?;
+    Err::<Json<serde_json::Value>, CloudError>(CloudError::LegacyCloudOrgMigrated(
+        "旧版官网组织创建已迁移下线，请部署独立自托管组织后台节点 (org-server) 并在官网购买节点授权；历史官网组织记录保留只读查询以便迁移"
+            .to_string(),
+    ))
 }
 
 pub async fn list_organizations(
@@ -257,7 +203,11 @@ pub async fn list_organizations(
         }
         out
     };
-    Ok(Json(serde_json::json!({ "ok": true, "organizations": orgs })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "legacy_readonly_migration": true,
+        "organizations": orgs
+    })))
 }
 
 pub async fn list_org_members(
@@ -296,6 +246,7 @@ pub async fn list_org_members(
     };
     Ok(Json(serde_json::json!({
         "ok": true,
+        "legacy_readonly_migration": true,
         "org_id": org_id,
         "members": members
     })))
@@ -668,7 +619,12 @@ pub async fn list_org_skills(
         }
         out
     };
-    Ok(Json(serde_json::json!({ "ok": true, "org_id": org_id, "skills": skills })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "legacy_readonly_migration": true,
+        "org_id": org_id,
+        "skills": skills
+    })))
 }
 
 pub async fn publish_org_skill(
@@ -833,7 +789,12 @@ pub async fn list_env_bindings(
         }
         out
     };
-    Ok(Json(serde_json::json!({ "ok": true, "org_id": org_id, "env_bindings": bindings })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "legacy_readonly_migration": true,
+        "org_id": org_id,
+        "env_bindings": bindings
+    })))
 }
 
 pub async fn create_env_binding(
@@ -932,7 +893,12 @@ pub async fn list_remote_targets(
         }
         out
     };
-    Ok(Json(serde_json::json!({ "ok": true, "org_id": org_id, "remote_targets": targets })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "legacy_readonly_migration": true,
+        "org_id": org_id,
+        "remote_targets": targets
+    })))
 }
 
 pub async fn create_remote_target(

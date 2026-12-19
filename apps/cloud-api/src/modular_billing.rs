@@ -1022,11 +1022,19 @@ mod tests {
                 let body: Value = response.json().await.unwrap();
                 assert_eq!(body["code"], "FADE_LEGACY_MODULAR_RETIRED");
             }
-            for sku in ["org_instance_annual", "org_seat_addon"] {
+            {
                 let response = client.post(format!("{base}/v1/billing/checkout"))
-                    .bearer_auth(&owner_tok).json(&json!({"sku":sku,"provider":provider}))
+                    .bearer_auth(&owner_tok).json(&json!({"sku":"org_instance_annual","provider":provider}))
                     .send().await.unwrap();
                 assert_eq!(response.status().as_u16(), 400);
+            }
+            {
+                let response = client.post(format!("{base}/v1/billing/checkout"))
+                    .bearer_auth(&owner_tok).json(&json!({"sku":"org_seat_addon","provider":provider}))
+                    .send().await.unwrap();
+                assert_eq!(response.status().as_u16(), 410);
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["code"], "FADE_SEAT_SKU_RETIRED");
             }
         }
         let ord1 = "legacy_project_order";

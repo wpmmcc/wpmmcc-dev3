@@ -23,6 +23,9 @@ import {
   adminListOfficialSkillCatalog,
   adminPromoteCatalogReviewItem,
   adminPublishIndustrySolution,
+  adminPublishOfficialCatalogItem,
+  adminReviewOfficialCatalogItem,
+  adminSubmitOfficialCatalogForReview,
   adminUpdateOfficialOssStatus,
   adminUpdateOfficialSkillStatus,
   adminUpsertIndustrySolution,
@@ -35,9 +38,14 @@ import {
   type AdminCredentials,
   type CatalogReviewPoolItem,
   type IndustrySolutionItem,
+  type OfficialCatalogGovernanceKind,
   type OfficialCatalogOssItem,
   type OfficialCatalogSkillItem,
 } from "../api";
+import {
+  getTemplateGovernanceCapabilities,
+  governanceStageMeta,
+} from "./AdminConsolePanel";
 
 interface Props {
   apiBase: string;
@@ -118,8 +126,10 @@ export default function AdminCatalogManager({
   const [skillCmd, setSkillCmd] = useState("SKILL.md");
   const [skillDesc, setSkillDesc] = useState("");
   const [skillMd, setSkillMd] = useState("");
+  const [govReason, setGovReason] = useState("");
 
   const isSuperAdmin = (adminRole || "").trim().toLowerCase() === "super_admin";
+  const govCaps = getTemplateGovernanceCapabilities(adminRole);
 
   const loadCatalogs = async (silent = false) => {
     setBusy(true);
@@ -242,7 +252,7 @@ export default function AdminCatalogManager({
         oss_project_ids: ossIds,
         skill_ids: skillIds,
         sample_workflow_json: solWorkflowJson.trim() || null,
-        status: solStatus,
+        status: isSuperAdmin ? solStatus : "draft",
         version: solVersion.trim() || "1.0.0",
       });
       resetSolutionForm();
@@ -253,6 +263,82 @@ export default function AdminCatalogManager({
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "保存行业解决方案失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitCatalogReview = async (
+    kind: OfficialCatalogGovernanceKind,
+    id: string | number
+  ) => {
+    setBusy(true);
+    try {
+      await adminSubmitOfficialCatalogForReview(apiBase, adminAuth, kind, id);
+      await loadCatalogs(true);
+      onNotify(`官方目录项 ${kind}#${id} 已提交独立审核（状态：待审核）。`, "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "提交目录审核失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReviewCatalogItem = async (
+    kind: OfficialCatalogGovernanceKind,
+    id: string | number,
+    action: "approve" | "reject"
+  ) => {
+    if (action === "reject" && !govReason.trim()) {
+      onNotify("驳回官方目录项必须填写审核驳回原因。", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await adminReviewOfficialCatalogItem(apiBase, adminAuth, kind, id, {
+        action,
+        reason: govReason.trim() || undefined,
+      });
+      setGovReason("");
+      await loadCatalogs(true);
+      onNotify(
+        action === "approve"
+          ? `已审核通过 ${kind}#${id}（状态：已批准待发布），等待发布员核验摘要上架。`
+          : `已驳回 ${kind}#${id}（状态：${res.status}）。`,
+        action === "approve" ? "success" : "info"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "目录审核操作失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePublishCatalogItem = async (
+    kind: OfficialCatalogGovernanceKind,
+    id: string | number,
+    action: "publish" | "delist" | "rollback",
+    expectedSha256?: string | null,
+    expectedVersion?: string | null
+  ) => {
+    setBusy(true);
+    try {
+      const res = await adminPublishOfficialCatalogItem(apiBase, adminAuth, kind, id, {
+        action,
+        expected_sha256: expectedSha256 || undefined,
+        expected_version: expectedVersion || undefined,
+        reason: govReason.trim() || undefined,
+      });
+      setGovReason("");
+      await loadCatalogs(true);
+      onNotify(
+        action === "publish"
+          ? `发布员已核验摘要并正式上架 ${kind}#${id}（已上架 · sequence=${res.sequence}）。`
+          : `已执行 ${action}：${kind}#${id} 当前状态为 ${res.status}（sequence=${res.sequence}）。`,
+        action === "publish" ? "success" : "info"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "目录发布/下架失败", "error");
     } finally {
       setBusy(false);
     }
@@ -368,12 +454,12 @@ export default function AdminCatalogManager({
         stars: ossStars,
         tags: ossTags.trim(),
         description: ossDesc.trim(),
-        status: "active",
+        status: "draft",
       });
       resetOssForm();
       await loadCatalogs(true);
       onNotify(
-        `官方开源项目已保存并签名发布（#${res.id} · sequence=${res.sequence}）`,
+        `官方开源项目草稿已保存（#${res.id} · 当前状态：${res.status}，请提交审核并由发布员上架）`,
         "success"
       );
     } catch (err) {
@@ -401,12 +487,12 @@ export default function AdminCatalogManager({
         install_cmd: skillCmd.trim(),
         description: skillDesc.trim(),
         skill_markdown: skillMd.trim() || undefined,
-        lifecycle_state: "active",
+        lifecycle_state: "draft",
       });
       resetSkillForm();
       await loadCatalogs(true);
       onNotify(
-        `官方 Skill/MCP 已通过 6 道防投毒门禁并签名发布（${res.id} · sequence=${res.sequence}）`,
+        `官方 Skill/MCP 草稿已通过防投毒检查并保存（${res.id} · 当前状态：${res.lifecycle_state}，请提交审核并由发布员上架）`,
         "success"
       );
     } catch (err) {
@@ -882,12 +968,20 @@ export default function AdminCatalogManager({
             placeholder="搜索名称 / 标签 / 发布方..."
             className="w-52 rounded-lg border border-slate-200 px-3 py-1.5"
           />
+          <input
+            value={govReason}
+            onChange={(e) => setGovReason(e.target.value)}
+            data-testid="admin-catalog-gov-reason-input"
+            placeholder="审核驳回原因 / 发布与下架备注"
+            className="w-56 rounded-lg border border-slate-200 px-3 py-1.5"
+          />
         </div>
       </div>
 
       {/* OSS Management Panel */}
       {subMode === "oss" && (
         <div className="space-y-4">
+          {govCaps.canAuthor && (
           <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
               <div className="font-semibold text-slate-900">
@@ -1019,10 +1113,11 @@ export default function AdminCatalogManager({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
-                {ossEditId ? "保存变更并重签快照" : "上架并签发官方快照"}
+                {ossEditId ? "保存草稿变更" : "创建开源项目草稿"}
               </button>
             </div>
           </div>
+          )}
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <table className="w-full border-collapse text-left">
@@ -1031,18 +1126,27 @@ export default function AdminCatalogManager({
                   <th className="py-2 pr-3 font-medium">项目 / 仓库</th>
                   <th className="py-2 pr-3 font-medium">二维分类（领域 × 交付形态）</th>
                   <th className="py-2 pr-3 font-medium">编排参数</th>
-                  <th className="py-2 pr-3 font-medium">状态</th>
-                  <th className="py-2 text-right font-medium">治理操作</th>
+                  <th className="py-2 pr-3 font-medium">治理阶段状态</th>
+                  <th className="py-2 text-right font-medium">角色门禁操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredOss.map((it) => (
+                {filteredOss.map((it) => {
+                  const stage = governanceStageMeta(it.status);
+                  return (
                   <tr key={it.id} className="hover:bg-slate-50">
                     <td className="py-2.5 pr-3">
                       <div className="font-mono font-semibold text-slate-900">{it.name}</div>
                       <div className="line-clamp-1 max-w-xs text-[11px] text-slate-500">
                         {it.desc}
                       </div>
+                      {(it.submitted_by || it.reviewed_by || it.published_by) && (
+                        <div className="mt-0.5 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-400">
+                          {it.submitted_by && <span>作者:{it.submitted_by}</span>}
+                          {it.reviewed_by && <span>审核:{it.reviewed_by}</span>}
+                          {it.published_by && <span>发布:{it.published_by}</span>}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3">
                       <div className="flex flex-wrap gap-1">
@@ -1071,17 +1175,19 @@ export default function AdminCatalogManager({
                     </td>
                     <td className="py-2.5 pr-3">
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          it.status === "active"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : "bg-rose-100 text-rose-800"
-                        }`}
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${stage.className}`}
                       >
-                        {it.status}
+                        {stage.label}
                       </span>
+                      {it.rejection_reason && (
+                        <div className="mt-0.5 text-[10px] text-rose-600">
+                          驳回：{it.rejection_reason}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        {govCaps.canAuthor && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1104,13 +1210,69 @@ export default function AdminCatalogManager({
                         >
                           编辑
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleOssStatus(it)}
-                          className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
-                        >
-                          {it.status === "active" ? "下架" : "重新上架"}
-                        </button>
+                        )}
+                        {govCaps.canSubmitReview && (it.status === "draft" || it.status === "rejected") && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSubmitCatalogReview("oss", it.id)}
+                            className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                          >
+                            提交审核
+                          </button>
+                        )}
+                        {govCaps.canReview && it.status === "pending_review" && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleReviewCatalogItem("oss", it.id, "approve")}
+                              className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                            >
+                              审核通过
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleReviewCatalogItem("oss", it.id, "reject")}
+                              className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+                            >
+                              驳回
+                            </button>
+                          </>
+                        )}
+                        {govCaps.canPublish && it.status === "approved_pending_publish" && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handlePublishCatalogItem(
+                                "oss",
+                                it.id,
+                                "publish",
+                                it.approved_sha256 || it.digest_sha256,
+                                it.approved_version || "1"
+                              )
+                            }
+                            className="rounded-md bg-sky-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-800"
+                          >
+                            发布上架
+                          </button>
+                        )}
+                        {govCaps.canDelist && it.status === "active" && (
+                          <button
+                            type="button"
+                            onClick={() => void handlePublishCatalogItem("oss", it.id, "delist")}
+                            className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                          >
+                            紧急下架
+                          </button>
+                        )}
+                        {govCaps.canDelist && it.status === "delisted" && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleOssStatus(it)}
+                            className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+                          >
+                            恢复上架
+                          </button>
+                        )}
                         {isSuperAdmin && (
                           <button
                             type="button"
@@ -1123,7 +1285,8 @@ export default function AdminCatalogManager({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1133,6 +1296,7 @@ export default function AdminCatalogManager({
       {/* Skills / MCP / Plugins Management Panel */}
       {subMode === "skills" && (
         <div className="space-y-4">
+          {govCaps.canAuthor && (
           <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-slate-900">
@@ -1229,10 +1393,11 @@ export default function AdminCatalogManager({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {skillEditId ? "执行 6 道门禁复验并更新" : "执行 6 道门禁安检并上架"}
+                {skillEditId ? "复验门禁并更新草稿" : "执行 6 道门禁安检并存为草稿"}
               </button>
             </div>
           </div>
+          )}
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <table className="w-full border-collapse text-left">
@@ -1241,18 +1406,27 @@ export default function AdminCatalogManager({
                   <th className="py-2 pr-3 font-medium">能力名称 / Slug</th>
                   <th className="py-2 pr-3 font-medium">形态与领域</th>
                   <th className="py-2 pr-3 font-medium">真实安装/接入命令 & SHA-256</th>
-                  <th className="py-2 pr-3 font-medium">门禁状态</th>
-                  <th className="py-2 text-right font-medium">治理操作</th>
+                  <th className="py-2 pr-3 font-medium">治理阶段状态</th>
+                  <th className="py-2 text-right font-medium">角色门禁操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredSkills.map((sk) => (
+                {filteredSkills.map((sk) => {
+                  const stage = governanceStageMeta(sk.lifecycle_state);
+                  return (
                   <tr key={sk.id} className="hover:bg-slate-50">
                     <td className="py-2.5 pr-3">
                       <div className="font-semibold text-slate-900">{sk.name}</div>
                       <div className="font-mono text-[10px] text-slate-500">
                         {sk.slug} · {sk.publisher}
                       </div>
+                      {(sk.submitted_by || sk.reviewed_by || sk.published_by) && (
+                        <div className="mt-0.5 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-400">
+                          {sk.submitted_by && <span>作者:{sk.submitted_by}</span>}
+                          {sk.reviewed_by && <span>审核:{sk.reviewed_by}</span>}
+                          {sk.published_by && <span>发布:{sk.published_by}</span>}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 pr-3">
                       <div className="flex flex-wrap gap-1">
@@ -1273,19 +1447,19 @@ export default function AdminCatalogManager({
                     </td>
                     <td className="py-2.5 pr-3">
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          sk.lifecycle_state === "active"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : sk.lifecycle_state === "quarantined_security"
-                            ? "bg-rose-100 text-rose-800"
-                            : "bg-amber-100 text-amber-800"
-                        }`}
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${stage.className}`}
                       >
-                        {sk.lifecycle_state}
+                        {stage.label}
                       </span>
+                      {sk.rejection_reason && (
+                        <div className="mt-0.5 text-[10px] text-rose-600">
+                          驳回：{sk.rejection_reason}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        {govCaps.canAuthor && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1304,32 +1478,90 @@ export default function AdminCatalogManager({
                         >
                           编辑
                         </button>
-                        {sk.lifecycle_state === "active" ? (
+                        )}
+                        {govCaps.canSubmitReview &&
+                          (sk.lifecycle_state === "draft" || sk.lifecycle_state === "rejected") && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSubmitCatalogReview("skill", sk.id)}
+                              className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                            >
+                              提交审核
+                            </button>
+                          )}
+                        {govCaps.canReview && sk.lifecycle_state === "pending_review" && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleReviewCatalogItem("skill", sk.id, "approve")
+                              }
+                              className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                            >
+                              审核通过
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleReviewCatalogItem("skill", sk.id, "reject")
+                              }
+                              className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+                            >
+                              驳回
+                            </button>
+                          </>
+                        )}
+                        {govCaps.canPublish &&
+                          sk.lifecycle_state === "approved_pending_publish" && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handlePublishCatalogItem(
+                                  "skill",
+                                  sk.id,
+                                  "publish",
+                                  sk.approved_sha256 || sk.content_sha256,
+                                  sk.approved_version || "1"
+                                )
+                              }
+                              className="rounded-md bg-sky-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-800"
+                            >
+                              发布上架
+                            </button>
+                          )}
+                        {govCaps.canDelist && sk.lifecycle_state === "active" && (
                           <button
                             type="button"
-                            onClick={() => void handleToggleSkillStatus(sk, "deprecated")}
-                            className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900 hover:bg-amber-100"
+                            onClick={() => void handlePublishCatalogItem("skill", sk.id, "delist")}
+                            className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                           >
-                            下架
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleSkillStatus(sk, "active")}
-                            className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] text-emerald-800 hover:bg-emerald-100"
-                          >
-                            恢复上架
+                            紧急下架
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleSkillStatus(sk, "quarantined_security")}
-                          title="触发供应链安全紧急隔离"
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-100"
-                        >
-                          <ShieldAlert className="h-3 w-3" />
-                          隔离
-                        </button>
+                        {govCaps.canDelist &&
+                          (sk.lifecycle_state === "deprecated" ||
+                            sk.lifecycle_state === "quarantined_security") && (
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleSkillStatus(sk, "active")}
+                              className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] text-emerald-800 hover:bg-emerald-100"
+                            >
+                              恢复上架
+                            </button>
+                          )}
+                        {govCaps.canDelist && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleSkillStatus(sk, "quarantined_security")
+                            }
+                            title="触发供应链安全紧急隔离"
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-100"
+                          >
+                            <ShieldAlert className="h-3 w-3" />
+                            隔离
+                          </button>
+                        )}
                         {isSuperAdmin && (
                           <button
                             type="button"
@@ -1342,7 +1574,8 @@ export default function AdminCatalogManager({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1352,6 +1585,7 @@ export default function AdminCatalogManager({
       {/* Industry Solutions Management Panel (18 Industries · Ed25519 Signed) */}
       {subMode === "solutions" && (
         <div data-testid="admin-industry-solutions-panel" className="space-y-4">
+          {govCaps.canAuthor && (
           <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-semibold text-slate-900">
@@ -1491,10 +1725,11 @@ export default function AdminCatalogManager({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
-                {solEditId ? "保存行业方案并更新" : "创建行业方案"}
+                {solEditId ? "保存行业方案草稿" : "创建行业方案草稿"}
               </button>
             </div>
           </div>
+          )}
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <table className="w-full border-collapse text-left">
@@ -1503,12 +1738,14 @@ export default function AdminCatalogManager({
                   <th className="py-2 pr-3 font-medium">行业与解决方案</th>
                   <th className="py-2 pr-3 font-medium">包含开源项目 (3–6)</th>
                   <th className="py-2 pr-3 font-medium">包含 Skill (2–5)</th>
-                  <th className="py-2 pr-3 font-medium">状态 & 版本</th>
-                  <th className="py-2 text-right font-medium">签名与发布操作</th>
+                  <th className="py-2 pr-3 font-medium">治理阶段 & 版本</th>
+                  <th className="py-2 text-right font-medium">角色门禁操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredSolutions.map((sol) => (
+                {filteredSolutions.map((sol) => {
+                  const stage = governanceStageMeta(sol.status);
+                  return (
                   <tr key={sol.solution_id} className="hover:bg-slate-50">
                     <td className="py-2.5 pr-3">
                       <div className="font-semibold text-slate-900">{sol.name}</div>
@@ -1546,19 +1783,14 @@ export default function AdminCatalogManager({
                     </td>
                     <td className="py-2.5 pr-3">
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          sol.status === "active"
-                            ? "bg-emerald-100 text-emerald-800"
-                            : sol.status === "draft"
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-rose-100 text-rose-800"
-                        }`}
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${stage.className}`}
                       >
-                        {sol.status} · v{sol.version}
+                        {stage.label} · v{sol.version}
                       </span>
                     </td>
                     <td className="py-2.5 text-right">
                       <div className="inline-flex flex-wrap justify-end gap-1.5">
+                        {govCaps.canAuthor && (
                         <button
                           type="button"
                           onClick={() => {
@@ -1581,23 +1813,90 @@ export default function AdminCatalogManager({
                         >
                           编辑
                         </button>
-                        {sol.status !== "active" ? (
+                        )}
+                        {govCaps.canSubmitReview &&
+                          (sol.status === "draft" || sol.status === "rejected") && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSubmitCatalogReview("industry_solution", sol.solution_id)
+                              }
+                              className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                            >
+                              提交审核
+                            </button>
+                          )}
+                        {govCaps.canReview && sol.status === "pending_review" && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleReviewCatalogItem(
+                                  "industry_solution",
+                                  sol.solution_id,
+                                  "approve"
+                                )
+                              }
+                              className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                            >
+                              审核通过
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleReviewCatalogItem(
+                                  "industry_solution",
+                                  sol.solution_id,
+                                  "reject"
+                                )
+                              }
+                              className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+                            >
+                              驳回
+                            </button>
+                          </>
+                        )}
+                        {govCaps.canPublish && sol.status === "approved_pending_publish" && (
                           <button
                             type="button"
                             data-testid={`admin-sol-publish-${sol.solution_id}`}
-                            onClick={() => void handlePublishSolution(sol, "active")}
-                            className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                            onClick={() =>
+                              void handlePublishCatalogItem(
+                                "industry_solution",
+                                sol.solution_id,
+                                "publish",
+                                sol.approved_sha256 || sol.digest_sha256,
+                                sol.approved_version || sol.version
+                              )
+                            }
+                            className="rounded-md bg-sky-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-800"
                           >
-                            签名并发布
+                            发布上架
                           </button>
-                        ) : (
+                        )}
+                        {govCaps.canDelist && sol.status === "active" && (
                           <button
                             type="button"
                             data-testid={`admin-sol-delist-${sol.solution_id}`}
-                            onClick={() => void handlePublishSolution(sol, "delisted")}
-                            className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900 hover:bg-amber-100"
+                            onClick={() =>
+                              void handlePublishCatalogItem(
+                                "industry_solution",
+                                sol.solution_id,
+                                "delist"
+                              )
+                            }
+                            className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
                           >
-                            下架
+                            紧急下架
+                          </button>
+                        )}
+                        {govCaps.canDelist && sol.status === "delisted" && (
+                          <button
+                            type="button"
+                            onClick={() => void handlePublishSolution(sol, "active")}
+                            className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                          >
+                            恢复上架
                           </button>
                         )}
                         {isSuperAdmin && (
@@ -1613,7 +1912,8 @@ export default function AdminCatalogManager({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
