@@ -3,6 +3,7 @@ import {
   Bot,
   CheckCircle2,
   ClipboardList,
+  FolderOpen,
   FolderPlus,
   GitBranch,
   Layers,
@@ -12,6 +13,7 @@ import {
   Server,
   ShieldCheck,
   Sparkles,
+  Upload,
   Workflow,
   X,
 } from "lucide-react";
@@ -48,6 +50,7 @@ import {
 import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
+  pickFile,
   type AgentAdapterDto,
   type CloudTemplateItemDto,
   type IndexedProjectDto,
@@ -96,6 +99,24 @@ interface RemoteServerBrief {
   server_id: string;
   name: string;
   host?: string;
+}
+
+interface OrgTemplateCatalogEntryDto {
+  template_id: string;
+  name: string;
+  resource_kind: string;
+  visibility?: string;
+  latest_version?: string;
+  approved_internal?: boolean;
+  review_status?: string;
+  size_bytes?: number;
+  storage_backend?: string;
+  summary?: string;
+  source_scope?: string;
+}
+
+function isThisOrgEvaluatedTemplate(item: FadeEvaluatedTemplateDto & { source_scope?: string }): boolean {
+  return item.source_scope === "this_org" || item.entry.catalog_scope === "org_private";
 }
 
 interface OssItem {
@@ -188,7 +209,20 @@ export default function TemplatesView({
   const [selectedSubCat, setSelectedSubCat] = useState<string>("all");
   const [officialTemplates, setOfficialTemplates] = useState<OfficialTemplateSummaryDto[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
-  const [fadeTemplates, setFadeTemplates] = useState<FadeEvaluatedTemplateDto[]>([]);
+  const [fadeTemplates, setFadeTemplates] = useState<Array<FadeEvaluatedTemplateDto & { source_scope?: string }>>([]);
+  const [orgCatalogTemplates, setOrgCatalogTemplates] = useState<OrgTemplateCatalogEntryDto[]>([]);
+  const [orgSubmitReload, setOrgSubmitReload] = useState(0);
+  const [orgSubmitName, setOrgSubmitName] = useState("");
+  const [orgSubmitKind, setOrgSubmitKind] = useState("app_template");
+  const [orgSubmitVersion, setOrgSubmitVersion] = useState("1.0.0");
+  const [orgSubmitSummary, setOrgSubmitSummary] = useState("");
+  const [orgSubmitArchivePath, setOrgSubmitArchivePath] = useState("");
+  const [orgSubmitVisibility, setOrgSubmitVisibility] = useState<"all_members" | "departments" | "members">("all_members");
+  const [orgSubmitDeptIds, setOrgSubmitDeptIds] = useState("");
+  const [orgSubmitMemberIds, setOrgSubmitMemberIds] = useState("");
+  const [orgSubmitBusy, setOrgSubmitBusy] = useState(false);
+  const [orgSubmitNotice, setOrgSubmitNotice] = useState<string | null>(null);
+  const [orgSubmitError, setOrgSubmitError] = useState<string | null>(null);
   const isPersonalFadeWorkspace = activeWorkspace?.workspace_type === "personal";
   const activeWorkspaceId = activeWorkspace?.workspace_id ?? "personal";
 
@@ -205,10 +239,88 @@ export default function TemplatesView({
       if (cldRes.ok && cldRes.data && Array.isArray((cldRes.data as { items?: unknown[] }).items)) {
         setCloudTemplates((cldRes.data as { items: CloudTemplateItemDto[] }).items);
       }
-      const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
-      setFadeTemplates(fadeList);
+      const rawFadeRes = await dispatch(null, {
+        command: "fade_template_catalog_query",
+        params: {
+          workspace_id: activeWorkspaceId,
+          resource_kind: null,
+          target_platform: null,
+          direct_template_id: null,
+        },
+      });
+      if (rawFadeRes.ok && rawFadeRes.data) {
+        const data = rawFadeRes.data as {
+          templates?: Array<FadeEvaluatedTemplateDto & { source_scope?: string }>;
+          org_templates?: OrgTemplateCatalogEntryDto[];
+        };
+        if (Array.isArray(data.templates)) {
+          setFadeTemplates(data.templates);
+        } else {
+          const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
+          setFadeTemplates(fadeList);
+        }
+        setOrgCatalogTemplates(Array.isArray(data.org_templates) ? data.org_templates : []);
+      } else {
+        const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
+        setFadeTemplates(fadeList);
+        setOrgCatalogTemplates([]);
+      }
     })();
-  }, [refreshToken, activeWorkspaceId]);
+  }, [refreshToken, activeWorkspaceId, orgSubmitReload]);
+
+  async function handleBrowseOrgTemplateArchive() {
+    const selected = await pickFile();
+    if (selected) setOrgSubmitArchivePath(selected);
+  }
+
+  async function handleSubmitOrgTemplate() {
+    if (!activeWorkspace || isPersonalFadeWorkspace) return;
+    if (!orgSubmitName.trim() || !orgSubmitArchivePath.trim()) {
+      setOrgSubmitError(t("wizardLocalPathLabel"));
+      return;
+    }
+    setOrgSubmitBusy(true);
+    setOrgSubmitNotice(null);
+    setOrgSubmitError(null);
+    try {
+      const visible_department_ids = orgSubmitVisibility === "departments"
+        ? orgSubmitDeptIds.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const visible_member_ids = orgSubmitVisibility === "members"
+        ? orgSubmitMemberIds.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const res = await dispatch(null, {
+        command: "org_template_submit",
+        params: {
+          req: {
+            workspace_id: activeWorkspace.workspace_id,
+            template_id: null,
+            name: orgSubmitName.trim(),
+            resource_kind: orgSubmitKind,
+            version: orgSubmitVersion.trim() || "1.0.0",
+            summary: orgSubmitSummary.trim(),
+            archive_path: orgSubmitArchivePath.trim(),
+            visibility_mode: orgSubmitVisibility,
+            visible_department_ids,
+            visible_member_ids,
+          },
+        },
+      });
+      if (!res.ok) {
+        setOrgSubmitError(res.error?.message ?? "SUBMIT_FAILED");
+      } else {
+        setOrgSubmitNotice(t("orgTplSubmittedOk", { name: orgSubmitName.trim() }));
+        setOrgSubmitName("");
+        setOrgSubmitSummary("");
+        setOrgSubmitArchivePath("");
+        setOrgSubmitReload((n) => n + 1);
+      }
+    } catch (e) {
+      setOrgSubmitError(String(e));
+    } finally {
+      setOrgSubmitBusy(false);
+    }
+  }
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -894,80 +1006,197 @@ export default function TemplatesView({
           title={t("fadeTplMaturityTitle")}
           desc={t("fadeTplMaturityDesc")}
         />
-        <div
-          data-testid="fade-template-maturity-panel"
-          className="grid gap-2.5 px-4 py-3 md:grid-cols-2 lg:grid-cols-3"
-        >
-          {fadeTemplates.map((item) => {
-            const tier = item.effective_maturity;
-            const tplId = item.entry.template_id;
-            return (
-              <div
-                key={tplId}
-                data-testid={`fade-tpl-card-${tplId}`}
-                className="flex flex-col justify-between rounded-xl border border-ink-200 bg-white p-3 text-xs space-y-2"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-ink-900">{item.entry.name}</span>
-                    <Badge
-                      tone={
-                        tier === "T4" || tier === "T3"
-                          ? "good"
-                          : tier === "T2"
-                            ? "warn"
-                            : "neutral"
-                      }
+        <div data-testid="fade-template-maturity-panel" className="space-y-4 px-4 py-3">
+          {/* Scope 1: Official (never mixed with This Org) */}
+          <div data-testid="templates-scope-official-section" className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+              <span className="text-[11px] font-semibold text-ink-700">
+                {t("officialTemplatesTitle")}
+              </span>
+            </div>
+            <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+              {fadeTemplates
+                .filter((item) => !isThisOrgEvaluatedTemplate(item))
+                .map((item) => {
+                  const tier = item.effective_maturity;
+                  const tplId = item.entry.template_id;
+                  return (
+                    <div
+                      key={tplId}
+                      data-testid={`fade-tpl-card-${tplId}`}
+                      className="flex flex-col justify-between rounded-xl border border-ink-200 bg-white p-3 text-xs space-y-2"
                     >
-                      {`${tier} · ${item.entry.version}`}
-                    </Badge>
-                  </div>
-                  <div className="font-mono text-[10px] text-ink-500">
-                    {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
-                  </div>
-                  <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
-                </div>
-                <div className="flex justify-end pt-1">
-                  {item.allows_verified_one_click ? (
-                    <Button
-                      size="sm"
-                      data-testid={`fade-tpl-install-${tplId}`}
-                      onClick={() => onInstallTemplateToApps?.(tplId)}
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{t("fadeTplOneClickInstallBtn")}</span>
-                    </Button>
-                  ) : tier === "T2" ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid={`fade-tpl-try-${tplId}`}
-                      onClick={() => onInstallTemplateToApps?.(tplId)}
-                    >
-                      <span>{t("fadeTplTryInstallT2Btn")}</span>
-                    </Button>
-                  ) : tier === "T1" ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid={`fade-tpl-dev-${tplId}`}
-                      onClick={onOpenWizard}
-                    >
-                      <FolderPlus className="h-3.5 w-3.5" />
-                      <span>{t("fadeTplImportDevT1Btn")}</span>
-                    </Button>
-                  ) : (
-                    <span
-                      data-testid={`fade-tpl-inspect-${tplId}`}
-                      className="rounded-md bg-ink-100 px-2 py-1 text-[11px] font-medium text-ink-600"
-                    >
-                      {t("fadeTplInspectT0Badge")}
-                    </span>
-                  )}
-                </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-ink-900">{item.entry.name}</span>
+                          <div className="flex items-center gap-1">
+                            <span data-testid={`tpl-scope-badge-official-${tplId}`}>
+                              <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+                            </span>
+                            <Badge
+                              tone={
+                                tier === "T4" || tier === "T3"
+                                  ? "good"
+                                  : tier === "T2"
+                                    ? "warn"
+                                    : "neutral"
+                              }
+                            >
+                              {`${tier} · ${item.entry.version}`}
+                            </Badge>
+                          </div>
+                        </div>
+                        <div className="font-mono text-[10px] text-ink-500">
+                          {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
+                        </div>
+                        <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
+                      </div>
+                      <div className="flex justify-end pt-1">
+                        {item.allows_verified_one_click ? (
+                          <Button
+                            size="sm"
+                            data-testid={`fade-tpl-install-${tplId}`}
+                            onClick={() => onInstallTemplateToApps?.(tplId)}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{t("fadeTplOneClickInstallBtn")}</span>
+                          </Button>
+                        ) : tier === "T2" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-tpl-try-${tplId}`}
+                            onClick={() => onInstallTemplateToApps?.(tplId)}
+                          >
+                            <span>{t("fadeTplTryInstallT2Btn")}</span>
+                          </Button>
+                        ) : tier === "T1" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-tpl-dev-${tplId}`}
+                            onClick={onOpenWizard}
+                          >
+                            <FolderPlus className="h-3.5 w-3.5" />
+                            <span>{t("fadeTplImportDevT1Btn")}</span>
+                          </Button>
+                        ) : (
+                          <span
+                            data-testid={`fade-tpl-inspect-${tplId}`}
+                            className="rounded-md bg-ink-100 px-2 py-1 text-[11px] font-medium text-ink-600"
+                          >
+                            {t("fadeTplInspectT0Badge")}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+
+          {/* Scope 2: This Org (strictly separated from Official) */}
+          {(!isPersonalFadeWorkspace && (fadeTemplates.some(isThisOrgEvaluatedTemplate) || orgCatalogTemplates.length > 0)) && (
+            <div data-testid="templates-scope-this-org-section" className="space-y-2 border-t border-ink-200 pt-3">
+              <div className="flex items-center gap-2">
+                <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                <span className="text-[11px] font-semibold text-ink-700">
+                  {activeWorkspace?.display_name ?? t("tplScopeThisOrgBadge")}
+                </span>
               </div>
-            );
-          })}
+              <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                {fadeTemplates
+                  .filter(isThisOrgEvaluatedTemplate)
+                  .map((item) => {
+                    const tier = item.effective_maturity;
+                    const tplId = item.entry.template_id;
+                    return (
+                      <div
+                        key={tplId}
+                        data-testid={`fade-tpl-card-${tplId}`}
+                        className="flex flex-col justify-between rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs space-y-2"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-ink-900">{item.entry.name}</span>
+                            <div className="flex items-center gap-1">
+                              <span data-testid={`tpl-scope-badge-this-org-${tplId}`}>
+                                <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                              </span>
+                              <Badge
+                                tone={
+                                  tier === "T4" || tier === "T3"
+                                    ? "good"
+                                    : tier === "T2"
+                                      ? "warn"
+                                      : "neutral"
+                                }
+                              >
+                                {`${tier} · ${item.entry.version}`}
+                              </Badge>
+                            </div>
+                          </div>
+                          <div className="font-mono text-[10px] text-ink-500">
+                            {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
+                          </div>
+                          <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
+                        </div>
+                        <div className="flex justify-end pt-1">
+                          {item.allows_verified_one_click ? (
+                            <Button
+                              size="sm"
+                              data-testid={`fade-tpl-install-${tplId}`}
+                              onClick={() => onInstallTemplateToApps?.(tplId)}
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>{t("fadeTplOneClickInstallBtn")}</span>
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`fade-tpl-dev-${tplId}`}
+                              onClick={onOpenWizard}
+                            >
+                              <FolderPlus className="h-3.5 w-3.5" />
+                              <span>{t("fadeTplImportDevT1Btn")}</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                {orgCatalogTemplates
+                  .filter((ot) => !fadeTemplates.some((ft) => ft.entry.template_id === ot.template_id))
+                  .map((ot) => (
+                    <div
+                      key={ot.template_id}
+                      data-testid={`org-catalog-tpl-card-${ot.template_id}`}
+                      className="flex flex-col justify-between rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs space-y-2"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-ink-900">{ot.name}</span>
+                          <div className="flex items-center gap-1">
+                            <span data-testid={`tpl-scope-badge-this-org-${ot.template_id}`}>
+                              <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                            </span>
+                            <Badge tone={ot.approved_internal ? "good" : "neutral"}>
+                              {ot.latest_version ?? ot.review_status ?? "draft"}
+                            </Badge>
+                          </div>
+                        </div>
+                        <div className="font-mono text-[10px] text-ink-500">
+                          {`${ot.resource_kind} · ${ot.visibility ?? "all_members"} · ${ot.review_status ?? "pending_review"}`}
+                        </div>
+                        {ot.summary && <p className="line-clamp-2 text-[11px] text-ink-600">{ot.summary}</p>}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
         </div>
       </Panel>
 
@@ -1317,7 +1546,7 @@ export default function TemplatesView({
       {/* Sub-tab 3: 7,917 Skills / MCP / Plugins Catalog */}
       {subTab === "skills" && (
         <div className="space-y-4">
-          <SkillsView projectDir={projectDir} refreshToken={refreshToken} />
+          <SkillsView projectDir={projectDir} refreshToken={refreshToken} activeWorkspace={activeWorkspace} />
           <Panel>
           <PanelHeader
             title={t("v2SkillCatalogTitle")}
@@ -1434,6 +1663,138 @@ export default function TemplatesView({
             >
               {t("fadeTplPersonalNoPrivateNotice")}
             </div>
+          )}
+          {!isPersonalFadeWorkspace && activeWorkspace && (
+            <Panel>
+              <PanelHeader
+                title={t("orgTplSubmitTitle")}
+                desc={t("orgTplSizeLimitHint")}
+                action={<Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>}
+              />
+              <div data-testid="templates-org-submit-panel" className="space-y-3 px-4 py-3 text-xs">
+                <div className="grid gap-3 md:grid-cols-4">
+                  <Field label={t("backupPlanNameLabel")}>
+                    <input
+                      type="text"
+                      value={orgSubmitName}
+                      onChange={(e) => setOrgSubmitName(e.target.value)}
+                      placeholder="org-starter-template"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </Field>
+                  <Field label={t("templatesPrimaryFilterLabel")}>
+                    <select
+                      value={orgSubmitKind}
+                      onChange={(e) => setOrgSubmitKind(e.target.value)}
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="app_template">app_template</option>
+                      <option value="dev_template">dev_template</option>
+                      <option value="skill">skill</option>
+                      <option value="mcp">mcp</option>
+                      <option value="plugin">plugin</option>
+                    </select>
+                  </Field>
+                  <Field label="Version">
+                    <input
+                      type="text"
+                      value={orgSubmitVersion}
+                      onChange={(e) => setOrgSubmitVersion(e.target.value)}
+                      placeholder="1.0.0"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label={t("orgTplVisibilityLabel")}>
+                    <select
+                      value={orgSubmitVisibility}
+                      onChange={(e) =>
+                        setOrgSubmitVisibility(
+                          e.target.value as "all_members" | "departments" | "members"
+                        )
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="all_members">{t("orgTplVisibilityAll")}</option>
+                      <option value="departments">{t("orgTplVisibilityDepts")}</option>
+                      <option value="members">{t("orgTplVisibilityMembers")}</option>
+                    </select>
+                  </Field>
+                </div>
+
+                {orgSubmitVisibility === "departments" && (
+                  <Field label={t("orgTplVisibilityDepts")}>
+                    <input
+                      type="text"
+                      value={orgSubmitDeptIds}
+                      onChange={(e) => setOrgSubmitDeptIds(e.target.value)}
+                      placeholder="dept-eng, dept-ops"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                )}
+
+                {orgSubmitVisibility === "members" && (
+                  <Field label={t("orgTplVisibilityMembers")}>
+                    <input
+                      type="text"
+                      value={orgSubmitMemberIds}
+                      onChange={(e) => setOrgSubmitMemberIds(e.target.value)}
+                      placeholder="member-01, member-02"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                )}
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  <Field label={t("orgTplArchivePathLabel")}>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={orgSubmitArchivePath}
+                        onChange={(e) => setOrgSubmitArchivePath(e.target.value)}
+                        placeholder="/path/to/template.tplpkg"
+                        className="flex-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                      <Button size="sm" variant="secondary" onClick={() => void handleBrowseOrgTemplateArchive()}>
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </Field>
+                  <Field label={t("safetyTplDescriptionLabel")}>
+                    <input
+                      type="text"
+                      value={orgSubmitSummary}
+                      onChange={(e) => setOrgSubmitSummary(e.target.value)}
+                      placeholder="summary"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </Field>
+                </div>
+
+                {orgSubmitError && (
+                  <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-rose-800">
+                    {orgSubmitError}
+                  </div>
+                )}
+                {orgSubmitNotice && (
+                  <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-emerald-800">
+                    {orgSubmitNotice}
+                  </div>
+                )}
+
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    data-testid="templates-org-submit-btn"
+                    disabled={orgSubmitBusy}
+                    onClick={() => void handleSubmitOrgTemplate()}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>{t("orgTplSubmitBtn")}</span>
+                  </Button>
+                </div>
+              </div>
+            </Panel>
           )}
           <Panel>
             <PanelHeader
@@ -1653,7 +2014,10 @@ export default function TemplatesView({
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-semibold text-ink-900">{item.name}</span>
-                              <Badge tone="neutral">{item.version}</Badge>
+                              <div className="flex items-center gap-1">
+                                <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+                                <Badge tone="neutral">{item.version}</Badge>
+                              </div>
                             </div>
                             <p className="text-[11px] text-ink-600">{item.description}</p>
                           </div>
@@ -1709,7 +2073,12 @@ export default function TemplatesView({
                           <div className="space-y-1">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-semibold text-ink-900">{tpl.name}</span>
-                              <Badge tone="good">{tpl.latest_version}</Badge>
+                              <div className="flex items-center gap-1">
+                                {tpl.is_official && (
+                                  <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+                                )}
+                                <Badge tone="good">{tpl.latest_version}</Badge>
+                              </div>
                             </div>
                             <p className="text-[11px] text-ink-600">{tpl.description}</p>
                           </div>
@@ -1817,7 +2186,10 @@ export default function TemplatesView({
                             {indMeta ? t(indMeta.labelKey) : sol.industry_key}
                           </div>
                         </div>
-                        <Badge tone="neutral">{`v${sol.version}`}</Badge>
+                        <div className="flex items-center gap-1">
+                          <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+                          <Badge tone="neutral">{`v${sol.version}`}</Badge>
+                        </div>
                       </div>
                       <p className="line-clamp-2 text-[11px] text-ink-600">{sol.summary}</p>
                       <div className="flex flex-wrap gap-1.5">

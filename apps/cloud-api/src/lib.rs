@@ -76,6 +76,8 @@ pub enum CloudError {
     Conflict(String),
     #[error("接口已下线: {0}")]
     DirectAddDeprecated(String),
+    #[error("旧版商业模式已下线: {0}")]
+    LegacyModularRetired(String),
     #[error("请求过于频繁: {0}")]
     TooManyRequests(String),
     #[error("上游网关错误: {0}")]
@@ -98,6 +100,7 @@ impl IntoResponse for CloudError {
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             Self::DirectAddDeprecated(_) => (StatusCode::GONE, "DIRECT_ADD_DEPRECATED"),
+            Self::LegacyModularRetired(_) => (StatusCode::GONE, "FADE_LEGACY_MODULAR_RETIRED"),
             Self::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BAD_GATEWAY"),
             Self::ServiceUnavailable(_) => {
@@ -1065,6 +1068,7 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/billing/orders/{id}/invoice", get(fade_commercial::get_order_invoice))
         .route("/v1/fade/org-instances", get(fade_commercial::list_buyer_org_instances))
         .route("/v1/fade/org-instances/checkout", post(fade_commercial::checkout_org_instance_license))
+        .route("/v1/fade/org-instances/seats/checkout", post(fade_commercial::checkout_org_instance_seats))
         .route("/v1/fade/org-instances/orders/{id}/settle", post(fade_commercial::settle_org_instance_order))
         .route("/v1/fade/org-instances/orders/{id}/refund", post(fade_commercial::refund_org_instance_order))
         .route("/v1/fade/org-instances/activate", post(fade_commercial::record_org_instance_activation))
@@ -1715,7 +1719,7 @@ mod tests {
             let chk: serde_json::Value = client
                 .post(format!("{base}/v1/billing/checkout"))
                 .bearer_auth(&tok)
-                .json(&serde_json::json!({ "sku": "membership_annual_15usd" }))
+                .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd" }))
                 .send()
                 .await
                 .unwrap()
@@ -1736,6 +1740,48 @@ mod tests {
             assert!(wh.status().is_success());
         }
         (uid, tok)
+    }
+
+    fn insert_legacy_pending_order(
+        state: &CloudState,
+        user_id: &str,
+        sku: &str,
+        provider: &str,
+        amount_cents: i64,
+        currency: &str,
+    ) -> String {
+        let ord_id = format!("ord_leg_{}", Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        let conn = state.db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, status, provider, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+            rusqlite::params![ord_id, user_id, sku, amount_cents, currency, provider, now],
+        )
+        .unwrap();
+        ord_id
+    }
+
+    fn seed_templates_to_quota_cap(state: &CloudState, user_id: &str, count: usize) {
+        let now = Utc::now().to_rfc3339();
+        let conn = state.db.conn.lock().unwrap();
+        for idx in 0..count {
+            let tpl_id = format!("tpl_seed_{}_{idx}", Uuid::new_v4().simple());
+            conn.execute(
+                "INSERT INTO templates (
+                    id, owner_user_id, slug, name, profile, visibility,
+                    latest_version, status, file_path, package_sha256, created_at
+                ) VALUES (?1, ?2, ?3, ?4, 'web', 'free_public', '1.0.0', 'active', '/tmp/seed.tplpkg', 'deadbeef', ?5)",
+                rusqlite::params![
+                    tpl_id,
+                    user_id,
+                    format!("seed-slug-{idx}"),
+                    format!("Seed {idx}"),
+                    now
+                ],
+            )
+            .unwrap();
+        }
     }
 
     async fn invite_and_accept_member(
@@ -2655,10 +2701,13 @@ mod tests {
     /// `QUOTA_EXCEEDED` instead (public JSON shape unchanged).
     #[tokio::test]
     async fn h05_unpaid_publish_rejects_before_secret_scan() {
-        let (_dir, _state, base, handle) = spawn_cloud("h05-quota-before-scan").await;
+        let (_dir, state, base, handle) = spawn_cloud("h05-quota-before-scan").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (_uid, free_tok) =
+        let (free_uid, free_tok) =
             register_and_pay(&client, &base, "h05-free@quota.test", false).await;
+        // Under Decision #21 personal users publish free up to MAX_PUBLISHED_TEMPLATES (100);
+        // once at cap, publish quota rejection still runs BEFORE secret scan.
+        seed_templates_to_quota_cap(&state, &free_uid, 100);
 
         let secret_pkg = make_spec_tplpkg(
             "web",
@@ -2687,7 +2736,7 @@ mod tests {
         );
         let msg = body["error"].as_str().unwrap_or_default();
         assert!(
-            msg.contains("付费会员") || msg.contains("配额"),
+            msg.contains("上限") || msg.contains("配额") || msg.contains("100"),
             "unexpected quota message: {msg}"
         );
         assert!(
@@ -2705,10 +2754,11 @@ mod tests {
     async fn h05_unpaid_upload_rejects_before_body_consume() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let (_dir, _state, base, handle) = spawn_cloud("h05-pre-body-quota").await;
+        let (_dir, state, base, handle) = spawn_cloud("h05-pre-body-quota").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (_uid, free_tok) =
+        let (free_uid, free_tok) =
             register_and_pay(&client, &base, "h05-prebody@quota.test", false).await;
+        seed_templates_to_quota_cap(&state, &free_uid, 100);
 
         let addr = base.trim_start_matches("http://");
         let declared = template_scan::MAX_TPLPKG_BYTES; // 64 MiB
@@ -2798,10 +2848,11 @@ mod tests {
     async fn pub02_chunked_unauth_and_unpaid_reject_without_full_body_buffer() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let (_dir, _state, base, handle) = spawn_cloud("pub02-chunked-pre-body").await;
+        let (_dir, state, base, handle) = spawn_cloud("pub02-chunked-pre-body").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (_uid, free_tok) =
+        let (free_uid, free_tok) =
             register_and_pay(&client, &base, "pub02-chunked@quota.test", false).await;
+        seed_templates_to_quota_cap(&state, &free_uid, 100);
         let addr = base.trim_start_matches("http://");
 
         // 1) Unauthenticated + Transfer-Encoding: chunked → 401 without waiting for body.
@@ -3055,18 +3106,19 @@ mod tests {
     async fn h05_r1_concurrent_unpaid_uploads_pre_body_reject_smoke() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let (_dir, _state, base, handle) = spawn_cloud("h05-r1-mem-smoke").await;
+        let (_dir, state, base, handle) = spawn_cloud("h05-r1-mem-smoke").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let concurrent = 4usize;
         let mut tokens = Vec::with_capacity(concurrent);
         for i in 0..concurrent {
-            let (_uid, tok) = register_and_pay(
+            let (uid, tok) = register_and_pay(
                 &client,
                 &base,
                 &format!("h05-r1-smoke-{i}@quota.test"),
                 false,
             )
             .await;
+            seed_templates_to_quota_cap(&state, &uid, 100);
             tokens.push(tok);
         }
 
@@ -3495,13 +3547,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner_me["relay_total_used_bytes"].as_i64().unwrap(), wire_len);
-        assert_eq!(
-            owner_me["relay_included_bytes"].as_i64().unwrap(),
-            crate::db::ONE_TB_BYTES - wire_len
-        );
+        assert_eq!(owner_me["relay_included_bytes"].as_i64().unwrap(), 0);
         assert_eq!(
             owner_me["relay_topup_bytes"].as_i64().unwrap(),
-            crate::db::ONE_TB_BYTES
+            2 * crate::db::ONE_TB_BYTES - wire_len
         );
 
         relay_handle.abort();
@@ -3633,7 +3682,7 @@ mod tests {
         let chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd" }))
             .send()
             .await
             .unwrap()
@@ -3720,9 +3769,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me0["is_paid_member"], false);
+        assert_eq!(me0["relay_topup_bytes"], 0);
 
-        // 4. Fresh nested Stripe checkout.session.completed (payment_status="paid") activates membership & persists provider_trade_no
+        // 4. Fresh nested Stripe checkout.session.completed (payment_status="paid") activates topup & persists provider_trade_no
         let ok = client
             .post(format!("{base}/v1/billing/webhook/stripe"))
             .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &paid_event_body))
@@ -3742,7 +3791,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me1["is_paid_member"], true);
+        assert_eq!(me1["relay_topup_bytes"], db::ONE_TB_BYTES);
 
         let rcpt: serde_json::Value = client
             .get(format!("{base}/v1/billing/orders/{order_id}/receipt"))
@@ -3798,9 +3847,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_top["relay_topup_bytes"], db::ONE_TB_BYTES);
+        assert_eq!(me_top["relay_topup_bytes"], 2 * db::ONE_TB_BYTES);
 
-        // 6. Nested Stripe charge.refunded matched via payment_intent revokes ONLY the membership order (preserving top-up!)
+        // 6. Nested Stripe charge.refunded matched via payment_intent revokes ONLY order 1 (preserving order 2 top-up!)
         let ref_body = serde_json::to_vec(&serde_json::json!({
             "id": "evt_test_refund_1",
             "type": "charge.refunded",
@@ -4152,7 +4201,7 @@ mod tests {
                     .unwrap_or("");
                 assert_eq!(auth, "Bearer sk_test_mock_key");
                 assert!(
-                    body.contains("unit_amount%5D=1500") || body.contains("unit_amount]=1500"),
+                    body.contains("unit_amount%5D=300") || body.contains("unit_amount]=300"),
                     "unexpected stripe form body: {body}"
                 );
                 Json(serde_json::json!({
@@ -4194,7 +4243,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "stripe",
                 "return_url": "https://wpmmcc.dev/ok"
             }))
@@ -4216,7 +4265,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "alipay"
             }))
             .send()
@@ -4237,7 +4286,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "wechat_pay"
             }))
             .send()
@@ -4722,7 +4771,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&paid_tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "sandbox"
             }))
             .send()
@@ -4790,9 +4839,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ov1["users_total"], 2);
-        assert_eq!(ov1["active_paid_memberships"], 2);
+        assert_eq!(ov1["active_paid_memberships"], 1);
         assert_eq!(ov1["orders_paid"], 1);
-        assert_eq!(ov1["total_revenue_cents"], 1500);
+        assert_eq!(ov1["total_revenue_cents"], 300);
 
         let orders: serde_json::Value = client
             .get(format!("{base}/v1/admin/orders"))
@@ -4833,6 +4882,7 @@ mod tests {
             .unwrap();
         assert_eq!(paid_me_after["is_paid_member"], false);
         assert_eq!(paid_me_after["relay_included_bytes"], 0);
+        assert_eq!(paid_me_after["relay_topup_bytes"], 0);
 
         let users_list: serde_json::Value = client
             .get(format!("{base}/v1/admin/users"))
@@ -5425,7 +5475,7 @@ mod tests {
             .unwrap();
         let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
 
-        // Free user & non-owner paid user rejected
+        // Non-owner users (personal free or another user) are rejected as non-owners
         let free_try = client
             .post(format!("{base}/v1/templates/{tpl_id}/versions"))
             .bearer_auth(&free_tok)
@@ -5436,7 +5486,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(free_try.status(), StatusCode::FORBIDDEN);
+        assert_eq!(free_try.status(), StatusCode::UNAUTHORIZED);
 
         let other_try = client
             .post(format!("{base}/v1/templates/{tpl_id}/versions"))
@@ -6064,7 +6114,7 @@ mod tests {
 
                         let biz: serde_json::Value =
                             serde_json::from_str(params.get("biz_content").unwrap()).unwrap();
-                        assert_eq!(biz["total_amount"], "108.00");
+                        assert_eq!(biz["total_amount"], "22.00");
                         assert_eq!(biz["product_code"], "FACE_TO_FACE_PAYMENT");
                         let out_trade_no = biz["out_trade_no"].as_str().unwrap().to_string();
                         ali_orders.lock().unwrap().push(out_trade_no.clone());
@@ -6176,7 +6226,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "alipay",
                 "return_url": "https://wpmmcc.dev/pay/done"
             }))
@@ -6189,7 +6239,7 @@ mod tests {
         assert_eq!(ali_chk["ok"], true);
         assert_eq!(ali_chk["provider"], "alipay");
         assert_eq!(ali_chk["currency"], "CNY");
-        assert_eq!(ali_chk["amount_cents"], db::PRICE_MEMBERSHIP_CNY_FEN);
+        assert_eq!(ali_chk["amount_cents"], db::PRICE_TOPUP_1TB_CNY_FEN);
         let ali_ord = ali_chk["order_id"].as_str().unwrap().to_string();
         let expected_qr = format!("https://qr.alipay.com/bax_{ali_ord}");
         assert_eq!(ali_chk["qr_code_url"], expected_qr);
@@ -6221,7 +6271,7 @@ mod tests {
         ali_notify.insert("out_trade_no".to_string(), ali_ord.clone());
         ali_notify.insert("trade_no".to_string(), "202611302200140001".to_string());
         ali_notify.insert("trade_status".to_string(), "TRADE_SUCCESS".to_string());
-        ali_notify.insert("total_amount".to_string(), "108.00".to_string());
+        ali_notify.insert("total_amount".to_string(), "22.00".to_string());
         ali_notify.insert("gmt_payment".to_string(), "2026-11-30 12:00:00".to_string());
         let ali_sign_content = payment_providers::alipay_notify_sign_content(&ali_notify);
         let ali_rsa2_sig =
@@ -6261,7 +6311,7 @@ mod tests {
             .unwrap();
         assert_eq!(ali_rcpt["status"], "paid");
         assert_eq!(ali_rcpt["currency"], "CNY");
-        assert_eq!(ali_rcpt["amount_cents"], db::PRICE_MEMBERSHIP_CNY_FEN);
+        assert_eq!(ali_rcpt["amount_cents"], db::PRICE_TOPUP_1TB_CNY_FEN);
         assert_eq!(ali_rcpt["provider_trade_no"], "202611302200140001");
 
         // 4. Outbound WeChat Pay v3 Native Prepay (¥22 / 1TB top-up = 2200 fen CNY)
@@ -6387,8 +6437,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_after["is_paid_member"], true);
-        assert_eq!(me_after["relay_topup_bytes"], db::ONE_TB_BYTES);
+        assert_eq!(me_after["is_paid_member"], false);
+        assert_eq!(me_after["relay_topup_bytes"], db::ONE_TB_BYTES * 2);
 
         // 7. Isolated custom HMAC proxy route works ONLY under custom-hmac-proxy
         let proxy_chk: serde_json::Value = client
@@ -6431,7 +6481,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_proxy["relay_topup_bytes"], db::ONE_TB_BYTES * 2);
+        assert_eq!(me_proxy["relay_topup_bytes"], db::ONE_TB_BYTES * 3);
 
         handle.abort();
         gw_srv.abort();
@@ -6641,42 +6691,30 @@ mod tests {
 
     #[tokio::test]
     async fn iss14_stacked_memberships_and_admin_comp_preserve_other_grants_on_refund() {
-        let (_dir, _state, base, handle) = spawn_cloud("iss14-membership").await;
+        let (_dir, state, base, handle) = spawn_cloud("iss14-membership").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let (uid, tok) = register_and_pay(&client, &base, "stack@ent.test", false).await;
 
-        // Buy Annual Membership Order A (365d) and Order B (365d) under local sandbox provider
-        let chk_a: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
-                "provider": "sandbox"
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_a = chk_a["order_id"].as_str().unwrap().to_string();
+        // Seed two pre-retirement Annual Membership orders A (365d) and B (365d) and settle them
+        let ord_a = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_a, None).await;
 
-        let chk_b: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
-                "provider": "sandbox"
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_b = chk_b["order_id"].as_str().unwrap().to_string();
+        let ord_b = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_b, None).await;
 
         // Admin grants 30 comp days
@@ -7097,7 +7135,7 @@ mod tests {
         let stripe_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "stripe" }))
             .send()
             .await
             .unwrap()
@@ -7130,9 +7168,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_still_paid["is_paid_member"], true);
+        assert_eq!(me_still_paid["relay_topup_bytes"], db::ONE_TB_BYTES);
 
-        // 1b. Upstream Stripe returns `pending` -> Admin gets 202, order moves to `refund_pending`, membership still active until confirmed
+        // 1b. Upstream Stripe returns `pending` -> Admin gets 202, order moves to `refund_pending`, quota still active until confirmed
         stripe_mode.store(1, Ordering::SeqCst);
         let pend_resp = client
             .post(format!("{base}/v1/admin/orders/{stripe_ord}/refund"))
@@ -7155,9 +7193,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_pending["is_paid_member"], true);
+        assert_eq!(me_pending["relay_topup_bytes"], db::ONE_TB_BYTES);
 
-        // 1c. Stripe async `refund.updated` (`succeeded`) finalizes `refund_pending` -> `refunded` + revokes membership!
+        // 1c. Stripe async `refund.updated` (`succeeded`) finalizes `refund_pending` -> `refunded` + revokes topup quota!
         let now_ts = Utc::now().timestamp();
         let ref_upd_body = serde_json::to_vec(&serde_json::json!({
             "id": "evt_ref_upd_01",
@@ -7193,13 +7231,13 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_revoked["is_paid_member"], false);
+        assert_eq!(me_revoked["relay_topup_bytes"], 0);
 
         // 2. Immediate Success via Alipay RSA2 refund
         let ali_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "alipay" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "alipay" }))
             .send()
             .await
             .unwrap()
@@ -7225,7 +7263,7 @@ mod tests {
         let wx_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "wechat_pay" }))
             .send()
             .await
             .unwrap()
@@ -7298,13 +7336,13 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(me_final["is_paid_member"], false);
+        assert_eq!(me_final["relay_topup_bytes"], 0);
 
         // 4. Sandbox order explicitly reports `sandbox_ledger_only`
         let sb_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "sandbox" }))
             .send()
             .await
             .unwrap()
@@ -7786,18 +7824,16 @@ mod tests {
             assert_eq!(b_cnt, 0);
         }
 
-        // 1. User buys annual membership -> expiry MUST become ~1095 days (730 + 365), NOT 365!
-        let chk_mem: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        settle_order_internal(&client, &base, chk_mem["order_id"].as_str().unwrap(), None).await;
+        // 1. Pre-existing pending renewal order settles -> expiry MUST become ~1095 days (730 + 365), NOT 365!
+        let ord_mem = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &ord_mem, None).await;
 
         let me_after_mem: serde_json::Value = client
             .get(format!("{base}/v1/me"))
@@ -7948,23 +7984,21 @@ mod tests {
             Some(PLATFORM_SPKI_PUB.into()),
             None,
         );
+        let state_ref = state.clone();
         let (base, handle) = spawn_cloud_with_state(state).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
         // 1. Stripe refund.updated partial (1 of 1500) + duplicate replay + cumulative completion (1499)
-        let (_u1, tok1) = register_and_pay(&client, &base, "p1@r11.test", false).await;
-        let chk1: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok1)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord1 = chk1["order_id"].as_str().unwrap().to_string();
+        let (u1, tok1) = register_and_pay(&client, &base, "p1@r11.test", false).await;
+        let ord1 = insert_legacy_pending_order(
+            &state_ref,
+            &u1,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord1, Some("pi_r11_01")).await;
 
         let part1 = serde_json::to_vec(&serde_json::json!({
@@ -8070,18 +8104,15 @@ mod tests {
         assert_eq!(me1_done["is_paid_member"], false);
 
         // 2. Stripe charge.refunded cumulative amount_refunded = 1 -> stays paid; 1500 -> revokes!
-        let (_u2, tok2) = register_and_pay(&client, &base, "p2@r11.test", false).await;
-        let chk2: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok2)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord2 = chk2["order_id"].as_str().unwrap().to_string();
+        let (u2, tok2) = register_and_pay(&client, &base, "p2@r11.test", false).await;
+        let ord2 = insert_legacy_pending_order(
+            &state_ref,
+            &u2,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord2, Some("pi_r11_02")).await;
 
         let ch_part = serde_json::to_vec(&serde_json::json!({
@@ -8163,18 +8194,15 @@ mod tests {
         assert_eq!(me2_done["is_paid_member"], false);
 
         // 3. WeChat Pay v3 REFUND.SUCCESS partial (1 fen of 10800) -> stays paid; +10799 -> revokes!
-        let (_u3, tok3) = register_and_pay(&client, &base, "p3@r11.test", false).await;
-        let chk3: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok3)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord3 = chk3["order_id"].as_str().unwrap().to_string();
+        let (u3, tok3) = register_and_pay(&client, &base, "p3@r11.test", false).await;
+        let ord3 = insert_legacy_pending_order(
+            &state_ref,
+            &u3,
+            "membership_annual_15usd",
+            "wechat_pay",
+            10800,
+            "CNY",
+        );
         settle_order_internal(&client, &base, &ord3, Some("wx_tx_r11_03")).await;
 
         let (wx_p1_env, wx_p1_sig) = build_wechat_v3_signed_envelope(
@@ -8264,18 +8292,15 @@ mod tests {
         assert_eq!(me3_done["is_paid_member"], false);
 
         // 4. Alipay TRADE_CLOSED partial refund_fee=0.01 (1 fen of 10800) -> stays paid; +107.99 -> revokes!
-        let (_u4, tok4) = register_and_pay(&client, &base, "p4@r11.test", false).await;
-        let chk4: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok4)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "alipay" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord4 = chk4["order_id"].as_str().unwrap().to_string();
+        let (u4, tok4) = register_and_pay(&client, &base, "p4@r11.test", false).await;
+        let ord4 = insert_legacy_pending_order(
+            &state_ref,
+            &u4,
+            "membership_annual_15usd",
+            "alipay",
+            10800,
+            "CNY",
+        );
         settle_order_internal(&client, &base, &ord4, Some("ali_tx_r11_04")).await;
 
         let mut ali_p1 = std::collections::BTreeMap::new();
@@ -8337,26 +8362,25 @@ mod tests {
 
     #[tokio::test]
     async fn r12_non_sandbox_orders_reject_refund_without_live_gateway_502() {
-        let (_dir, _state, base, handle) = spawn_cloud("r12-strict-channel").await;
+        let (_dir, state, base, handle) = spawn_cloud("r12-strict-channel").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         for provider in ["stripe", "alipay", "wechat_pay"] {
-            let (_uid, tok) =
+            let (uid, tok) =
                 register_and_pay(&client, &base, &format!("{provider}@r12.test"), false).await;
-            let chk: serde_json::Value = client
-                .post(format!("{base}/v1/billing/checkout"))
-                .bearer_auth(&tok)
-                .json(&serde_json::json!({
-                    "sku": "membership_annual_15usd",
-                    "provider": provider
-                }))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let ord = chk["order_id"].as_str().unwrap().to_string();
+            let (amount_cents, currency) = if provider == "stripe" {
+                (1500, "USD")
+            } else {
+                (10800, "CNY")
+            };
+            let ord = insert_legacy_pending_order(
+                &state,
+                &uid,
+                "membership_annual_15usd",
+                provider,
+                amount_cents,
+                currency,
+            );
             settle_order_internal(&client, &base, &ord, Some("trade_r12")).await;
 
             // Admin refund without live gateway MUST return 502 and keep order paid + membership active!
@@ -8396,21 +8420,15 @@ mod tests {
         }
 
         // Sandbox order STILL works with `sandbox_ledger_only`!
-        let (_sb_uid, sb_tok) = register_and_pay(&client, &base, "sb@r12.test", false).await;
-        let sb_chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&sb_tok)
-            .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
-                "provider": "sandbox"
-            }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let sb_ord = sb_chk["order_id"].as_str().unwrap().to_string();
+        let (sb_uid, _sb_tok) = register_and_pay(&client, &base, "sb@r12.test", false).await;
+        let sb_ord = insert_legacy_pending_order(
+            &state,
+            &sb_uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &sb_ord, None).await;
         let sb_ref: serde_json::Value = client
             .post(format!("{base}/v1/admin/orders/{sb_ord}/refund"))
@@ -8467,11 +8485,11 @@ mod tests {
 
         let (_uid, tok) = register_and_pay(&client, &base, "multi@r13.test", false).await;
 
-        // 1. Stripe USD order ($15.00 = 1500)
+        // 1. Stripe USD order ($3.00 = 300)
         let stripe_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "stripe" }))
             .send()
             .await
             .unwrap()
@@ -8479,7 +8497,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stripe_chk["currency"], "USD");
-        assert_eq!(stripe_chk["amount_cents"], 1500);
+        assert_eq!(stripe_chk["amount_cents"], 300);
         let stripe_ord = stripe_chk["order_id"].as_str().unwrap().to_string();
 
         // S-01: Stripe mismatched amount_total -> 400; mismatched currency -> 400
@@ -8517,7 +8535,7 @@ mod tests {
                 "object": {
                     "id": "cs_bad_cur",
                     "payment_status": "paid",
-                    "amount_total": 1500,
+                    "amount_total": 300,
                     "currency": "cny",
                     "metadata": { "order_id": stripe_ord }
                 }
@@ -8537,7 +8555,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp_bad_cur.status(), StatusCode::BAD_REQUEST);
 
-        // Matching Stripe amount_total=1500 & currency=usd succeeds!
+        // Matching Stripe amount_total=300 & currency=usd succeeds!
         let ok_stripe = serde_json::to_vec(&serde_json::json!({
             "id": "evt_s01_ok",
             "type": "checkout.session.completed",
@@ -8546,7 +8564,7 @@ mod tests {
                     "id": "cs_ok",
                     "payment_status": "paid",
                     "payment_intent": "pi_s01_ok",
-                    "amount_total": 1500,
+                    "amount_total": 300,
                     "currency": "usd",
                     "metadata": { "order_id": stripe_ord }
                 }
@@ -8566,11 +8584,11 @@ mod tests {
             .unwrap();
         assert_eq!(resp_ok_stripe.status(), StatusCode::OK);
 
-        // 2. Alipay CNY order (¥108.00 = 10800)
+        // 2. Alipay CNY order (¥22.00 = 2200)
         let ali_chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "alipay" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "alipay" }))
             .send()
             .await
             .unwrap()
@@ -8578,7 +8596,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ali_chk["currency"], "CNY");
-        assert_eq!(ali_chk["amount_cents"], 10800);
+        assert_eq!(ali_chk["amount_cents"], 2200);
         let ali_ord = ali_chk["order_id"].as_str().unwrap().to_string();
 
         // S-01: Alipay wrong app_id -> 400; wrong total_amount -> 400
@@ -8586,7 +8604,7 @@ mod tests {
         ali_bad_app.insert("app_id".into(), "2099999999999999".into());
         ali_bad_app.insert("out_trade_no".into(), ali_ord.clone());
         ali_bad_app.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        ali_bad_app.insert("total_amount".into(), "108.00".into());
+        ali_bad_app.insert("total_amount".into(), "22.00".into());
         let resp_ali_app = client
             .post(format!("{base}/v1/billing/webhook/alipay"))
             .form(&build_alipay_signed_form(ali_bad_app))
@@ -8614,7 +8632,7 @@ mod tests {
         ali_ok.insert("out_trade_no".into(), ali_ord.clone());
         ali_ok.insert("trade_no".into(), "ali_s01_001".into());
         ali_ok.insert("trade_status".into(), "TRADE_SUCCESS".into());
-        ali_ok.insert("total_amount".into(), "108.00".into());
+        ali_ok.insert("total_amount".into(), "22.00".into());
         let resp_ali_ok = client
             .post(format!("{base}/v1/billing/webhook/alipay"))
             .form(&build_alipay_signed_form(ali_ok))
@@ -8741,11 +8759,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ov["orders_paid"], 3);
-        assert_eq!(ov["total_revenue_usd_cents"], 1500);
-        assert_eq!(ov["total_revenue_cny_fen"], 13000);
-        assert_eq!(ov["total_revenue_cents"], 1500);
-        assert_eq!(ov["revenue_by_currency"]["USD"], 1500);
-        assert_eq!(ov["revenue_by_currency"]["CNY"], 13000);
+        assert_eq!(ov["total_revenue_usd_cents"], 300);
+        assert_eq!(ov["total_revenue_cny_fen"], 4400);
+        assert_eq!(ov["total_revenue_cents"], 300);
+        assert_eq!(ov["revenue_by_currency"]["USD"], 300);
+        assert_eq!(ov["revenue_by_currency"]["CNY"], 4400);
 
         handle.abort();
     }
@@ -8909,22 +8927,20 @@ mod tests {
             Some("sk_test_r15".into()),
             Some(format!("http://{gw_addr}")),
         );
+        let state_ref = state.clone();
         let (base, handle) = spawn_cloud_with_state(state).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let (_uid, tok) = register_and_pay(&client, &base, "legacy@r15.test", false).await;
+        let (uid, _tok) = register_and_pay(&client, &base, "legacy@r15.test", false).await;
 
         // Case A: Legacy order with provider_trade_no = NULL & NOT matched -> NEVER falls back to another customer's session, NEVER calls /v1/refunds!
-        let chk_missing: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_missing = chk_missing["order_id"].as_str().unwrap().to_string();
+        let ord_missing = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_missing, None).await;
 
         let bad_ref = client
@@ -8960,17 +8976,14 @@ mod tests {
         );
 
         // Case C: Legacy order resolved strictly via GET /v1/payment_intents/search (skipping non-matching PI)
-        let chk_search: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_search = chk_search["order_id"].as_str().unwrap().to_string();
+        let ord_search = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_search, None).await;
         *recoverable_search_order_id.lock().unwrap() = ord_search.clone();
         let ok_search = client
@@ -8987,17 +9000,14 @@ mod tests {
         );
 
         // Case D: Order storing checkout session ID (`cs_legacy_direct`) resolves payment_intent via GET /v1/checkout/sessions/{cs}
-        let chk_cs: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_cs = chk_cs["order_id"].as_str().unwrap().to_string();
+        let ord_cs = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_cs, Some("cs_legacy_direct")).await;
         let ok_cs = client
             .post(format!("{base}/v1/admin/orders/{ord_cs}/refund"))
@@ -9119,23 +9129,21 @@ mod tests {
             Some("sk_test_r16".into()),
             Some(format!("http://{gw_addr}")),
         );
+        let state_ref = state.clone();
         let (base, handle) = spawn_cloud_with_state(state).await;
         *cloud_base_holder.lock().unwrap() = base.clone();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // Case 1 (R-16): Late Pending MUST NOT regress `refunded` -> `refund_pending`
-        let (_u1, tok1) = register_and_pay(&client, &base, "race1@r16.test", false).await;
-        let chk1: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok1)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord1 = chk1["order_id"].as_str().unwrap().to_string();
+        let (u1, tok1) = register_and_pay(&client, &base, "race1@r16.test", false).await;
+        let ord1 = insert_legacy_pending_order(
+            &state_ref,
+            &u1,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord1, Some("pi_r16_case1")).await;
 
         let r1 = client
@@ -9163,18 +9171,15 @@ mod tests {
 
         // Case 2 (S-03): Late Failed MUST NOT overwrite `refunded` / `succeeded` -> `failed`
         race_mode.store(2, Ordering::SeqCst);
-        let (_u2, tok2) = register_and_pay(&client, &base, "race2@r16.test", false).await;
-        let chk2: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok2)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord2 = chk2["order_id"].as_str().unwrap().to_string();
+        let (u2, tok2) = register_and_pay(&client, &base, "race2@r16.test", false).await;
+        let ord2 = insert_legacy_pending_order(
+            &state_ref,
+            &u2,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord2, Some("pi_r16_case2")).await;
 
         let r2 = client
@@ -9536,7 +9541,7 @@ mod tests {
                 .post(format!("{base}/v1/billing/checkout"))
                 .bearer_auth(&tok)
                 .json(&serde_json::json!({
-                    "sku": "membership_annual_15usd",
+                    "sku": "relay_topup_1tb_3usd",
                     "provider": provider
                 }))
                 .send()
@@ -9561,7 +9566,7 @@ mod tests {
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "sandbox"
             }))
             .send()
@@ -9577,7 +9582,7 @@ mod tests {
             .post(format!("{sb_base}/v1/billing/checkout"))
             .bearer_auth(&sb_tok)
             .json(&serde_json::json!({
-                "sku": "membership_annual_15usd",
+                "sku": "relay_topup_1tb_3usd",
                 "provider": "sandbox"
             }))
             .send()
@@ -9593,23 +9598,20 @@ mod tests {
 
     #[tokio::test]
     async fn r11_stripe_mixed_charge_refunded_and_refund_updated_no_double_counting_both_orders() {
-        let (_dir, _state, base, handle) = spawn_cloud("r11-stripe-mixed").await;
+        let (_dir, state, base, handle) = spawn_cloud("r11-stripe-mixed").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
         // Ordering A: charge.refunded(800, no refunds.data amounts) -> refund.updated(re_mix_a1, 800) -> refund.updated(re_mix_a2, 700)
-        let (_ua, tok_a) = register_and_pay(&client, &base, "mix_a@r11.test", false).await;
-        let chk_a: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok_a)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_a = chk_a["order_id"].as_str().unwrap().to_string();
+        let (ua, tok_a) = register_and_pay(&client, &base, "mix_a@r11.test", false).await;
+        let ord_a = insert_legacy_pending_order(
+            &state,
+            &ua,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_a, Some("pi_mix_a")).await;
 
         let ch_a = serde_json::to_vec(&serde_json::json!({
@@ -9732,18 +9734,15 @@ mod tests {
         assert_eq!(me_a_done["is_paid_member"], false);
 
         // Ordering B (reverse): refund.updated(re_mix_b1, 800) -> charge.refunded(800 with refunds.data) -> refund.updated(re_mix_b2, 700)
-        let (_ub, tok_b) = register_and_pay(&client, &base, "mix_b@r11.test", false).await;
-        let chk_b: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok_b)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_b = chk_b["order_id"].as_str().unwrap().to_string();
+        let (ub, tok_b) = register_and_pay(&client, &base, "mix_b@r11.test", false).await;
+        let ord_b = insert_legacy_pending_order(
+            &state,
+            &ub,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_b, Some("pi_mix_b")).await;
 
         let ref_b1 = serde_json::to_vec(&serde_json::json!({
@@ -10164,7 +10163,7 @@ mod tests {
         let chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "wechat_pay" }))
             .send()
             .await
             .unwrap()
@@ -10184,7 +10183,7 @@ mod tests {
                 "out_trade_no": ord,
                 "transaction_id": "wx_ser_tx_1",
                 "trade_state": "SUCCESS",
-                "amount": { "total": 10800, "currency": "CNY" }
+                "amount": { "total": 2200, "currency": "CNY" }
             }),
             now_ts,
             "wxserhdr1",
@@ -10264,7 +10263,7 @@ mod tests {
         let chk2: serde_json::Value = client
             .post(format!("{base2}/v1/billing/checkout"))
             .bearer_auth(&tok2)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "wechat_pay" }))
             .send()
             .await
             .unwrap()
@@ -10279,7 +10278,7 @@ mod tests {
             "out_trade_no": ord2,
             "transaction_id": "wx_mc_tx_2",
             "trade_state": "SUCCESS",
-            "amount": { "total": 10800, "currency": "CNY" }
+            "amount": { "total": 2200, "currency": "CNY" }
         }))
         .unwrap();
         let ct2 = payment_providers::wechat_aead_aes_256_gcm_encrypt(
@@ -11086,7 +11085,16 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let (owner_uid, owner_tok) = register_and_pay(&client, &base, "owner@gdpr.test", true).await;
-        let (uid, tok) = register_and_pay(&client, &base, "user@gdpr.test", true).await;
+        let (uid, tok) = register_and_pay(&client, &base, "user@gdpr.test", false).await;
+        let leg_mem_ord = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &leg_mem_ord, None).await;
 
         // Add top-up order, owned template, and shared project membership
         let top_chk: serde_json::Value = client
@@ -11662,18 +11670,15 @@ mod tests {
 
         // Part B: Even WITHOUT 0007 migration having run (direct unprefixed `stripe_evt:*` / `stripe_ch:*`
         // rows present at query time), SQL aggregation MUST treat them as cumulative floor, NOT itemized sum!
-        let (_uid_b, tok_b) = register_and_pay(&client, &base, "r11live@pay.test", false).await;
-        let chk_b: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok_b)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_b = chk_b["order_id"].as_str().unwrap().to_string();
+        let (uid_b, tok_b) = register_and_pay(&client, &base, "r11live@pay.test", false).await;
+        let ord_b = insert_legacy_pending_order(
+            &state_ref,
+            &uid_b,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_b, Some("pi_r11_live")).await;
 
         {
@@ -12283,20 +12288,26 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
-        let (uid, tok) = register_and_pay(&client, &base, "latepay@deleted.test", true).await;
+        let (uid, tok) = register_and_pay(&client, &base, "latepay@deleted.test", false).await;
+        let init_leg_ord = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &init_leg_ord, None).await;
 
-        // Create pending renewal membership + pending top-up orders BEFORE deleting account
-        let chk_mem: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_mem = chk_mem["order_id"].as_str().unwrap().to_string();
+        // Create pre-retirement pending renewal membership + pending top-up orders BEFORE deleting account
+        let ord_mem = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
 
         let chk_top: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
@@ -12434,19 +12445,16 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
-        let (_uid, tok) = register_and_pay(&client, &base, "s3refund@pay.test", false).await;
+        let (uid, tok) = register_and_pay(&client, &base, "s3refund@pay.test", false).await;
 
-        let chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        let order_id = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &order_id, Some("pi_s3_refund_1")).await;
 
         // Place order into `refund_pending` as occurs when Stripe returns async pending refund
@@ -12646,18 +12654,15 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
-        let (_uid, tok) = register_and_pay(&client, &base, "n40@pay.test", false).await;
-        let chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        let (uid, _tok) = register_and_pay(&client, &base, "n40@pay.test", false).await;
+        let order_id = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &order_id, Some("pi_n40_1")).await;
 
         // Newer refund attempt `re_2` is actively in `refund_pending`
@@ -12983,18 +12988,15 @@ mod tests {
         *cloud_base_holder.lock().unwrap() = base.clone();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let (_uid, tok) = register_and_pay(&client, &base, "n41@pay.test", false).await;
-        let chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        let (uid, tok) = register_and_pay(&client, &base, "n41@pay.test", false).await;
+        let order_id = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &order_id, Some("pi_n41_1")).await;
 
         // Trigger admin refund while early failure webhook races ahead of `Pending` HTTP response!
@@ -13153,22 +13155,20 @@ mod tests {
             Some("sk_test_n42".into()),
             Some(format!("http://{gw_addr}")),
         );
+        let state_ref = state.clone();
         let (base, handle) = spawn_cloud_with_state(state).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
-        let (_uid, tok) = register_and_pay(&client, &base, "n42@pay.test", false).await;
-        let chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        let (uid, _tok) = register_and_pay(&client, &base, "n42@pay.test", false).await;
+        let order_id = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &order_id, Some("pi_n42_1")).await;
 
         // Attempt 1 (transient 500): uses canonical `ref_{order_id}`, keeps paid with no provider_refund_id
@@ -13868,18 +13868,15 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let now_ts = Utc::now().timestamp();
 
-        let (_uid, tok) = register_and_pay(&client, &base, "r415@pay.test", false).await;
-        let chk: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        let (uid, _tok) = register_and_pay(&client, &base, "r415@pay.test", false).await;
+        let order_id = insert_legacy_pending_order(
+            &state_ref,
+            &uid,
+            "membership_annual_15usd",
+            "stripe",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &order_id, Some("pi_r415_1")).await;
 
         // 1. Sync 200 status=failed returning `id=re_r415_sync_fail_1`:
@@ -15987,7 +15984,7 @@ mod tests {
         let chk: serde_json::Value = client
             .post(format!("{base}/v1/billing/checkout"))
             .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "sandbox" }))
             .send()
             .await
             .unwrap()
@@ -16364,7 +16361,7 @@ mod tests {
                 let v: serde_json::Value = c
                     .post(format!("{b}/v1/billing/checkout"))
                     .bearer_auth(&t)
-                    .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
+                    .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "wechat_pay" }))
                     .send()
                     .await
                     .unwrap()
@@ -16382,7 +16379,7 @@ mod tests {
                 "out_trade_no": ord_id,
                 "transaction_id": tx_id,
                 "trade_state": "SUCCESS",
-                "amount": { "total": 10800, "currency": "CNY" }
+                "amount": { "total": 2200, "currency": "CNY" }
             }))
             .unwrap();
             let ct = payment_providers::wechat_aead_aes_256_gcm_encrypt(
@@ -17795,8 +17792,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 124, "expected 124 Axum route paths");
-        assert_eq!(router_ops.len(), 138, "expected 138 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 125, "expected 125 Axum route paths");
+        assert_eq!(router_ops.len(), 139, "expected 139 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -17956,7 +17953,7 @@ mod tests {
 
         // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
         let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
-        assert_eq!(actual_error_codes.len(), 13, "expected 13 emitted error codes");
+        assert_eq!(actual_error_codes.len(), 14, "expected 14 emitted error codes");
 
         let schemas = doc
             .get("components")
@@ -18686,7 +18683,16 @@ mod tests {
         let (_dir, state, base, handle) = spawn_cloud("k01-annual-cycle").await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let (uid, tok) = register_and_pay(&client, &base, "k01@cycle.test", true).await;
+        let (uid, tok) = register_and_pay(&client, &base, "k01@cycle.test", false).await;
+        let ord_y1 = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &ord_y1, None).await;
 
         // Buy 1 TB top-up pack (must remain preserved & stack independently of annual cycle)
         let chk_top: serde_json::Value = client
@@ -18735,17 +18741,14 @@ mod tests {
             .is_success());
 
         // 2. Early renewal (Year 2) MUST extend expiry to ~730d WITHOUT stacking included quota to 2 TB!
-        let chk_y2: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let ord_y2 = chk_y2["order_id"].as_str().unwrap().to_string();
+        let ord_y2 = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
         settle_order_internal(&client, &base, &ord_y2, None).await;
 
         let me_y2: serde_json::Value = client
@@ -18844,17 +18847,15 @@ mod tests {
         );
 
         // 5. Re-purchase Year 2, then simulate rollover past Year 1 end -> Year 2 activates fresh 1 TB!
-        let chk_y2b: serde_json::Value = client
-            .post(format!("{base}/v1/billing/checkout"))
-            .bearer_auth(&tok)
-            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        settle_order_internal(&client, &base, chk_y2b["order_id"].as_str().unwrap(), None).await;
+        let ord_y2b = insert_legacy_pending_order(
+            &state,
+            &uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &ord_y2b, None).await;
 
         {
             let conn = state.db.conn.lock().unwrap();
@@ -19515,7 +19516,7 @@ mod tests {
         assert_eq!(bodies[0], bodies[2]);
         assert_eq!(bodies[0], bodies[3]);
 
-        // Unpaid user received 0 invitations; valid paid user received 1 invitation
+        // Decision #21: Personal free user receives 1 invitation (only nobody & banned stay anti-enumerated at 0)
         let unpaid_inbox: serde_json::Value = client
             .get(format!("{base}/v1/shared-projects/invitations"))
             .bearer_auth(&unpaid_tok)
@@ -19525,7 +19526,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(unpaid_inbox["invitations"].as_array().unwrap().is_empty());
+        assert_eq!(unpaid_inbox["invitations"].as_array().unwrap().len(), 1);
 
         let valid_inbox: serde_json::Value = client
             .get(format!("{base}/v1/shared-projects/invitations"))
@@ -20147,8 +20148,7 @@ mod tests {
         let (_free_uid, free_tok) =
             register_and_pay(&client, &base, "org-free@example.com", false).await;
 
-        // v2.0 A2 rule: Unpaid account CAN create a $0 free organization container,
-        // while creating a paid shared project inside it remains gated on project entitlements!
+        // Decision #21: Personal users create $0 orgs and shared projects free of membership paywall.
         let free_org_res = client
             .post(format!("{base}/v1/organizations"))
             .bearer_auth(&free_tok)
@@ -20162,11 +20162,11 @@ mod tests {
         let unpaid_proj = client
             .post(format!("{base}/v1/shared-projects"))
             .bearer_auth(&free_tok)
-            .json(&serde_json::json!({ "name": "Blocked Paid Proj", "org_id": free_org_id }))
+            .json(&serde_json::json!({ "name": "Personal Free Proj", "org_id": free_org_id }))
             .send()
             .await
             .unwrap();
-        assert_eq!(unpaid_proj.status(), StatusCode::FORBIDDEN);
+        assert_eq!(unpaid_proj.status(), StatusCode::OK);
 
         // Owner creates org ($0 container).
         let created: serde_json::Value = client
@@ -20991,5 +20991,151 @@ mod tests {
 
         handle.abort();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn decision_21_personal_free_unlimited_and_legacy_modular_retired() {
+        let (_dir, state, base, handle) = spawn_cloud("d21-personal-free").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "free-owner@d21.test", false).await;
+        let (_peer_uid, peer_tok) =
+            register_and_pay(&client, &base, "free-peer@d21.test", false).await;
+
+        // 1. Personal free user with zero orders creates shared project & invites collaborator cleanly!
+        let sp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "Free Personal Workspace" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            invite_and_accept_member(
+                &client,
+                &base,
+                &sp_id,
+                &owner_tok,
+                "free-peer@d21.test",
+                &peer_tok
+            )
+            .await,
+            StatusCode::OK
+        );
+
+        // 2. Personal free user publishes designated_paid template & peer redeems invite code cleanly!
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "d21-free-invite",
+                "name": "D21 Free Invite",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+        let inv_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/invite-codes"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "max_uses": 5 }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code = inv_r["invite_code"].as_str().unwrap().to_string();
+        let red_r = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&peer_tok)
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(red_r.status(), StatusCode::OK);
+
+        // 3. Retired personal & modular SKUs return 410 GONE FADE_LEGACY_MODULAR_RETIRED on BOTH checkout & quote!
+        for sku in [
+            "membership_annual_15usd",
+            "project_modular",
+            "project_modular:proj-x",
+            "seat",
+            "app_host",
+        ] {
+            let co = client
+                .post(format!("{base}/v1/billing/checkout"))
+                .bearer_auth(&owner_tok)
+                .json(&serde_json::json!({ "sku": sku, "provider": "sandbox" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(co.status(), StatusCode::GONE, "checkout sku={sku}");
+            let body: serde_json::Value = co.json().await.unwrap();
+            assert_eq!(body["code"], "FADE_LEGACY_MODULAR_RETIRED");
+        }
+        for plan_type in ["membership_annual_15usd", "project_modular", "seat", "app_host"] {
+            let qt = client
+                .post(format!("{base}/v1/billing/quote"))
+                .json(&serde_json::json!({ "plan_type": plan_type, "provider": "sandbox" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(qt.status(), StatusCode::GONE, "quote plan_type={plan_type}");
+            let body: serde_json::Value = qt.json().await.unwrap();
+            assert_eq!(body["code"], "FADE_LEGACY_MODULAR_RETIRED");
+        }
+
+        // 4. Official relay traffic checkout & pre-existing legacy membership relay quota still work!
+        let topup_co = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(topup_co.status(), StatusCode::OK);
+
+        let leg_ord = insert_legacy_pending_order(
+            &state,
+            &owner_uid,
+            "membership_annual_15usd",
+            "sandbox",
+            1500,
+            "USD",
+        );
+        settle_order_internal(&client, &base, &leg_ord, None).await;
+        let me_leg: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_leg["is_paid_member"], true);
+        assert_eq!(me_leg["relay_included_bytes"], db::ONE_TB_BYTES);
+
+        handle.abort();
     }
 }

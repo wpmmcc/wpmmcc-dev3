@@ -1,9 +1,11 @@
 //! Unified async `CommandBus`, L0-L3 access middleware, SQLite FTS5 index,
 //! shadow checkpoints, OS Keyring secrets, `.tplpkg` templates, and EventBus.
 
+pub mod backup_crypto;
 pub mod daemon;
 pub mod data_connections;
 mod fit_engine;
+pub mod git_integration;
 mod host_admission;
 pub mod industry_solutions;
 #[cfg(feature = "native-e2e-diagnostics")]
@@ -14,6 +16,7 @@ pub mod owner;
 pub mod profile;
 pub mod sandbox;
 pub mod fade_runtime;
+pub mod tunnel_caddy;
 pub mod v2_hub;
 pub mod v2_mock_and_ade;
 pub mod workflow_bridge;
@@ -208,6 +211,7 @@ pub struct CommandBus {
     l3_fallback_key: [u8; 32],
     direct_listener: Arc<tokio::sync::Mutex<Option<Arc<DirectSyncListener>>>>,
     preview_proxies: Arc<tokio::sync::Mutex<BTreeMap<String, PreviewProxyServer>>>,
+    reverse_tunnels: wpmmcc_remote_deploy::tunnel::ReverseTunnelRegistry,
     active_cancellations: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     operation_notifiers: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     resource_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -307,6 +311,7 @@ impl CommandBus {
             l3_fallback_key,
             direct_listener: Arc::new(tokio::sync::Mutex::new(None)),
             preview_proxies: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            reverse_tunnels: wpmmcc_remote_deploy::tunnel::ReverseTunnelRegistry::new(),
             active_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             operation_notifiers: Arc::new(std::sync::Mutex::new(HashMap::new())),
             resource_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1230,6 +1235,16 @@ impl CommandBus {
                     | CommandRequest::WorkflowRunnerDeploy { .. }
                     | CommandRequest::ByoModelConfigList { .. }
                     | CommandRequest::ByoModelConfigUpsert { .. }
+                    | CommandRequest::TunnelReverseBind { .. }
+                    | CommandRequest::TunnelCaddyDeploy { .. }
+                    | CommandRequest::BackupPlanUpsert { .. }
+                    | CommandRequest::BackupPlanList { .. }
+                    | CommandRequest::BackupPlanRun { .. }
+                    | CommandRequest::GitRepoOperate { .. }
+                    | CommandRequest::GitOrgGiteaDeploy { .. }
+                    | CommandRequest::OrgTemplateSubmit { .. }
+                    | CommandRequest::OrgTemplateReview { .. }
+                    | CommandRequest::OrgTemplatePolicyUpdate { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -5696,7 +5711,17 @@ impl CommandBus {
                     | CommandRequest::WorkflowRunCancel { .. }
                     | CommandRequest::WorkflowRunnerDeploy { .. }
                     | CommandRequest::ByoModelConfigList { .. }
-                    | CommandRequest::ByoModelConfigUpsert { .. } => unreachable!(),
+                    | CommandRequest::ByoModelConfigUpsert { .. }
+                    | CommandRequest::TunnelReverseBind { .. }
+                    | CommandRequest::TunnelCaddyDeploy { .. }
+                    | CommandRequest::BackupPlanUpsert { .. }
+                    | CommandRequest::BackupPlanList { .. }
+                    | CommandRequest::BackupPlanRun { .. }
+                    | CommandRequest::GitRepoOperate { .. }
+                    | CommandRequest::GitOrgGiteaDeploy { .. }
+                    | CommandRequest::OrgTemplateSubmit { .. }
+                    | CommandRequest::OrgTemplateReview { .. }
+                    | CommandRequest::OrgTemplatePolicyUpdate { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs

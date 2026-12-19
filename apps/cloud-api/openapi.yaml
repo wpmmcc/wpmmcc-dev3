@@ -50,7 +50,8 @@ paths:
           description: License signature or signed order details cannot be reconciled
   /v1/fade/org-instances/checkout:
     post:
-      summary: Create an instance order in an explicitly enabled SQLite or PostgreSQL sandbox
+      tags: [Billing]
+      summary: Create an Organization Instance + Account Seats order ("Instance Authorization + Account Seats", Phase 2D)
       operationId: fadeCheckoutOrgInstance
       security:
         - BearerAuth: []
@@ -59,30 +60,48 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [org_instance_id]
-              additionalProperties: false
-              properties:
-                org_instance_id:
-                  type: string
-                  pattern: '^[A-Za-z0-9_-]{1,128}$'
-                sku:
-                  type: string
-                  enum: [org_instance_annual]
-                provider:
-                  type: string
-                  enum: [sandbox]
+              $ref: "#/components/schemas/FadeOrgInstanceCheckoutReq"
       responses:
         "400":
-          description: Invalid instance, unsupported provider or retired billing model
+          description: Invalid instance, unsupported provider or retired modular/host fields
         "403":
           description: Sandbox disabled or instance owned by another buyer
+        "410":
+          $ref: "#/components/responses/ErrorGone"
         "200":
-          description: Instance license order created (rejects seat/module/app-host charges)
+          description: Instance + Seats license order created (`org_instance_annual` + optional `seat_count`)
           content:
             application/json:
               schema:
                 type: object
+  /v1/fade/org-instances/seats/checkout:
+    post:
+      tags: [Billing]
+      summary: Purchase additional organization account seats (`org_seat_addon`) for an active instance (Phase 2D)
+      operationId: fadeCheckoutOrgInstanceSeats
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FadeOrgInstanceSeatsCheckoutReq"
+      responses:
+        "200":
+          description: Organization seat add-on order created (`org_seat_addon`)
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Invalid org_instance_id, seat_count, or provider
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          description: Sandbox disabled or instance owned by another buyer
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
   /v1/fade/org-instances/orders/{id}/settle:
     post:
       summary: Atomically settle an eligible sandbox instance order; no real payment
@@ -162,8 +181,7 @@ paths:
                   required: [payload, issuer_public_key_b64, signature_b64]
                   properties:
                     payload:
-                      type: object
-                      description: Original unmodified instance license payload
+                      $ref: "#/components/schemas/OrgInstanceLicensePayload"
                     issuer_public_key_b64:
                       type: string
                       format: byte
@@ -979,7 +997,7 @@ paths:
   /v1/billing/checkout:
     post:
       tags: [Billing]
-      summary: Legacy non-project billing only; instance, seat, project-module and host checkout rejected
+      summary: Official relay traffic pay-as-you-go checkout (`relay_topup_1tb_3usd`, `traffic_topup`, `traffic_topup_gb`); retired personal membership/modular SKUs return 410 GONE (`FADE_LEGACY_MODULAR_RETIRED`)
       operationId: billingCheckout
       security:
         - BearerAuth: []
@@ -1002,6 +1020,8 @@ paths:
           $ref: "#/components/responses/ErrorUnauthorized"
         "403":
           $ref: "#/components/responses/ErrorQuotaExceeded"
+        "410":
+          $ref: "#/components/responses/ErrorGone"
         "500":
           $ref: "#/components/responses/ErrorInternal"
         "502":
@@ -2963,7 +2983,7 @@ paths:
           $ref: "#/components/responses/ErrorInternal"
     post:
       tags: [Collaboration]
-      summary: Create a new shared project (requires active paid membership)
+      summary: Create a new shared project (free and unlimited for all personal accounts in Phase 2D)
       operationId: createSharedProject
       security:
         - BearerAuth: []
@@ -3953,7 +3973,7 @@ paths:
   /v1/billing/quote:
     post:
       tags: [Billing]
-      summary: Quote standalone traffic only; seat and module quotes are retired
+      summary: Quote official relay traffic top-up (`traffic_topup`, `traffic_topup_gb`); retired modular/membership quotes return 410 GONE (`FADE_LEGACY_MODULAR_RETIRED`)
       operationId: billingModularQuote
       security:
         - BearerAuth: []
@@ -3967,14 +3987,14 @@ paths:
               properties:
                 plan_type:
                   type: string
-                  enum: [traffic_topup, traffic_topup_gb]
+                  enum: [traffic_topup, traffic_topup_gb, project_modular, membership_annual_15usd]
                 provider:
                   type: string
                 traffic_gb:
                   type: integer
       responses:
         "200":
-          description: Modular quote response
+          description: Relay traffic quote response
           content:
             application/json:
               schema:
@@ -3983,6 +4003,8 @@ paths:
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
+        "410":
+          $ref: "#/components/responses/ErrorGone"
 
   /v1/shared-projects/{id}/entitlements:
     get:
@@ -4788,6 +4810,7 @@ components:
         - NOT_FOUND
         - CONFLICT
         - DIRECT_ADD_DEPRECATED
+        - FADE_LEGACY_MODULAR_RETIRED
         - RATE_LIMITED
         - INTERNAL_ERROR
         - BAD_GATEWAY
@@ -5230,13 +5253,100 @@ components:
         user_id:
           type: string
 
+    FadeOrgInstanceCheckoutReq:
+      type: object
+      required: [org_instance_id]
+      additionalProperties: false
+      properties:
+        org_instance_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,128}$'
+        sku:
+          type: string
+          enum: [org_instance_annual]
+        provider:
+          type: string
+          enum: [sandbox, stripe, alipay, wechat_pay, wechat, custom_hmac_proxy]
+        seat_count:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+          description: Optional initial account seat allocation for "Instance Authorization + Account Seats" billing (Phase 2D)
+
+    FadeOrgInstanceSeatsCheckoutReq:
+      type: object
+      required: [org_instance_id, seat_count]
+      additionalProperties: false
+      properties:
+        org_instance_id:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,128}$'
+        seat_count:
+          type: integer
+          format: int32
+          minimum: 1
+        sku:
+          type: string
+          enum: [org_seat_addon]
+        provider:
+          type: string
+          enum: [sandbox, stripe, alipay, wechat_pay, wechat, custom_hmac_proxy]
+
+    OrgInstanceLicensePayload:
+      type: object
+      required:
+        - schema_version
+        - license_id
+        - order_id
+        - org_instance_id
+        - plan_sku
+        - buyer_grants_org_admin
+        - issued_at
+        - expires_at
+      properties:
+        schema_version:
+          type: integer
+          format: int32
+          enum: [1, 2]
+        license_id:
+          type: string
+        order_id:
+          type: string
+        org_instance_id:
+          type: string
+        organization_id:
+          type: string
+          nullable: true
+        plan_sku:
+          type: string
+        buyer_grants_org_admin:
+          type: boolean
+          enum: [false]
+        issued_at:
+          type: string
+        expires_at:
+          type: string
+        seat_limit:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+          description: Present on schema_version=2 licenses; omitted on schema_version=1 to preserve v1 Ed25519 signature bytes
+        included_features:
+          type: array
+          items:
+            type: string
+          description: Present on schema_version=2 licenses (mcp_gateway, bastion, workflow, git_governance, org_templates); omitted on schema_version=1
+
     CheckoutReq:
       type: object
       required: [sku]
       properties:
         sku:
           type: string
-          enum: [membership_annual_15usd, relay_topup_1tb_3usd, traffic_topup, traffic_topup_gb]
+          enum: [relay_topup_1tb_3usd, traffic_topup, traffic_topup_gb, membership_annual_15usd, project_modular]
+          description: Active relay top-up SKUs (`relay_topup_1tb_3usd`, `traffic_topup`, `traffic_topup_gb`). Legacy SKUs (`membership_annual_15usd`, `project_modular`) return 410 GONE (`FADE_LEGACY_MODULAR_RETIRED`).
         traffic_gb:
           type: integer
         provider:

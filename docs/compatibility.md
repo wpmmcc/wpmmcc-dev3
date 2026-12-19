@@ -23,7 +23,7 @@
 |---|---|---|---|
 | **`index.sqlite`** | **v6** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**）；**v5→v6** H02 增加 `trusted_root_path` / `trusted_at`，执行信任绑定规范化根路径 |
 | **`control.sqlite`** | **v6** *(2C)* | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs`<br/>`crates/workflow-engine` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离）、**v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交），以及 **v6 `workflow_runs` 与 `workflow_cron_leases` 表**（支持重启崩溃恢复确定性状态收敛与 Cron 槽位 `UNIQUE(workflow_id, scheduled_slot_rfc3339)` 去重） |
-| **`org-server.sqlite`** | **v3** *(2B)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验）；**v2→v3** 新增 `org_mcp_connections` 与 `org_mcp_grants`（39 家平台组织 MCP 网关连接、只读/读写粒度授权、`policy_version` 与即时撤权） |
+| **`org-server.sqlite`** | **v4** *(2D)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验）；**v2→v3** 新增 `org_mcp_connections` 与 `org_mcp_grants`（39 家平台组织 MCP 网关连接、只读/读写粒度授权、`policy_version` 与即时撤权）；**v3→v4** 新增 `org_cf_grants`（CF 子域/区域授权）、`org_backup_ledger`（组织托管加密备份所有权账本）、`org_git_repos` / `org_git_grants` / `org_git_merge_requests`（组织 Git 与自托管 MIT Gitea 分支保护/合并审批），并在 `org_singleton` 增设 `max_template_bytes`（默认 `2_147_483_648` = 2 GiB）、`seat_limit` 与 `storage_backend` |
 
 > 云端 `apps/cloud-api` 维护 SQLite 与 PostgreSQL 16 双后端迁移（`apps/cloud-api/migrations/0001_*.sql` 起顺序编号），任何表结构变更须双后端同步推进并保持 `PRAGMA`-free 的纯标准 PostgreSQL SQL。
 
@@ -46,6 +46,8 @@
 | **`<profile>/simulation-mode.json`** | `SimulationModeState` (`enabled` / `mock_service_url`) | `crates/protocol`<br/>`crates/core-bus` | 客户端模拟模式持久化开关（默认 `enabled = false`）；仅指向独立容器 `wpmmcc-platform-mock`（`apps/platform-mock-server`），发布版二进制严禁内嵌模拟数据与模拟 Agent |
 | **`<workspace>/workflows/<workflow_id>.json`** | `1` (`WORKFLOW_DEFINITION_SCHEMA_VERSION`) | `crates/protocol`<br/>`crates/workflow-engine` | 工作空间物理隔离的工作流 DAG 定义文件（含 15 类节点、`triggers`、`target_execution_host`）；保存与触发前执行环路检测（`TopologyCycleDetected`）与主机能力边界检查；遇到未知未来 `schema_version > 1` 严格 Fail-Closed 拒绝 |
 | **`<profile>/byo-models.json`** | `"1.0"` | `crates/protocol`<br/>`crates/core-bus` | 用户自带 OpenAI / Anthropic 兼容接口非密元数据列表（`ByoModelProviderConfig`）；`api_key` 严格只写入 `SecretBackend`（`byo_model` 命名空间），官方二进制零默认地址、零密钥、零中转 |
+| **`<backup>.wpmbak` (`WPMBAK1`)** | `WPMBAK1` (`BackupEncryptionMeta`) | `crates/protocol`<br/>`crates/core-bus` | S3 兼容（`oss`/`cos`/`obs`/`r2`/`s3`/`minio`）与 `webdav` 客户端加密备份格式：先对 `.tar.zst` 负载执行本地 `ring::aead::CHACHA20_POLY1305` 分块 AEAD 加密（256-bit DEK + 逐块随机 Nonce + AAD 头绑定），个人密钥经 PBKDF2-HMAC-SHA256 封装，组织工作空间密钥由 `org-server` `org_backup_ledger` 托管（成员离职/撤权后组织保留完整所有权与恢复权限） |
+| **`SignedOrgInstanceLicense`** | `schema_version = 1` / **`2`** *(2D)* | `crates/protocol`<br/>`apps/cloud-api`<br/>`apps/org-server` | `schema_version = 1` 严格保持无 `seat_limit` / `included_features` 键的字节级一致序列化（确保历史 v1 Ed25519 签名无损通过 `verify_signature`）；Phase 2D `schema_version = 2` 按「实例授权 + 账号席位」携带 `seat_limit: Option<u32>` 与 `included_features`（`["mcp_gateway", "bastion", "workflow", "git_governance", "org_templates"]`） |
 
 ---
 

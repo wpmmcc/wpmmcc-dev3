@@ -113,6 +113,8 @@ impl FadeOrgRole {
                 FadeAction::McpGatewayUse,
                 FadeAction::WorkflowManage,
                 FadeAction::WorkflowRun,
+                FadeAction::TunnelManage,
+                FadeAction::GitManage,
             ],
             Self::Admin => vec![
                 FadeAction::ProjectReadMeta,
@@ -125,6 +127,8 @@ impl FadeOrgRole {
                 FadeAction::TemplateApproveInternal,
                 FadeAction::McpGatewayUse,
                 FadeAction::WorkflowManage,
+                FadeAction::TunnelManage,
+                FadeAction::GitManage,
             ],
             Self::Developer => vec![
                 FadeAction::ProjectReadMeta,
@@ -137,6 +141,7 @@ impl FadeOrgRole {
                 FadeAction::McpGatewayUse,
                 FadeAction::WorkflowManage,
                 FadeAction::WorkflowRun,
+                FadeAction::GitManage,
             ],
             Self::Operator => vec![
                 FadeAction::ProjectReadMeta,
@@ -148,6 +153,7 @@ impl FadeOrgRole {
                 FadeAction::BastionUse,
                 FadeAction::McpGatewayUse,
                 FadeAction::WorkflowRun,
+                FadeAction::TunnelManage,
             ],
             Self::Tester => vec![
                 FadeAction::ProjectReadMeta,
@@ -195,6 +201,8 @@ pub enum FadeAction {
     McpGatewayUse,
     WorkflowManage,
     WorkflowRun,
+    TunnelManage,
+    GitManage,
 }
 
 impl FadeAction {
@@ -229,7 +237,9 @@ impl FadeAction {
             | Self::PolicyConfigure
             | Self::McpGatewayUse
             | Self::WorkflowManage
-            | Self::WorkflowRun => false,
+            | Self::WorkflowRun
+            | Self::TunnelManage
+            | Self::GitManage => false,
         }
     }
 
@@ -255,7 +265,9 @@ impl FadeAction {
             | Self::BackupCreate
             | Self::BackupRestore
             | Self::WorkflowManage
-            | Self::WorkflowRun => true,
+            | Self::WorkflowRun
+            | Self::TunnelManage
+            | Self::GitManage => true,
             Self::TemplateUseOrgPrivate
             | Self::TemplateAuthorInternal
             | Self::TemplateApproveInternal
@@ -521,7 +533,18 @@ pub struct FadeDeviceRecord {
     pub last_seen_at: String,
 }
 
+/// Default feature entitlements included in Phase 2D v2 organization instance licenses.
+pub const ORG_LICENSE_V2_INCLUDED_FEATURES: &[&str] = &[
+    "mcp_gateway",
+    "bastion",
+    "workflow",
+    "git_governance",
+    "org_templates",
+];
+
 /// Ed25519-signed Organization Instance License issued by `cloud-api` (`B01`, `B04`, `Q01`, `F08-02`..`F08-03`).
+/// When `seat_limit` is `None` and `included_features` is empty (`schema_version = 1`),
+/// serialization stays byte-for-byte identical to v1 so existing Ed25519 signatures remain valid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OrgInstanceLicensePayload {
     pub schema_version: u32,
@@ -535,6 +558,10 @@ pub struct OrgInstanceLicensePayload {
     pub buyer_grants_org_admin: bool,
     pub issued_at: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub included_features: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -1327,6 +1354,62 @@ impl FadeTemplateCatalogEntry {
     }
 }
 
+/// Clear scope distinction for Desktop Template Center & SkillsView (`官方 / Official` vs `本组织 / This Org`, Phase 2D Decision #18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeTemplateSourceScope {
+    Official,
+    ThisOrg,
+}
+
+fn default_this_org_scope() -> FadeTemplateSourceScope {
+    FadeTemplateSourceScope::ThisOrg
+}
+
+fn default_org_tpl_review_status() -> String {
+    "pending_review".to_string()
+}
+
+fn default_org_tpl_storage_backend() -> String {
+    "org_server_disk".to_string()
+}
+
+/// Organization-scoped template / skill record stored in `org-server.sqlite` v4 with 2 GiB streaming & visibility governance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FadeOrgTemplateRecord {
+    pub template_id: String,
+    pub organization_id: String,
+    pub name: String,
+    pub resource_kind: String,
+    #[serde(default = "default_this_org_scope")]
+    pub source_scope: FadeTemplateSourceScope,
+    /// `"all_members"` | `"departments"` | `"members"`
+    pub visibility: String,
+    pub latest_version: String,
+    pub approved_internal: bool,
+    #[serde(default = "default_org_tpl_review_status")]
+    pub review_status: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default = "default_org_tpl_storage_backend")]
+    pub storage_backend: String,
+    #[serde(default)]
+    pub visible_department_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_member_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_b64: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    pub created_by: String,
+    pub updated_at: String,
+}
+
 /// 4-Stage Remote Host Readiness Report (`F03-03`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct FadeRemoteHostReadiness {
@@ -1889,5 +1972,91 @@ mod tests {
                 "role {role:?} must NOT include WorkflowRun"
             );
         }
+    }
+
+    #[test]
+    fn phase2d_tunnel_and_git_manage_policy_matrix_and_license_v1_preservation() {
+        for action in [FadeAction::TunnelManage, FadeAction::GitManage] {
+            assert!(action.allowed_in_personal_workspace());
+            assert!(!action.allowed_during_license_expiry(false));
+            assert!(!action.allowed_during_license_expiry(true));
+            assert!(!action.requires_l3_human_approval());
+        }
+
+        for role in [FadeOrgRole::Owner, FadeOrgRole::Admin, FadeOrgRole::Operator] {
+            assert!(role.default_template_actions().contains(&FadeAction::TunnelManage));
+        }
+        for role in [FadeOrgRole::Developer, FadeOrgRole::Tester, FadeOrgRole::Viewer] {
+            assert!(!role.default_template_actions().contains(&FadeAction::TunnelManage));
+        }
+
+        for role in [FadeOrgRole::Owner, FadeOrgRole::Admin, FadeOrgRole::Developer] {
+            assert!(role.default_template_actions().contains(&FadeAction::GitManage));
+        }
+        for role in [FadeOrgRole::Operator, FadeOrgRole::Tester, FadeOrgRole::Viewer] {
+            assert!(!role.default_template_actions().contains(&FadeAction::GitManage));
+        }
+
+        // Verify v1 OrgInstanceLicensePayload serializes byte-for-byte identically (no seat_limit / included_features)
+        let kp = gen_keypair();
+        let legacy_v1_payload_json = r#"{"schema_version":1,"license_id":"lic_v1","order_id":"ord_v1","org_instance_id":"inst_v1","organization_id":null,"plan_sku":"org_instance_annual","buyer_grants_org_admin":false,"issued_at":"2026-12-01T00:00:00Z","expires_at":"2027-12-01T00:00:00Z"}"#;
+        let v1_payload: OrgInstanceLicensePayload = serde_json::from_str(legacy_v1_payload_json).unwrap();
+        assert_eq!(v1_payload.seat_limit, None);
+        assert!(v1_payload.included_features.is_empty());
+        assert_eq!(serde_json::to_string(&v1_payload).unwrap(), legacy_v1_payload_json);
+
+        // Pre-existing v1 signature signed over legacy v1 JSON bytes verifies cleanly
+        let v1_sig_b64 = B64.encode(kp.sign(legacy_v1_payload_json.as_bytes()).as_ref());
+        let signed_v1 = SignedOrgInstanceLicense {
+            payload: v1_payload,
+            issuer_public_key_b64: B64.encode(kp.public_key().as_ref()),
+            signature_b64: v1_sig_b64,
+        };
+        assert!(signed_v1.verify_signature(None).is_ok());
+
+        // v2 payload with seat_limit & included_features signs, round-trips, and verifies
+        let v2_payload = OrgInstanceLicensePayload {
+            schema_version: 2,
+            license_id: "lic_v2".into(),
+            order_id: "ord_v2".into(),
+            org_instance_id: "inst_v2".into(),
+            organization_id: Some("org_v2".into()),
+            plan_sku: "org_instance_annual".into(),
+            buyer_grants_org_admin: false,
+            issued_at: "2026-12-19T00:00:00Z".into(),
+            expires_at: "2027-12-19T00:00:00Z".into(),
+            seat_limit: Some(25),
+            included_features: ORG_LICENSE_V2_INCLUDED_FEATURES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let signed_v2 = SignedOrgInstanceLicense::sign_with_keypair(v2_payload, &kp).unwrap();
+        let v2_json = serde_json::to_string(&signed_v2).unwrap();
+        assert!(v2_json.contains("\"seat_limit\":25"));
+        assert!(v2_json.contains("\"included_features\""));
+        let signed_v2_round: SignedOrgInstanceLicense = serde_json::from_str(&v2_json).unwrap();
+        assert_eq!(signed_v2_round, signed_v2);
+        assert!(signed_v2_round.verify_signature(None).is_ok());
+
+        // Legacy org template JSON without 2D fields deserializes cleanly with ThisOrg default
+        let legacy_org_tpl = r#"{
+            "template_id": "otpl_1",
+            "organization_id": "org_1",
+            "name": "Internal Starter",
+            "resource_kind": "app_template",
+            "visibility": "all_members",
+            "latest_version": "1.0.0",
+            "approved_internal": true,
+            "created_by": "admin",
+            "updated_at": "2026-12-19T00:00:00Z"
+        }"#;
+        let org_tpl: FadeOrgTemplateRecord = serde_json::from_str(legacy_org_tpl).unwrap();
+        assert_eq!(org_tpl.source_scope, FadeTemplateSourceScope::ThisOrg);
+        assert_eq!(org_tpl.storage_backend, "org_server_disk");
+        assert_eq!(org_tpl.review_status, "pending_review");
+        assert_eq!(org_tpl.size_bytes, 0);
+        assert!(org_tpl.visible_department_ids.is_empty());
+        assert!(org_tpl.visible_member_ids.is_empty());
     }
 }

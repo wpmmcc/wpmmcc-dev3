@@ -11,6 +11,7 @@ import {
   Receipt,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Wifi,
   X,
 } from "lucide-react";
@@ -18,6 +19,7 @@ import {
   apiRequest,
   billingOrderGroup,
   checkoutTrafficTopupGb,
+  formatBytes,
   formatMoney,
   quoteModularBilling,
   type BillingOrderItem,
@@ -25,6 +27,7 @@ import {
   type CheckoutResponse,
   type ModularQuoteResponse,
   type PaymentProvider,
+  type PortalMe,
 } from "../api";
 
 interface Props {
@@ -65,6 +68,10 @@ function skuTitle(sku: string): string {
   }
   if (sku === "membership_annual_15usd") return "专业会员 Pro（历史年费包）";
   if (sku === "relay_topup_1tb_3usd") return "官方中转流量包（1 TB）";
+  if (sku.startsWith("org_seat_addon:")) {
+    const parts = sku.split(":");
+    return `FADE 组织账号席位增购 (+${parts[2] ?? "?"} 席位)`;
+  }
   if (sku.startsWith("org_instance_annual")) return "FADE 组织后台实例年度授权";
   return sku;
 }
@@ -152,6 +159,7 @@ function BuyerBilling({
 
   const [checkoutModal, setCheckoutModal] = useState<CheckoutResponse | null>(null);
   const [orders, setOrders] = useState<BillingOrderItem[]>([]);
+  const [legacyProfile, setLegacyProfile] = useState<PortalMe | null>(null);
   const orderGroups = useMemo(() => {
     const groups = {
       instances: { title: "实例授权", rows: [] as BillingOrderItem[] },
@@ -267,8 +275,17 @@ function BuyerBilling({
 
   useEffect(() => {
     setOrders([]);
+    setLegacyProfile(null);
     if (token) {
       void loadOrders(token);
+      const signal = getSessionSignal ? getSessionSignal(token, apiBase) : new AbortController().signal;
+      void apiRequest<PortalMe>(apiBase, "/v1/me", token, { signal })
+        .then((me) => {
+          if (!signal.aborted && mounted.current) setLegacyProfile(me);
+        })
+        .catch(() => {
+          if (mounted.current) setLegacyProfile(null);
+        });
     } else {
       setLoadingOrders(false);
       setActiveReceipt(null);
@@ -363,14 +380,47 @@ function BuyerBilling({
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
       <FadeOrgInstanceLicensePanel apiBase={apiBase} token={token} onNotify={onNotify} />
+
+      {/* Personal Free & Unlimited Banner (Decision #21) */}
+      <div
+        className="mb-6 rounded-xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50/60 to-white p-4"
+        data-testid="personal-free-unlimited-banner"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800 mb-1.5">
+              <Sparkles className="h-3.5 w-3.5" />
+              个人功能全免费不限量 · Personal Free & Unlimited
+            </div>
+            <p className="text-xs leading-relaxed text-slate-700">
+              个人版在项目协同、模板发布与获取、工作流编排、客户端加密 S3/WebDAV 备份、Git 集成、Cloudflare 隧道及 39 平台 MCP 连接上<strong>全面免费且不限次数</strong>；仅使用<strong>官方中继服务器转发流量</strong>时按量充值。旧版个人会员与项目席位/权限模块已下线新购，历史已购权益保留至到期或耗尽。
+            </p>
+          </div>
+          {legacyProfile && (legacyProfile.is_paid_member || (legacyProfile.relay_included_bytes ?? 0) > 0 || (legacyProfile.relay_topup_bytes ?? 0) > 0) && (
+            <div
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-700"
+              data-testid="preserved-legacy-entitlements-card"
+            >
+              <div className="font-semibold text-slate-900">历史保留权益（只读至到期/耗尽）</div>
+              {legacyProfile.membership_expires_at && (
+                <div>历史会员有效期至：{new Date(legacyProfile.membership_expires_at).toLocaleDateString()}</div>
+              )}
+              <div>
+                历史赠送中继余量：{formatBytes(legacyProfile.relay_included_bytes ?? 0)} · 已购充值余量：{formatBytes(legacyProfile.relay_topup_bytes ?? 0)}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="flex items-center gap-2 text-lg font-semibold text-slate-900">
             <CreditCard className="h-5 w-5 text-indigo-600" />
-            独立中继流量与历史订单
+            官方中继流量充值与历史订单
           </h2>
           <p className="text-sm text-slate-500">
-            旧席位和项目功能模块已停止新购，历史订单与收据仍可查询。中继流量独立于组织实例授权。
+            旧版个人共享项目席位与权限模块已下线新购，历史订单、电子收据与剩余流量配额继续保留。官方中继流量独立于组织实例授权。
           </p>
         </div>
 

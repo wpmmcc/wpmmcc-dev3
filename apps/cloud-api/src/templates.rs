@@ -25,10 +25,7 @@ use crate::{
     CloudError, CloudState,
     admin::{self, AdminRole},
     auth,
-    db::{
-        MAX_PUBLISHED_TEMPLATES, OFFICIAL_SYSTEM_USER_ID, count_user_published_templates,
-        is_user_active_paid_member,
-    },
+    db::{MAX_PUBLISHED_TEMPLATES, OFFICIAL_SYSTEM_USER_ID, count_user_published_templates},
     security::{client_ip_from_headers, extract_client_ip, rate_limited_response},
     sign_hmac_b64,
     storage::{hmac_sha256_hex, normalize_clean_object_key},
@@ -208,26 +205,10 @@ fn extract_template_id_from_versions_path(path: &str) -> Option<&str> {
 }
 
 async fn enforce_active_paid_for_community_version(
-    state: &CloudState,
-    user_id: &str,
+    _state: &CloudState,
+    _user_id: &str,
 ) -> Result<(), CloudError> {
-    let (is_paid, has_tpl_perm) = if let Some(pg) = &state.pg_store {
-        (
-            pg.is_active_paid_member(user_id).await?,
-            pg.user_has_project_template_permission(user_id).await?,
-        )
-    } else {
-        let conn = state.db.conn.lock().expect("db lock");
-        (
-            is_user_active_paid_member(&conn, user_id)?,
-            crate::modular_billing::user_has_project_template_permission_sqlite(&conn, user_id)?,
-        )
-    };
-    if !is_paid || !has_tpl_perm {
-        return Err(CloudError::ForbiddenQuota(
-            "发布与更新项目级模板 (.tplpkg) 需在官网项目维度勾选购买 project_template（项目模板）权限模块".to_string(),
-        ));
-    }
+    // Decision #21: personal template publishing & versioning is free and unlimited.
     Ok(())
 }
 
@@ -1564,17 +1545,10 @@ async fn insert_template_and_version(
     let mut conn = state.db.conn.lock().expect("db lock");
     let tx = conn.transaction()?;
     if !rec.is_official {
-        if !is_user_active_paid_member(&tx, rec.owner_user_id)?
-            || !crate::modular_billing::user_has_project_template_permission_sqlite(&tx, rec.owner_user_id)?
-        {
-            return Err(CloudError::ForbiddenQuota(
-                "发布与分享项目级模板 (.tplpkg) 需在官网项目维度勾选购买 project_template（项目模板）权限模块".to_string(),
-            ));
-        }
         let cur_count = count_user_published_templates(&tx, rec.owner_user_id)?;
         if cur_count >= MAX_PUBLISHED_TEMPLATES {
             return Err(CloudError::ForbiddenQuota(format!(
-                "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+                "已达到每个账号最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
             )));
         }
     }
@@ -1918,7 +1892,7 @@ fn grant_csv_tokens_sqlite(
 
     let mut granted_count = 0u32;
     let mut skipped_unregistered = 0u32;
-    let mut skipped_unpaid = 0u32;
+    let skipped_unpaid = 0u32;
 
     for chunk in tokens.chunks(CSV_GRANT_CHUNK_SIZE) {
         let emails: Vec<&str> = chunk
@@ -1977,10 +1951,6 @@ fn grant_csv_tokens_sqlite(
             skipped_unregistered.saturating_add(pending.len() as u32);
 
         for uid in resolved_uids {
-            if !is_user_active_paid_member(&tx, &uid)? {
-                skipped_unpaid = skipped_unpaid.saturating_add(1);
-                continue;
-            }
             tx.execute(
                 "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
                  VALUES (?1, ?2, 'csv_batch', ?3, NULL)
@@ -2129,11 +2099,6 @@ pub async fn redeem_invite_code(
     } else {
         let now = Utc::now().to_rfc3339();
         let mut conn = state.db.conn.lock().expect("db lock");
-        if !is_user_active_paid_member(&conn, &authed.user_id)? {
-            return Err(CloudError::ForbiddenQuota(
-                "使用受邀兑换码领取指定模板权限前，请先开通 $15/年 付费会员".to_string(),
-            ));
-        }
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, i64, i64, Option<String>)> = tx
@@ -2310,11 +2275,6 @@ pub async fn grant_webhook(
             .optional()?
             .ok_or_else(|| CloudError::NotFound("目标用户未注册".to_string()))?;
 
-        if !is_user_active_paid_member(&tx, &uid)? {
-            return Err(CloudError::ForbiddenQuota(
-                "被授权用户须为有效付费会员".to_string(),
-            ));
-        }
         tx.execute(
             "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
              VALUES (?1, ?2, 'webhook', ?3, NULL)
@@ -2404,14 +2364,9 @@ pub async fn acquire_template(
             if visibility != "free_public" {
                 let user = authed.ok_or_else(|| {
                     CloudError::Unauthorized(
-                        "付费/指定/组织模板需登录后验证席位及授权资格".to_string(),
+                        "指定/组织模板需登录后验证授权资格".to_string(),
                     )
                 })?;
-                if visibility != "org" && !is_user_active_paid_member(&conn, &user.user_id)? {
-                    return Err(CloudError::ForbiddenQuota(
-                        "仅限已获授权的项目席位获取该指定付费模板".to_string(),
-                    ));
-                }
                 if visibility == "org" {
                     let org_id: Option<String> = conn
                         .query_row(
@@ -3685,17 +3640,10 @@ async fn enforce_community_publish_quota(
         pg.check_can_publish_template(user_id).await
     } else {
         let conn = state.db.conn.lock().expect("db lock");
-        if !is_user_active_paid_member(&conn, user_id)?
-            || !crate::modular_billing::user_has_project_template_permission_sqlite(&conn, user_id)?
-        {
-            return Err(CloudError::ForbiddenQuota(
-                "发布与分享项目级模板 (.tplpkg) 需在官网项目维度勾选购买 project_template（项目模板）权限模块".to_string(),
-            ));
-        }
         let cur_count = count_user_published_templates(&conn, user_id)?;
         if cur_count >= MAX_PUBLISHED_TEMPLATES {
             return Err(CloudError::ForbiddenQuota(format!(
-                "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+                "已达到每个账号最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
             )));
         }
         Ok(())

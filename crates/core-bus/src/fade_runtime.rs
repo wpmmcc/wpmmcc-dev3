@@ -26,11 +26,11 @@ use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
 use wpmmcc_protocol::{
     CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppUninstallPreview, FadeApplication,
     FadeAssetEnvelope, FadeAssetType, FadeAuthorizationCheckInput, FadeConnectionState,
-    FadeDeployment, FadeDeviceRecord, FadeLegacyMigrationReport, FadeLicenseState,
+    FadeDeployment, FadeDeviceRecord, FadeLegacyMigrationReport, FadeLicenseState, FadeOrgRole,
     FadeOrgMemberGrant, FadeQueuedTask, FadeRelease, FadeRevocationOrder, FadeRevocationState,
-    FadeTemplateCatalogEntry, FadeWorkspace, FadeWorkspaceType,
-    PERSONAL_WORKSPACE_ID, ProjectMode, ProjectProfile, SignedOrgOfflineLease,
-    WpmmccProject, evaluate_fade_authorization,
+    FadeTemplateCatalogEntry, FadeTemplateSourceScope, FadeWorkspace, FadeWorkspaceType,
+    OrgTemplatePolicyDto, OrgTemplateReviewReq, OrgTemplateSubmitReq, PERSONAL_WORKSPACE_ID,
+    ProjectMode, ProjectProfile, SignedOrgOfflineLease, WpmmccProject, evaluate_fade_authorization,
     evaluate_q08_app_to_project_conversion,
 };
 
@@ -536,6 +536,9 @@ impl CommandBus {
                 | CommandRequest::FadeAppConvertToProject { .. }
                 | CommandRequest::FadeTemplateCatalogQuery { .. }
                 | CommandRequest::FadeOrgTemplateManage { .. }
+                | CommandRequest::OrgTemplateSubmit { .. }
+                | CommandRequest::OrgTemplateReview { .. }
+                | CommandRequest::OrgTemplatePolicyUpdate { .. }
                 | CommandRequest::FadeTaskQueueList { .. }
                 | CommandRequest::FadeTaskQueueManage { .. }
                 | CommandRequest::FadeTaskProjectKanbanSummary { .. }
@@ -3463,6 +3466,7 @@ impl CommandBus {
                 entries.extend(self.project_synced_oss_into_fade_templates(&plat));
 
                 // Load org private templates ONLY if `ws` is an Organization workspace and caller has permission (`Q07`, `F05-01`)
+                let mut org_templates_raw: Vec<Value> = Vec::new();
                 if ws.workspace_type == FadeWorkspaceType::Organization
                     && let (Some(url), Some(tok)) = (
                         ws.org_server_url.as_ref(),
@@ -3478,6 +3482,15 @@ impl CommandBus {
                     && let Some(arr) = val["templates"].as_array()
                 {
                     for item in arr {
+                        let mut tagged = item.clone();
+                        if let Some(obj) = tagged.as_object_mut() {
+                            obj.insert(
+                                "source_scope".into(),
+                                serde_json::to_value(FadeTemplateSourceScope::ThisOrg)
+                                    .unwrap_or_else(|_| json!("this_org")),
+                            );
+                        }
+                        org_templates_raw.push(tagged);
                         entries.push(FadeTemplateCatalogEntry {
                             template_id: item["template_id"].as_str().unwrap_or("").to_string(),
                             catalog_scope: "org_private".into(),
@@ -3496,7 +3509,11 @@ impl CommandBus {
                             has_generated_deploy_config: false,
                             official_maintained: false,
                             verifications: vec![],
-                            summary: "组织私有受控模板".into(),
+                            summary: item["summary"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("组织私有受控模板")
+                                .to_string(),
                         });
                     }
                 }
@@ -3514,8 +3531,14 @@ impl CommandBus {
                         ));
                     };
                     let eff = entry.effective_maturity_for(&entry.version, &plat);
+                    let source_scope = if entry.catalog_scope == "org_private" {
+                        FadeTemplateSourceScope::ThisOrg
+                    } else {
+                        FadeTemplateSourceScope::Official
+                    };
                     return Ok(json!({
                         "template": entry,
+                        "source_scope": source_scope,
                         "effective_maturity": eff,
                         "allows_verified_one_click": entry.allows_verified_one_click_install(&entry.version, &plat),
                     }));
@@ -3523,14 +3546,23 @@ impl CommandBus {
 
                 if let Some(ref rk) = resource_kind {
                     entries.retain(|e| e.resource_kind == rk.trim());
+                    org_templates_raw.retain(|item| {
+                        item["resource_kind"].as_str().unwrap_or("") == rk.trim()
+                    });
                 }
                 let enriched: Vec<Value> = entries
                     .into_iter()
                     .map(|e| {
                         let tier = e.effective_maturity_for(&e.version, &plat);
                         let one_click = e.allows_verified_one_click_install(&e.version, &plat);
+                        let source_scope = if e.catalog_scope == "org_private" {
+                            FadeTemplateSourceScope::ThisOrg
+                        } else {
+                            FadeTemplateSourceScope::Official
+                        };
                         json!({
                             "entry": e,
+                            "source_scope": source_scope,
                             "target_platform": plat,
                             "effective_maturity": tier,
                             "allows_verified_one_click": one_click,
@@ -3541,6 +3573,7 @@ impl CommandBus {
                 Ok(json!({
                     "workspace_id": ws.workspace_id,
                     "templates": enriched,
+                    "org_templates": org_templates_raw,
                 }))
             }
 
@@ -3698,6 +3731,20 @@ impl CommandBus {
                         "",
                     )),
                 }
+            }
+
+            CommandRequest::OrgTemplateSubmit { req } => {
+                self.handle_org_template_submit(&reg, caller, &req).await
+            }
+            CommandRequest::OrgTemplateReview { req } => {
+                self.handle_org_template_review(&reg, caller, &req).await
+            }
+            CommandRequest::OrgTemplatePolicyUpdate {
+                workspace_id,
+                policy,
+            } => {
+                self.handle_org_template_policy_update(&reg, caller, &workspace_id, &policy)
+                    .await
             }
 
             CommandRequest::FadeTaskQueueList { workspace_id } => {
@@ -4128,6 +4175,331 @@ impl CommandBus {
             _ => unreachable!("non-fade command routed to handle_fade_command"),
         }
     }
+
+    async fn handle_org_template_submit(
+        &self,
+        reg: &PersistedFadeRegistry,
+        caller: &CallerContext,
+        req: &OrgTemplateSubmitReq,
+    ) -> Result<Value, CommandError> {
+        if req.workspace_id.trim() == PERSONAL_WORKSPACE_ID {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "B03: 个人免费空间不支持提交组织私有模板",
+                "请连接并切换至组织工作空间。",
+            ));
+        }
+        let ws = self.check_workspace_auth(
+            reg,
+            &req.workspace_id,
+            None,
+            FadeAction::TemplateAuthorInternal,
+            caller,
+            false,
+        )?;
+        let org_url = ws
+            .org_server_url
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+        let tok = reg
+            .org_tokens
+            .get(&ws.workspace_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+
+        let archive_path = PathBuf::from(req.archive_path.trim());
+        let meta = tokio::fs::symlink_metadata(&archive_path).await.map_err(|e| {
+            fade_err(
+                ErrorCode::ValidationFailed,
+                format!("无法访问模板归档 `{}`: {e}", archive_path.display()),
+                "请确认模板归档文件存在且可读。",
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(fade_err(
+                ErrorCode::ValidationFailed,
+                "模板归档必须为普通文件，禁止符号链接或目录",
+                "",
+            ));
+        }
+        let file_len = meta.len();
+        let expected_sha256 = wpmmcc_pm_engine::fs_atomic::sha256_file_streaming(&archive_path)
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("计算模板流式 SHA-256 失败: {e}"), ""))?;
+
+        let file = tokio::fs::File::open(&archive_path).await.map_err(|e| {
+            fade_err(
+                ErrorCode::EnvUnavailable,
+                format!("打开模板文件失败: {e}"),
+                "",
+            )
+        })?;
+        let stream = futures::stream::try_unfold(file, |mut f| async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                buf.truncate(n);
+                Ok(Some((bytes_from_vec(buf), f)))
+            }
+        });
+        let body = reqwest::Body::wrap_stream(stream);
+        let filename = archive_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("template.tar.zst")
+            .to_string();
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+
+        let upload_url = format!("{}/v1/org/templates/upload", org_url.trim_end_matches('/'));
+        let mut builder = client
+            .post(&upload_url)
+            .bearer_auth(&tok)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", file_len.to_string())
+            .header("x-template-name", req.name.trim())
+            .header("x-template-kind", req.resource_kind.trim())
+            .header("x-template-version", req.version.trim())
+            .header("x-template-summary", req.summary.trim())
+            .header("x-expected-sha256", &expected_sha256)
+            .header("x-template-filename", &filename);
+        if let Some(ref tid) = req.template_id
+            && !tid.trim().is_empty()
+        {
+            builder = builder.header("x-template-id", tid.trim());
+        }
+        if let Some(ref vis) = req.visibility_mode
+            && !vis.trim().is_empty()
+        {
+            builder = builder.header("x-visibility-mode", vis.trim());
+        }
+        if !req.visible_department_ids.is_empty() {
+            builder = builder.header(
+                "x-visible-department-ids",
+                req.visible_department_ids.join(","),
+            );
+        }
+        if !req.visible_member_ids.is_empty() {
+            builder = builder.header("x-visible-member-ids", req.visible_member_ids.join(","));
+        }
+
+        let resp = builder
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("流式上传组织模板失败: {e}"), ""))?;
+        let st = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !st.is_success() {
+            let err_msg = val["error"]
+                .as_str()
+                .or_else(|| val["message"].as_str())
+                .unwrap_or("组织模板流式上传被拒绝")
+                .to_string();
+            let code = if st.as_u16() == 413 || st.as_u16() == 400 {
+                ErrorCode::ValidationFailed
+            } else if st.as_u16() == 401 || st.as_u16() == 403 {
+                ErrorCode::AuthScopeViolation
+            } else {
+                ErrorCode::EnvUnavailable
+            };
+            return Err(fade_err(code, err_msg, ""));
+        }
+        let tpl = if val["template"].is_object() {
+            val["template"].clone()
+        } else {
+            val.clone()
+        };
+        Ok(json!({
+            "ok": true,
+            "template": tpl,
+            "template_id": val["template_id"].as_str().or_else(|| val["template"]["template_id"].as_str()),
+            "review_status": val["review_status"].as_str().or_else(|| val["template"]["review_status"].as_str()).unwrap_or("pending_review"),
+            "source_scope": FadeTemplateSourceScope::ThisOrg,
+            "sha256": expected_sha256,
+            "size_bytes": file_len,
+        }))
+    }
+
+    async fn handle_org_template_review(
+        &self,
+        reg: &PersistedFadeRegistry,
+        caller: &CallerContext,
+        req: &OrgTemplateReviewReq,
+    ) -> Result<Value, CommandError> {
+        if req.workspace_id.trim() == PERSONAL_WORKSPACE_ID {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "个人免费空间不支持组织模板审核",
+                "",
+            ));
+        }
+        let ws = self.check_workspace_auth(
+            reg,
+            &req.workspace_id,
+            None,
+            FadeAction::TemplateApproveInternal,
+            caller,
+            false,
+        )?;
+        let org_url = ws
+            .org_server_url
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+        let tok = reg
+            .org_tokens
+            .get(&ws.workspace_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+        let tid = req.template_id.trim();
+        if tid.is_empty() {
+            return Err(fade_err(ErrorCode::InvalidParams, "缺少 template_id", ""));
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+
+        let review_url = format!(
+            "{}/v1/org/templates/{tid}/review",
+            org_url.trim_end_matches('/')
+        );
+        let resp = client
+            .post(&review_url)
+            .bearer_auth(&tok)
+            .json(&json!({
+                "approved": req.approved,
+                "review_note": req.review_note,
+                "visibility_mode": req.visibility_mode,
+                "visible_department_ids": req.visible_department_ids,
+                "visible_member_ids": req.visible_member_ids,
+            }))
+            .send()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("组织模板审核请求失败: {e}"), ""))?;
+        let st = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !st.is_success() {
+            let code = if st.as_u16() == 400 {
+                ErrorCode::ValidationFailed
+            } else if st.as_u16() == 401 || st.as_u16() == 403 {
+                ErrorCode::AuthScopeViolation
+            } else {
+                ErrorCode::EnvUnavailable
+            };
+            return Err(fade_err(
+                code,
+                val["error"].as_str().unwrap_or("组织模板审核失败").to_string(),
+                "",
+            ));
+        }
+        let tpl = if val["template"].is_object() {
+            val["template"].clone()
+        } else {
+            val.clone()
+        };
+        Ok(json!({
+            "ok": true,
+            "template": tpl,
+            "template_id": val["template_id"].as_str().unwrap_or(tid),
+            "approved_internal": val["approved_internal"],
+            "review_status": val["review_status"],
+            "source_scope": FadeTemplateSourceScope::ThisOrg,
+        }))
+    }
+
+    async fn handle_org_template_policy_update(
+        &self,
+        reg: &PersistedFadeRegistry,
+        caller: &CallerContext,
+        workspace_id: &str,
+        policy: &OrgTemplatePolicyDto,
+    ) -> Result<Value, CommandError> {
+        if workspace_id.trim() == PERSONAL_WORKSPACE_ID {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "个人免费空间不支持组织模板策略配置",
+                "",
+            ));
+        }
+        let ws = self.check_workspace_auth(
+            reg,
+            workspace_id,
+            None,
+            FadeAction::TemplateApproveInternal,
+            caller,
+            false,
+        )?;
+        if let Some(mg) = reg.member_grants.get(&ws.workspace_id)
+            && !matches!(mg.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
+        {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "更新组织模板存储与体积策略需要 Owner 或 Admin 权限",
+                "",
+            ));
+        }
+        let org_url = ws
+            .org_server_url
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+        let tok = reg
+            .org_tokens
+            .get(&ws.workspace_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+        let policy_url = format!("{}/v1/org/templates/policy", org_url.trim_end_matches('/'));
+        let resp = client
+            .put(&policy_url)
+            .bearer_auth(&tok)
+            .json(policy)
+            .send()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("更新组织模板策略失败: {e}"), ""))?;
+        let st = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !st.is_success() {
+            let code = if st.as_u16() == 400 {
+                ErrorCode::ValidationFailed
+            } else if st.as_u16() == 401 || st.as_u16() == 403 {
+                ErrorCode::AuthScopeViolation
+            } else {
+                ErrorCode::EnvUnavailable
+            };
+            return Err(fade_err(
+                code,
+                val["error"].as_str().unwrap_or("更新组织模板策略失败").to_string(),
+                "",
+            ));
+        }
+        let pol = if val["policy"].is_object() {
+            val["policy"].clone()
+        } else {
+            val
+        };
+        Ok(json!({
+            "ok": true,
+            "policy": pol,
+        }))
+    }
+}
+
+fn bytes_from_vec(v: Vec<u8>) -> Vec<u8> {
+    v
 }
 
 pub(crate) fn synthesize_workflow_node_descriptor(
@@ -6848,6 +7220,230 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["card_id"], "card_01");
         assert_eq!(items[0]["assigned_agent_id"], "codex");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn phase2d_org_template_streaming_upload_review_policy_and_source_scope() {
+        use axum::{
+            Router,
+            body::Bytes,
+            extract::Path as AxumPath,
+            http::HeaderMap,
+            routing::{get, post, put},
+        };
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let base = std::env::temp_dir().join(format!("tpl2d_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let archive_file = base.join("org-app.tar.zst");
+        fs::write(&archive_file, b"zstd-streamed-org-template-payload-v2d").unwrap();
+        let expected_sha = wpmmcc_pm_engine::fs_atomic::sha256_file_streaming(&archive_file).unwrap();
+
+        let captured_sha = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap_sha_clone = Arc::clone(&captured_sha);
+        let app = Router::new()
+            .route(
+                "/v1/org/templates/upload",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let cs = Arc::clone(&cap_sha_clone);
+                    async move {
+                        let sha = headers
+                            .get("x-expected-sha256")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *cs.lock().unwrap() = sha.clone();
+                        axum::Json(json!({
+                            "ok": true,
+                            "template_id": "tpl_org_2d",
+                            "review_status": "pending_review",
+                            "size_bytes": body.len(),
+                            "archive_sha256": sha,
+                            "source_scope": "this_org",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/org/templates/{id}/review",
+                post(|AxumPath(id): AxumPath<String>, axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({
+                        "ok": true,
+                        "template_id": id,
+                        "approved_internal": body["approved"],
+                        "review_status": "approved",
+                        "source_scope": "this_org",
+                    }))
+                }),
+            )
+            .route(
+                "/v1/org/templates/policy",
+                put(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({ "ok": true, "policy": body }))
+                }),
+            )
+            .route(
+                "/v1/org/templates",
+                get(|| async {
+                    axum::Json(json!({
+                        "templates": [{
+                            "template_id": "tpl_org_2d",
+                            "name": "Org Internal Stack",
+                            "resource_kind": "app_template",
+                            "latest_version": "1.0.0",
+                            "summary": "Org private template",
+                        }]
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &base,
+            Some("tpl2d"),
+        ));
+        let mut reg = bus.load_fade_registry().unwrap();
+        let ws_id = FadeWorkspace::canonical_org_workspace_id("inst_tpl", "org_tpl");
+        let now = Utc::now().to_rfc3339();
+        let mut ws = reg.workspaces[0].clone();
+        ws.workspace_id = ws_id.clone();
+        ws.workspace_type = FadeWorkspaceType::Organization;
+        ws.organization_id = Some("org_tpl".into());
+        ws.org_instance_id = Some("inst_tpl".into());
+        ws.display_name = "Org Tpl".into();
+        ws.org_server_url = Some(format!("http://{addr}"));
+        ws.connection_state = FadeConnectionState::ActiveOnline;
+        ws.license_state = FadeLicenseState::Active;
+        ws.active_member_id = Some("m_admin".into());
+        ws.device_id = reg.device_id.clone();
+        ws.policy_version = 1;
+        ws.updated_at = now.clone();
+        reg.workspaces.push(ws);
+        reg.org_tokens.insert(ws_id.clone(), "tok_tpl".into());
+        reg.member_grants.insert(
+            ws_id.clone(),
+            FadeOrgMemberGrant {
+                member_id: "m_admin".into(),
+                org_instance_id: "inst_tpl".into(),
+                organization_id: "org_tpl".into(),
+                login_handle: "admin".into(),
+                display_name: "Admin".into(),
+                department_id: None,
+                role: FadeOrgRole::Owner,
+                status: "active".into(),
+                extra_actions: vec![FadeAction::TemplateAuthorInternal],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec![],
+                granted_app_ids: vec![],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: now.clone(),
+            },
+        );
+        reg.device_records.insert(
+            ws_id.clone(),
+            wpmmcc_protocol::FadeDeviceRecord {
+                device_id: reg.device_id.clone(),
+                organization_id: "org_tpl".into(),
+                member_id: "m_admin".into(),
+                device_label: "test-device".into(),
+                platform_os: "macos".into(),
+                status: "active".into(),
+                local_exec_authorized: true,
+                offline_lease_allowed: false,
+                offline_lease_ttl_hours: 24,
+                last_seen_at: now,
+            },
+        );
+        bus.save_fade_registry(&reg).unwrap();
+
+        let sub = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OrgTemplateSubmit {
+                    req: OrgTemplateSubmitReq {
+                        workspace_id: ws_id.clone(),
+                        template_id: None,
+                        name: "Org Internal Stack".into(),
+                        resource_kind: "app_template".into(),
+                        version: "1.0.0".into(),
+                        summary: "Org private template".into(),
+                        archive_path: archive_file.to_string_lossy().to_string(),
+                        visibility_mode: Some("all_members".into()),
+                        visible_department_ids: vec![],
+                        visible_member_ids: vec![],
+                    },
+                },
+            )
+            .await;
+        assert!(sub.ok, "{:?}", sub.error);
+        assert_eq!(*captured_sha.lock().unwrap(), expected_sha);
+
+        let rev = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OrgTemplateReview {
+                    req: OrgTemplateReviewReq {
+                        workspace_id: ws_id.clone(),
+                        template_id: "tpl_org_2d".into(),
+                        approved: true,
+                        review_note: Some("LGTM".into()),
+                        visibility_mode: Some("all_members".into()),
+                        visible_department_ids: vec![],
+                        visible_member_ids: vec![],
+                    },
+                },
+            )
+            .await;
+        assert!(rev.ok, "{:?}", rev.error);
+        assert_eq!(rev.data.unwrap()["review_status"], "approved");
+
+        let pol = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OrgTemplatePolicyUpdate {
+                    workspace_id: ws_id.clone(),
+                    policy: OrgTemplatePolicyDto {
+                        max_template_bytes: 2_147_483_648,
+                        storage_backend: "org_server_disk".into(),
+                        s3_bucket: None,
+                        s3_prefix: None,
+                    },
+                },
+            )
+            .await;
+        assert!(pol.ok, "{:?}", pol.error);
+        assert_eq!(pol.data.unwrap()["policy"]["max_template_bytes"], 2_147_483_648u64);
+
+        let cat = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTemplateCatalogQuery {
+                    workspace_id: ws_id,
+                    resource_kind: None,
+                    target_platform: None,
+                    direct_template_id: None,
+                },
+            )
+            .await;
+        assert!(cat.ok, "{:?}", cat.error);
+        let cdata = cat.data.unwrap();
+        let tpls = cdata["templates"].as_array().unwrap();
+        assert!(tpls.iter().any(|t| t["entry"]["template_id"] == "tpl_org_2d" && t["source_scope"] == "this_org"));
+        assert!(tpls.iter().any(|t| t["entry"]["catalog_scope"] == "public_official" && t["source_scope"] == "official"));
 
         let _ = fs::remove_dir_all(base);
     }

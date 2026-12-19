@@ -4,11 +4,13 @@ import {
   AlertTriangle,
   Archive,
   Bot,
+  CheckCircle2,
   Cloud,
   Cpu,
   Download,
   GitBranch,
   Globe,
+  HardDrive,
   KeyRound,
   Lock,
   Play,
@@ -16,11 +18,18 @@ import {
   RotateCcw,
   Save,
   Settings,
+  ShieldCheck,
   Square,
   Terminal,
   Unlock,
 } from "lucide-react";
-import type { HardwareReport_Serialize } from "../bindings";
+import type { BackupProviderKind, HardwareReport_Serialize } from "../bindings";
+import ConfirmL3Modal from "../components/ConfirmL3Modal";
+import {
+  PERSONAL_WORKSPACE_ID,
+  fetchFadeWorkspaces,
+  type FadeWorkspaceDto,
+} from "../controllers/fadeWorkspaceController";
 
 interface SimulationModeState {
   enabled: boolean;
@@ -67,6 +76,79 @@ interface TunnelRouteDto {
   local_target_url: string;
   status: string;
 }
+
+interface TunnelRoute2dDto {
+  route_id: string;
+  workspace_id: string;
+  tunnel_mode: string;
+  target_host_id: string;
+  tunnel_domain: string;
+  local_target_url: string;
+  remote_bind_port?: number | null;
+  caddy_https_enabled?: boolean;
+  enabled: boolean;
+  status: string;
+  updated_at: string;
+}
+
+interface BackupPlanRecordDto {
+  plan_id: string;
+  workspace_id: string;
+  name: string;
+  scope: string;
+  target_id?: string | null;
+  project_dir?: string | null;
+  target_provider: BackupProviderKind;
+  addressing_style: string;
+  endpoint: string;
+  bucket_or_root: string;
+  region: string;
+  prefix: string;
+  schedule_cron?: string | null;
+  retention_count: number;
+  encrypt: boolean;
+  enabled: boolean;
+  ownership_scope: string;
+  last_run_at?: string | null;
+  last_backup_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RemoteHostBriefDto {
+  server_id: string;
+  name: string;
+  host?: string;
+}
+
+const RFC1123_DOMAIN_RE =
+  /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isValidRfc1123Domain(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  return clean.length > 0 && clean.length <= 253 && RFC1123_DOMAIN_RE.test(clean);
+}
+
+const BACKUP_PROVIDER_DEFAULTS: Record<
+  BackupProviderKind,
+  { addressing: string; region: string; endpointHint: string }
+> = {
+  oss: { addressing: "virtual_hosted", region: "cn-hangzhou", endpointHint: "https://oss-cn-hangzhou.aliyuncs.com" },
+  cos: { addressing: "virtual_hosted", region: "ap-guangzhou", endpointHint: "https://cos.ap-guangzhou.myqcloud.com" },
+  obs: { addressing: "virtual_hosted", region: "cn-north-4", endpointHint: "https://obs.cn-north-4.myhuaweicloud.com" },
+  r2: { addressing: "path_style", region: "auto", endpointHint: "https://<account_id>.r2.cloudflarestorage.com" },
+  s3: { addressing: "virtual_hosted", region: "us-east-1", endpointHint: "https://s3.us-east-1.amazonaws.com" },
+  minio: { addressing: "path_style", region: "us-east-1", endpointHint: "http://127.0.0.1:9000" },
+  webdav: { addressing: "webdav", region: "webdav", endpointHint: "https://dav.example.com/remote.php/dav/files/user" },
+};
+
+const GIT_DEFAULT_BASE_URLS: Record<string, string> = {
+  github: "https://api.github.com",
+  gitlab: "https://gitlab.com/api/v4",
+  gitee: "https://gitee.com/api/v5",
+  gitea: "https://gitea.com/api/v1",
+  org_gitea: "http://127.0.0.1:3000/api/v1",
+};
 
 interface MockSuiteStatusDto {
   running: boolean;
@@ -123,6 +205,7 @@ interface Props {
   renderDiagSummary?: (report: DiagnosticBundleReportDto) => ReactNode;
   vaultStatus?: VaultStatusDto | null;
   onVaultStatusChanged?: (next: VaultStatusDto) => void;
+  activeWorkspace?: FadeWorkspaceDto | null;
 }
 
 export default function SettingsView({
@@ -157,6 +240,7 @@ export default function SettingsView({
   renderDiagSummary,
   vaultStatus: externalVaultStatus,
   onVaultStatusChanged,
+  activeWorkspace: externalWorkspace,
 }: Props) {
   const { locale, setLocale, t } = useI18n();
   const [internalTab, setInternalTab] = useState<SettingsTab>("localEnv");
@@ -218,6 +302,60 @@ export default function SettingsView({
   const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
   const [vaultErrorCode, setVaultErrorCode] = useState<string | null>(null);
 
+  // Phase 2D: Workspace & Remote Hosts context
+  const [detectedWorkspace, setDetectedWorkspace] = useState<FadeWorkspaceDto | null>(null);
+  const [remoteHosts, setRemoteHosts] = useState<RemoteHostBriefDto[]>([]);
+  const effectiveWorkspace = externalWorkspace ?? detectedWorkspace;
+  const activeWorkspaceId = effectiveWorkspace?.workspace_id ?? PERSONAL_WORKSPACE_ID;
+  const isOrgWorkspace = effectiveWorkspace?.workspace_type === "organization";
+
+  // Phase 2D: Tunnel & Loopback Caddy state
+  const [tunnelMode2d, setTunnelMode2d] = useState<"cf_tunnel" | "ssh_reverse_caddy">("cf_tunnel");
+  const [tunnelHost2d, setTunnelHost2d] = useState("local");
+  const [tunnelDomain2d, setTunnelDomain2d] = useState("app.example.com");
+  const [tunnelLocalUrl2d, setTunnelLocalUrl2d] = useState("http://127.0.0.1:8080");
+  const [tunnelRemotePort2d, setTunnelRemotePort2d] = useState("18080");
+  const [tunnelHttps2d, setTunnelHttps2d] = useState(true);
+  const [reverseRoutes, setReverseRoutes] = useState<TunnelRoute2dDto[]>([]);
+  const [caddyConfirmOpen, setCaddyConfirmOpen] = useState(false);
+
+  // Phase 2D: Encrypted Backup Plans (OSS/COS/OBS/R2/S3/MinIO/WebDAV + WPMBAK1)
+  const [backupPlans, setBackupPlans] = useState<BackupPlanRecordDto[]>([]);
+  const [planName, setPlanName] = useState("nightly-encrypted-backup");
+  const [planScope, setPlanScope] = useState<"project" | "application" | "workspace">("project");
+  const [planProvider, setPlanProvider] = useState<BackupProviderKind>("s3");
+  const [planAddressing, setPlanAddressing] = useState("virtual_hosted");
+  const [planEndpoint, setPlanEndpoint] = useState("https://s3.us-east-1.amazonaws.com");
+  const [planBucket, setPlanBucket] = useState("");
+  const [planRegion, setPlanRegion] = useState("us-east-1");
+  const [planAk, setPlanAk] = useState("");
+  const [planSk, setPlanSk] = useState("");
+  const [planCron, setPlanCron] = useState("0 2 * * *");
+  const [planRetention, setPlanRetention] = useState(7);
+  const [planEncrypt, setPlanEncrypt] = useState(true);
+  const [planPassphrase, setPlanPassphrase] = useState("");
+
+  // Phase 2D: Git Operations & Org Self-Hosted MIT Gitea Deployment
+  const [gitOpPlatform, setGitOpPlatform] = useState("github");
+  const [gitRepoId, setGitRepoId] = useState("");
+  const [gitRepoUrl, setGitRepoUrl] = useState("");
+  const [gitLocalDir, setGitLocalDir] = useState(projectDir);
+  const [gitBranch, setGitBranch] = useState("feature/work");
+  const [gitTargetBranch, setGitTargetBranch] = useState("main");
+  const [gitPrId, setGitPrId] = useState("");
+  const [gitPrTitle, setGitPrTitle] = useState("");
+  const [gitPrDesc, setGitPrDesc] = useState("");
+  const [gitOpOutput, setGitOpOutput] = useState<string | null>(null);
+  const [gitMergeConfirmOpen, setGitMergeConfirmOpen] = useState(false);
+
+  const [giteaTargetHost, setGiteaTargetHost] = useState("local");
+  const [giteaContainerName, setGiteaContainerName] = useState("wpmmcc-org-gitea");
+  const [giteaHttpPort, setGiteaHttpPort] = useState(3000);
+  const [giteaSshPort, setGiteaSshPort] = useState(2222);
+  const [giteaRootUrl, setGiteaRootUrl] = useState("http://127.0.0.1:3000");
+  const [giteaAdminUser, setGiteaAdminUser] = useState("gitadmin");
+  const [giteaDeployConfirmOpen, setGiteaDeployConfirmOpen] = useState(false);
+
   const effectiveVaultStatus = externalVaultStatus ?? internalVaultStatus;
   const onVaultStatusChangedRef = useRef(onVaultStatusChanged);
   onVaultStatusChangedRef.current = onVaultStatusChanged;
@@ -236,7 +374,17 @@ export default function SettingsView({
   };
 
   const loadIntegrations = useCallback(async () => {
-    const [iRes, bRes, rRes, mRes, sRes, vRes, aRes] = await Promise.all([
+    const wsReport = externalWorkspace ? null : await fetchFadeWorkspaces().catch(() => null);
+    const resolvedWs =
+      externalWorkspace ??
+      wsReport?.workspaces.find((w) => w.workspace_id === wsReport.active_workspace_id) ??
+      null;
+    if (wsReport && resolvedWs) {
+      setDetectedWorkspace(resolvedWs);
+    }
+    const wsId = resolvedWs?.workspace_id ?? PERSONAL_WORKSPACE_ID;
+
+    const [iRes, bRes, rRes, mRes, sRes, vRes, aRes, bpRes, srvRes, tgtRes] = await Promise.all([
       dispatch(null, { command: "integrations_get" }),
       dispatch(null, { command: "backup_list" }),
       dispatch(null, { command: "tunnel_route_list" }),
@@ -247,6 +395,9 @@ export default function SettingsView({
       dispatch(null, { command: "simulation_mode_get" }).catch(() => null),
       dispatch(null, { command: "vault_status" }).catch(() => null),
       dispatch(null, { command: "agent_scan" }).catch(() => null),
+      dispatch(null, { command: "backup_plan_list", params: { workspace_id: wsId } }).catch(() => null),
+      dispatch(null, { command: "server_list" }).catch(() => null),
+      dispatch(null, { command: "remote_target_list" }).catch(() => null),
     ]);
     if (iRes.ok && iRes.data) {
       const d = iRes.data as {
@@ -309,7 +460,34 @@ export default function SettingsView({
         (aRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
       );
     }
-  }, [gitPlatform]);
+    if (bpRes?.ok && bpRes.data && typeof bpRes.data === "object") {
+      setBackupPlans(((bpRes.data as { plans?: BackupPlanRecordDto[] }).plans) ?? []);
+    }
+    const hosts: RemoteHostBriefDto[] = [];
+    if (srvRes?.ok && srvRes.data && typeof srvRes.data === "object") {
+      const list = (srvRes.data as { servers?: RemoteHostBriefDto[] }).servers ?? [];
+      for (const s of list) {
+        if (s?.server_id && !hosts.some((h) => h.server_id === s.server_id)) {
+          hosts.push(s);
+        }
+      }
+    }
+    if (tgtRes?.ok && tgtRes.data && typeof tgtRes.data === "object") {
+      const list =
+        (tgtRes.data as { targets?: Array<{ target_id: string; display_name: string; host: string }> })
+          .targets ?? [];
+      for (const tgt of list) {
+        if (tgt?.target_id && !hosts.some((h) => h.server_id === tgt.target_id)) {
+          hosts.push({
+            server_id: tgt.target_id,
+            name: tgt.display_name || tgt.target_id,
+            host: tgt.host,
+          });
+        }
+      }
+    }
+    setRemoteHosts(hosts);
+  }, [gitPlatform, externalWorkspace]);
 
   useEffect(() => {
     void loadIntegrations();
@@ -575,6 +753,235 @@ export default function SettingsView({
       setGitToken("");
       setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
       await loadIntegrations();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveBackupPlan = async () => {
+    if (!planName.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(projectDir || null, {
+        command: "backup_plan_upsert",
+        params: {
+          req: {
+            plan_id: null,
+            workspace_id: activeWorkspaceId,
+            name: planName.trim(),
+            scope: planScope,
+            target_id: null,
+            project_dir: planScope === "project" ? projectDir.trim() || null : null,
+            target_provider: planProvider,
+            addressing_style: planAddressing.trim() || null,
+            endpoint: planEndpoint.trim() || null,
+            bucket_or_root: planBucket.trim() || null,
+            region: planRegion.trim() || null,
+            prefix: "wpmmcc-backups",
+            access_key_or_user: planAk.trim() || null,
+            secret_key_or_password: planSk || null,
+            encryption_passphrase: planPassphrase || null,
+            schedule_cron: planCron.trim() || null,
+            retention_count: Number.isFinite(planRetention) && planRetention > 0 ? planRetention : 7,
+            encrypt: planEncrypt,
+            enabled: true,
+          },
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        setPlanSk("");
+        setPlanPassphrase("");
+        setNotice(t("backupPlanSavedOk", { name: planName.trim() }));
+        await loadIntegrations();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunBackupPlan = async (plan: BackupPlanRecordDto) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(plan.project_dir || projectDir || null, {
+        command: "backup_plan_run",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            plan_id: plan.plan_id,
+            note: null,
+            encryption_passphrase: planPassphrase || null,
+          },
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        const d = (res.data ?? {}) as { backup?: { backup_id?: string } };
+        setPlanPassphrase("");
+        setNotice(t("backupPlanRunOk", { id: d.backup?.backup_id ?? plan.plan_id }));
+        await loadIntegrations();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReverseBind2d = async () => {
+    const cleanDomain = tunnelDomain2d.trim().toLowerCase();
+    if (!isValidRfc1123Domain(cleanDomain)) {
+      setNotice(t("tunnelInvalidDomainErr"));
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const parsedPort = Number.parseInt(tunnelRemotePort2d.trim(), 10);
+      const res = await dispatch(null, {
+        command: "tunnel_reverse_bind",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            target_host_id: tunnelHost2d.trim() || "local",
+            tunnel_domain: cleanDomain,
+            local_target_url: tunnelLocalUrl2d.trim(),
+            remote_bind_port:
+              tunnelMode2d === "ssh_reverse_caddy" && Number.isFinite(parsedPort) && parsedPort > 0
+                ? parsedPort
+                : null,
+            container_id: null,
+            project_id: routeProjId.trim() || null,
+            tunnel_mode: tunnelMode2d,
+            enable_https: tunnelHttps2d,
+            enabled: true,
+          },
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        const d = (res.data ?? {}) as { route?: TunnelRoute2dDto };
+        if (d.route) {
+          setReverseRoutes((prev) => [
+            d.route!,
+            ...prev.filter((item) => item.route_id !== d.route!.route_id),
+          ]);
+        }
+        setNotice(t("tunnelBindOk", { domain: cleanDomain }));
+        await loadIntegrations();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeployCaddy = async () => {
+    const cleanDomain = tunnelDomain2d.trim().toLowerCase();
+    if (!isValidRfc1123Domain(cleanDomain)) {
+      setCaddyConfirmOpen(false);
+      setNotice(t("tunnelInvalidDomainErr"));
+      return;
+    }
+    const host = tunnelHost2d.trim() || "local";
+    const parsedPort = Number.parseInt(tunnelRemotePort2d.trim(), 10);
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "tunnel_caddy_deploy",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            target_host_id: host,
+            admin_listen_addr: "127.0.0.1:2019",
+            image: "caddy:2-alpine",
+            domains: [cleanDomain],
+            upstream_port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 8080,
+            enable_https: tunnelHttps2d,
+          },
+        },
+      });
+      setCaddyConfirmOpen(false);
+      if (!res.ok) {
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        setNotice(t("tunnelCaddyDeployOk", { host }));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGitOperate = async (
+    action: "clone" | "fetch" | "push" | "branch_list" | "pr_create" | "pr_list" | "pr_merge"
+  ) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(gitLocalDir.trim() || projectDir || null, {
+        command: "git_repo_operate",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            action,
+            repo_id: gitRepoId.trim() || null,
+            repo_url: gitRepoUrl.trim() || null,
+            local_dir: gitLocalDir.trim() || null,
+            platform: gitOpPlatform,
+            branch: gitBranch.trim() || null,
+            target_branch: gitTargetBranch.trim() || null,
+            pr_id: gitPrId.trim() || null,
+            pr_title: gitPrTitle.trim() || null,
+            pr_description: gitPrDesc.trim() || null,
+            worktree_card_id: null,
+          },
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        setNotice(t("gitOpOk", { action }));
+        setGitOpOutput(JSON.stringify(res.data ?? { ok: true }, null, 2));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeployOrgGitea = async () => {
+    const host = giteaTargetHost.trim() || "local";
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "git_org_gitea_deploy",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            target_host_id: host,
+            container_name: giteaContainerName.trim() || "wpmmcc-org-gitea",
+            image: "gitea/gitea:1.22.6",
+            http_port: giteaHttpPort > 0 ? giteaHttpPort : 3000,
+            ssh_port: giteaSshPort > 0 ? giteaSshPort : 2222,
+            root_url: giteaRootUrl.trim() || null,
+            admin_username: giteaAdminUser.trim() || null,
+          },
+        },
+      });
+      setGiteaDeployConfirmOpen(false);
+      if (!res.ok) {
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        setNotice(t("gitOrgGiteaDeployedOk", { host }));
+        setGitOpOutput(JSON.stringify(res.data ?? { deployed: true }, null, 2));
+      }
     } finally {
       setBusy(false);
     }
@@ -868,6 +1275,233 @@ export default function SettingsView({
         <>
           {renderMockSuiteBar()}
 
+          <Panel data-testid="settings-backup-plans-panel">
+            <PanelHeader
+              title={
+                <span className="inline-flex items-center gap-1.5">
+                  <HardDrive className="h-3.5 w-3.5" />
+                  <span>{t("backupPlanTitle")}</span>
+                </span>
+              }
+              desc={t("backupPlanSubtitle")}
+              action={
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="good">
+                    <span data-testid="backup-plan-wpmbak1-badge" className="inline-flex items-center gap-1">
+                      <ShieldCheck className="h-3 w-3" />
+                      WPMBAK1 · ChaCha20-Poly1305
+                    </span>
+                  </Badge>
+                  <Badge tone={isOrgWorkspace ? "warn" : "accent"}>
+                    <span data-testid="backup-plan-ownership-badge">
+                      {isOrgWorkspace
+                        ? t("backupPlanOrgOwnershipBadge")
+                        : t("backupPlanPersonalBadge")}
+                    </span>
+                  </Badge>
+                  <Button
+                    size="sm"
+                    data-testid="backup-plan-save-btn"
+                    disabled={busy || !planName.trim()}
+                    onClick={() => void handleSaveBackupPlan()}
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{t("backupPlanCreateBtn")}</span>
+                  </Button>
+                </div>
+              }
+            />
+            <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
+              <Field label={t("backupPlanNameLabel")}>
+                <input
+                  type="text"
+                  data-testid="backup-plan-name-input"
+                  value={planName}
+                  onChange={(e) => setPlanName(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanProviderLabel")}>
+                <select
+                  data-testid="backup-plan-provider-select"
+                  value={planProvider}
+                  onChange={(e) => {
+                    const next = e.target.value as BackupProviderKind;
+                    setPlanProvider(next);
+                    const def = BACKUP_PROVIDER_DEFAULTS[next];
+                    if (def) {
+                      setPlanAddressing(def.addressing);
+                      setPlanRegion(def.region);
+                      setPlanEndpoint(def.endpointHint);
+                    }
+                  }}
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                >
+                  <option value="oss">{t("backupProviderOss")}</option>
+                  <option value="cos">{t("backupProviderCos")}</option>
+                  <option value="obs">{t("backupProviderObs")}</option>
+                  <option value="r2">{t("backupProviderR2")}</option>
+                  <option value="s3">{t("backupProviderS3")}</option>
+                  <option value="minio">{t("backupProviderMinio")}</option>
+                  <option value="webdav">{t("backupProviderWebdav")}</option>
+                </select>
+              </Field>
+              <Field label={t("backupPlanAddressingLabel")}>
+                <select
+                  data-testid="backup-plan-addressing-select"
+                  value={planAddressing}
+                  onChange={(e) => setPlanAddressing(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                >
+                  <option value="virtual_hosted">virtual_hosted</option>
+                  <option value="path_style">path_style</option>
+                  <option value="webdav">webdav</option>
+                </select>
+              </Field>
+              <Field label={t("backupPlanEndpointLabel")}>
+                <input
+                  type="text"
+                  data-testid="backup-plan-endpoint-input"
+                  value={planEndpoint}
+                  onChange={(e) => setPlanEndpoint(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanBucketLabel")}>
+                <input
+                  type="text"
+                  data-testid="backup-plan-bucket-input"
+                  value={planBucket}
+                  onChange={(e) => setPlanBucket(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanRegionLabel")}>
+                <input
+                  type="text"
+                  data-testid="backup-plan-region-input"
+                  value={planRegion}
+                  onChange={(e) => setPlanRegion(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Scope">
+                <select
+                  data-testid="backup-plan-scope-select"
+                  value={planScope}
+                  onChange={(e) =>
+                    setPlanScope(e.target.value as "project" | "application" | "workspace")
+                  }
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                >
+                  <option value="project">project</option>
+                  <option value="application">application</option>
+                  <option value="workspace">workspace</option>
+                </select>
+              </Field>
+              <Field label="Access Key ID / Username">
+                <input
+                  type="text"
+                  data-testid="backup-plan-ak-input"
+                  value={planAk}
+                  onChange={(e) => setPlanAk(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Secret Access Key / Password">
+                <input
+                  type="password"
+                  data-testid="backup-plan-sk-input"
+                  value={planSk}
+                  onChange={(e) => setPlanSk(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanCronLabel")}>
+                <input
+                  type="text"
+                  data-testid="backup-plan-cron-input"
+                  value={planCron}
+                  onChange={(e) => setPlanCron(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanRetentionLabel")}>
+                <input
+                  type="number"
+                  min={1}
+                  data-testid="backup-plan-retention-input"
+                  value={planRetention}
+                  onChange={(e) => setPlanRetention(Number.parseInt(e.target.value, 10) || 1)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("backupPlanPassphraseLabel")}>
+                <input
+                  type="password"
+                  data-testid="backup-plan-passphrase-input"
+                  value={planPassphrase}
+                  onChange={(e) => setPlanPassphrase(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <div className="md:col-span-3">
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2">
+                  <input
+                    type="checkbox"
+                    data-testid="backup-plan-encrypt-checkbox"
+                    checked={planEncrypt}
+                    onChange={(e) => setPlanEncrypt(e.target.checked)}
+                  />
+                  <Lock className="h-3.5 w-3.5 text-emerald-700" />
+                  <span className="font-semibold text-emerald-950">
+                    {t("backupPlanEncryptLabel")}
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div className="divide-y divide-ink-100 border-t border-ink-100">
+              {backupPlans.length === 0 ? (
+                <div className="px-4 py-4 text-xs text-ink-500">{t("backupPlanEmpty")}</div>
+              ) : (
+                backupPlans.map((p) => (
+                  <div
+                    key={p.plan_id}
+                    data-testid={`backup-plan-row-${p.plan_id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-ink-900">{p.name}</span>
+                        <Badge tone="neutral">{p.target_provider.toUpperCase()}</Badge>
+                        {p.encrypt && <Badge tone="good">WPMBAK1</Badge>}
+                        <Badge tone={p.ownership_scope === "org_escrowed" ? "warn" : "accent"}>
+                          {p.ownership_scope === "org_escrowed"
+                            ? t("backupPlanOrgOwnershipBadge")
+                            : t("backupPlanPersonalBadge")}
+                        </Badge>
+                      </div>
+                      <div className="font-mono text-[11px] text-ink-500">
+                        {`${p.scope} · ${p.endpoint} / ${p.bucket_or_root || "-"} · retention=${p.retention_count}${p.schedule_cron ? ` · cron=${p.schedule_cron}` : ""}`}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`backup-plan-run-${p.plan_id}`}
+                      disabled={busy}
+                      onClick={() => void handleRunBackupPlan(p)}
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>{t("backupPlanRunBtn")}</span>
+                    </Button>
+                  </div>
+                ))
+              )}
+            </div>
+          </Panel>
+
           <Panel>
             <PanelHeader
               title={t("v2OssR2PanelTitle")}
@@ -1042,6 +1676,136 @@ export default function SettingsView({
       {tab === "tunnel" && (
         <>
           {renderMockSuiteBar()}
+          <Panel data-testid="settings-tunnel-2d-panel">
+            <PanelHeader
+              title={t("tunnelTitle")}
+              desc={t("tunnelSubtitle")}
+              action={
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone={tunnelMode2d === "cf_tunnel" ? "accent" : "good"}>
+                    {tunnelMode2d === "cf_tunnel"
+                      ? t("tunnelModeCf")
+                      : t("tunnelModeSshCaddy")}
+                  </Badge>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="settings-tunnel-caddy-deploy-btn"
+                    disabled={busy || !isValidRfc1123Domain(tunnelDomain2d)}
+                    onClick={() => setCaddyConfirmOpen(true)}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>{t("tunnelCaddyDeployBtn")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="settings-tunnel-reverse-bind-btn"
+                    disabled={busy}
+                    onClick={() => void handleReverseBind2d()}
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{t("tunnelReverseBindBtn")}</span>
+                  </Button>
+                </div>
+              }
+            />
+            <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
+              <Field label={t("tunnelModeLabel")}>
+                <select
+                  data-testid="tunnel-mode-select"
+                  value={tunnelMode2d}
+                  onChange={(e) =>
+                    setTunnelMode2d(e.target.value as "cf_tunnel" | "ssh_reverse_caddy")
+                  }
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                >
+                  <option value="cf_tunnel">{t("tunnelModeCf")}</option>
+                  <option value="ssh_reverse_caddy">{t("tunnelModeSshCaddy")}</option>
+                </select>
+              </Field>
+              <Field label={t("tunnelHostLabel")}>
+                <select
+                  data-testid="tunnel-host-select"
+                  value={tunnelHost2d}
+                  onChange={(e) => setTunnelHost2d(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                >
+                  <option value="local">local</option>
+                  {remoteHosts.map((h) => (
+                    <option key={h.server_id} value={h.server_id}>
+                      {h.name} ({h.server_id})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label={t("tunnelDomainLabel")}>
+                <input
+                  type="text"
+                  data-testid="tunnel-domain-input"
+                  value={tunnelDomain2d}
+                  onChange={(e) => setTunnelDomain2d(e.target.value)}
+                  placeholder={t("tunnelDomainPlaceholder")}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("tunnelLocalTargetLabel")}>
+                <input
+                  type="text"
+                  data-testid="tunnel-local-target-input"
+                  value={tunnelLocalUrl2d}
+                  onChange={(e) => setTunnelLocalUrl2d(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("tunnelRemotePortLabel")}>
+                <input
+                  type="text"
+                  data-testid="tunnel-remote-port-input"
+                  value={tunnelRemotePort2d}
+                  onChange={(e) => setTunnelRemotePort2d(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <div className="flex items-end">
+                <label className="flex w-full cursor-pointer items-center gap-2 rounded-xl border border-ink-200 bg-ink-50/70 px-3 py-2">
+                  <input
+                    type="checkbox"
+                    data-testid="tunnel-enable-https-checkbox"
+                    checked={tunnelHttps2d}
+                    onChange={(e) => setTunnelHttps2d(e.target.checked)}
+                  />
+                  <span className="font-medium text-ink-900">{t("tunnelEnableHttpsLabel")}</span>
+                </label>
+              </div>
+              {tunnelDomain2d.trim() && !isValidRfc1123Domain(tunnelDomain2d) && (
+                <div
+                  data-testid="tunnel-invalid-domain-warning"
+                  className="md:col-span-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-rose-800"
+                >
+                  {t("tunnelInvalidDomainErr")}
+                </div>
+              )}
+            </div>
+            <div className="divide-y divide-ink-100 border-t border-ink-100">
+              {reverseRoutes.length === 0 ? (
+                <div className="px-4 py-3 text-xs text-ink-500">{t("tunnelEmptyRoutes")}</div>
+              ) : (
+                reverseRoutes.map((r) => (
+                  <div
+                    key={r.route_id}
+                    data-testid={`tunnel-2d-route-${r.route_id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                  >
+                    <span className="font-mono text-ink-800">
+                      {`${r.tunnel_mode} · https://${r.tunnel_domain} -> ${r.local_target_url} (host=${r.target_host_id}${r.remote_bind_port ? `:${r.remote_bind_port}` : ""})`}
+                    </span>
+                    <Badge tone={r.status === "active" ? "good" : "warn"}>{r.status}</Badge>
+                  </div>
+                ))
+              )}
+            </div>
+          </Panel>
+
           <Panel>
             <PanelHeader
               title={t("v2TunnelPanelTitle")}
@@ -1140,7 +1904,7 @@ export default function SettingsView({
           {renderMockSuiteBar()}
           <Panel>
             <PanelHeader
-              title={t("v2GitAuthPanelTitle")}
+              title={t("gitPersonalBindTitle")}
               desc={t("v2GitAuthPanelDesc")}
               action={
                 <Button size="sm" disabled={busy} onClick={() => void handleSaveGitAuth()}>
@@ -1152,14 +1916,21 @@ export default function SettingsView({
             <div className="grid gap-3 px-4 py-4 md:grid-cols-2">
               <Field label={t("v2GitPlatformSelectLabel")}>
                 <select
+                  data-testid="settings-git-platform-select"
                   value={gitPlatform}
-                  onChange={(e) => setGitPlatform(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setGitPlatform(next);
+                    if (GIT_DEFAULT_BASE_URLS[next]) {
+                      setGitBaseUrl(GIT_DEFAULT_BASE_URLS[next]);
+                    }
+                  }}
                   className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
                 >
-                  <option value="github">GitHub</option>
-                  <option value="gitlab">GitLab</option>
-                  <option value="gitee">Gitee</option>
-                  <option value="forgejo">Forgejo / Gitea</option>
+                  <option value="github">{t("gitPlatformGithub")}</option>
+                  <option value="gitlab">{t("gitPlatformGitlab")}</option>
+                  <option value="gitee">{t("gitPlatformGitee")}</option>
+                  <option value="gitea">{t("gitPlatformGitea")}</option>
                 </select>
               </Field>
               <Field label="API / Server URL">
@@ -1183,6 +1954,245 @@ export default function SettingsView({
                   type="password"
                   value={gitToken}
                   onChange={(e) => setGitToken(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+            </div>
+          </Panel>
+
+          <Panel data-testid="settings-git-ops-panel">
+            <PanelHeader
+              title={t("gitTitle")}
+              desc={t("gitSubtitle")}
+              action={
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="git-op-clone-btn"
+                    disabled={busy}
+                    onClick={() => void handleGitOperate("clone")}
+                  >
+                    <span>{t("gitActionClone")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="git-op-fetch-btn"
+                    disabled={busy}
+                    onClick={() => void handleGitOperate("fetch")}
+                  >
+                    <span>{t("gitActionFetch")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="git-op-push-btn"
+                    disabled={busy}
+                    onClick={() => void handleGitOperate("push")}
+                  >
+                    <span>{t("gitActionPush")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="git-op-pr-create-btn"
+                    disabled={busy}
+                    onClick={() => void handleGitOperate("pr_create")}
+                  >
+                    <span>{t("gitActionPrCreate")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="git-op-pr-merge-btn"
+                    disabled={busy || !gitPrId.trim()}
+                    onClick={() => setGitMergeConfirmOpen(true)}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>{t("gitMergeApproveBtn")}</span>
+                  </Button>
+                </div>
+              }
+            />
+            <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
+              <Field label={t("v2GitPlatformSelectLabel")}>
+                <select
+                  data-testid="git-op-platform-select"
+                  value={gitOpPlatform}
+                  onChange={(e) => setGitOpPlatform(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                >
+                  <option value="github">{t("gitPlatformGithub")}</option>
+                  <option value="gitlab">{t("gitPlatformGitlab")}</option>
+                  <option value="gitee">{t("gitPlatformGitee")}</option>
+                  <option value="gitea">{t("gitPlatformGitea")}</option>
+                  <option value="org_gitea">{t("gitPlatformOrgGitea")}</option>
+                </select>
+              </Field>
+              <Field label="Repo ID / Slug">
+                <input
+                  type="text"
+                  data-testid="git-op-repo-id-input"
+                  value={gitRepoId}
+                  onChange={(e) => setGitRepoId(e.target.value)}
+                  placeholder="owner/repo"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Repo URL">
+                <input
+                  type="text"
+                  data-testid="git-op-repo-url-input"
+                  value={gitRepoUrl}
+                  onChange={(e) => setGitRepoUrl(e.target.value)}
+                  placeholder="https://github.com/owner/repo.git"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Local Directory">
+                <input
+                  type="text"
+                  data-testid="git-op-local-dir-input"
+                  value={gitLocalDir}
+                  onChange={(e) => setGitLocalDir(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Source Branch">
+                <input
+                  type="text"
+                  data-testid="git-op-branch-input"
+                  value={gitBranch}
+                  onChange={(e) => setGitBranch(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Target Branch">
+                <input
+                  type="text"
+                  data-testid="git-op-target-branch-input"
+                  value={gitTargetBranch}
+                  onChange={(e) => setGitTargetBranch(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="PR / MR ID">
+                <input
+                  type="text"
+                  data-testid="git-op-pr-id-input"
+                  value={gitPrId}
+                  onChange={(e) => setGitPrId(e.target.value)}
+                  placeholder="mr_101"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="PR / MR Title">
+                <input
+                  type="text"
+                  data-testid="git-op-pr-title-input"
+                  value={gitPrTitle}
+                  onChange={(e) => setGitPrTitle(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
+                />
+              </Field>
+              <Field label="PR / MR Description">
+                <input
+                  type="text"
+                  data-testid="git-op-pr-desc-input"
+                  value={gitPrDesc}
+                  onChange={(e) => setGitPrDesc(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
+                />
+              </Field>
+            </div>
+            {gitOpOutput && (
+              <pre
+                data-testid="git-op-output-preview"
+                className="mx-4 mb-4 max-h-48 overflow-auto rounded-xl border border-ink-200 bg-ink-50 p-3 font-mono text-[11px] text-ink-800"
+              >
+                {gitOpOutput}
+              </pre>
+            )}
+          </Panel>
+
+          <Panel data-testid="settings-org-gitea-deploy-panel">
+            <PanelHeader
+              title={t("gitPlatformOrgGitea")}
+              desc={t("gitOrgRepoTitle")}
+              action={
+                <Button
+                  size="sm"
+                  data-testid="settings-org-gitea-deploy-btn"
+                  disabled={busy}
+                  onClick={() => setGiteaDeployConfirmOpen(true)}
+                >
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span>{t("gitOrgGiteaDeployBtn")}</span>
+                </Button>
+              }
+            />
+            <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
+              <Field label={t("tunnelHostLabel")}>
+                <select
+                  data-testid="gitea-target-host-select"
+                  value={giteaTargetHost}
+                  onChange={(e) => setGiteaTargetHost(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                >
+                  <option value="local">local</option>
+                  {remoteHosts.map((h) => (
+                    <option key={h.server_id} value={h.server_id}>
+                      {h.name} ({h.server_id})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Container Name">
+                <input
+                  type="text"
+                  data-testid="gitea-container-name-input"
+                  value={giteaContainerName}
+                  onChange={(e) => setGiteaContainerName(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Image (Pinned MIT)">
+                <input
+                  type="text"
+                  readOnly
+                  value="gitea/gitea:1.22.6"
+                  className="w-full rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 font-mono text-xs text-ink-600"
+                />
+              </Field>
+              <Field label="HTTP Port">
+                <input
+                  type="number"
+                  value={giteaHttpPort}
+                  onChange={(e) => setGiteaHttpPort(Number.parseInt(e.target.value, 10) || 3000)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="SSH Port">
+                <input
+                  type="number"
+                  value={giteaSshPort}
+                  onChange={(e) => setGiteaSshPort(Number.parseInt(e.target.value, 10) || 2222)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Root URL">
+                <input
+                  type="text"
+                  value={giteaRootUrl}
+                  onChange={(e) => setGiteaRootUrl(e.target.value)}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label="Admin Username">
+                <input
+                  type="text"
+                  value={giteaAdminUser}
+                  onChange={(e) => setGiteaAdminUser(e.target.value)}
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
@@ -1437,6 +2447,42 @@ export default function SettingsView({
           setNotice(`${t("vaultStatusLabel")}: ${nextStatus.unlocked ? t("vaultStatusUnlocked") : t("vaultStatusLocked")}`);
           void loadIntegrations();
         }}
+      />
+
+      <ConfirmL3Modal
+        open={caddyConfirmOpen}
+        title={t("tunnelCaddyConfirmTitle")}
+        description={t("tunnelCaddyConfirmDesc", { host: tunnelHost2d.trim() || "local" })}
+        targetSummary={`${tunnelHost2d.trim() || "local"} · 127.0.0.1:2019 · ${tunnelDomain2d.trim().toLowerCase()}`}
+        busy={busy}
+        onCancel={() => setCaddyConfirmOpen(false)}
+        onConfirm={() => void handleConfirmDeployCaddy()}
+      />
+
+      <ConfirmL3Modal
+        open={gitMergeConfirmOpen}
+        title={t("gitMergeConfirmTitle", { id: gitPrId.trim() || "-" })}
+        description={t("gitMergeConfirmDesc", {
+          source: gitBranch.trim() || "feature",
+          target: gitTargetBranch.trim() || "main",
+        })}
+        targetSummary={`${gitOpPlatform} · ${gitRepoId.trim() || gitRepoUrl.trim() || "-"} · #${gitPrId.trim()}`}
+        busy={busy}
+        onCancel={() => setGitMergeConfirmOpen(false)}
+        onConfirm={() => {
+          setGitMergeConfirmOpen(false);
+          void handleGitOperate("pr_merge");
+        }}
+      />
+
+      <ConfirmL3Modal
+        open={giteaDeployConfirmOpen}
+        title={t("gitOrgGiteaConfirmTitle")}
+        description={t("gitOrgGiteaConfirmDesc", { host: giteaTargetHost.trim() || "local" })}
+        targetSummary={`${giteaTargetHost.trim() || "local"} · ${giteaContainerName} (gitea/gitea:1.22.6) · :${giteaHttpPort}`}
+        busy={busy}
+        onCancel={() => setGiteaDeployConfirmOpen(false)}
+        onConfirm={() => void handleConfirmDeployOrgGitea()}
       />
     </div>
   );

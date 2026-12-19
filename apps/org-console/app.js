@@ -219,9 +219,12 @@ const tabs = [
   ["departments", "部门", "member_and_device_manage", { name: "部门", department_id: "编号" }],
   ["devices", "设备", "member_and_device_manage", { device_label: "设备", member_id: "成员编号", platform_os: "平台", status: "状态" }],
   ["projects", "资产与项目", "project_read_meta", { asset_type: "类型", display_name: "名称", asset_id: "编号", host_or_version: "主机/版本", remote_only: "仅远程", export_allowed: "允许导出" }],
-  ["templates", "组织模板", "template_use_org_private", { name: "模板", latest_version: "版本", visibility: "范围", approved_internal: "内部通过" }],
+  ["templates", "组织模板审核与策略", "template_use_org_private", { name: "模板", latest_version: "版本", visibility: "范围", review_status: "审核状态", approved_internal: "内部通过" }],
+  ["git-governance", "Git 治理与 Gitea", "git_manage", { repo_name: "仓库名称", platform: "平台", provider_kind: "来源", default_branch: "默认分支", protected_branches: "受保护分支", require_merge_approval: "合并审批", remote_url: "仓库地址" }],
+  ["cf-tunnels", "CF 与隧道授权", "tunnel_manage", { zone_domain: "域名区域", subject_type: "主体类型", subject_id: "主体编号", allowed_subdomains: "允许子域名", tunnel_name: "隧道名称", status: "状态" }],
   ["revocations", "撤权进度", "audit_read", { member_id: "成员", target_device_id: "目标设备", state: "总状态", device_progress: "设备回执与移交", updated_at: "更新时间" }],
   ["backups", "备份与恢复", "audit_read", { backup_id: "备份", created_at: "时间", size_bytes: "字节", sha256: "SHA-256" }],
+  ["backup-escrow", "备份与存储归属", "audit_read", { backup_id: "备份编号", created_by_member_id: "创建成员", owner_org_id: "归属组织", target_provider: "存储", remote_object_key: "对象路径", size_bytes: "字节", ownership_retained: "离职留存", status: "状态" }],
   ["vault", "加密保险库", "policy_configure", { secret_id: "凭据编号", scope_kind: "作用域", target_id: "目标编号", label: "标签", auth_kind: "认证方式", host_key_sha256: "主机指纹 Pin", created_by: "创建人", updated_at: "更新时间" }],
   ["host-grants", "主机与堡垒机授权", "policy_configure", { grant_id: "授权编号", subject_type: "主体类型", subject_id: "主体编号", host_id: "主机编号", allowed_actions: "允许操作", allowed_port_ranges: "允许端口段", allowed_domains: "允许域名", status: "状态", updated_at: "更新时间" }],
   ["mcp-gateway", "MCP 网关与授权", "policy_configure", { conn_id: "连接编号", platform_id: "平台", display_name: "显示名称", transport_mode: "传输方式", endpoint_url: "网关地址", vault_secret_id: "凭据编号", status: "状态", updated_at: "更新时间" }],
@@ -239,6 +242,9 @@ async function refresh(requested = current) {
   const isAdminOrOwner = owner || me.member.role === "admin";
   const available = tabs.filter(([id, , permission]) => can(permission)
     || (id === "templates" && (can("template_author_internal") || can("template_approve_internal")))
+    || (id === "git-governance" && (can("git_manage") || can("policy_configure")))
+    || (id === "cf-tunnels" && (can("tunnel_manage") || can("policy_configure")))
+    || (id === "backup-escrow" && (can("audit_read") || can("backup_create")))
     || (id === "vault" && can("host_manage"))
     || (id === "host-grants" && (can("host_manage") || can("bastion_use")))
     || (id === "mcp-gateway" && (can("host_manage") || can("mcp_gateway_use")))
@@ -310,6 +316,8 @@ async function refresh(requested = current) {
       ["当前许可证编号", me.license_id || "—"],
       ["授权到期时间", me.license_expires_at || "—"],
       ["云端连通状态", me.cloud_unreachable ? "失联宽限中" : "正常"],
+      ["账号席位配额", `${me.active_members_count ?? 0} / ${me.seat_limit ?? "不限"}`],
+      ["组织模板上限", `${me.max_template_bytes ?? 2147483648} 字节 (${me.storage_backend || "org_server"})`],
       ["离线工作策略", me.offline_allowed ? `允许（${me.offline_lease_ttl_hours} 小时）` : "已禁用"],
       ["策略版本", String(me.policy_version)],
       ["组织实例公钥", me.org_public_key_b64 || "—"],
@@ -788,12 +796,339 @@ async function refresh(requested = current) {
     return `共 ${allLogs.length} 条审计记录（含 ${bastionLogs.length} 条堡垒机记录）`;
   }
 
+  if (key === "git-governance") {
+    $("#section-subtitle").textContent = "管理组织外部 Git 或一键部署自托管 MIT Gitea (gitea/gitea:1.22.6)，配置分支保护与合并审批。";
+    $("#section-subtitle").hidden = false;
+    if (isAdminOrOwner && can("policy_configure") && !restricted) {
+      const provSel = select("provider_kind", [["external_git", "外部 Git (external_git)"], ["self_hosted_gitea", "自托管 Gitea (self_hosted_gitea)"]]);
+      const platSel = select("platform", [["gitea", "Gitea"], ["github", "GitHub"], ["gitlab", "GitLab"], ["gitee", "Gitee"]]);
+      const protInput = element("input");
+      protInput.value = "main,master";
+      const reqAppSel = select("require_merge_approval", [["true", "必须审阅批准"], ["false", "允许直接合并"]]);
+      const vsInput = element("input");
+      vsInput.placeholder = "可选：git_platform 凭据编号";
+      actionForm("git-repo-form", [
+        ["repo_name", "仓库名称（如 core/erp）"],
+        ["provider_kind", "仓库来源", provSel],
+        ["platform", "Git 平台", platSel],
+        ["remote_url", "远端仓库 HTTPS URL"],
+        ["protected_branches", "受保护分支（逗号分隔）", protInput],
+        ["require_merge_approval", "合并审批策略", reqAppSel],
+        ["vault_secret_id", "保险库凭据编号", vsInput, true],
+      ], "登记 Git 仓库", async body => {
+        const splitCsv = raw => (raw || "").split(",").map(s => s.trim()).filter(Boolean);
+        await api("git/repos", {
+          repo_name: body.repo_name.trim(),
+          provider_kind: body.provider_kind,
+          platform: body.platform,
+          remote_url: body.remote_url.trim(),
+          protected_branches: splitCsv(body.protected_branches),
+          require_merge_approval: body.require_merge_approval === "true",
+          vault_secret_id: body.vault_secret_id?.trim() || undefined,
+        });
+        $("#git-repo-form").reset();
+        return refresh("git-governance");
+      });
+
+      const subjSel = select("subject_type", [["member", "成员 (member)"], ["department", "部门 (department)"]]);
+      const modeSel = select("access_mode", [["read", "只读 (read)"], ["write", "读写 (write)"], ["maintainer", "维护者 (maintainer)"]]);
+      const bpSel = select("branch_protection", [["true", "启用分支保护"], ["false", "不限制"]]);
+      const approveSel = select("can_approve_merge", [["false", "不可审批 MR"], ["true", "允许审批 MR"]]);
+      actionForm("git-grant-form", [
+        ["repo_id", "仓库编号 (repo_id)"],
+        ["subject_type", "主体类型", subjSel],
+        ["subject_id", "成员或部门编号"],
+        ["access_mode", "权限模式", modeSel],
+        ["branch_protection", "分支保护", bpSel],
+        ["can_approve_merge", "合并审批权限", approveSel],
+      ], "授予 Git 权限", async body => {
+        await api("git/grants", {
+          repo_id: body.repo_id.trim(),
+          subject_type: body.subject_type,
+          subject_id: body.subject_id.trim(),
+          access_mode: body.access_mode,
+          branch_protection: body.branch_protection === "true",
+          can_approve_merge: body.can_approve_merge === "true",
+        });
+        $("#git-grant-form").reset();
+        return refresh("git-governance");
+      });
+
+      const httpPortInput = element("input");
+      httpPortInput.type = "number";
+      httpPortInput.value = "3000";
+      const sshPortInput = element("input");
+      sshPortInput.type = "number";
+      sshPortInput.value = "2222";
+      const dryRunSel = select("dry_run", [["false", "真实 SSH 堡垒机部署"], ["true", "仅校验演练 (dry_run)"]]);
+      actionForm("gitea-deploy-form", [
+        ["host_id", "目标主机编号 (host_id)"],
+        ["http_port", "HTTP 端口", httpPortInput],
+        ["ssh_port", "SSH 端口", sshPortInput],
+        ["dry_run", "执行模式", dryRunSel],
+      ], "一键部署 MIT Gitea", async body => {
+        const res = await api("git/gitea/deploy", {
+          host_id: body.host_id.trim(),
+          http_port: Number(body.http_port || 3000),
+          ssh_port: Number(body.ssh_port || 2222),
+          dry_run: body.dry_run === "true",
+        });
+        result(`MIT Gitea (${res.image}) 部署结果：host=${res.host_id}, root_url=${res.root_url}`);
+        return refresh("git-governance");
+      });
+    }
+
+    const reposData = await api("git/repos");
+    const grantsData = await api("git/grants?include_revoked=1");
+    const mrsData = await api("git/merge-requests");
+    const repos = reposData.repos || [];
+    const grants = grantsData.grants || [];
+    const mrs = mrsData.merge_requests || [];
+
+    $("#rows").append(element("h3", `组织 Git 仓库 (${repos.length})`));
+    if (repos.length) {
+      const t = element("table");
+      t.id = "git-repos-table";
+      const h = t.createTHead().insertRow();
+      for (const label of ["仓库编号", ...Object.values(columns)]) h.append(element("th", label));
+      const tb = t.createTBody();
+      for (const r of repos) {
+        const row = tb.insertRow();
+        for (const val of [
+          r.repo_id, r.repo_name, r.platform, r.provider_kind, r.default_branch,
+          (r.protected_branches || []).join(", "), r.require_merge_approval ? "是" : "否", r.remote_url,
+        ]) row.insertCell().textContent = val ?? "—";
+      }
+      $("#rows").append(t);
+    } else {
+      $("#rows").append(element("p", "暂无组织 Git 仓库"));
+    }
+
+    $("#rows").append(element("h3", `Git 仓库授权 (${grants.length})`));
+    if (grants.length) {
+      const gt = element("table");
+      gt.id = "git-grants-table";
+      const gh = gt.createTHead().insertRow();
+      for (const label of ["授权编号", "仓库编号", "主体", "权限", "分支保护", "可审阅合并", "状态", "操作"]) gh.append(element("th", label));
+      const gtb = gt.createTBody();
+      for (const g of grants) {
+        const row = gtb.insertRow();
+        for (const val of [
+          g.grant_id, g.repo_id, `${g.subject_type}:${g.subject_id}`, g.access_mode,
+          g.branch_protection ? "是" : "否", g.can_approve_merge ? "是" : "否",
+          g.revoked_at ? `已撤销 (${g.revoked_at})` : "有效",
+        ]) row.insertCell().textContent = val ?? "—";
+        const act = element("div");
+        act.className = "controls";
+        if (isAdminOrOwner && !g.revoked_at) {
+          act.append(button("撤销", async () => {
+            await api(`git/grants/${encodeURIComponent(g.grant_id)}`, undefined, "DELETE");
+            return refresh("git-governance");
+          }, true));
+        }
+        row.insertCell().append(act);
+      }
+      $("#rows").append(gt);
+    }
+
+    $("#rows").append(element("h3", `合并请求 Merge Requests (${mrs.length})`));
+    if (mrs.length) {
+      const mt = element("table");
+      mt.id = "git-mrs-table";
+      const mh = mt.createTHead().insertRow();
+      for (const label of ["MR 编号", "仓库", "标题", "分支", "作者", "状态", "审批人", "操作"]) mh.append(element("th", label));
+      const mtb = mt.createTBody();
+      for (const mr of mrs) {
+        const row = mtb.insertRow();
+        for (const val of [
+          mr.mr_id, mr.repo_id, mr.title, `${mr.source_branch} -> ${mr.target_branch}`,
+          mr.author_member_id, mr.status, mr.approved_by_member_id || "—",
+        ]) row.insertCell().textContent = val ?? "—";
+        const act = element("div");
+        act.className = "controls";
+        if (mr.status === "open" && !restricted) {
+          act.append(button("审批并合并", () => reload(`git/merge-requests/${encodeURIComponent(mr.mr_id)}/approve`, { approve: true, execute_merge: true })));
+        }
+        row.insertCell().append(act);
+      }
+      $("#rows").append(mt);
+    }
+    return `共 ${repos.length} 个 Git 仓库，${grants.length} 条授权，${mrs.length} 条合并请求`;
+  }
+
+  if (key === "cf-tunnels") {
+    $("#section-subtitle").textContent = "分配组织 Cloudflare Tunnel 域名权限与服务器 SSH 反向隧道 + Caddy 回环路由（127.0.0.1:2019）。";
+    $("#section-subtitle").hidden = false;
+    if (isAdminOrOwner && can("policy_configure") && !restricted) {
+      const subjSel = select("subject_type", [["member", "成员 (member)"], ["department", "部门 (department)"]]);
+      const subsInput = element("input");
+      subsInput.placeholder = "例如 *.app.example.com,api.example.com";
+      const vsInput = element("input");
+      vsInput.placeholder = "可选：cf_tunnel 凭据编号";
+      actionForm("cf-grant-form", [
+        ["subject_type", "主体类型", subjSel],
+        ["subject_id", "成员或部门编号"],
+        ["zone_domain", "Cloudflare 主域名 (Zone)"],
+        ["allowed_subdomains", "允许子域名规则（逗号分隔）", subsInput],
+        ["vault_secret_id", "保险库凭据编号", vsInput, true],
+      ], "分配 CF 域名权限", async body => {
+        const splitCsv = raw => (raw || "").split(",").map(s => s.trim()).filter(Boolean);
+        await api("cf/grants", {
+          subject_type: body.subject_type,
+          subject_id: body.subject_id.trim(),
+          zone_domain: body.zone_domain.trim(),
+          allowed_subdomains: splitCsv(body.allowed_subdomains),
+          vault_secret_id: body.vault_secret_id?.trim() || undefined,
+        });
+        $("#cf-grant-form").reset();
+        return refresh("cf-tunnels");
+      });
+    }
+    if (can("tunnel_manage") && !restricted) {
+      actionForm("cf-route-form", [
+        ["hostname", "CF 公网域名"],
+        ["local_target_url", "本地/内部目标地址（如 http://127.0.0.1:8080）"],
+      ], "创建 CF 隧道路由", async body => {
+        await api("cf/routes", { hostname: body.hostname.trim(), local_target_url: body.local_target_url.trim() });
+        $("#cf-route-form").reset();
+        return refresh("cf-tunnels");
+      });
+      const portInput = element("input");
+      portInput.type = "number";
+      portInput.min = "1";
+      portInput.max = "65535";
+      portInput.value = "8150";
+      const drySel = select("dry_run", [["false", "SSH 执行 Caddy 配置"], ["true", "仅校验演练 (dry_run)"]]);
+      actionForm("bastion-tunnel-form", [
+        ["host_id", "主机编号 (host_id)"],
+        ["tunnel_domain", "隧道域名 (RFC-1123)"],
+        ["remote_bind_port", "远端绑定端口", portInput],
+        ["dry_run", "模式", drySel],
+      ], "创建反向隧道 + Caddy 路由", async body => {
+        await api("bastion/tunnel", {
+          host_id: body.host_id.trim(),
+          tunnel_domain: body.tunnel_domain.trim(),
+          remote_bind_port: Number(body.remote_bind_port),
+          dry_run: body.dry_run === "true",
+        });
+        $("#bastion-tunnel-form").reset();
+        return refresh("cf-tunnels");
+      });
+    }
+
+    const cfGrantsData = await api(isAdminOrOwner ? "cf/grants?include_revoked=true" : "cf/grants");
+    const cfRoutesData = await api("cf/routes");
+    const tunData = await api("bastion/tunnels");
+    const cfGrants = cfGrantsData.grants || [];
+    const cfRoutes = cfRoutesData.routes || [];
+    const tuns = tunData.routes || [];
+
+    $("#rows").append(element("h3", `Cloudflare 授权 (${cfGrants.length})`));
+    if (cfGrants.length) {
+      const t = element("table");
+      t.id = "cf-grants-table";
+      const h = t.createTHead().insertRow();
+      for (const label of ["授权编号", ...Object.values(columns), "操作"]) h.append(element("th", label));
+      const tb = t.createTBody();
+      for (const g of cfGrants) {
+        const row = tb.insertRow();
+        for (const val of [
+          g.grant_id, g.zone_domain, g.subject_type, g.subject_id,
+          (g.allowed_subdomains || []).join(", "), g.tunnel_name || "—",
+          g.revoked_at ? `已撤销 (${g.revoked_at})` : "有效",
+        ]) row.insertCell().textContent = val ?? "—";
+        const act = element("div");
+        act.className = "controls";
+        if (isAdminOrOwner && !g.revoked_at) {
+          act.append(button("撤销", async () => {
+            await api(`cf/grants/${encodeURIComponent(g.grant_id)}`, undefined, "DELETE");
+            return refresh("cf-tunnels");
+          }, true));
+        }
+        row.insertCell().append(act);
+      }
+      $("#rows").append(t);
+    }
+
+    $("#rows").append(element("h3", `CF 路由 (${cfRoutes.length}) & 服务器反向隧道 (${tuns.length})`));
+    const mergedRoutes = [
+      ...cfRoutes.map(r => ["CF", r.route_id, r.hostname, r.target_url, r.member_id, r.status]),
+      ...tuns.map(r => ["Bastion+Caddy", r.route_id, r.tunnel_domain, `${r.host_id}:${r.remote_bind_port}`, r.member_id, r.status]),
+    ];
+    if (mergedRoutes.length) {
+      const rt = element("table");
+      rt.id = "tunnel-routes-table";
+      const rh = rt.createTHead().insertRow();
+      for (const label of ["类型", "路由编号", "公网域名", "目标/端口", "成员", "状态"]) rh.append(element("th", label));
+      const rtb = rt.createTBody();
+      for (const r of mergedRoutes) {
+        const row = rtb.insertRow();
+        for (const val of r) row.insertCell().textContent = val ?? "—";
+      }
+      $("#rows").append(rt);
+    }
+    return `共 ${cfGrants.length} 条 CF 授权，${mergedRoutes.length} 条隧道路由`;
+  }
+
+  if (key === "backup-escrow") {
+    $("#section-subtitle").textContent = "组织备份托管台账：成员在组织内上传的加密备份归属组织所有，离职撤权后组织仍保有完整访问与解密权。";
+    $("#section-subtitle").hidden = false;
+    if (isAdminOrOwner || can("host_manage")) {
+      try {
+        const cfg = await api("backups/storage-config");
+        const configs = cfg.storage_configs || [];
+        if (configs.length) {
+          const grid = element("div");
+          grid.className = "card-grid";
+          for (const c of configs) {
+            const card = element("div");
+            card.className = "kv-card";
+            card.append(
+              element("small", `${c.provider} (${c.target_id})`),
+              element("strong", `${c.endpoint} / ${c.bucket}`),
+            );
+            grid.append(card);
+          }
+          $("#rows").append(grid);
+        }
+      } catch {}
+    }
+    const ledgerData = await api("backups/ledger");
+    const records = ledgerData.records || [];
+    if (records.length) {
+      const t = element("table");
+      t.id = "backup-ledger-table";
+      const h = t.createTHead().insertRow();
+      for (const label of Object.values(columns)) h.append(element("th", label));
+      const tb = t.createTBody();
+      for (const item of records) {
+        const row = tb.insertRow();
+        for (const name of Object.keys(columns)) {
+          const v = item[name];
+          row.insertCell().textContent = typeof v === "boolean" ? (v ? "是" : "否") : v ?? "—";
+        }
+      }
+      $("#rows").append(t);
+    } else {
+      $("#rows").append(element("p", "暂无组织托管备份记录"));
+    }
+    return `共 ${records.length} 条组织托管备份记录`;
+  }
+
   const data = await api(key);
   const items = data[key.replace("-", "_")];
   let invitations = [];
   if (key === "members") {
     const invRes = await api("invitations");
     invitations = invRes.invitations || [];
+    const seatBar = element("div");
+    seatBar.className = "summary-bar";
+    const usedSeats = me.active_members_count ?? items.filter(m => m.status === "active").length;
+    const seatText = `席位配额: ${usedSeats} / ${me.seat_limit ?? "不限"}`;
+    const seatBadge = element("span", seatText);
+    seatBadge.className = me.seat_limit && usedSeats >= me.seat_limit ? "badge warn" : "badge allow";
+    seatBar.append(seatBadge);
+    $("#rows").append(seatBar);
   }
 
   if (key === "members" && !restricted) {
@@ -830,13 +1165,88 @@ async function refresh(requested = current) {
   if (key === "departments" && !restricted) {
     actionForm("department", [["name", "部门名称"]], "新建部门", body => reload(key, body));
   }
-  if (key === "templates" && !restricted && can("template_author_internal")) {
-    actionForm("template-form", [
-      ["name", "模板名称"],
-      ["resource_kind", "资源类型", select("resource_kind", [["project_template", "项目模板"], ["app_recipe", "应用配方"], ["skill", "Skill"], ["mcp", "MCP"]])],
-      ["version", "版本号"],
-      ["summary", "说明"],
-    ], "保存内部模板", body => reload("templates", body));
+  if (key === "templates") {
+    $("#section-subtitle").textContent = "本组织私有模板与 Skill 审核、可见范围（全员/部门/成员）与 2 GiB 流式存储策略。";
+    $("#section-subtitle").hidden = false;
+    if (!restricted && can("policy_configure")) {
+      const maxBytesInput = element("input");
+      maxBytesInput.type = "number";
+      maxBytesInput.min = "1";
+      maxBytesInput.value = String(me.max_template_bytes ?? 2147483648);
+      const backendSel = select("storage_backend", [["org_server", "组织服务器磁盘 (org_server)"], ["org_s3_oss", "组织 S3/OSS 对象存储 (org_s3_oss)"]]);
+      backendSel.value = me.storage_backend === "org_s3_oss" ? "org_s3_oss" : "org_server";
+      actionForm("template-policy-form", [
+        ["max_template_bytes", "单模板上限（字节，默认 2 GiB = 2147483648）", maxBytesInput],
+        ["storage_backend", "存储后端", backendSel],
+      ], "保存模板存储策略", async body => {
+        await api("templates/policy", {
+          max_template_bytes: Number(body.max_template_bytes),
+          storage_backend: body.storage_backend,
+        }, "PUT");
+        return refresh("templates");
+      });
+    }
+    if (!restricted && can("template_author_internal")) {
+      const visSel = select("visibility_mode", [["all_members", "全员可见 (all_members)"], ["departments", "指定部门 (departments)"], ["members", "指定成员 (members)"]]);
+      const deptIdsInput = element("input");
+      deptIdsInput.placeholder = "可选：部门编号逗号分隔";
+      const memIdsInput = element("input");
+      memIdsInput.placeholder = "可选：成员编号逗号分隔";
+      actionForm("template-form", [
+        ["name", "模板名称"],
+        ["resource_kind", "资源类型", select("resource_kind", [["project_template", "项目模板"], ["app_recipe", "应用配方"], ["skill", "Skill"], ["mcp", "MCP"]])],
+        ["version", "版本号"],
+        ["summary", "说明"],
+        ["visibility_mode", "可见范围", visSel, true],
+        ["visible_department_ids", "可见部门编号", deptIdsInput, true],
+        ["visible_member_ids", "可见成员编号", memIdsInput, true],
+      ], "保存内部模板", body => {
+        const splitCsv = raw => (raw || "").split(",").map(s => s.trim()).filter(Boolean);
+        return reload("templates", {
+          name: body.name,
+          resource_kind: body.resource_kind,
+          version: body.version,
+          summary: body.summary,
+          visibility_mode: body.visibility_mode || "all_members",
+          visible_department_ids: splitCsv(body.visible_department_ids),
+          visible_member_ids: splitCsv(body.visible_member_ids),
+        });
+      });
+
+      const fileInput = element("input");
+      fileInput.type = "file";
+      fileInput.required = true;
+      const upVisSel = select("visibility_mode", [["all_members", "全员可见"], ["departments", "指定部门"], ["members", "指定成员"]]);
+      actionForm("template-upload-form", [
+        ["name", "流式上传模板名称"],
+        ["resource_kind", "类型", select("resource_kind", [["app_template", "应用模板"], ["project_template", "项目模板"], ["skill", "Skill"], ["mcp", "MCP"]])],
+        ["version", "版本号"],
+        ["visibility_mode", "可见范围", upVisSel],
+        ["archive", "归档包 (.tar.gz / .tar.zst / .tar)", fileInput],
+      ], "流式上传 (最高 2 GiB)", async body => {
+        const f = $("#template-upload-form").elements.archive.files?.[0];
+        if (!f) throw new Error("请选择要上传的归档文件");
+        const qs = new URLSearchParams({
+          name: body.name.trim(),
+          resource_kind: body.resource_kind,
+          version: body.version.trim(),
+          visibility_mode: body.visibility_mode || "all_members",
+          filename: f.name,
+        });
+        const resp = await fetch(`/v1/org/templates/upload?${qs.toString()}`, {
+          method: "POST",
+          redirect: "error",
+          cache: "no-store",
+          credentials: "omit",
+          headers: { Authorization: `Bearer ${token}` },
+          body: f,
+        });
+        const out = await resp.json().catch(() => ({}));
+        if (!resp.ok || out.ok !== true) throw new Error(out.error || `流式上传失败 (${resp.status})`);
+        $("#template-upload-form").reset();
+        return refresh("templates");
+      });
+    }
   }
   if (key === "backups" && can("backup_create")) {
     actionForm("backup", [["note", "备份说明"]], "创建备份", body => reload(key, body));
@@ -913,6 +1323,24 @@ async function refresh(requested = current) {
         result(`已生成签名公开审核包（组织库保持 ${bundle.org_repo_visibility_unchanged}）：${JSON.stringify(bundle.public_submission_bundle)}`);
         return "公开审核包已生成。";
       }, false, true));
+    }
+    if (key === "templates" && item.size_bytes > 0) {
+      actions.append(button("下载归档", async () => {
+        const resp = await fetch(`/v1/org/templates/${encodeURIComponent(item.template_id)}/download`, {
+          method: "GET",
+          redirect: "error",
+          cache: "no-store",
+          credentials: "omit",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!resp.ok) throw new Error(`下载失败 (${resp.status})`);
+        const blob = await resp.blob();
+        const sha = resp.headers.get("x-content-sha256") || item.archive_sha256 || "";
+        return `已流式下载 ${item.name} v${item.latest_version}（${blob.size} 字节，SHA-256 ${sha.slice(0, 12)}…）`;
+      }, false, true));
+    }
+    if (key === "templates" && !restricted && can("template_approve_internal") && !item.approved_internal) {
+      actions.append(button("拒绝", () => reload(`templates/${encodeURIComponent(item.template_id)}/review`, { approved: false, review_note: "Rejected in Org Console" }), true));
     }
     if (key === "revocations" && can("revoke_member_or_device")) {
       for (const asset of (item.recoverable_assets || [])) {

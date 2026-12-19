@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
@@ -23,7 +23,10 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use wpmmcc_protocol::{FadeAction, FadeLicenseState, FadeOrgRole, OrgBastionExecResponse};
+use uuid::Uuid;
+use wpmmcc_protocol::{
+    FadeAction, FadeLicenseState, FadeOrgRole, OrgBastionExecResponse, validate_tunnel_domain,
+};
 use wpmmcc_recipe_parser::validate_compose_file_text;
 use wpmmcc_remote_deploy::broker::{ResolvedTargetAuth, scrub_remote_output};
 use wpmmcc_remote_deploy::config::{
@@ -31,8 +34,11 @@ use wpmmcc_remote_deploy::config::{
 };
 use wpmmcc_remote_deploy::ssh::{SshClientSession, probe_node_via_ssh, shell_single_quote};
 
-use crate::vault::{check_member_host_grant, decrypt_secret_envelope, wipe_string_in_place};
-use crate::{ApiResp, OrgServerState, authenticate_caller, err_json, ok_json};
+use crate::vault::{
+    check_member_host_grant, check_member_tunnel_grant, decrypt_secret_envelope,
+    wipe_string_in_place,
+};
+use crate::{ApiResp, OrgServerState, authenticate_caller, enforce_org_action, err_json, ok_json};
 
 const MAX_BASTION_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_COMPOSE_YAML_BYTES: usize = 256 * 1024;
@@ -943,4 +949,471 @@ pub(crate) async fn bastion_logs(
     Json(req): Json<BastionRouteRequest>,
 ) -> impl IntoResponse {
     handle_bastion_request(state, headers, "logs", req).await
+}
+
+pub(crate) type BastionTargetAuthResult =
+    Result<(StoredRemoteTarget, ResolvedTargetAuth), (StatusCode, &'static str, String)>;
+
+pub(crate) fn load_host_ssh_target_and_auth_pub(
+    state: &OrgServerState,
+    conn: &Connection,
+    host_id: &str,
+) -> Result<BastionTargetAuthResult, ApiResp> {
+    match load_host_ssh_target_and_auth(state, conn, host_id)? {
+        HostSshLookup::Ready(t, a) => Ok(Ok((*t, a))),
+        HostSshLookup::Denied(st, code, msg) => Ok(Err((st, code, msg))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BastionTunnelRouteReq {
+    pub host_id: String,
+    pub tunnel_domain: String,
+    pub remote_bind_port: u16,
+    #[serde(default)]
+    pub local_target_url: Option<String>,
+    #[serde(default)]
+    pub admin_listen_addr: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub enable_https: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn validate_caddy_loopback_admin(raw: Option<&str>) -> Result<String, String> {
+    let trimmed_opt = raw.map(str::trim).filter(|s| !s.is_empty());
+    let stripped = match trimmed_opt {
+        None => None,
+        Some(s) => {
+            if let Some(rest) = s.strip_prefix("http://") {
+                if rest.trim().is_empty() {
+                    return Err("Caddy Admin API 地址不能为空".to_string());
+                }
+                Some(rest)
+            } else {
+                Some(s)
+            }
+        }
+    };
+    wpmmcc_remote_deploy::caddy::validate_caddy_admin_listen_addr(stripped)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn authorize_bastion_tunnel(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BastionTunnelRouteReq>,
+) -> ApiResp {
+    let host_id = match validate_host_id_param(&req.host_id) {
+        Ok(h) => h,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_HOST_ID", msg),
+    };
+    let domain = req.tunnel_domain.trim().to_ascii_lowercase();
+    if let Err(msg) = validate_tunnel_domain(&domain) {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_TUNNEL_DOMAIN", msg);
+    }
+    if let Err(msg) = validate_caddy_loopback_admin(req.admin_listen_addr.as_deref()) {
+        return err_json(StatusCode::BAD_REQUEST, "CADDY_ADMIN_NON_LOOPBACK", msg);
+    }
+
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+        return r;
+    }
+    if let Err((st, code, msg)) = check_member_tunnel_grant(
+        &conn,
+        &caller.member.member_id,
+        caller.member.department_id.as_deref(),
+        &host_id,
+        req.remote_bind_port,
+        &domain,
+    ) {
+        return deny_bastion(
+            &state,
+            &conn,
+            &caller.member.member_id,
+            "tunnel_authorize",
+            &host_id,
+            BastionDeny {
+                status: st,
+                code,
+                msg,
+            },
+        );
+    }
+
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "bastion.tunnel_authorize",
+        &host_id,
+        "allow",
+        format!("domain={domain}, port={}", req.remote_bind_port),
+    );
+
+    ok_json(json!({
+        "ok": true,
+        "authorized": true,
+        "host_id": host_id,
+        "tunnel_domain": domain,
+        "remote_bind_port": req.remote_bind_port,
+    }))
+}
+
+pub(crate) async fn create_bastion_tunnel_route(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BastionTunnelRouteReq>,
+) -> ApiResp {
+    let host_id = match validate_host_id_param(&req.host_id) {
+        Ok(h) => h,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_HOST_ID", msg),
+    };
+    let domain = req.tunnel_domain.trim().to_ascii_lowercase();
+    if let Err(msg) = validate_tunnel_domain(&domain) {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_TUNNEL_DOMAIN", msg);
+    }
+    let caddy_admin_addr = match validate_caddy_loopback_admin(req.admin_listen_addr.as_deref()) {
+        Ok(a) => a,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "CADDY_ADMIN_NON_LOOPBACK", msg),
+    };
+    let local_target = req
+        .local_target_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8080")
+        .to_string();
+
+    let (caller, ssh_opt) = {
+        let conn = state.conn.lock().expect("db");
+        let caller = match authenticate_caller(&state, &conn, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+            return r;
+        }
+        if let Err((st, code, msg)) = check_member_tunnel_grant(
+            &conn,
+            &caller.member.member_id,
+            caller.member.department_id.as_deref(),
+            &host_id,
+            req.remote_bind_port,
+            &domain,
+        ) {
+            return deny_bastion(
+                &state,
+                &conn,
+                &caller.member.member_id,
+                "tunnel",
+                &host_id,
+                BastionDeny {
+                    status: st,
+                    code,
+                    msg,
+                },
+            );
+        }
+        if req.dry_run {
+            (caller, None)
+        } else {
+            match load_host_ssh_target_and_auth(&state, &conn, &host_id) {
+                Ok(HostSshLookup::Ready(t, a)) => (caller, Some((*t, a))),
+                Ok(HostSshLookup::Denied(st, code, msg)) => {
+                    return deny_bastion(
+                        &state,
+                        &conn,
+                        &caller.member.member_id,
+                        "tunnel",
+                        &host_id,
+                        BastionDeny {
+                            status: st,
+                            code,
+                            msg,
+                        },
+                    );
+                }
+                Err(r) => return r,
+            }
+        }
+    };
+
+    let caddy_route_json = json!({
+        "@id": wpmmcc_remote_deploy::caddy::caddy_route_id_for_domain(&domain),
+        "match": [{ "host": [domain] }],
+        "handle": [{
+            "handler": "reverse_proxy",
+            "upstreams": [{ "dial": format!("127.0.0.1:{}", req.remote_bind_port) }]
+        }],
+        "terminal": true
+    });
+    let caddy_payload_str = serde_json::to_string(&caddy_route_json).unwrap();
+
+    if let Some((target, auth)) = ssh_opt {
+        let mut sess = match SshClientSession::connect(&target, &auth).await {
+            Ok(s) => s,
+            Err(e) => {
+                let (st, code, msg) = map_ssh_error(e);
+                let conn = state.conn.lock().expect("db");
+                return deny_bastion(
+                    &state,
+                    &conn,
+                    &caller.member.member_id,
+                    "tunnel",
+                    &host_id,
+                    BastionDeny {
+                        status: st,
+                        code,
+                        msg,
+                    },
+                );
+            }
+        };
+        let cmd = build_caddy_route_add_curl_cmd(&caddy_admin_addr, &caddy_payload_str);
+        let res = sess.exec_redacted(&cmd, Some(&auth)).await;
+        sess.close().await;
+        match res {
+            Ok(o) if o.exit_code == 0 => {}
+            Ok(o) => {
+                let err_msg = scrub_and_truncate(&o.stderr, Some(&auth), 2048);
+                let conn = state.conn.lock().expect("db");
+                return deny_bastion(
+                    &state,
+                    &conn,
+                    &caller.member.member_id,
+                    "tunnel",
+                    &host_id,
+                    BastionDeny {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "CADDY_ADMIN_API_FAILED",
+                        msg: format!("更新回环 Caddy Admin API 失败 (exit={}): {err_msg}", o.exit_code),
+                    },
+                );
+            }
+            Err(e) => {
+                let (st, code, msg) = map_ssh_error(e);
+                let conn = state.conn.lock().expect("db");
+                return deny_bastion(
+                    &state,
+                    &conn,
+                    &caller.member.member_id,
+                    "tunnel",
+                    &host_id,
+                    BastionDeny {
+                        status: st,
+                        code,
+                        msg,
+                    },
+                );
+            }
+        }
+    }
+
+    let route_id = format!("otun_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = state.now_rfc3339();
+    let conn = state.conn.lock().expect("db");
+    if let Err(e) = conn.execute(
+        "INSERT INTO org_tunnel_routes
+            (route_id, host_id, member_id, tunnel_domain, remote_bind_port, local_target_url, enable_https, status, revoked_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?8)",
+        params![
+            route_id,
+            host_id,
+            caller.member.member_id,
+            domain,
+            i64::from(req.remote_bind_port),
+            local_target,
+            i64::from(req.enable_https),
+            now,
+        ],
+    ) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "TUNNEL_STORAGE", e.to_string());
+    }
+
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "bastion.tunnel_create",
+        &route_id,
+        "allow",
+        format!(
+            "host={host_id}, domain={domain}, port={}, caddy_admin={caddy_admin_addr}, dry_run={}",
+            req.remote_bind_port, req.dry_run
+        ),
+    );
+
+    ok_json(json!({
+        "ok": true,
+        "route": {
+            "route_id": route_id,
+            "host_id": host_id,
+            "member_id": caller.member.member_id,
+            "tunnel_domain": domain,
+            "remote_bind_port": req.remote_bind_port,
+            "local_target_url": local_target,
+            "caddy_admin_addr": caddy_admin_addr,
+            "enable_https": req.enable_https,
+            "caddy_route_json": caddy_route_json,
+            "status": "active",
+            "created_at": now,
+        }
+    }))
+}
+
+pub(crate) async fn list_bastion_tunnel_routes(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let is_priv = matches!(
+        caller.member.role,
+        FadeOrgRole::Owner | FadeOrgRole::Admin | FadeOrgRole::Operator
+    ) && (caller.member.has_action(FadeAction::PolicyConfigure)
+        || caller.member.has_action(FadeAction::TunnelManage));
+    if !is_priv && !caller.member.has_action(FadeAction::TunnelManage) {
+        return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权查看隧道路由");
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT route_id, host_id, member_id, tunnel_domain, remote_bind_port, local_target_url, enable_https, status, revoked_at, created_at, updated_at
+         FROM org_tunnel_routes ORDER BY created_at DESC",
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "TUNNEL_STORAGE", "无法查询隧道路由");
+    };
+    let rows = match stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(2)?,
+            json!({
+                "route_id": r.get::<_, String>(0)?,
+                "host_id": r.get::<_, String>(1)?,
+                "member_id": r.get::<_, String>(2)?,
+                "tunnel_domain": r.get::<_, String>(3)?,
+                "remote_bind_port": r.get::<_, i64>(4)?,
+                "local_target_url": r.get::<_, String>(5)?,
+                "enable_https": r.get::<_, i64>(6)? != 0,
+                "status": r.get::<_, String>(7)?,
+                "revoked_at": r.get::<_, Option<String>>(8)?,
+                "created_at": r.get::<_, String>(9)?,
+                "updated_at": r.get::<_, String>(10)?,
+            }),
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "TUNNEL_STORAGE", e.to_string()),
+    };
+    let routes: Vec<Value> = rows
+        .filter_map(Result::ok)
+        .filter(|(mid, _)| is_priv || mid == &caller.member.member_id)
+        .map(|(_, v)| v)
+        .collect();
+    ok_json(json!({ "ok": true, "routes": routes }))
+}
+
+pub(crate) async fn revoke_bastion_tunnel_route(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(route_id): AxumPath<String>,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+        return r;
+    }
+    let owner_opt: Option<String> = conn
+        .query_row(
+            "SELECT member_id FROM org_tunnel_routes WHERE route_id = ?1",
+            params![route_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some(owner_id) = owner_opt else {
+        return err_json(StatusCode::NOT_FOUND, "TUNNEL_ROUTE_NOT_FOUND", "隧道路由不存在");
+    };
+    if owner_id != caller.member.member_id
+        && !matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
+    {
+        return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权撤销他人隧道路由");
+    }
+    let now = state.now_rfc3339();
+    conn.execute(
+        "UPDATE org_tunnel_routes SET status = 'revoked', revoked_at = ?1, updated_at = ?1 WHERE route_id = ?2",
+        params![now, route_id],
+    )
+    .ok();
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "bastion.tunnel_revoke",
+        &route_id,
+        "allow",
+        "Revoked reverse tunnel & Caddy route",
+    );
+    ok_json(json!({ "ok": true, "route_id": route_id, "revoked_at": now }))
+}
+
+fn build_caddy_route_add_curl_cmd(caddy_admin_addr: &str, caddy_payload_str: &str) -> String {
+    format!(
+        "curl -sf -X POST -H 'Content-Type: application/json' -H {} -d {} {}",
+        shell_single_quote(&format!("Origin: http://{caddy_admin_addr}")),
+        shell_single_quote(caddy_payload_str),
+        shell_single_quote(&format!(
+            "http://{caddy_admin_addr}/config/apps/http/servers/srv0/routes"
+        ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_caddy_route_add_curl_cmd, validate_caddy_loopback_admin};
+
+    #[test]
+    fn caddy_loopback_validator_rejects_userinfo_bypass_and_non_loopback() {
+        assert_eq!(
+            validate_caddy_loopback_admin(None).unwrap(),
+            "127.0.0.1:2019"
+        );
+        assert_eq!(
+            validate_caddy_loopback_admin(Some("http://127.0.0.1:2019")).unwrap(),
+            "127.0.0.1:2019"
+        );
+        assert_eq!(
+            validate_caddy_loopback_admin(Some("localhost:2020")).unwrap(),
+            "127.0.0.1:2020"
+        );
+
+        assert!(validate_caddy_loopback_admin(Some("127.0.0.1:2019@evil.example")).is_err());
+        assert!(validate_caddy_loopback_admin(Some("http://127.0.0.1:2019@evil.example")).is_err());
+        assert!(validate_caddy_loopback_admin(Some("127.0.0.1@evil.example:2019")).is_err());
+        assert!(validate_caddy_loopback_admin(Some("0.0.0.0:2019")).is_err());
+        assert!(validate_caddy_loopback_admin(Some("http://")).is_err());
+    }
+
+    #[test]
+    fn caddy_route_add_curl_includes_loopback_origin_header() {
+        let cmd = build_caddy_route_add_curl_cmd("127.0.0.1:2019", r#"{"@id":"wpmmcc_route_a"}"#);
+        assert!(
+            cmd.contains("-H 'Origin: http://127.0.0.1:2019'"),
+            "missing enforce_origin header in cmd: {cmd}"
+        );
+        assert!(
+            cmd.contains("'http://127.0.0.1:2019/config/apps/http/servers/srv0/routes'"),
+            "missing Caddy routes endpoint in cmd: {cmd}"
+        );
+    }
 }

@@ -245,24 +245,32 @@ def main():
         st_bad_q, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/quote", {"plan_type": "traffic_topup", "provider": "stripe", "traffic_gb": 0})
         assert st_bad_q == 400
 
-        # FADE Q01 (`FADE_Q01_PER_INSTANCE_ONLY`): legacy modular/seat/app_host checkouts MUST return 400
+        # Phase 2D Decision #21: retired legacy personal membership / modular SKUs MUST return 410 GONE (`FADE_LEGACY_MODULAR_RETIRED`)
         st_rej_mod, rej_mod = http_json(
             "POST",
             f"{CLOUD_URL}/v1/billing/checkout",
             {"sku": "project_modular", "provider": "sandbox", "project_name": "Enterprise Modular V2", "seat_count": 2, "permissions": ["dev", "test", "preview"]},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
-        assert st_rej_mod == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_mod), (st_rej_mod, rej_mod)
+        assert st_rej_mod == 410 and "FADE_LEGACY_MODULAR_RETIRED" in str(rej_mod), (st_rej_mod, rej_mod)
 
-        inst_id = f"inst-e2e-{uniq}"
-        st_rej_seat, rej_seat = http_json(
+        st_rej_mem, rej_mem = http_json(
             "POST",
-            f"{CLOUD_URL}/v1/fade/org-instances/checkout",
-            {"org_instance_id": inst_id, "seat_count": 20},
+            f"{CLOUD_URL}/v1/billing/checkout",
+            {"sku": "membership_annual_15usd", "provider": "sandbox"},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
-        assert st_rej_seat == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_seat), (st_rej_seat, rej_seat)
+        assert st_rej_mem == 410 and "FADE_LEGACY_MODULAR_RETIRED" in str(rej_mem), (st_rej_mem, rej_mem)
 
+        st_rej_q, rej_q = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/quote",
+            {"plan_type": "project_modular", "provider": "sandbox", "seat_count": 2, "permissions": ["dev"]},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_rej_q == 410 and "FADE_LEGACY_MODULAR_RETIRED" in str(rej_q), (st_rej_q, rej_q)
+
+        inst_id = f"inst-e2e-{uniq}"
         st_rej_host, rej_host = http_json(
             "POST",
             f"{CLOUD_URL}/v1/fade/org-instances/checkout",
@@ -271,11 +279,11 @@ def main():
         )
         assert st_rej_host == 400 and "FADE_Q01_PER_INSTANCE_ONLY" in str(rej_host), (st_rej_host, rej_host)
 
-        # FADE Q01 per-instance organization license checkout + idempotent settlement (buyer never auto-joins org)
+        # Phase 2D "Instance License + Account Seats" checkout (`seat_count` accepted & `seat_limit` issued in license!)
         st_co_inst, co_inst = http_json(
             "POST",
             f"{CLOUD_URL}/v1/fade/org-instances/checkout",
-            {"org_instance_id": inst_id, "provider": "sandbox"},
+            {"org_instance_id": inst_id, "provider": "sandbox", "seat_count": 20},
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
         assert st_co_inst == 200 and co_inst.get("buyer_grants_org_admin") is False, (st_co_inst, co_inst)
@@ -288,6 +296,8 @@ def main():
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
         assert st_s1 == 200 and st1.get("idempotent_duplicate") is False and st1.get("org_member_created") is False and bool(st1.get("signed_license")), (st_s1, st1)
+        lic_payload = (st1.get("signed_license") or {}).get("payload") or {}
+        assert lic_payload.get("seat_limit") == 20, st1
 
         st_s2, st2 = http_json(
             "POST",
@@ -296,54 +306,43 @@ def main():
             headers={"Authorization": f"Bearer {owner_tok}"},
         )
         assert st_s2 == 200 and st2.get("idempotent_duplicate") is True, (st_s2, st2)
+        assert ((st2.get("signed_license") or {}).get("payload") or {}).get("seat_limit") == 20, st2
 
         st_inst_list, inst_list = http_json("GET", f"{CLOUD_URL}/v1/fade/org-instances", headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_inst_list == 200, inst_list
         matched_inst = [x for x in inst_list.get("instances", []) if x.get("org_instance_id") == inst_id]
         assert len(matched_inst) == 1 and matched_inst[0].get("status") == "issued", inst_list
+        assert ((matched_inst[0].get("signed_license") or {}).get("payload") or {}).get("seat_limit") == 20, matched_inst[0]
 
-        # Owner annual membership + shared project creation + free collaborator invitation (for D11 relay ticket)
-        st_co1, co1 = http_json(
-            "POST",
-            f"{CLOUD_URL}/v1/billing/checkout",
-            {"sku": "membership_annual_15usd", "provider": "sandbox"},
-            headers={"Authorization": f"Bearer {owner_tok}"},
-        )
-        assert st_co1 == 200, co1
-        ord_mem = co1["order_id"]
-        wh1 = json.dumps({"order_id": ord_mem}).encode("utf-8")
-        st_wh1, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/webhook", headers={"X-Billing-Signature": sign_billing_webhook(wh1), "Content-Type": "application/json"}, raw_body=wh1)
-        assert st_wh1 == 200
-
+        # Personal shared project creation & collaborator invitation are 100% free & unlimited (no membership_annual_15usd required)
         st_sp, sp_create = http_json("POST", f"{CLOUD_URL}/v1/shared-projects", {"name": "Enterprise Collab V2"}, headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_sp == 200, sp_create
         sp_id = sp_create["shared_project_id"]
 
-        # Collaborator settles annual membership (required by K29 non-modular shared-project invitation policy)
-        st_co_cm, co_cm = http_json(
-            "POST",
-            f"{CLOUD_URL}/v1/billing/checkout",
-            {"sku": "membership_annual_15usd", "provider": "sandbox"},
-            headers={"Authorization": f"Bearer {collab_tok}"},
-        )
-        assert st_co_cm == 200, co_cm
-        wh_cm = json.dumps({"order_id": co_cm["order_id"]}).encode("utf-8")
-        st_wh_cm, _ = http_json(
-            "POST",
-            f"{CLOUD_URL}/v1/billing/webhook",
-            headers={"X-Billing-Signature": sign_billing_webhook(wh_cm), "Content-Type": "application/json"},
-            raw_body=wh_cm,
-        )
-        assert st_wh_cm == 200
-
-        # Invite collaborator into shared project & accept
+        # Invite collaborator into shared project & accept (free personal account)
         st_inv, _ = http_json("POST", f"{CLOUD_URL}/v1/shared-projects/{sp_id}/invitations", {"email_or_id": f"collab_{uniq}@example.com"}, headers={"Authorization": f"Bearer {owner_tok}"})
         assert st_inv == 200
         _, inbox = http_json("GET", f"{CLOUD_URL}/v1/shared-projects/invitations", headers={"Authorization": f"Bearer {collab_tok}"})
         inv_id = inbox["invitations"][0]["invitation_id"]
         st_acc, _ = http_json("POST", f"{CLOUD_URL}/v1/shared-projects/invitations/{inv_id}/accept", headers={"Authorization": f"Bearer {collab_tok}"})
         assert st_acc == 200
-        record("D10", "官网 FADE Q01 按实例授权结算、席位/主机拦截与协作项目邀请", f"instance={inst_id}, idempotent_settle=True, q01_reject_400=True, project={sp_id}")
+
+        # Preserve relay_topup_1tb_3usd checkout + /v1/billing/legacy-reconciliation verification
+        st_rt1, rt1 = http_json(
+            "POST",
+            f"{CLOUD_URL}/v1/billing/checkout",
+            {"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
+            headers={"Authorization": f"Bearer {owner_tok}"},
+        )
+        assert st_rt1 == 200, (st_rt1, rt1)
+        wh_rt = json.dumps({"order_id": rt1["order_id"]}).encode("utf-8")
+        st_wh_rt, _ = http_json("POST", f"{CLOUD_URL}/v1/billing/webhook", headers={"X-Billing-Signature": sign_billing_webhook(wh_rt), "Content-Type": "application/json"}, raw_body=wh_rt)
+        assert st_wh_rt == 200
+
+        st_rec, rec_body = http_json("GET", f"{CLOUD_URL}/v1/billing/legacy-reconciliation", headers={"Authorization": f"Bearer {owner_tok}"})
+        assert st_rec == 200 and rec_body.get("ok") is True and rec_body.get("historical_records_preserved") is True, (st_rec, rec_body)
+        assert len(rec_body.get("fade_org_instance_orders") or []) >= 1 and len(rec_body.get("traffic_orders") or []) >= 1, rec_body
+        record("D10", "官网实例授权+席位结算、已下线模块 410 拦截、免费个人协作与历史对账", f"instance={inst_id}, seat_limit=20, retired_410=True, free_collab_project={sp_id}")
 
         # Collaborator recharges separate 2 GB traffic (>= 1 GB min) -> issues RelayTicket -> transfers E2EE chunk via :8788 Relay!
         _, me_before = http_json("GET", f"{CLOUD_URL}/v1/me", headers={"Authorization": f"Bearer {collab_tok}"})

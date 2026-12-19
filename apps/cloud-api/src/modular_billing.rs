@@ -205,12 +205,14 @@ pub async fn quote_modular_billing(
     Json(req): Json<ModularQuoteReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let plan = req.plan_type.trim();
-    if !matches!(plan, "traffic_topup" | "traffic_topup_gb")
-        || req.seat_count.is_some()
+    if matches!(
+        plan,
+        "project_modular" | "membership_annual_15usd" | "seat" | "app_host"
+    ) || req.seat_count.is_some()
         || req.permissions.is_some()
     {
-        return Err(CloudError::BadRequest(
-            "FADE_Q01_PER_INSTANCE_ONLY: 已停止席位和项目模块报价".into(),
+        return Err(CloudError::LegacyModularRetired(
+            "旧版个人会员、共享项目席位与权限模块报价已下线，个人功能全面免费不限量，仅官方中继流量支持按量报价".into(),
         ));
     }
     let quote = compute_modular_quote(&req)?;
@@ -1012,7 +1014,15 @@ mod tests {
         let collab_tok = register_user("collab-v2@example.com").await;
 
         for provider in ["sandbox", "stripe", "alipay", "wechat_pay", "custom_hmac_proxy"] {
-            for sku in ["project_modular", "app_host", "org_instance_annual"] {
+            for sku in ["project_modular", "app_host", "membership_annual_15usd"] {
+                let response = client.post(format!("{base}/v1/billing/checkout"))
+                    .bearer_auth(&owner_tok).json(&json!({"sku":sku,"provider":provider}))
+                    .send().await.unwrap();
+                assert_eq!(response.status().as_u16(), 410);
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["code"], "FADE_LEGACY_MODULAR_RETIRED");
+            }
+            for sku in ["org_instance_annual", "org_seat_addon"] {
                 let response = client.post(format!("{base}/v1/billing/checkout"))
                     .bearer_auth(&owner_tok).json(&json!({"sku":sku,"provider":provider}))
                     .send().await.unwrap();

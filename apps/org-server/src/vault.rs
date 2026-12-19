@@ -25,10 +25,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
-use wpmmcc_protocol::{FadeAction, FadeOrgRole, OrgHostGrantRecord, OrgVaultSecretSummary, OrgVaultSecretUpsertRequest};
+use wpmmcc_protocol::{
+    FadeAction, FadeOrgRole, OrgHostGrantRecord, OrgVaultSecretSummary,
+    OrgVaultSecretUpsertRequest, validate_tunnel_domain,
+};
 use wpmmcc_remote_deploy::config::{validate_host_key_sha256, validate_safe_host};
 
-use crate::{OrgServerState, authenticate_caller, enforce_org_action, err_json, ok_json};
+use crate::{
+    ApiResp, OrgServerState, authenticate_caller, enforce_org_action, err_json, ok_json,
+};
 
 pub const VALID_SCOPE_KINDS: &[&str] = &[
     "host_ssh",
@@ -1250,6 +1255,732 @@ pub fn check_member_host_grant(
         }
     }
     Ok(false)
+}
+
+pub(crate) fn port_in_allowed_ranges(port: u16, ranges: &[String]) -> bool {
+    if port == 0 {
+        return false;
+    }
+    ranges.iter().any(|raw| {
+        let clean = raw.trim();
+        if let Some((s_str, e_str)) = clean.split_once('-') {
+            if let (Ok(s), Ok(e)) = (s_str.trim().parse::<u16>(), e_str.trim().parse::<u16>()) {
+                port >= s && port <= e
+            } else {
+                false
+            }
+        } else if let Ok(single) = clean.parse::<u16>() {
+            port == single
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) fn domain_matches_rule(domain: &str, rule: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    let r = rule.trim().to_ascii_lowercase();
+    if d.is_empty() || r.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = r.strip_prefix("*.") {
+        // Matches `sub.example.com` or `a.b.example.com`, not bare `example.com`
+        d.ends_with(&format!(".{suffix}")) && d.len() > suffix.len() + 1
+    } else {
+        d == r
+    }
+}
+
+/// Enforce `org_host_grants` action (`tunnel`|`*`), `allowed_port_ranges_json`, and `allowed_domains_json`.
+pub(crate) fn check_member_tunnel_grant(
+    conn: &Connection,
+    member_id: &str,
+    department_id: Option<&str>,
+    host_id: &str,
+    port: u16,
+    domain: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT subject_type, subject_id, allowed_actions_json, allowed_port_ranges_json, allowed_domains_json
+             FROM org_host_grants
+             WHERE revoked_at IS NULL AND (host_id = ?1 OR host_id = '*')",
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "GRANT_STORAGE", e.to_string()))?;
+    let rows = stmt
+        .query_map(params![host_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "GRANT_STORAGE", e.to_string()))?;
+
+    let mut matched_action_grant = false;
+    let mut port_allowed = false;
+
+    for row in rows.filter_map(Result::ok) {
+        let (subj_type, subj_id, actions_raw, ports_raw, domains_raw) = row;
+        let subj_matches = (subj_type == "member" && subj_id == member_id)
+            || (subj_type == "department" && department_id == Some(subj_id.as_str()));
+        if !subj_matches {
+            continue;
+        }
+        let actions: Vec<String> = serde_json::from_str(&actions_raw).unwrap_or_default();
+        if !actions.iter().any(|a| a == "*" || a == "tunnel") {
+            continue;
+        }
+        matched_action_grant = true;
+        let ports: Vec<String> = serde_json::from_str(&ports_raw).unwrap_or_default();
+        let domains: Vec<String> = serde_json::from_str(&domains_raw).unwrap_or_default();
+        let p_ok = port_in_allowed_ranges(port, &ports);
+        let d_ok = domains.iter().any(|pat| domain_matches_rule(domain, pat));
+        if p_ok {
+            port_allowed = true;
+        }
+        if p_ok && d_ok {
+            return Ok(());
+        }
+    }
+
+    if !matched_action_grant {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "ORG_HOST_GRANT_DENIED",
+            format!("成员无权在主机 `{host_id}` 创建反向隧道"),
+        ));
+    }
+    if !port_allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "ORG_PORT_NOT_ALLOWED",
+            format!("端口 `{port}` 不在主机 `{host_id}` 的 allowed_port_ranges 授权范围内"),
+        ));
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        "ORG_DOMAIN_NOT_ALLOWED",
+        format!("域名 `{domain}` 不在主机 `{host_id}` 的 allowed_domains 授权范围内"),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListCfGrantsQuery {
+    #[serde(default)]
+    pub include_revoked: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateCfGrantReq {
+    #[serde(default)]
+    pub subject_type: Option<String>,
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub member_id: Option<String>,
+    #[serde(default)]
+    pub department_id: Option<String>,
+    pub zone_domain: String,
+    #[serde(default)]
+    pub allowed_subdomains: Vec<String>,
+    #[serde(default)]
+    pub vault_secret_id: Option<String>,
+    #[serde(default)]
+    pub tunnel_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProvisionCfRouteReq {
+    pub hostname: String,
+    pub local_target_url: String,
+    #[serde(default)]
+    pub grant_id: Option<String>,
+}
+
+pub(crate) async fn list_cf_grants(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Query(q): Query<ListCfGrantsQuery>,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let is_priv = matches!(
+        caller.member.role,
+        FadeOrgRole::Owner | FadeOrgRole::Admin | FadeOrgRole::Operator
+    ) && (caller.member.has_action(FadeAction::PolicyConfigure)
+        || caller.member.has_action(FadeAction::TunnelManage));
+    if !is_priv && !caller.member.has_action(FadeAction::TunnelManage) {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "ORG_PERMISSION_DENIED",
+            "无权查看组织 Cloudflare 授权",
+        );
+    }
+
+    let include_revoked = q.include_revoked.unwrap_or(false) && is_priv;
+    let sql = if include_revoked {
+        "SELECT grant_id, subject_type, subject_id, zone_domain, allowed_subdomains_json, vault_secret_id, tunnel_name, revoked_at, created_by, updated_at
+         FROM org_cf_grants ORDER BY updated_at DESC, grant_id ASC"
+    } else {
+        "SELECT grant_id, subject_type, subject_id, zone_domain, allowed_subdomains_json, vault_secret_id, tunnel_name, revoked_at, created_by, updated_at
+         FROM org_cf_grants WHERE revoked_at IS NULL ORDER BY updated_at DESC, grant_id ASC"
+    };
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法查询 CF 授权");
+    };
+    let rows = match stmt.query_map([], |r| {
+        let sub_raw: String = r.get(4)?;
+        let allowed_subdomains: Vec<String> = serde_json::from_str(&sub_raw).unwrap_or_default();
+        Ok((
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            json!({
+                "grant_id": r.get::<_, String>(0)?,
+                "subject_type": r.get::<_, String>(1)?,
+                "subject_id": r.get::<_, String>(2)?,
+                "zone_domain": r.get::<_, String>(3)?,
+                "allowed_subdomains": allowed_subdomains,
+                "vault_secret_id": r.get::<_, Option<String>>(5)?,
+                "tunnel_name": r.get::<_, Option<String>>(6)?,
+                "revoked_at": r.get::<_, Option<String>>(7)?,
+                "created_by": r.get::<_, String>(8)?,
+                "updated_at": r.get::<_, String>(9)?,
+            }),
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string()),
+    };
+
+    let grants: Vec<Value> = rows
+        .filter_map(Result::ok)
+        .filter(|(st, sid, _)| {
+            is_priv
+                || (st == "member" && sid == &caller.member.member_id)
+                || (st == "department" && caller.member.department_id.as_deref() == Some(sid.as_str()))
+        })
+        .map(|(_, _, v)| v)
+        .collect();
+
+    ok_json(json!({ "ok": true, "grants": grants }))
+}
+
+pub(crate) async fn create_cf_grant(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCfGrantReq>,
+) -> ApiResp {
+    let mut db = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &db, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin) {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "ORG_ADMIN_REQUIRED",
+            "仅组织所有者或管理员可分配 Cloudflare Tunnel 授权",
+        );
+    }
+    if let Err(r) = enforce_org_action(&state, &db, &caller, FadeAction::PolicyConfigure, false) {
+        return r;
+    }
+
+    let (subject_type, subject_id) = match (
+        req.subject_type.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.subject_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.member_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.department_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(st), Some(sid), _, _) => (st.to_ascii_lowercase(), sid.to_string()),
+        (None, None, Some(mid), None) => ("member".to_string(), mid.to_string()),
+        (None, None, None, Some(did)) => ("department".to_string(), did.to_string()),
+        _ => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "INVALID_GRANT_SUBJECT",
+                "请指定 member_id 或 department_id",
+            );
+        }
+    };
+    if subject_type == "member" {
+        let active: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM org_members WHERE member_id = ?1 AND status = 'active')",
+                params![subject_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !active {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_MEMBER_SUBJECT", "成员不存在或未活跃");
+        }
+    } else if subject_type == "department" {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM org_departments WHERE department_id = ?1 AND organization_id = ?2)",
+                params![subject_id, caller.organization_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_DEPARTMENT_SUBJECT", "部门不存在");
+        }
+    } else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SUBJECT_TYPE",
+            "subject_type 仅支持 member 或 department",
+        );
+    }
+
+    let zone_domain = req.zone_domain.trim().to_ascii_lowercase();
+    if let Err(msg) = validate_tunnel_domain(&zone_domain) {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_ZONE_DOMAIN", msg);
+    }
+    let mut allowed_subdomains = Vec::new();
+    for raw_pat in &req.allowed_subdomains {
+        match validate_domain_pattern(raw_pat) {
+            Ok(norm) => {
+                if !allowed_subdomains.contains(&norm) {
+                    allowed_subdomains.push(norm);
+                }
+            }
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, "INVALID_DOMAIN_RULE", msg),
+        }
+    }
+    if allowed_subdomains.is_empty() {
+        allowed_subdomains.push(format!("*.{zone_domain}"));
+    }
+
+    let vault_secret_id = req
+        .vault_secret_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sid) = vault_secret_id {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM org_vault_secrets WHERE secret_id = ?1 AND scope_kind = 'cf_tunnel')",
+                params![sid],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "VAULT_SECRET_NOT_FOUND",
+                format!("保险库未找到 cf_tunnel 凭据 `{sid}`"),
+            );
+        }
+    }
+
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法开启 CF 授权事务");
+    };
+    let grant_id = format!("ocfg_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = state.now_rfc3339();
+    let subs_json = serde_json::to_string(&allowed_subdomains).unwrap();
+    if let Err(e) = conn.execute(
+        "INSERT INTO org_cf_grants
+            (grant_id, subject_type, subject_id, zone_domain, allowed_subdomains_json, vault_secret_id, tunnel_name, revoked_at, created_by, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+        params![
+            grant_id,
+            subject_type,
+            subject_id,
+            zone_domain,
+            subs_json,
+            vault_secret_id,
+            req.tunnel_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            caller.member.member_id,
+            now,
+        ],
+    ) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string());
+    }
+
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        "cf.grant_create",
+        &grant_id,
+        "allow",
+        format!("subject={subject_type}:{subject_id}, zone={zone_domain}, rules={subs_json}"),
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "提交 CF 授权失败");
+    }
+
+    ok_json(json!({
+        "ok": true,
+        "grant": {
+            "grant_id": grant_id,
+            "subject_type": subject_type,
+            "subject_id": subject_id,
+            "zone_domain": zone_domain,
+            "allowed_subdomains": allowed_subdomains,
+            "vault_secret_id": vault_secret_id,
+            "tunnel_name": req.tunnel_name,
+            "revoked_at": null,
+            "created_by": caller.member.member_id,
+            "updated_at": now,
+        }
+    }))
+}
+
+pub(crate) async fn revoke_cf_grant(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(grant_id): AxumPath<String>,
+) -> ApiResp {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法开启撤权事务");
+    };
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin) {
+        return err_json(StatusCode::FORBIDDEN, "ORG_ADMIN_REQUIRED", "仅组织管理员可撤销 CF 授权");
+    }
+    if let Err(r) = enforce_org_action(
+        &state,
+        &conn,
+        &caller,
+        FadeAction::RevokeMemberOrDevice,
+        false,
+    ) {
+        return r;
+    }
+    let now = state.now_rfc3339();
+    let updated = conn
+        .execute(
+            "UPDATE org_cf_grants SET revoked_at = ?1, updated_at = ?1 WHERE grant_id = ?2 AND revoked_at IS NULL",
+            params![now, grant_id],
+        )
+        .unwrap_or(0);
+    if updated == 0 {
+        return err_json(StatusCode::NOT_FOUND, "CF_GRANT_NOT_FOUND", "CF 授权不存在或已撤销");
+    }
+    let _ = conn.execute(
+        "UPDATE org_cf_routes SET status = 'revoked', revoked_at = ?1, updated_at = ?1 WHERE grant_id = ?2 AND revoked_at IS NULL",
+        params![now, grant_id],
+    );
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        "cf.grant_revoke",
+        &grant_id,
+        "allow",
+        "Revoked CF tunnel grant and associated routes",
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "提交 CF 撤权失败");
+    }
+    ok_json(json!({ "ok": true, "grant_id": grant_id, "revoked_at": now }))
+}
+
+pub(crate) async fn list_cf_routes(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let is_priv = matches!(
+        caller.member.role,
+        FadeOrgRole::Owner | FadeOrgRole::Admin | FadeOrgRole::Operator
+    ) && (caller.member.has_action(FadeAction::PolicyConfigure)
+        || caller.member.has_action(FadeAction::TunnelManage));
+    if !is_priv && !caller.member.has_action(FadeAction::TunnelManage) {
+        return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权查看 CF 路由");
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT route_id, grant_id, member_id, hostname, target_url, tunnel_id, status, revoked_at, created_at, updated_at
+         FROM org_cf_routes ORDER BY created_at DESC",
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法查询 CF 路由");
+    };
+    let rows = match stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(2)?,
+            json!({
+                "route_id": r.get::<_, String>(0)?,
+                "grant_id": r.get::<_, String>(1)?,
+                "member_id": r.get::<_, String>(2)?,
+                "hostname": r.get::<_, String>(3)?,
+                "target_url": r.get::<_, String>(4)?,
+                "tunnel_id": r.get::<_, Option<String>>(5)?,
+                "status": r.get::<_, String>(6)?,
+                "revoked_at": r.get::<_, Option<String>>(7)?,
+                "created_at": r.get::<_, String>(8)?,
+                "updated_at": r.get::<_, String>(9)?,
+            }),
+        ))
+    }) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string()),
+    };
+    let routes: Vec<Value> = rows
+        .filter_map(Result::ok)
+        .filter(|(mid, _)| is_priv || mid == &caller.member.member_id)
+        .map(|(_, v)| v)
+        .collect();
+    ok_json(json!({ "ok": true, "routes": routes }))
+}
+
+pub(crate) async fn provision_cf_route(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ProvisionCfRouteReq>,
+) -> ApiResp {
+    let hostname = req.hostname.trim().to_ascii_lowercase();
+    if let Err(msg) = validate_tunnel_domain(&hostname) {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_TUNNEL_DOMAIN", msg);
+    }
+    let target_url = req.local_target_url.trim().to_string();
+    let Ok(parsed_target) = reqwest::Url::parse(&target_url) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TARGET_URL",
+            "local_target_url 不是合法的 URL",
+        );
+    };
+    if !matches!(parsed_target.scheme(), "http" | "https") {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TARGET_URL",
+            "local_target_url 仅支持 http 或 https",
+        );
+    }
+
+    let (caller, grant_id, cf_call_plan) = {
+        let conn = state.conn.lock().expect("db");
+        let caller = match authenticate_caller(&state, &conn, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+            return r;
+        }
+
+        let mut stmt = match conn.prepare(
+            "SELECT grant_id, subject_type, subject_id, zone_domain, allowed_subdomains_json, vault_secret_id
+             FROM org_cf_grants WHERE revoked_at IS NULL",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string()),
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string()),
+        };
+
+        let mut matched: Option<(String, Option<String>)> = None;
+        for (gid, st, sid, _zone, subs_raw, vsid) in rows.filter_map(Result::ok) {
+            if let Some(ref req_gid) = req.grant_id
+                && req_gid.trim() != gid
+            {
+                continue;
+            }
+            let subj_ok = (st == "member" && sid == caller.member.member_id)
+                || (st == "department" && caller.member.department_id.as_deref() == Some(sid.as_str()));
+            if !subj_ok {
+                continue;
+            }
+            let patterns: Vec<String> = serde_json::from_str(&subs_raw).unwrap_or_default();
+            if patterns.iter().any(|p| domain_matches_rule(&hostname, p)) {
+                matched = Some((gid, vsid));
+                break;
+            }
+        }
+        let Some((grant_id, vault_secret_id)) = matched else {
+            state.write_audit(
+                &conn,
+                &caller.member.member_id,
+                "cf.route_provision",
+                &hostname,
+                "deny",
+                "missing active org_cf_grants matching hostname",
+            );
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_CF_GRANT_DENIED",
+                format!("成员未获 Cloudflare 域名 `{hostname}` 的隧道授权"),
+            );
+        };
+
+        // Decrypt `cf_tunnel` secret from org_vault_secrets in-memory (NEVER return plaintext to caller)
+        let sec_row: Option<(String, String, String, String)> = if let Some(ref sid) = vault_secret_id {
+            conn.query_row(
+                "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE secret_id = ?1 AND scope_kind = 'cf_tunnel'",
+                params![sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else {
+            conn.query_row(
+                "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE scope_kind = 'cf_tunnel' ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None)
+        };
+
+        let plan = if let Some((sid, tid, ct, nonce)) = sec_row {
+            match decrypt_secret_envelope(&state, &sid, "cf_tunnel", &tid, &ct, &nonce) {
+                Ok(mut env) => {
+                    let api_base = env.metadata.get("api_base_url").cloned().unwrap_or_default();
+                    let account_id = env.metadata.get("account_id").cloned().unwrap_or_default();
+                    let tunnel_id = env.metadata.get("tunnel_id").cloned().unwrap_or_default();
+                    let mut token = env
+                        .secret_fields
+                        .remove("api_token")
+                        .or_else(|| env.secret_fields.remove("cf_tunnel_token"))
+                        .unwrap_or_default();
+                    if !api_base.trim().is_empty() && !account_id.trim().is_empty() && !token.trim().is_empty() {
+                        Some((api_base, account_id, tunnel_id, token))
+                    } else {
+                        wipe_string_in_place(&mut token);
+                        None
+                    }
+                }
+                Err(e) => {
+                    return err_json(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_DECRYPT_FAILED", e);
+                }
+            }
+        } else {
+            None
+        };
+
+        (caller, grant_id, plan)
+    };
+
+    let mut status = "provisioned_pending_connector".to_string();
+    let mut tunnel_id_out: Option<String> = None;
+    if let Some((api_base, account_id, tunnel_id, mut cf_token)) = cf_call_plan {
+        let eff_tid = if tunnel_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            tunnel_id.trim().to_string()
+        };
+        tunnel_id_out = Some(eff_tid.clone());
+        let url = format!(
+            "{}/accounts/{}/cfd_tunnel/{}/configurations",
+            api_base.trim().trim_end_matches('/'),
+            account_id.trim(),
+            eff_tid
+        );
+        let client = reqwest::Client::builder().no_proxy().build();
+        if let Ok(cli) = client {
+            let res = cli
+                .put(&url)
+                .bearer_auth(&cf_token)
+                .json(&json!({
+                    "config": {
+                        "ingress": [
+                            { "hostname": hostname, "service": target_url },
+                            { "service": "http_status:404" }
+                        ]
+                    }
+                }))
+                .send()
+                .await;
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    status = "active".to_string();
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let raw_body = resp.text().await.unwrap_or_default().replace(&cf_token, "[REDACTED]");
+                    wipe_string_in_place(&mut cf_token);
+                    return err_json(
+                        StatusCode::BAD_GATEWAY,
+                        "CF_API_FAILED",
+                        format!("Cloudflare API 返回 HTTP {code}: {raw_body}"),
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string().replace(&cf_token, "[REDACTED]");
+                    wipe_string_in_place(&mut cf_token);
+                    return err_json(
+                        StatusCode::BAD_GATEWAY,
+                        "CF_API_UNREACHABLE",
+                        format!("连接 Cloudflare API 失败: {msg}"),
+                    );
+                }
+            }
+        }
+        wipe_string_in_place(&mut cf_token);
+    }
+
+    let route_id = format!("ocfr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = state.now_rfc3339();
+    let conn = state.conn.lock().expect("db");
+    if let Err(e) = conn.execute(
+        "INSERT INTO org_cf_routes (route_id, grant_id, member_id, hostname, target_url, tunnel_id, status, revoked_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+        params![
+            route_id,
+            grant_id,
+            caller.member.member_id,
+            hostname,
+            target_url,
+            tunnel_id_out,
+            status,
+            now,
+        ],
+    ) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", e.to_string());
+    }
+
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "cf.route_provision",
+        &route_id,
+        "allow",
+        format!("hostname={hostname}, target={target_url}, status={status}"),
+    );
+
+    ok_json(json!({
+        "ok": true,
+        "route": {
+            "route_id": route_id,
+            "grant_id": grant_id,
+            "member_id": caller.member.member_id,
+            "hostname": hostname,
+            "target_url": target_url,
+            "tunnel_id": tunnel_id_out,
+            "status": status,
+            "created_at": now,
+        }
+    }))
 }
 
 #[cfg(test)]

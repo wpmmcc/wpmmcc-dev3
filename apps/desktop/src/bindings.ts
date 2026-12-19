@@ -213,6 +213,79 @@ export type AssetType = "requirement" | "doc" | "knowledge" | "run_manifest";
 /**  Granular permission levels for P2P Live Assist (`DOC-08`). */
 export type AssistPermissionTier = "read_only_diag" | "config_assist" | "controlled_assist";
 
+/**  Execute a backup plan (`backup.plan.run`). */
+export type BackupPlanRunReq = BackupPlanRunReq_Serialize | BackupPlanRunReq_Deserialize;
+
+/**  Execute a backup plan (`backup.plan.run`). */
+export type BackupPlanRunReq_Deserialize = {
+	workspace_id: string,
+	plan_id: string,
+	note?: string | null,
+	encryption_passphrase?: string | null,
+};
+
+/**  Execute a backup plan (`backup.plan.run`). */
+export type BackupPlanRunReq_Serialize = {
+	workspace_id: string,
+	plan_id: string,
+	note: string | null,
+	encryption_passphrase: string | null,
+};
+
+/**  Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`). */
+export type BackupPlanUpsertReq = BackupPlanUpsertReq_Serialize | BackupPlanUpsertReq_Deserialize;
+
+/**  Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`). */
+export type BackupPlanUpsertReq_Deserialize = {
+	plan_id?: string | null,
+	workspace_id: string,
+	name: string,
+	/**  `"project"` | `"application"` | `"workspace"` */
+	scope: string,
+	target_id?: string | null,
+	project_dir?: string | null,
+	target_provider: BackupProviderKind,
+	addressing_style?: string | null,
+	endpoint?: string | null,
+	bucket_or_root?: string | null,
+	region?: string | null,
+	prefix?: string | null,
+	access_key_or_user?: string | null,
+	secret_key_or_password?: string | null,
+	encryption_passphrase?: string | null,
+	schedule_cron?: string | null,
+	retention_count?: number | null,
+	encrypt?: boolean,
+	enabled?: boolean,
+};
+
+/**  Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`). */
+export type BackupPlanUpsertReq_Serialize = {
+	plan_id: string | null,
+	workspace_id: string,
+	name: string,
+	/**  `"project"` | `"application"` | `"workspace"` */
+	scope: string,
+	target_id: string | null,
+	project_dir: string | null,
+	target_provider: BackupProviderKind,
+	addressing_style: string | null,
+	endpoint: string | null,
+	bucket_or_root: string | null,
+	region: string | null,
+	prefix: string | null,
+	access_key_or_user: string | null,
+	secret_key_or_password: string | null,
+	encryption_passphrase: string | null,
+	schedule_cron: string | null,
+	retention_count: number | null,
+	encrypt: boolean,
+	enabled: boolean,
+};
+
+/**  Supported S3-compatible and WebDAV backup target providers (Phase 2D Decision #16). */
+export type BackupProviderKind = "oss" | "cos" | "obs" | "r2" | "s3" | "minio" | "webdav";
+
 /**  Kanban column state (strictly 4 columns for non-technical clarity). */
 export type BoardColumn = "todo" | "doing" | "testing" | "done";
 
@@ -1383,6 +1456,27 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id?: string | null,
 } } | { command: "byo_model_config_upsert"; params: {
 	req: ByoModelConfigUpsertReq_Deserialize,
+} } | { command: "tunnel_reverse_bind"; params: {
+	req: TunnelReverseBindReq_Deserialize,
+} } | { command: "tunnel_caddy_deploy"; params: {
+	req: TunnelCaddyDeployReq_Deserialize,
+} } | { command: "backup_plan_upsert"; params: {
+	req: BackupPlanUpsertReq_Deserialize,
+} } | { command: "backup_plan_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "backup_plan_run"; params: {
+	req: BackupPlanRunReq_Deserialize,
+} } | { command: "git_repo_operate"; params: {
+	req: GitRepoOperateReq_Deserialize,
+} } | { command: "git_org_gitea_deploy"; params: {
+	req: GitOrgGiteaDeployReq_Deserialize,
+} } | { command: "org_template_submit"; params: {
+	req: OrgTemplateSubmitReq_Deserialize,
+} } | { command: "org_template_review"; params: {
+	req: OrgTemplateReviewReq_Deserialize,
+} } | { command: "org_template_policy_update"; params: {
+	workspace_id: string,
+	policy: OrgTemplatePolicyDto_Deserialize,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2301,6 +2395,27 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string | null,
 } } | { command: "byo_model_config_upsert"; params: {
 	req: ByoModelConfigUpsertReq_Serialize,
+} } | { command: "tunnel_reverse_bind"; params: {
+	req: TunnelReverseBindReq_Serialize,
+} } | { command: "tunnel_caddy_deploy"; params: {
+	req: TunnelCaddyDeployReq_Serialize,
+} } | { command: "backup_plan_upsert"; params: {
+	req: BackupPlanUpsertReq_Serialize,
+} } | { command: "backup_plan_list"; params: {
+	workspace_id: string | null,
+} } | { command: "backup_plan_run"; params: {
+	req: BackupPlanRunReq_Serialize,
+} } | { command: "git_repo_operate"; params: {
+	req: GitRepoOperateReq_Serialize,
+} } | { command: "git_org_gitea_deploy"; params: {
+	req: GitOrgGiteaDeployReq_Serialize,
+} } | { command: "org_template_submit"; params: {
+	req: OrgTemplateSubmitReq_Serialize,
+} } | { command: "org_template_review"; params: {
+	req: OrgTemplateReviewReq_Serialize,
+} } | { command: "org_template_policy_update"; params: {
+	workspace_id: string,
+	policy: OrgTemplatePolicyDto_Serialize,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -2780,6 +2895,72 @@ export type FitRequirementDto_Serialize = {
 	os: string | null,
 	arch: string | null,
 	requires_agents: string[],
+};
+
+/**  One-click deployment request for self-hosted MIT Gitea container (`git.org_gitea.deploy`). */
+export type GitOrgGiteaDeployReq = GitOrgGiteaDeployReq_Serialize | GitOrgGiteaDeployReq_Deserialize;
+
+/**  One-click deployment request for self-hosted MIT Gitea container (`git.org_gitea.deploy`). */
+export type GitOrgGiteaDeployReq_Deserialize = {
+	workspace_id: string,
+	target_host_id: string,
+	container_name?: string | null,
+	image?: string | null,
+	http_port?: number | null,
+	ssh_port?: number | null,
+	root_url?: string | null,
+	admin_username?: string | null,
+};
+
+/**  One-click deployment request for self-hosted MIT Gitea container (`git.org_gitea.deploy`). */
+export type GitOrgGiteaDeployReq_Serialize = {
+	workspace_id: string,
+	target_host_id: string,
+	container_name: string | null,
+	image: string | null,
+	http_port: number | null,
+	ssh_port: number | null,
+	root_url: string | null,
+	admin_username: string | null,
+};
+
+/**  Personal or Organization Git operation request (`git.repo.operate`). */
+export type GitRepoOperateReq = GitRepoOperateReq_Serialize | GitRepoOperateReq_Deserialize;
+
+/**  Personal or Organization Git operation request (`git.repo.operate`). */
+export type GitRepoOperateReq_Deserialize = {
+	workspace_id: string,
+	/**  `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
+	action: string,
+	repo_id?: string | null,
+	repo_url?: string | null,
+	local_dir?: string | null,
+	/**  `"github"` | `"gitlab"` | `"gitee"` | `"gitea"` | `"org_gitea"` */
+	platform?: string | null,
+	branch?: string | null,
+	target_branch?: string | null,
+	pr_id?: string | null,
+	pr_title?: string | null,
+	pr_description?: string | null,
+	worktree_card_id?: string | null,
+};
+
+/**  Personal or Organization Git operation request (`git.repo.operate`). */
+export type GitRepoOperateReq_Serialize = {
+	workspace_id: string,
+	/**  `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
+	action: string,
+	repo_id: string | null,
+	repo_url: string | null,
+	local_dir: string | null,
+	/**  `"github"` | `"gitlab"` | `"gitee"` | `"gitea"` | `"org_gitea"` */
+	platform: string | null,
+	branch: string | null,
+	target_branch: string | null,
+	pr_id: string | null,
+	pr_title: string | null,
+	pr_description: string | null,
+	worktree_card_id: string | null,
 };
 
 export type GlobalIntegrationsSaveInput = GlobalIntegrationsSaveInput_Serialize | GlobalIntegrationsSaveInput_Deserialize;
@@ -3300,6 +3481,89 @@ export type OperationRecord_Serialize = {
 
 /**  Lifecycle state of a tracked runtime operation or child execution. */
 export type OperationState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+
+/**  Organization template storage & size policy (`org.template.policy.update`, default 2 GiB). */
+export type OrgTemplatePolicyDto = OrgTemplatePolicyDto_Serialize | OrgTemplatePolicyDto_Deserialize;
+
+/**  Organization template storage & size policy (`org.template.policy.update`, default 2 GiB). */
+export type OrgTemplatePolicyDto_Deserialize = {
+	max_template_bytes?: number | null,
+	/**  `"org_server_disk"` | `"org_s3_oss"` */
+	storage_backend?: string,
+	s3_bucket?: string | null,
+	s3_prefix?: string | null,
+};
+
+/**  Organization template storage & size policy (`org.template.policy.update`, default 2 GiB). */
+export type OrgTemplatePolicyDto_Serialize = {
+	max_template_bytes: number | null,
+	/**  `"org_server_disk"` | `"org_s3_oss"` */
+	storage_backend: string,
+	s3_bucket?: string,
+	s3_prefix?: string,
+};
+
+/**  Admin or delegated `template_admin` review decision for an org template (`org.template.review`). */
+export type OrgTemplateReviewReq = OrgTemplateReviewReq_Serialize | OrgTemplateReviewReq_Deserialize;
+
+/**  Admin or delegated `template_admin` review decision for an org template (`org.template.review`). */
+export type OrgTemplateReviewReq_Deserialize = {
+	workspace_id: string,
+	template_id: string,
+	approved: boolean,
+	review_note?: string | null,
+	/**  `"all_members"` | `"departments"` | `"members"` */
+	visibility_mode?: string | null,
+	visible_department_ids?: string[],
+	visible_member_ids?: string[],
+};
+
+/**  Admin or delegated `template_admin` review decision for an org template (`org.template.review`). */
+export type OrgTemplateReviewReq_Serialize = {
+	workspace_id: string,
+	template_id: string,
+	approved: boolean,
+	review_note: string | null,
+	/**  `"all_members"` | `"departments"` | `"members"` */
+	visibility_mode: string | null,
+	visible_department_ids: string[],
+	visible_member_ids: string[],
+};
+
+/**  Submit an organization template or skill draft via streaming upload (`org.template.submit`). */
+export type OrgTemplateSubmitReq = OrgTemplateSubmitReq_Serialize | OrgTemplateSubmitReq_Deserialize;
+
+/**  Submit an organization template or skill draft via streaming upload (`org.template.submit`). */
+export type OrgTemplateSubmitReq_Deserialize = {
+	workspace_id: string,
+	template_id?: string | null,
+	name: string,
+	/**  `"app_template"` | `"dev_template"` | `"skill"` | `"mcp"` | `"plugin"` */
+	resource_kind: string,
+	version: string,
+	summary: string,
+	archive_path: string,
+	/**  `"all_members"` | `"departments"` | `"members"` */
+	visibility_mode?: string | null,
+	visible_department_ids?: string[],
+	visible_member_ids?: string[],
+};
+
+/**  Submit an organization template or skill draft via streaming upload (`org.template.submit`). */
+export type OrgTemplateSubmitReq_Serialize = {
+	workspace_id: string,
+	template_id: string | null,
+	name: string,
+	/**  `"app_template"` | `"dev_template"` | `"skill"` | `"mcp"` | `"plugin"` */
+	resource_kind: string,
+	version: string,
+	summary: string,
+	archive_path: string,
+	/**  `"all_members"` | `"departments"` | `"members"` */
+	visibility_mode: string | null,
+	visible_department_ids: string[],
+	visible_member_ids: string[],
+};
 
 export type OwnerStatusDto = OwnerStatusDto_Serialize | OwnerStatusDto_Deserialize;
 
@@ -4182,6 +4446,68 @@ export type ToolPresence_Serialize = {
 	name: string,
 	installed: boolean,
 	resolved_path: string | null,
+};
+
+/**  Request payload for `tunnel.caddy.deploy` (loopback-only Caddy Admin API `127.0.0.1:2019`). */
+export type TunnelCaddyDeployReq = TunnelCaddyDeployReq_Serialize | TunnelCaddyDeployReq_Deserialize;
+
+/**  Request payload for `tunnel.caddy.deploy` (loopback-only Caddy Admin API `127.0.0.1:2019`). */
+export type TunnelCaddyDeployReq_Deserialize = {
+	workspace_id: string,
+	target_host_id: string,
+	/**  Must stay loopback (`127.0.0.1:2019`) */
+	admin_listen_addr?: string | null,
+	image?: string | null,
+	domains?: string[],
+	upstream_port?: number | null,
+	enable_https?: boolean,
+};
+
+/**  Request payload for `tunnel.caddy.deploy` (loopback-only Caddy Admin API `127.0.0.1:2019`). */
+export type TunnelCaddyDeployReq_Serialize = {
+	workspace_id: string,
+	target_host_id: string,
+	/**  Must stay loopback (`127.0.0.1:2019`) */
+	admin_listen_addr: string | null,
+	image: string | null,
+	domains: string[],
+	upstream_port: number | null,
+	enable_https: boolean,
+};
+
+/**  Request payload for `tunnel.reverse.bind` (CF Tunnel + SSH reverse tunnel + Caddy HTTPS/domain). */
+export type TunnelReverseBindReq = TunnelReverseBindReq_Serialize | TunnelReverseBindReq_Deserialize;
+
+/**  Request payload for `tunnel.reverse.bind` (CF Tunnel + SSH reverse tunnel + Caddy HTTPS/domain). */
+export type TunnelReverseBindReq_Deserialize = {
+	workspace_id: string,
+	/**  `"local"` or registered `server_id` */
+	target_host_id: string,
+	tunnel_domain: string,
+	local_target_url: string,
+	remote_bind_port?: number | null,
+	container_id?: string | null,
+	project_id?: string | null,
+	/**  `"cf_tunnel"` | `"ssh_reverse_caddy"` */
+	tunnel_mode?: string | null,
+	enable_https?: boolean,
+	enabled?: boolean,
+};
+
+/**  Request payload for `tunnel.reverse.bind` (CF Tunnel + SSH reverse tunnel + Caddy HTTPS/domain). */
+export type TunnelReverseBindReq_Serialize = {
+	workspace_id: string,
+	/**  `"local"` or registered `server_id` */
+	target_host_id: string,
+	tunnel_domain: string,
+	local_target_url: string,
+	remote_bind_port: number | null,
+	container_id: string | null,
+	project_id: string | null,
+	/**  `"cf_tunnel"` | `"ssh_reverse_caddy"` */
+	tunnel_mode: string | null,
+	enable_https: boolean,
+	enabled: boolean,
 };
 
 export type UpdateCheckDto = UpdateCheckDto_Serialize | UpdateCheckDto_Deserialize;

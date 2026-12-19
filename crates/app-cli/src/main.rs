@@ -11,12 +11,14 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, OwnerServer},
 };
 use wpmmcc_protocol::{
-    AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ByoModelConfigUpsertReq,
-    ChecklistItem, CommandEnvelope, CommandError, CommandRequest, ContainerSynthesisInput,
-    DataConnectionConnectReq, DataConnectionGrantReq, DecisionOption, EnvAction, ErrorCode,
-    IndustrySolutionInstallReq, IssueStatus, ProjectProfile, RemotePlanProfileDto,
-    RemoteServiceBindingDto, ResponseMeta, TemplateMigrationManifest, WorkflowDefinition,
-    WorkflowRunnerDeployReq,
+    AgentRunStatus, AssetType, AssistPermissionTier, BackupPlanRunReq, BackupPlanUpsertReq,
+    BackupProviderKind, BoardColumn, ByoModelConfigUpsertReq, ChecklistItem, CommandEnvelope,
+    CommandError, CommandRequest, ContainerSynthesisInput, DataConnectionConnectReq,
+    DataConnectionGrantReq, DecisionOption, EnvAction, ErrorCode, GitOrgGiteaDeployReq,
+    GitRepoOperateReq, IndustrySolutionInstallReq, IssueStatus, OrgTemplatePolicyDto,
+    OrgTemplateReviewReq, OrgTemplateSubmitReq, ProjectProfile, RemotePlanProfileDto,
+    RemoteServiceBindingDto, ResponseMeta, TemplateMigrationManifest, TunnelCaddyDeployReq,
+    TunnelReverseBindReq, WorkflowDefinition, WorkflowRunnerDeployReq,
 };
 
 #[derive(Parser)]
@@ -370,6 +372,28 @@ enum Commands {
         #[command(subcommand)]
         action: SimulationModeSub,
     },
+    /// Public access tunnels & loopback Caddy proxy (`tunnel.reverse.bind`, `tunnel.caddy.deploy`).
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelSub,
+    },
+    /// Client-side encrypted S3/WebDAV backup plans (`backup.plan.*`).
+    #[command(name = "backup-plan")]
+    BackupPlan {
+        #[command(subcommand)]
+        action: BackupPlanSub,
+    },
+    /// Personal & Organization Git operations and self-hosted MIT Gitea deployment (`git.*`).
+    Git {
+        #[command(subcommand)]
+        action: GitSub,
+    },
+    /// Organization private templates streaming upload, review & storage policy (`org.template.*`).
+    #[command(name = "org-template")]
+    OrgTemplate {
+        #[command(subcommand)]
+        action: OrgTemplateSub,
+    },
     /// Read-only Kanban summary across visible projects (`fade.task.project_kanban_summary`).
     #[command(name = "kanban-summary")]
     KanbanSummary {
@@ -592,6 +616,250 @@ enum ByoModelSub {
         model: String,
         #[arg(long = "api-key")]
         api_key: Option<String>,
+    },
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum BackupProviderArg {
+    Oss,
+    Cos,
+    Obs,
+    R2,
+    S3,
+    Minio,
+    Webdav,
+}
+
+impl From<BackupProviderArg> for BackupProviderKind {
+    fn from(v: BackupProviderArg) -> Self {
+        match v {
+            BackupProviderArg::Oss => BackupProviderKind::Oss,
+            BackupProviderArg::Cos => BackupProviderKind::Cos,
+            BackupProviderArg::Obs => BackupProviderKind::Obs,
+            BackupProviderArg::R2 => BackupProviderKind::R2,
+            BackupProviderArg::S3 => BackupProviderKind::S3,
+            BackupProviderArg::Minio => BackupProviderKind::Minio,
+            BackupProviderArg::Webdav => BackupProviderKind::Webdav,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TunnelSub {
+    /// Bind a CF Tunnel or SSH reverse tunnel + loopback Caddy route (`tunnel.reverse.bind`).
+    #[command(name = "reverse-bind")]
+    ReverseBind {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "target-host-id", default_value = "local")]
+        target_host_id: String,
+        #[arg(long = "tunnel-domain")]
+        tunnel_domain: String,
+        #[arg(long = "local-target-url")]
+        local_target_url: String,
+        #[arg(long = "remote-bind-port")]
+        remote_bind_port: Option<u16>,
+        #[arg(long = "container-id")]
+        container_id: Option<String>,
+        #[arg(long = "project-id")]
+        project_id: Option<String>,
+        #[arg(long = "tunnel-mode")]
+        tunnel_mode: Option<String>,
+        #[arg(long = "enable-https", default_value_t = true, action = clap::ArgAction::Set)]
+        enable_https: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Deploy or reload loopback-only `caddy:2-alpine` (`tunnel.caddy.deploy`).
+    #[command(name = "caddy-deploy")]
+    CaddyDeploy {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "target-host-id", default_value = "local")]
+        target_host_id: String,
+        #[arg(long = "admin-listen-addr")]
+        admin_listen_addr: Option<String>,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long = "domain")]
+        domains: Vec<String>,
+        #[arg(long = "upstream-port")]
+        upstream_port: Option<u16>,
+        #[arg(long = "enable-https", default_value_t = true, action = clap::ArgAction::Set)]
+        enable_https: bool,
+    },
+}
+
+#[derive(Args)]
+struct BackupPlanUpsertArgs {
+    #[arg(long = "plan-id")]
+    plan_id: Option<String>,
+    #[arg(long = "workspace-id", default_value = "personal")]
+    workspace_id: String,
+    #[arg(long)]
+    name: String,
+    #[arg(long, default_value = "project")]
+    scope: String,
+    #[arg(long = "target-id")]
+    target_id: Option<String>,
+    #[arg(long = "project-dir")]
+    project_dir: Option<String>,
+    #[arg(long = "target-provider", value_enum)]
+    target_provider: BackupProviderArg,
+    #[arg(long = "addressing-style")]
+    addressing_style: Option<String>,
+    #[arg(long)]
+    endpoint: Option<String>,
+    #[arg(long = "bucket-or-root")]
+    bucket_or_root: Option<String>,
+    #[arg(long)]
+    region: Option<String>,
+    #[arg(long)]
+    prefix: Option<String>,
+    #[arg(long = "access-key-or-user")]
+    access_key_or_user: Option<String>,
+    #[arg(long = "secret-key-or-password")]
+    secret_key_or_password: Option<String>,
+    #[arg(long = "encryption-passphrase")]
+    encryption_passphrase: Option<String>,
+    #[arg(long = "schedule-cron")]
+    schedule_cron: Option<String>,
+    #[arg(long = "retention-count")]
+    retention_count: Option<u32>,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    encrypt: bool,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    enabled: bool,
+}
+
+#[derive(Subcommand)]
+enum BackupPlanSub {
+    /// Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`).
+    Upsert(Box<BackupPlanUpsertArgs>),
+    /// List backup plans in workspace (`backup.plan.list`).
+    List {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Execute a backup plan (`backup.plan.run`).
+    Run {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "plan-id")]
+        plan_id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long = "encryption-passphrase")]
+        encryption_passphrase: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitSub {
+    /// Execute Personal or Org Proxy Git operation (`git.repo.operate`).
+    Operate {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long = "repo-id")]
+        repo_id: Option<String>,
+        #[arg(long = "repo-url")]
+        repo_url: Option<String>,
+        #[arg(long = "local-dir")]
+        local_dir: Option<String>,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long = "target-branch")]
+        target_branch: Option<String>,
+        #[arg(long = "pr-id")]
+        pr_id: Option<String>,
+        #[arg(long = "pr-title")]
+        pr_title: Option<String>,
+        #[arg(long = "pr-description")]
+        pr_description: Option<String>,
+        #[arg(long = "worktree-card-id")]
+        worktree_card_id: Option<String>,
+    },
+    /// One-click deploy pinned MIT Gitea container (`git.org_gitea.deploy`).
+    #[command(name = "deploy-gitea")]
+    DeployGitea {
+        #[arg(long = "workspace-id")]
+        workspace_id: String,
+        #[arg(long = "target-host-id")]
+        target_host_id: String,
+        #[arg(long = "container-name")]
+        container_name: Option<String>,
+        #[arg(long)]
+        image: Option<String>,
+        #[arg(long = "http-port")]
+        http_port: Option<u16>,
+        #[arg(long = "ssh-port")]
+        ssh_port: Option<u16>,
+        #[arg(long = "root-url")]
+        root_url: Option<String>,
+        #[arg(long = "admin-username")]
+        admin_username: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgTemplateSub {
+    /// Streaming upload of an org template `.tar.zst` package (`org.template.submit`).
+    Submit {
+        #[arg(long = "workspace-id")]
+        workspace_id: String,
+        #[arg(long = "template-id")]
+        template_id: Option<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long = "resource-kind", default_value = "app_template")]
+        resource_kind: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long = "archive-path")]
+        archive_path: String,
+        #[arg(long = "visibility-mode")]
+        visibility_mode: Option<String>,
+        #[arg(long = "visible-department-id")]
+        visible_department_ids: Vec<String>,
+        #[arg(long = "visible-member-id")]
+        visible_member_ids: Vec<String>,
+    },
+    /// Approve or reject an org template draft (`org.template.review`).
+    Review {
+        #[arg(long = "workspace-id")]
+        workspace_id: String,
+        #[arg(long = "template-id")]
+        template_id: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        approved: bool,
+        #[arg(long = "review-note")]
+        review_note: Option<String>,
+        #[arg(long = "visibility-mode")]
+        visibility_mode: Option<String>,
+        #[arg(long = "visible-department-id")]
+        visible_department_ids: Vec<String>,
+        #[arg(long = "visible-member-id")]
+        visible_member_ids: Vec<String>,
+    },
+    /// Update org template storage backend & max size limit (`org.template.policy.update`).
+    #[command(name = "policy-update")]
+    PolicyUpdate {
+        #[arg(long = "workspace-id")]
+        workspace_id: String,
+        #[arg(long = "max-template-bytes", default_value_t = wpmmcc_protocol::DEFAULT_MAX_ORG_TEMPLATE_BYTES)]
+        max_template_bytes: u64,
+        #[arg(long = "storage-backend", default_value = "org_server_disk")]
+        storage_backend: String,
+        #[arg(long = "s3-bucket")]
+        s3_bucket: Option<String>,
+        #[arg(long = "s3-prefix")]
+        s3_prefix: Option<String>,
     },
 }
 
@@ -4308,6 +4576,227 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 },
             },
         },
+        Commands::Tunnel { action } => match action {
+            TunnelSub::ReverseBind {
+                workspace_id,
+                target_host_id,
+                tunnel_domain,
+                local_target_url,
+                remote_bind_port,
+                container_id,
+                project_id,
+                tunnel_mode,
+                enable_https,
+                enabled,
+            } => CommandRequest::TunnelReverseBind {
+                req: TunnelReverseBindReq {
+                    workspace_id,
+                    target_host_id,
+                    tunnel_domain,
+                    local_target_url,
+                    remote_bind_port,
+                    container_id,
+                    project_id,
+                    tunnel_mode,
+                    enable_https,
+                    enabled,
+                },
+            },
+            TunnelSub::CaddyDeploy {
+                workspace_id,
+                target_host_id,
+                admin_listen_addr,
+                image,
+                domains,
+                upstream_port,
+                enable_https,
+            } => CommandRequest::TunnelCaddyDeploy {
+                req: TunnelCaddyDeployReq {
+                    workspace_id,
+                    target_host_id,
+                    admin_listen_addr,
+                    image,
+                    domains,
+                    upstream_port,
+                    enable_https,
+                },
+            },
+        },
+        Commands::BackupPlan { action } => match action {
+            BackupPlanSub::Upsert(args) => {
+                let BackupPlanUpsertArgs {
+                    plan_id,
+                    workspace_id,
+                    name,
+                    scope,
+                    target_id,
+                    project_dir,
+                    target_provider,
+                    addressing_style,
+                    endpoint,
+                    bucket_or_root,
+                    region,
+                    prefix,
+                    access_key_or_user,
+                    secret_key_or_password,
+                    encryption_passphrase,
+                    schedule_cron,
+                    retention_count,
+                    encrypt,
+                    enabled,
+                } = *args;
+                CommandRequest::BackupPlanUpsert {
+                    req: BackupPlanUpsertReq {
+                        plan_id,
+                        workspace_id,
+                        name,
+                        scope,
+                        target_id,
+                        project_dir,
+                        target_provider: target_provider.into(),
+                        addressing_style,
+                        endpoint,
+                        bucket_or_root,
+                        region,
+                        prefix,
+                        access_key_or_user,
+                        secret_key_or_password,
+                        encryption_passphrase,
+                        schedule_cron,
+                        retention_count,
+                        encrypt,
+                        enabled,
+                    },
+                }
+            }
+            BackupPlanSub::List { workspace_id } => CommandRequest::BackupPlanList { workspace_id },
+            BackupPlanSub::Run {
+                workspace_id,
+                plan_id,
+                note,
+                encryption_passphrase,
+            } => CommandRequest::BackupPlanRun {
+                req: BackupPlanRunReq {
+                    workspace_id,
+                    plan_id,
+                    note,
+                    encryption_passphrase,
+                },
+            },
+        },
+        Commands::Git { action } => match action {
+            GitSub::Operate {
+                workspace_id,
+                action,
+                repo_id,
+                repo_url,
+                local_dir,
+                platform,
+                branch,
+                target_branch,
+                pr_id,
+                pr_title,
+                pr_description,
+                worktree_card_id,
+            } => CommandRequest::GitRepoOperate {
+                req: GitRepoOperateReq {
+                    workspace_id,
+                    action,
+                    repo_id,
+                    repo_url,
+                    local_dir,
+                    platform,
+                    branch,
+                    target_branch,
+                    pr_id,
+                    pr_title,
+                    pr_description,
+                    worktree_card_id,
+                },
+            },
+            GitSub::DeployGitea {
+                workspace_id,
+                target_host_id,
+                container_name,
+                image,
+                http_port,
+                ssh_port,
+                root_url,
+                admin_username,
+            } => CommandRequest::GitOrgGiteaDeploy {
+                req: GitOrgGiteaDeployReq {
+                    workspace_id,
+                    target_host_id,
+                    container_name,
+                    image,
+                    http_port,
+                    ssh_port,
+                    root_url,
+                    admin_username,
+                },
+            },
+        },
+        Commands::OrgTemplate { action } => match action {
+            OrgTemplateSub::Submit {
+                workspace_id,
+                template_id,
+                name,
+                resource_kind,
+                version,
+                summary,
+                archive_path,
+                visibility_mode,
+                visible_department_ids,
+                visible_member_ids,
+            } => CommandRequest::OrgTemplateSubmit {
+                req: OrgTemplateSubmitReq {
+                    workspace_id,
+                    template_id,
+                    name,
+                    resource_kind,
+                    version,
+                    summary,
+                    archive_path,
+                    visibility_mode,
+                    visible_department_ids,
+                    visible_member_ids,
+                },
+            },
+            OrgTemplateSub::Review {
+                workspace_id,
+                template_id,
+                approved,
+                review_note,
+                visibility_mode,
+                visible_department_ids,
+                visible_member_ids,
+            } => CommandRequest::OrgTemplateReview {
+                req: OrgTemplateReviewReq {
+                    workspace_id,
+                    template_id,
+                    approved,
+                    review_note,
+                    visibility_mode,
+                    visible_department_ids,
+                    visible_member_ids,
+                },
+            },
+            OrgTemplateSub::PolicyUpdate {
+                workspace_id,
+                max_template_bytes,
+                storage_backend,
+                s3_bucket,
+                s3_prefix,
+            } => CommandRequest::OrgTemplatePolicyUpdate {
+                workspace_id,
+                policy: OrgTemplatePolicyDto {
+                    max_template_bytes,
+                    storage_backend,
+                    s3_bucket,
+                    s3_prefix,
+                },
+            },
+        },
         Commands::KanbanSummary { workspace_id } => {
             CommandRequest::FadeTaskProjectKanbanSummary { workspace_id }
         }
@@ -7015,6 +7504,78 @@ mod tests {
             build_command_request(byo_up.command).unwrap(),
             CommandRequest::ByoModelConfigUpsert { req }
                 if req.provider_kind == "openai" && req.model == "custom-gpt"
+        ));
+
+        let tun_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "tunnel",
+            "caddy-deploy",
+            "--workspace-id",
+            "personal",
+            "--target-host-id",
+            "local",
+            "--domain",
+            "app.example.com",
+            "--upstream-port",
+            "18080",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(tun_cli.command).unwrap(),
+            CommandRequest::TunnelCaddyDeploy { req }
+                if req.domains == vec!["app.example.com".to_string()] && req.upstream_port == Some(18080)
+        ));
+
+        let bak_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "backup-plan",
+            "upsert",
+            "--name",
+            "nightly-minio",
+            "--target-provider",
+            "minio",
+            "--endpoint",
+            "http://127.0.0.1:9000",
+            "--bucket-or-root",
+            "wpm-bak",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(bak_cli.command).unwrap(),
+            CommandRequest::BackupPlanUpsert { req }
+                if req.target_provider == BackupProviderKind::Minio && req.encrypt
+        ));
+
+        let git_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "git",
+            "deploy-gitea",
+            "--workspace-id",
+            "org_1",
+            "--target-host-id",
+            "srv-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(git_cli.command).unwrap(),
+            CommandRequest::GitOrgGiteaDeploy { req }
+                if req.target_host_id == "srv-1"
+        ));
+
+        let tpl_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "org-template",
+            "policy-update",
+            "--workspace-id",
+            "org_1",
+            "--max-template-bytes",
+            "2147483648",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(tpl_cli.command).unwrap(),
+            CommandRequest::OrgTemplatePolicyUpdate { workspace_id, policy }
+                if workspace_id == "org_1" && policy.max_template_bytes == 2_147_483_648
         ));
     }
 }

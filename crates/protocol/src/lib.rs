@@ -4771,6 +4771,39 @@ pub enum CommandRequest {
     ByoModelConfigUpsert {
         req: ByoModelConfigUpsertReq,
     },
+    // --- Phase 2D Contracts (Tunnel + Caddy, Encrypted S3/WebDAV Backups, Git + Gitea, 2 GiB Org Templates) ---
+    TunnelReverseBind {
+        req: TunnelReverseBindReq,
+    },
+    TunnelCaddyDeploy {
+        req: TunnelCaddyDeployReq,
+    },
+    BackupPlanUpsert {
+        req: BackupPlanUpsertReq,
+    },
+    BackupPlanList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    BackupPlanRun {
+        req: BackupPlanRunReq,
+    },
+    GitRepoOperate {
+        req: GitRepoOperateReq,
+    },
+    GitOrgGiteaDeploy {
+        req: GitOrgGiteaDeployReq,
+    },
+    OrgTemplateSubmit {
+        req: OrgTemplateSubmitReq,
+    },
+    OrgTemplateReview {
+        req: OrgTemplateReviewReq,
+    },
+    OrgTemplatePolicyUpdate {
+        workspace_id: String,
+        policy: OrgTemplatePolicyDto,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -5109,6 +5142,16 @@ const DESC_WORKFLOW_RUN_CANCEL: CommandDescriptor = desc("workflow.run.cancel", 
 const DESC_WORKFLOW_RUNNER_DEPLOY: CommandDescriptor = desc("workflow.runner.deploy", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.workflow_runner_deploy.v2", "wpmmcc.res.workflow_runner_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_BYO_MODEL_CONFIG_LIST: CommandDescriptor = desc("workflow.byo_model.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.byo_model_list.v2", "wpmmcc.res.byo_model_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_BYO_MODEL_CONFIG_UPSERT: CommandDescriptor = desc("workflow.byo_model.upsert", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.byo_model_upsert.v2", "wpmmcc.res.byo_model_config.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TUNNEL_REVERSE_BIND: CommandDescriptor = desc("tunnel.reverse.bind", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.tunnel_reverse_bind.v2", "wpmmcc.res.tunnel_route_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TUNNEL_CADDY_DEPLOY: CommandDescriptor = desc("tunnel.caddy.deploy", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.tunnel_caddy_deploy.v2", "wpmmcc.res.tunnel_caddy_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_BACKUP_PLAN_UPSERT: CommandDescriptor = desc("backup.plan.upsert", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.backup_plan_upsert.v2", "wpmmcc.res.backup_plan.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_BACKUP_PLAN_LIST: CommandDescriptor = desc("backup.plan.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.backup_plan_list.v2", "wpmmcc.res.backup_plan_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_BACKUP_PLAN_RUN: CommandDescriptor = desc("backup.plan.run", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.backup_plan_run.v2", "wpmmcc.res.backup_snapshot.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_GIT_REPO_OPERATE: CommandDescriptor = desc("git.repo.operate", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.git_repo_operate.v2", "wpmmcc.res.git_repo_operate.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_GIT_ORG_GITEA_DEPLOY: CommandDescriptor = desc("git.org_gitea.deploy", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.git_org_gitea_deploy.v2", "wpmmcc.res.git_org_gitea_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_SUBMIT: CommandDescriptor = desc("org.template.submit", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.org_template_submit.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_REVIEW: CommandDescriptor = desc("org.template.review", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.org_template_review.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
+const DESC_ORG_TEMPLATE_POLICY_UPDATE: CommandDescriptor = desc("org.template.policy.update", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.org_template_policy_update.v2", "wpmmcc.res.org_template_policy.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5346,6 +5389,16 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_WORKFLOW_RUNNER_DEPLOY,
     DESC_BYO_MODEL_CONFIG_LIST,
     DESC_BYO_MODEL_CONFIG_UPSERT,
+    DESC_TUNNEL_REVERSE_BIND,
+    DESC_TUNNEL_CADDY_DEPLOY,
+    DESC_BACKUP_PLAN_UPSERT,
+    DESC_BACKUP_PLAN_LIST,
+    DESC_BACKUP_PLAN_RUN,
+    DESC_GIT_REPO_OPERATE,
+    DESC_GIT_ORG_GITEA_DEPLOY,
+    DESC_ORG_TEMPLATE_SUBMIT,
+    DESC_ORG_TEMPLATE_REVIEW,
+    DESC_ORG_TEMPLATE_POLICY_UPDATE,
 ];
 
 impl CommandRequest {
@@ -5588,6 +5641,16 @@ impl CommandRequest {
             Self::WorkflowRunnerDeploy { .. } => &DESC_WORKFLOW_RUNNER_DEPLOY,
             Self::ByoModelConfigList { .. } => &DESC_BYO_MODEL_CONFIG_LIST,
             Self::ByoModelConfigUpsert { .. } => &DESC_BYO_MODEL_CONFIG_UPSERT,
+            Self::TunnelReverseBind { .. } => &DESC_TUNNEL_REVERSE_BIND,
+            Self::TunnelCaddyDeploy { .. } => &DESC_TUNNEL_CADDY_DEPLOY,
+            Self::BackupPlanUpsert { .. } => &DESC_BACKUP_PLAN_UPSERT,
+            Self::BackupPlanList { .. } => &DESC_BACKUP_PLAN_LIST,
+            Self::BackupPlanRun { .. } => &DESC_BACKUP_PLAN_RUN,
+            Self::GitRepoOperate { .. } => &DESC_GIT_REPO_OPERATE,
+            Self::GitOrgGiteaDeploy { .. } => &DESC_GIT_ORG_GITEA_DEPLOY,
+            Self::OrgTemplateSubmit { .. } => &DESC_ORG_TEMPLATE_SUBMIT,
+            Self::OrgTemplateReview { .. } => &DESC_ORG_TEMPLATE_REVIEW,
+            Self::OrgTemplatePolicyUpdate { .. } => &DESC_ORG_TEMPLATE_POLICY_UPDATE,
         }
     }
 
@@ -5688,7 +5751,8 @@ impl CommandRequest {
             | Self::WorkflowGet { .. }
             | Self::WorkflowInspect { .. }
             | Self::WorkflowRunStatus { .. }
-            | Self::ByoModelConfigList { .. } => PermissionLevel::L0Read,
+            | Self::ByoModelConfigList { .. }
+            | Self::BackupPlanList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -5713,6 +5777,19 @@ impl CommandRequest {
             }
             Self::WorkflowRunnerDeploy { req }
                 if req.target_host_id.trim() != "local" =>
+            {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::TunnelReverseBind { req }
+                if req.target_host_id.trim() != "local" =>
+            {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::GitRepoOperate { req }
+                if matches!(
+                    req.action.trim().to_ascii_lowercase().as_str(),
+                    "pr_merge" | "merge_approve" | "approve_merge"
+                ) =>
             {
                 PermissionLevel::L3HumanOnly
             }
@@ -5775,7 +5852,9 @@ impl CommandRequest {
             | Self::SimulationModeSet { .. }
             | Self::WorkflowSave { .. }
             | Self::WorkflowRunCancel { .. }
-            | Self::ByoModelConfigUpsert { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::ByoModelConfigUpsert { .. }
+            | Self::BackupPlanUpsert { .. }
+            | Self::OrgTemplateSubmit { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -5823,7 +5902,10 @@ impl CommandRequest {
             | Self::DataConnectionGrant { .. }
             | Self::DataConnectionInvoke { .. }
             | Self::WorkflowTrigger { .. }
-            | Self::WorkflowRunnerDeploy { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::WorkflowRunnerDeploy { .. }
+            | Self::TunnelReverseBind { .. }
+            | Self::BackupPlanRun { .. }
+            | Self::GitRepoOperate { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -5877,7 +5959,11 @@ impl CommandRequest {
             | Self::SkillUninstall { .. }
             | Self::VaultSetMasterPassword { .. }
             | Self::DeployContinuationConfirmApp { .. }
-            | Self::WorkflowDelete { .. } => PermissionLevel::L3HumanOnly,
+            | Self::WorkflowDelete { .. }
+            | Self::TunnelCaddyDeploy { .. }
+            | Self::GitOrgGiteaDeploy { .. }
+            | Self::OrgTemplateReview { .. }
+            | Self::OrgTemplatePolicyUpdate { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -6299,7 +6385,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 234);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 244);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7366,6 +7452,120 @@ mod tests {
                     workspace_id: None,
                 },
             },
+            CommandRequest::TunnelReverseBind {
+                req: TunnelReverseBindReq {
+                    workspace_id: "personal".into(),
+                    target_host_id: "local".into(),
+                    tunnel_domain: "app.example.com".into(),
+                    local_target_url: "http://127.0.0.1:3000".into(),
+                    remote_bind_port: None,
+                    container_id: None,
+                    project_id: None,
+                    tunnel_mode: Some("cf_tunnel".into()),
+                    enable_https: true,
+                    enabled: true,
+                },
+            },
+            CommandRequest::TunnelCaddyDeploy {
+                req: TunnelCaddyDeployReq {
+                    workspace_id: "personal".into(),
+                    target_host_id: "srv_1".into(),
+                    admin_listen_addr: Some("127.0.0.1:2019".into()),
+                    image: None,
+                    domains: vec!["app.example.com".into()],
+                    upstream_port: Some(8080),
+                    enable_https: true,
+                },
+            },
+            CommandRequest::BackupPlanUpsert {
+                req: BackupPlanUpsertReq {
+                    plan_id: None,
+                    workspace_id: "personal".into(),
+                    name: "Nightly".into(),
+                    scope: "project".into(),
+                    target_id: None,
+                    project_dir: Some("/tmp/proj".into()),
+                    target_provider: BackupProviderKind::S3,
+                    addressing_style: Some("path_style".into()),
+                    endpoint: Some("https://s3.example.invalid".into()),
+                    bucket_or_root: Some("bak".into()),
+                    region: Some("us-east-1".into()),
+                    prefix: None,
+                    access_key_or_user: None,
+                    secret_key_or_password: None,
+                    encryption_passphrase: None,
+                    schedule_cron: Some("0 3 * * *".into()),
+                    retention_count: Some(7),
+                    encrypt: true,
+                    enabled: true,
+                },
+            },
+            CommandRequest::BackupPlanList { workspace_id: None },
+            CommandRequest::BackupPlanRun {
+                req: BackupPlanRunReq {
+                    workspace_id: "personal".into(),
+                    plan_id: "plan_1".into(),
+                    note: None,
+                    encryption_passphrase: None,
+                },
+            },
+            CommandRequest::GitRepoOperate {
+                req: GitRepoOperateReq {
+                    workspace_id: "personal".into(),
+                    action: "clone".into(),
+                    repo_id: None,
+                    repo_url: Some("https://github.com/example/repo.git".into()),
+                    local_dir: None,
+                    platform: Some("github".into()),
+                    branch: Some("main".into()),
+                    target_branch: None,
+                    pr_id: None,
+                    pr_title: None,
+                    pr_description: None,
+                    worktree_card_id: None,
+                },
+            },
+            CommandRequest::GitOrgGiteaDeploy {
+                req: GitOrgGiteaDeployReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    target_host_id: "srv_1".into(),
+                    container_name: None,
+                    image: None,
+                    http_port: Some(3000),
+                    ssh_port: Some(2222),
+                    root_url: None,
+                    admin_username: None,
+                },
+            },
+            CommandRequest::OrgTemplateSubmit {
+                req: OrgTemplateSubmitReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    template_id: None,
+                    name: "Org Starter".into(),
+                    resource_kind: "app_template".into(),
+                    version: "1.0.0".into(),
+                    summary: "Internal".into(),
+                    archive_path: "/tmp/starter.tplpkg".into(),
+                    visibility_mode: Some("all_members".into()),
+                    visible_department_ids: vec![],
+                    visible_member_ids: vec![],
+                },
+            },
+            CommandRequest::OrgTemplateReview {
+                req: OrgTemplateReviewReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    template_id: "otpl_1".into(),
+                    approved: true,
+                    review_note: None,
+                    visibility_mode: Some("departments".into()),
+                    visible_department_ids: vec!["dept_rd".into()],
+                    visible_member_ids: vec![],
+                },
+            },
+            CommandRequest::OrgTemplatePolicyUpdate {
+                workspace_id: "org_ws_1_1".into(),
+                policy: OrgTemplatePolicyDto::default(),
+            },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -8193,5 +8393,178 @@ mod tests {
         let byo_round: ByoModelProviderConfig =
             serde_json::from_str(&serde_json::to_string(&byo).unwrap()).unwrap();
         assert_eq!(byo, byo_round);
+    }
+
+    #[test]
+    fn phase2d_contract_freeze_and_v1_license_signature_preservation() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
+        assert_eq!(WPMBAK1_MAGIC, b"WPMBAK1");
+        assert_eq!(DEFAULT_MAX_ORG_TEMPLATE_BYTES, 2_147_483_648);
+
+        // Keep 20 L0-L2 MCP tools and strictly 0 L3 MCP tools
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 20);
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0
+        );
+
+        // All 10 Phase 2D commands have mcp_tool_name: None and expected surfaces/levels
+        for cmd_id in [
+            "tunnel.reverse.bind",
+            "tunnel.caddy.deploy",
+            "backup.plan.upsert",
+            "backup.plan.list",
+            "backup.plan.run",
+            "git.repo.operate",
+            "git.org_gitea.deploy",
+            "org.template.submit",
+            "org.template.review",
+            "org.template.policy.update",
+        ] {
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == cmd_id)
+                .unwrap_or_else(|| panic!("missing 2D descriptor {cmd_id}"));
+            assert!(desc.mcp_tool_name.is_none(), "{cmd_id} must NOT expose MCP");
+            assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+        }
+
+        // UI-only enforcement on org.template.review & org.template.policy.update
+        for ui_only_id in ["org.template.review", "org.template.policy.update"] {
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == ui_only_id)
+                .unwrap();
+            assert_eq!(desc.permission, PermissionLevel::L3HumanOnly);
+            assert_eq!(desc.supported_surfaces, SURFACES_UI_ONLY);
+        }
+
+        // TunnelReverseBind: local -> L2ControlledEnv, remote -> L3HumanOnly
+        let tunnel_local = CommandRequest::TunnelReverseBind {
+            req: TunnelReverseBindReq {
+                workspace_id: "personal".into(),
+                target_host_id: "local".into(),
+                tunnel_domain: "app.example.com".into(),
+                local_target_url: "http://127.0.0.1:3000".into(),
+                remote_bind_port: None,
+                container_id: None,
+                project_id: None,
+                tunnel_mode: Some("cf_tunnel".into()),
+                enable_https: true,
+                enabled: true,
+            },
+        };
+        assert_eq!(tunnel_local.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(!tunnel_local.is_mcp_exposed());
+
+        let tunnel_remote = CommandRequest::TunnelReverseBind {
+            req: TunnelReverseBindReq {
+                workspace_id: "personal".into(),
+                target_host_id: "srv_s5".into(),
+                tunnel_domain: "app.example.com".into(),
+                local_target_url: "http://127.0.0.1:3000".into(),
+                remote_bind_port: Some(19001),
+                container_id: None,
+                project_id: None,
+                tunnel_mode: Some("ssh_reverse_caddy".into()),
+                enable_https: true,
+                enabled: true,
+            },
+        };
+        assert_eq!(tunnel_remote.permission_level(), PermissionLevel::L3HumanOnly);
+        assert!(!tunnel_remote.is_mcp_exposed());
+
+        // GitRepoOperate: clone -> L2ControlledEnv, pr_merge / merge_approve -> L3HumanOnly
+        let git_clone = CommandRequest::GitRepoOperate {
+            req: GitRepoOperateReq {
+                workspace_id: "personal".into(),
+                action: "clone".into(),
+                repo_id: None,
+                repo_url: Some("https://gitea.example.com/org/app.git".into()),
+                local_dir: None,
+                platform: Some("gitea".into()),
+                branch: Some("main".into()),
+                target_branch: None,
+                pr_id: None,
+                pr_title: None,
+                pr_description: None,
+                worktree_card_id: None,
+            },
+        };
+        assert_eq!(git_clone.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(!git_clone.is_mcp_exposed());
+
+        for merge_action in ["pr_merge", "merge_approve", "approve_merge"] {
+            let git_merge = CommandRequest::GitRepoOperate {
+                req: GitRepoOperateReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    action: merge_action.into(),
+                    repo_id: Some("repo_1".into()),
+                    repo_url: None,
+                    local_dir: None,
+                    platform: Some("org_gitea".into()),
+                    branch: Some("feat/1".into()),
+                    target_branch: Some("main".into()),
+                    pr_id: Some("mr_1".into()),
+                    pr_title: None,
+                    pr_description: None,
+                    worktree_card_id: None,
+                },
+            };
+            assert_eq!(git_merge.permission_level(), PermissionLevel::L3HumanOnly);
+            assert!(!git_merge.is_mcp_exposed());
+        }
+
+        // OrgInstanceLicensePayload v1 byte-for-byte signature preservation + v2 seat_limit roundtrip
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let v1_bytes = br#"{"schema_version":1,"license_id":"lic_1","order_id":"ord_1","org_instance_id":"inst_1","organization_id":"org_1","plan_sku":"org_instance_annual","buyer_grants_org_admin":false,"issued_at":"2026-12-01T00:00:00Z","expires_at":"2027-12-01T00:00:00Z"}"#;
+        let v1_sig = B64.encode(kp.sign(v1_bytes).as_ref());
+        let v1_payload: OrgInstanceLicensePayload = serde_json::from_slice(v1_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&v1_payload).unwrap(), v1_bytes);
+        let signed_v1 = SignedOrgInstanceLicense {
+            payload: v1_payload,
+            issuer_public_key_b64: B64.encode(kp.public_key().as_ref()),
+            signature_b64: v1_sig,
+        };
+        assert!(signed_v1.verify_signature(None).is_ok());
+
+        let v2_payload = OrgInstanceLicensePayload {
+            schema_version: 2,
+            license_id: "lic_2".into(),
+            order_id: "ord_2".into(),
+            org_instance_id: "inst_2".into(),
+            organization_id: None,
+            plan_sku: "org_instance_annual".into(),
+            buyer_grants_org_admin: false,
+            issued_at: "2026-12-19T00:00:00Z".into(),
+            expires_at: "2027-12-19T00:00:00Z".into(),
+            seat_limit: Some(50),
+            included_features: ORG_LICENSE_V2_INCLUDED_FEATURES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let signed_v2 = SignedOrgInstanceLicense::sign_with_keypair(v2_payload, &kp).unwrap();
+        let v2_round: SignedOrgInstanceLicense =
+            serde_json::from_str(&serde_json::to_string(&signed_v2).unwrap()).unwrap();
+        assert_eq!(v2_round.payload.seat_limit, Some(50));
+        assert_eq!(
+            v2_round.payload.included_features,
+            vec!["mcp_gateway", "bastion", "workflow", "git_governance", "org_templates"]
+        );
+        assert!(v2_round.verify_signature(None).is_ok());
     }
 }

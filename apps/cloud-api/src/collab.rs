@@ -22,7 +22,7 @@ use crate::{
         MAX_INVITATIONS_PER_INVITER_PER_HOUR, MAX_MEMBERS_PER_SHARED_PROJECT,
         MAX_PENDING_INVITATIONS_PER_INVITEE, MAX_PENDING_INVITATIONS_PER_PROJECT,
         MAX_RELAY_BPS, MAX_RELAY_RESERVATION_BYTES, MAX_SHARED_PROJECTS_PER_ORG,
-        MAX_SHARED_PROJECTS_PER_USER, count_user_shared_projects, is_user_active_paid_member,
+        MAX_SHARED_PROJECTS_PER_USER, count_user_shared_projects,
     },
     orgs::{assert_org_member_sqlite, org_project_quota_ok},
     security::check_and_record_window_sqlite,
@@ -208,11 +208,6 @@ pub async fn create_shared_project(
         }
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
-        if !is_user_active_paid_member(&conn, &authed.user_id)? {
-            return Err(CloudError::ForbiddenQuota(
-                "共享项目协同为付费席位权益（$15/年/人）".to_string(),
-            ));
-        }
         if let Some(ref oid) = org_id {
             assert_org_member_sqlite(&conn, oid, &authed.user_id)?;
             org_project_quota_ok(&conn, oid)?;
@@ -554,7 +549,7 @@ pub async fn create_invitation(
         let (seat_limit, _) = crate::modular_billing::get_project_entitlements_sqlite(&tx, &proj_id)?;
         if cur_members >= seat_limit {
             return Err(CloudError::ForbiddenQuota(format!(
-                "当前共享项目已达已购席位上限 ({seat_limit} 名成员)，请前往官网计费中心增购项目成员席位"
+                "当前共享项目已达成员上限 ({seat_limit} 名成员)"
             )));
         }
 
@@ -589,12 +584,9 @@ pub async fn create_invitation(
             .optional()?;
 
         let mut created = false;
-        let is_modular_proj =
-            crate::modular_billing::has_modular_project_entitlement_sqlite(&tx, &proj_id)?;
         if let Some((target_uid, target_email, target_status)) = target_row
             && target_status == "active"
             && target_uid != owner_id
-            && (is_modular_proj || is_user_active_paid_member(&tx, &target_uid)?)
         {
             let already_member: bool = tx
                 .query_row(
@@ -934,13 +926,6 @@ async fn accept_invitation_inner(
         }
         return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
     }
-    let is_modular_proj =
-        crate::modular_billing::has_modular_project_entitlement_sqlite(&tx, &proj_id)?;
-    if !is_modular_proj && !is_user_active_paid_member(&tx, user_id)? {
-        return Err(CloudError::ForbiddenQuota(
-            "接受协作邀请须由项目开通按需成员席位或持有有效付费资格".to_string(),
-        ));
-    }
 
     let already_member: bool = tx
         .query_row(
@@ -963,7 +948,7 @@ async fn accept_invitation_inner(
         crate::modular_billing::get_project_entitlements_sqlite(&tx, &proj_id)?;
     if cur_members >= seat_limit {
         return Err(CloudError::ForbiddenQuota(format!(
-            "当前共享项目已达已购席位上限 ({seat_limit} 名成员)，请前往官网计费中心增购项目席位"
+            "当前共享项目已达成员上限 ({seat_limit} 名成员)"
         )));
     }
 
@@ -1254,11 +1239,6 @@ pub async fn transfer_ownership(
         if !is_active_member {
             return Err(CloudError::NotFound("目标成员不在该共享项目中".to_string()));
         }
-        if !is_user_active_paid_member(&tx, new_owner_uid)? {
-            return Err(CloudError::ForbiddenQuota(
-                "新项目所有者须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
 
         tx.execute(
             "UPDATE shared_projects SET owner_user_id = ?2, key_epoch = key_epoch + 1 WHERE id = ?1",
@@ -1481,15 +1461,6 @@ pub async fn issue_relay_ticket(
         )?;
         if has_grants > 0 {
             crate::billing::recompute_sqlite_membership_from_grants(&tx, &authed.user_id, now)?;
-        }
-        let has_mod_traffic =
-            crate::modular_billing::has_modular_traffic_topup_sqlite(&tx, &authed.user_id)?;
-        let has_mod_proj =
-            crate::modular_billing::has_modular_project_entitlement_sqlite(&tx, &proj_id)?;
-        if !is_user_active_paid_member(&tx, &authed.user_id)? && !has_mod_traffic && !has_mod_proj {
-            return Err(CloudError::ForbiddenQuota(
-                "签发官方中转 RelayTicket 须先充值跨设备流量（1 GB 起充）或加入按需项目席位".to_string(),
-            ));
         }
         ensure_project_member(&tx, &proj_id, &authed.user_id)?;
 

@@ -6,6 +6,7 @@
 //! and strict log/config secret redaction.
 
 pub mod broker;
+pub mod caddy;
 pub mod config;
 pub mod drivers;
 pub mod error;
@@ -13,6 +14,7 @@ pub mod image_pull;
 pub mod ssh;
 pub mod supervisors;
 pub mod topology;
+pub mod tunnel;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

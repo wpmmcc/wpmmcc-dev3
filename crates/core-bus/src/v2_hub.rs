@@ -110,7 +110,7 @@ fn io_err(msg: impl Into<String>) -> CommandError {
     }
 }
 
-fn read_json_vec<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, CommandError> {
+pub(crate) fn read_json_vec<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, CommandError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -614,7 +614,7 @@ impl CommandBus {
         }
     }
 
-    fn resolve_remote_container_target(
+    pub(crate) fn resolve_remote_container_target(
         &self,
         servers_file: &Path,
         server_id: &str,
@@ -2480,6 +2480,13 @@ impl CommandBus {
                 | CommandRequest::MockServicesControl { .. }
                 | CommandRequest::IntegrationVerify { .. }
                 | CommandRequest::BackupRestore { .. }
+                | CommandRequest::TunnelReverseBind { .. }
+                | CommandRequest::TunnelCaddyDeploy { .. }
+                | CommandRequest::BackupPlanUpsert { .. }
+                | CommandRequest::BackupPlanList { .. }
+                | CommandRequest::BackupPlanRun { .. }
+                | CommandRequest::GitRepoOperate { .. }
+                | CommandRequest::GitOrgGiteaDeploy { .. }
         )
     }
 
@@ -4105,6 +4112,10 @@ impl CommandBus {
                         None,
                     )?;
                 }
+                let active_ws_id = self
+                    .load_fade_registry()
+                    .map(|r| r.active_workspace_id)
+                    .unwrap_or_else(|_| PERSONAL_WORKSPACE_ID.to_string());
 
                 let backups_dir = self.membership_backups_dir();
                 fs::create_dir_all(&backups_dir)
@@ -4145,6 +4156,19 @@ impl CommandBus {
                     enc.finish()
                         .map_err(|e| io_err(format!("完成备份压缩失败: {e}")))?;
                 }
+                let compressed = if let Some(pass) = self
+                    .effective_secrets()
+                    .get_integration_secret(&active_ws_id, "backup_passphrase")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var("WPMMCC_BACKUP_PASSPHRASE").ok().filter(|s| !s.is_empty()))
+                {
+                    let (enc, _meta) = crate::backup_crypto::encrypt_wpmbak1_passphrase(&compressed, &pass)?;
+                    enc
+                } else {
+                    compressed
+                };
                 let sha256 = sha256_hex_bytes(&compressed);
                 atomic_write_bytes(&archive_file, &compressed)
                     .map_err(|e| io_err(format!("写入备份快照失败: {e}")))?;
@@ -4349,15 +4373,40 @@ impl CommandBus {
                 target_dir,
                 prefer_remote_download,
             } => {
-                let report = self
-                    .handle_backup_restore(
+                let (report, encryption_format, decrypted) = self
+                    .restore_backup_phase2d_aware(
                         project_dir,
                         backup_id,
                         target_dir.as_deref(),
                         prefer_remote_download.unwrap_or(true),
                     )
                     .await?;
-                Ok(json!({ "report": report }))
+                Ok(json!({
+                    "report": report,
+                    "encryption_format": encryption_format,
+                    "decrypted": decrypted,
+                }))
+            }
+            CommandRequest::TunnelReverseBind { req } => {
+                self.handle_tunnel_reverse_bind(caller, req).await
+            }
+            CommandRequest::TunnelCaddyDeploy { req } => {
+                self.handle_tunnel_caddy_deploy(caller, req).await
+            }
+            CommandRequest::BackupPlanUpsert { req } => {
+                self.handle_backup_plan_upsert(caller, req).await
+            }
+            CommandRequest::BackupPlanList { workspace_id } => {
+                self.handle_backup_plan_list(caller, workspace_id.as_deref())
+            }
+            CommandRequest::BackupPlanRun { req } => {
+                self.handle_backup_plan_run(caller, project_dir, req).await
+            }
+            CommandRequest::GitRepoOperate { req } => {
+                self.handle_git_repo_operate(caller, req).await
+            }
+            CommandRequest::GitOrgGiteaDeploy { req } => {
+                self.handle_git_org_gitea_deploy(caller, req).await
             }
             _ => Err(bad_req("未知的 v2 指令")),
         }

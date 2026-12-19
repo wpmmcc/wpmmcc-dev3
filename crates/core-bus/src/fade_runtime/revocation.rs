@@ -788,10 +788,13 @@ const MANAGED_V2_STATE_FILES: &[&str] = &[
     "agent-configs.json",
     "servers.json",
     "tunnel-routes.json",
+    "tunnel-routes-2d.json",
     "integrations-vault.json",
     "ade-assignments.json",
     "template-install-tasks.json",
     "backups-ledger.json",
+    "backup-plans.json",
+    "backup-crypto-meta.json",
     "mock-services-state.json",
 ];
 
@@ -1927,7 +1930,7 @@ impl CommandBus {
         failed
     }
 
-    pub(super) async fn apply_five_step_revocation(
+    pub(crate) async fn apply_five_step_revocation(
         &self,
         reg: &mut PersistedFadeRegistry,
         mut order: FadeRevocationOrder,
@@ -1976,6 +1979,8 @@ impl CommandBus {
             for dir in [&parent, &root] {
                 directory(dir).map_err(|_| fade_err(ErrorCode::InternalError, "工作区目录异常，清理保持锁定", ""))?;
             }
+            // Immediately close active SSH reverse tunnels and purge Caddy routes for this workspace (Decision #15).
+            self.teardown_workspace_tunnels(&id).await;
             let mut store = self.load_workspace_partition(&id)?;
             let key = reg.org_pubkeys.get(&id).cloned();
             let mut failed = if scope_valid(&store, &order, &reg.device_id) {

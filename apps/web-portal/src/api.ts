@@ -10,10 +10,13 @@ export type ProjectPermissionId =
   | "deploy"
   | "project_template";
 export type BillingSku =
-  | "project_modular"
+  | "org_instance_annual"
+  | "org_seat_addon"
   | "traffic_topup"
-  | "membership_annual_15usd"
+  | "traffic_topup_gb"
   | "relay_topup_1tb_3usd"
+  | "project_modular"
+  | "membership_annual_15usd"
   | (string & {});
 export type BillingCurrency = "USD" | "CNY" | (string & {});
 export type BillingOrderStatus =
@@ -1912,12 +1915,23 @@ export async function updateSharedProjectMemberPermissions(
 }
 
 
-// FADE (F08-01 ~ F08-05): Per-Instance Organization Server Licensing & Release Distribution
+// FADE (F08-01 ~ F08-05) + Phase 2D (Decision #21): Instance License + Account Seats
+export const ORG_LICENSE_V2_FEATURE_LABELS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "mcp_gateway", label: "组织 MCP 网关" },
+  { id: "bastion", label: "堡垒机代理" },
+  { id: "workflow", label: "工作流引擎" },
+  { id: "git_governance", label: "Git 权限治理" },
+  { id: "org_templates", label: "组织模板库" },
+];
+
 export interface FadeOrgInstanceCheckoutResp {
   ok: boolean;
   order_id: string;
   org_instance_id: string;
   sku: string;
+  seat_count?: number | null;
+  current_seat_limit?: number | null;
+  projected_seat_limit?: number | null;
   amount_cents: number;
   currency: BillingCurrency;
   provider: string;
@@ -1929,7 +1943,11 @@ export interface FadeOrgInstanceSettleResp {
   idempotent_duplicate: boolean;
   license_id: string;
   org_instance_id: string;
+  event_kind?: string;
   renewed_count: number;
+  added_seats?: number | null;
+  seat_limit?: number | null;
+  included_features?: string[];
   expires_at?: string;
   signed_license: Record<string, unknown>;
   org_member_created: boolean;
@@ -1943,6 +1961,8 @@ export interface FadeOrgInstanceRecord {
   activated_at?: string | null;
   expires_at: string;
   renewed_count: number;
+  seat_limit?: number | null;
+  included_features?: string[];
   buyer_has_org_login: boolean;
   signed_license: Record<string, unknown> | null;
 }
@@ -1963,17 +1983,48 @@ export async function checkoutFadeOrgInstance(
   apiBase: string,
   token: string,
   orgInstanceId: string,
-  provider: PaymentProvider = "sandbox"
+  provider: PaymentProvider = "sandbox",
+  seatCount?: number
 ): Promise<FadeOrgInstanceCheckoutResp> {
+  const payload: Record<string, unknown> = {
+    org_instance_id: orgInstanceId,
+    sku: "org_instance_annual",
+    provider,
+  };
+  if (typeof seatCount === "number" && Number.isFinite(seatCount) && seatCount >= 1) {
+    payload.seat_count = Math.floor(seatCount);
+  }
   return apiRequest<FadeOrgInstanceCheckoutResp>(
     apiBase,
     "/v1/fade/org-instances/checkout",
     token,
     {
       method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function checkoutFadeOrgInstanceSeats(
+  apiBase: string,
+  token: string,
+  orgInstanceId: string,
+  seatCount: number,
+  provider: PaymentProvider = "sandbox"
+): Promise<FadeOrgInstanceCheckoutResp> {
+  if (!Number.isFinite(seatCount) || seatCount < 1) {
+    throw new Error("增购组织账号席位数至少为 1");
+  }
+  return apiRequest<FadeOrgInstanceCheckoutResp>(
+    apiBase,
+    "/v1/fade/org-instances/seats/checkout",
+    token,
+    {
+      method: "POST",
       body: JSON.stringify({
         org_instance_id: orgInstanceId,
-        sku: "org_instance_annual",
+        seat_count: Math.floor(seatCount),
+        sku: "org_seat_addon",
         provider,
       }),
     }
@@ -2046,7 +2097,8 @@ export type ReconciledOrder = Pick<BillingOrderItem,
 
 export function billingOrderGroup(sku: string) {
   switch (sku.split(":", 1)[0]) {
-    case "org_instance_annual": return "instances";
+    case "org_instance_annual":
+    case "org_seat_addon": return "instances";
     case "traffic_topup":
     case "traffic_topup_gb":
     case "relay_topup_1tb_3usd": return "traffic";

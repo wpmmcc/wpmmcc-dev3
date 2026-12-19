@@ -123,8 +123,8 @@ async fn mock_upstream_mcp_rpc(
 }
 
 #[test]
-fn frozen_v2_sqlite_fixture_migrates_atomically_to_v3_and_fails_closed_on_v4() {
-    assert_eq!(CURRENT_ORG_DB_USER_VERSION, 3);
+fn frozen_v2_sqlite_fixture_migrates_atomically_to_v4_and_fails_closed_on_v5() {
+    assert_eq!(CURRENT_ORG_DB_USER_VERSION, 4);
     let dir = TempDirGuard::new("org_v2_fixture");
     let db_path = dir.0.join("org-server.sqlite");
 
@@ -212,7 +212,7 @@ fn frozen_v2_sqlite_fixture_migrates_atomically_to_v3_and_fails_closed_on_v4() {
     {
         let conn = migrated.conn.lock().unwrap();
         let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(uv, 3);
+        assert_eq!(uv, 4);
         let dept_name: String = conn
             .query_row(
                 "SELECT name FROM org_departments WHERE department_id = 'dept_v2'",
@@ -232,19 +232,19 @@ fn frozen_v2_sqlite_fixture_migrates_atomically_to_v3_and_fails_closed_on_v4() {
     }
     drop(migrated);
 
-    // Idempotent reopen at v3, then test fail-closed on v4
+    // Idempotent reopen at v4, then test fail-closed on v5
     let reopened = OrgServerState::open(&dir.0, Some("oinst_v2")).unwrap();
     {
         let conn = reopened.conn.lock().unwrap();
-        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
     }
     drop(reopened);
 
     let err = match OrgServerState::open(&dir.0, Some("oinst_v2")) {
-        Ok(_) => panic!("user_version=4 must fail closed"),
+        Ok(_) => panic!("user_version=5 must fail closed"),
         Err(e) => e,
     };
-    assert!(err.contains("user_version=4"), "unexpected error: {err}");
+    assert!(err.contains("user_version=5"), "unexpected error: {err}");
 }
 
 #[tokio::test]
@@ -264,6 +264,8 @@ async fn org_mcp_gateway_crud_readonly_enforcement_scrubbing_and_revocation() {
             buyer_grants_org_admin: false,
             issued_at: "2026-12-01T00:00:00Z".into(),
             expires_at: "2028-01-01T00:00:00Z".into(),
+            seat_limit: None,
+            included_features: vec![],
         },
         &cloud_kp,
     )

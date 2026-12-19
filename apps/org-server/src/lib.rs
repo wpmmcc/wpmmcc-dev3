@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{delete, get, post, put},
@@ -39,10 +39,13 @@ use wpmmcc_protocol::{
 };
 
 const PBKDF2_ITERS: NonZeroU32 = NonZeroU32::new(60_000).unwrap();
-pub const CURRENT_ORG_DB_USER_VERSION: i64 = 3;
+pub const CURRENT_ORG_DB_USER_VERSION: i64 = 4;
+mod backup_escrow;
 mod bastion;
+mod git_proxy;
 mod handoff;
 mod mcp_gateway;
+mod org_templates_stream;
 mod refund_sync;
 mod snapshot;
 mod vault;
@@ -78,7 +81,7 @@ pub(crate) fn err_json(status: StatusCode, code: &str, msg: impl Into<String>) -
     )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut out = String::with_capacity(64);
     for b in digest.as_ref() {
@@ -88,7 +91,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_context_hex(ctx: ring::digest::Context) -> String {
+pub(crate) fn sha256_context_hex(ctx: ring::digest::Context) -> String {
     let digest = ctx.finish();
     let mut out = String::with_capacity(64);
     for b in digest.as_ref() {
@@ -368,6 +371,190 @@ impl OrgServerState {
                 .map_err(|e| format!("failed to commit org db v2->v3 migration: {e}"))?;
         }
 
+        if user_version < 4 {
+            // Sequential atomic migration v3 -> v4 (CF grants, Backup Escrow, Org Git Proxy, 2 GiB Streaming Templates, Seat Limit)
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed to start v3->v4 migration tx: {e}"))?;
+
+            fn ensure_column(
+                tx: &rusqlite::Transaction<'_>,
+                table: &str,
+                col: &str,
+                col_def: &str,
+            ) -> Result<(), String> {
+                let mut stmt = tx
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .map_err(|e| format!("failed to inspect {table}: {e}"))?;
+                let exists = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| format!("failed to read columns of {table}: {e}"))?
+                    .filter_map(Result::ok)
+                    .any(|name| name == col);
+                drop(stmt);
+                if !exists {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {col_def};"))
+                        .map_err(|e| format!("failed to add column {table}.{col}: {e}"))?;
+                }
+                Ok(())
+            }
+
+            ensure_column(&tx, "org_singleton", "max_template_bytes", "INTEGER NOT NULL DEFAULT 2147483648")?;
+            ensure_column(&tx, "org_singleton", "seat_limit", "INTEGER")?;
+            ensure_column(&tx, "org_singleton", "storage_backend", "TEXT NOT NULL DEFAULT 'org_server'")?;
+            ensure_column(&tx, "org_singleton", "s3_bucket", "TEXT")?;
+            ensure_column(&tx, "org_singleton", "s3_prefix", "TEXT")?;
+
+            ensure_column(&tx, "org_templates", "review_status", "TEXT NOT NULL DEFAULT 'pending_review'")?;
+            ensure_column(&tx, "org_templates", "visible_department_ids_json", "TEXT NOT NULL DEFAULT '[]'")?;
+            ensure_column(&tx, "org_templates", "visible_member_ids_json", "TEXT NOT NULL DEFAULT '[]'")?;
+            ensure_column(&tx, "org_templates", "archive_sha256", "TEXT")?;
+            ensure_column(&tx, "org_templates", "size_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&tx, "org_templates", "storage_backend", "TEXT NOT NULL DEFAULT 'org_server'")?;
+            ensure_column(&tx, "org_templates", "storage_location", "TEXT")?;
+            ensure_column(&tx, "org_templates", "signature_b64", "TEXT")?;
+            ensure_column(&tx, "org_templates", "signer_public_key_b64", "TEXT")?;
+            ensure_column(&tx, "org_templates", "summary", "TEXT NOT NULL DEFAULT ''")?;
+            ensure_column(&tx, "org_templates", "review_note", "TEXT")?;
+
+            tx.execute_batch(
+                "UPDATE org_templates SET review_status = 'approved' WHERE approved_internal = 1 AND review_status = 'pending_review';
+
+                 CREATE TABLE IF NOT EXISTS org_cf_grants (
+                     grant_id TEXT PRIMARY KEY,
+                     subject_type TEXT NOT NULL CHECK (subject_type IN ('member', 'department')),
+                     subject_id TEXT NOT NULL,
+                     zone_domain TEXT NOT NULL,
+                     allowed_subdomains_json TEXT NOT NULL,
+                     vault_secret_id TEXT,
+                     tunnel_name TEXT,
+                     revoked_at TEXT,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_cf_grants_subject
+                     ON org_cf_grants(subject_type, subject_id);
+
+                 CREATE TABLE IF NOT EXISTS org_cf_routes (
+                     route_id TEXT PRIMARY KEY,
+                     grant_id TEXT NOT NULL,
+                     member_id TEXT NOT NULL,
+                     hostname TEXT NOT NULL,
+                     target_url TEXT NOT NULL,
+                     tunnel_id TEXT,
+                     status TEXT NOT NULL,
+                     revoked_at TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS org_tunnel_routes (
+                     route_id TEXT PRIMARY KEY,
+                     host_id TEXT NOT NULL,
+                     member_id TEXT NOT NULL,
+                     tunnel_domain TEXT NOT NULL,
+                     remote_bind_port INTEGER NOT NULL,
+                     local_target_url TEXT NOT NULL,
+                     enable_https INTEGER NOT NULL DEFAULT 1,
+                     status TEXT NOT NULL,
+                     revoked_at TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS org_backup_ledger (
+                     backup_id TEXT PRIMARY KEY,
+                     workspace_id TEXT NOT NULL,
+                     owner_org_id TEXT NOT NULL,
+                     created_by_member_id TEXT NOT NULL,
+                     scope TEXT NOT NULL,
+                     target_id TEXT,
+                     target_provider TEXT NOT NULL,
+                     endpoint TEXT NOT NULL,
+                     bucket_or_root TEXT NOT NULL,
+                     remote_object_key TEXT NOT NULL,
+                     remote_etag TEXT,
+                     plaintext_sha256 TEXT NOT NULL,
+                     size_bytes INTEGER NOT NULL,
+                     encrypted INTEGER NOT NULL DEFAULT 1,
+                     encryption_meta_json TEXT,
+                     ownership_retained INTEGER NOT NULL DEFAULT 1,
+                     status TEXT NOT NULL DEFAULT 'escrowed',
+                     note TEXT NOT NULL DEFAULT '',
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_backup_ledger_org
+                     ON org_backup_ledger(owner_org_id, created_by_member_id);
+
+                 CREATE TABLE IF NOT EXISTS org_git_repos (
+                     repo_id TEXT PRIMARY KEY,
+                     organization_id TEXT NOT NULL,
+                     provider_kind TEXT NOT NULL,
+                     platform TEXT NOT NULL,
+                     repo_name TEXT NOT NULL,
+                     remote_url TEXT NOT NULL,
+                     default_branch TEXT NOT NULL DEFAULT 'main',
+                     protected_branches_json TEXT NOT NULL DEFAULT '[\"main\",\"master\"]',
+                     require_merge_approval INTEGER NOT NULL DEFAULT 1,
+                     vault_secret_id TEXT,
+                     host_id TEXT,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS org_git_grants (
+                     grant_id TEXT PRIMARY KEY,
+                     repo_id TEXT NOT NULL REFERENCES org_git_repos(repo_id) ON DELETE CASCADE,
+                     subject_type TEXT NOT NULL CHECK (subject_type IN ('member', 'department')),
+                     subject_id TEXT NOT NULL,
+                     access_mode TEXT NOT NULL CHECK (access_mode IN ('read', 'write', 'maintainer')),
+                     branch_protection INTEGER NOT NULL DEFAULT 1,
+                     require_merge_approval INTEGER NOT NULL DEFAULT 1,
+                     can_approve_merge INTEGER NOT NULL DEFAULT 0,
+                     policy_version INTEGER NOT NULL DEFAULT 1,
+                     revoked_at TEXT,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_git_grants_subject
+                     ON org_git_grants(subject_type, subject_id, repo_id);
+
+                 CREATE TABLE IF NOT EXISTS org_git_merge_requests (
+                     mr_id TEXT PRIMARY KEY,
+                     repo_id TEXT NOT NULL REFERENCES org_git_repos(repo_id) ON DELETE CASCADE,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     source_branch TEXT NOT NULL,
+                     target_branch TEXT NOT NULL,
+                     author_member_id TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN ('open', 'approved', 'merged', 'rejected')),
+                     approved_by_member_id TEXT,
+                     merged_at TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS org_git_proxy_tokens (
+                     token_id TEXT PRIMARY KEY,
+                     token_sha256 TEXT NOT NULL UNIQUE,
+                     repo_id TEXT NOT NULL REFERENCES org_git_repos(repo_id) ON DELETE CASCADE,
+                     member_id TEXT NOT NULL,
+                     access_mode TEXT NOT NULL,
+                     expires_at TEXT NOT NULL,
+                     revoked_at TEXT,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_git_proxy_tokens_member
+                     ON org_git_proxy_tokens(member_id, revoked_at);
+
+                 PRAGMA user_version = 4;",
+            )
+            .map_err(|e| format!("failed to execute org db v3->v4 migration: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("failed to commit org db v3->v4 migration: {e}"))?;
+        }
+
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT org_instance_id, signing_pkcs8_b64 FROM org_singleton WHERE singleton_id = 1",
@@ -445,8 +632,12 @@ impl OrgServerState {
         let trusted = self.trusted_cloud_pubkey_b64.lock().expect("pk").clone()
             .ok_or("未配置可信授权签发公钥")?;
         let payload = &lic.payload;
-        if lic.issuer_public_key_b64 != trusted || payload.schema_version != 1
-            || payload.plan_sku != "org_instance_annual"
+        let sku_valid = payload.plan_sku == "org_instance_annual"
+            || payload.plan_sku.starts_with("org_instance_annual:");
+        if lic.issuer_public_key_b64 != trusted
+            || !matches!(payload.schema_version, 1 | 2)
+            || !sku_valid
+            || payload.seat_limit == Some(0)
             || payload.org_instance_id != self.org_instance_id
             || payload.organization_id.as_deref().is_some_and(|id| org != Some(id))
             || payload.license_id.trim().is_empty() || payload.order_id.trim().is_empty()
@@ -560,6 +751,8 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/invitations/accept", post(accept_member_invitation))
         .route("/v1/org/members", get(list_members).post(create_member_direct))
         .route("/v1/org/members/{member_id}/grants", put(update_member_grants))
+        .route("/v1/org/members/{member_id}/enable", post(enable_org_member))
+        .route("/v1/org/members/{member_id}/disable", post(disable_org_member))
         .route("/v1/org/members/{member_id}/reset-password", post(reset_member_password))
         .route("/v1/org/devices/register", post(register_device))
         .route("/v1/org/devices", get(list_devices))
@@ -568,7 +761,19 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/projects", get(list_org_projects).post(register_org_project))
         .route("/v1/org/assets", get(list_org_assets).post(register_org_asset))
         .route("/v1/org/templates", get(list_org_templates).post(upsert_org_template))
-        .route("/v1/org/templates/{template_id}/approve", post(approve_org_template))
+        .route(
+            "/v1/org/templates/upload",
+            post(org_templates_stream::upload_org_template_stream)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/org/templates/policy",
+            get(org_templates_stream::get_template_policy)
+                .put(org_templates_stream::update_template_policy),
+        )
+        .route("/v1/org/templates/{template_id}/approve", post(org_templates_stream::review_org_template))
+        .route("/v1/org/templates/{template_id}/review", post(org_templates_stream::review_org_template))
+        .route("/v1/org/templates/{template_id}/download", get(org_templates_stream::download_org_template_stream))
         .route(
             "/v1/org/templates/{template_id}/public-bundle",
             post(export_approved_public_template_bundle),
@@ -580,14 +785,43 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/revocations/{revocation_id}/handoff/download", get(handoff::download_handoff_asset))
         .route("/v1/org/backups", get(list_org_backups).post(create_org_backup))
         .route("/v1/org/backups/{id}/restore-isolated", post(restore_org_backup))
+        .route(
+            "/v1/org/backups/ledger",
+            get(backup_escrow::list_backup_ledger).post(backup_escrow::record_backup_ledger),
+        )
+        .route("/v1/org/backups/storage-config", get(backup_escrow::get_backup_storage_config))
+        .route("/v1/org/backups/presign-upload", post(backup_escrow::presign_backup_upload))
+        .route("/v1/org/backups/escrow-wrap", post(backup_escrow::escrow_wrap_backup_dek))
+        .route("/v1/org/backups/escrow-unwrap", post(backup_escrow::escrow_unwrap_backup_dek))
         .route("/v1/org/vault/secrets", get(vault::list_vault_secrets).post(vault::upsert_vault_secret))
         .route("/v1/org/vault/secrets/{secret_id}", delete(vault::delete_vault_secret))
+        .route("/v1/org/cf/grants", get(vault::list_cf_grants).post(vault::create_cf_grant))
+        .route("/v1/org/cf/grants/{grant_id}", delete(vault::revoke_cf_grant))
+        .route("/v1/org/cf/routes", get(vault::list_cf_routes).post(vault::provision_cf_route))
         .route("/v1/org/bastion/grants", get(vault::list_host_grants).post(vault::create_host_grant))
         .route("/v1/org/bastion/grants/{grant_id}", delete(vault::revoke_host_grant))
         .route("/v1/org/bastion/probe", post(bastion::bastion_probe))
         .route("/v1/org/bastion/exec", post(bastion::bastion_exec))
         .route("/v1/org/bastion/deploy", post(bastion::bastion_deploy))
         .route("/v1/org/bastion/logs", post(bastion::bastion_logs))
+        .route("/v1/org/bastion/tunnel", post(bastion::create_bastion_tunnel_route))
+        .route("/v1/org/bastion/tunnels", get(bastion::list_bastion_tunnel_routes))
+        .route("/v1/org/bastion/tunnels/authorize", post(bastion::authorize_bastion_tunnel))
+        .route("/v1/org/bastion/tunnels/{route_id}", delete(bastion::revoke_bastion_tunnel_route))
+        .route("/v1/org/git/repos", get(git_proxy::list_git_repos).post(git_proxy::upsert_git_repo))
+        .route("/v1/org/git/grants", get(git_proxy::list_git_grants).post(git_proxy::upsert_git_grant))
+        .route("/v1/org/git/grants/{grant_id}", delete(git_proxy::revoke_git_grant))
+        .route("/v1/org/git/proxy/operate", post(git_proxy::proxy_git_operate))
+        .route("/v1/org/git/proxy/verify-token", post(git_proxy::verify_git_proxy_token))
+        .route(
+            "/v1/org/git/merge-requests",
+            get(git_proxy::list_git_merge_requests).post(git_proxy::create_git_merge_request),
+        )
+        .route(
+            "/v1/org/git/merge-requests/{mr_id}/approve",
+            post(git_proxy::approve_git_merge_request),
+        )
+        .route("/v1/org/git/gitea/deploy", post(git_proxy::deploy_org_gitea))
         .route(
             "/v1/org/mcp-gateway/connections",
             get(mcp_gateway::list_mcp_connections).post(mcp_gateway::upsert_mcp_connection),
@@ -852,13 +1086,51 @@ pub(crate) fn enforce_org_action(
     Ok(())
 }
 
+pub(crate) fn enforce_seat_limit(conn: &Connection) -> Result<(), ApiResp> {
+    let seat_limit: Option<i64> = conn
+        .query_row(
+            "SELECT seat_limit FROM org_singleton WHERE singleton_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    if let Some(limit) = seat_limit {
+        let active_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM org_members WHERE status = 'active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if active_count >= limit {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_SEAT_LIMIT_REACHED",
+                format!("已达到组织账号席位上限 ({active_count}/{limit})，请先增购席位或撤销闲置成员"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse {
     let conn = state.conn.lock().expect("db");
     let Ok(row) = conn
         .query_row(
-            "SELECT organization_id, organization_name FROM org_singleton WHERE singleton_id = 1",
+            "SELECT organization_id, organization_name, seat_limit, max_template_bytes, storage_backend FROM org_singleton WHERE singleton_id = 1",
             [],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
         )
     else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "无法读取组织信息");
@@ -877,6 +1149,9 @@ async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse 
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let eff_seat_limit = row
+        .2
+        .or_else(|| lic_opt.as_ref().and_then(|l| l.payload.seat_limit.map(i64::from)));
     ok_json(json!({
         "ok": true,
         "service": "wpmmcc-org-server",
@@ -888,11 +1163,14 @@ async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse 
         "org_public_key_b64": state.public_key_b64(),
         "license_state": lic_state,
         "license_expires_at": lic_opt.map(|l| l.payload.expires_at),
+        "seat_limit": eff_seat_limit,
+        "active_members_count": member_count,
+        "max_template_bytes": row.3,
+        "storage_backend": row.4,
         "offline_allowed": offline_allowed && lic_state != FadeLicenseState::ExpiredRestricted,
         "offline_lease_ttl_hours": ttl,
         "policy_version": version,
         "departments_count": dept_count,
-        "active_members_count": member_count,
         "console_url_path": "/console",
     }))
 }
@@ -1039,8 +1317,8 @@ async fn bootstrap_organization(
         return failed();
     }
     if !matches!(conn.execute(
-        "UPDATE org_singleton SET organization_id = ?1, organization_name = ?2, license_json = ?3, updated_at = ?4 WHERE singleton_id = 1 AND organization_id IS NULL",
-        params![org_id, req.organization_name.trim(), lic_json, now],
+        "UPDATE org_singleton SET organization_id = ?1, organization_name = ?2, license_json = ?3, seat_limit = ?4, updated_at = ?5 WHERE singleton_id = 1 AND organization_id IS NULL",
+        params![org_id, req.organization_name.trim(), lic_json, lic.payload.seat_limit.map(i64::from), now],
     ), Ok(1)) || !matches!(conn.execute(
         "INSERT INTO org_audit_logs (actor_id, action, target_id, outcome, detail, created_at)
          VALUES (?1, 'org.bootstrap', ?2, 'allow', 'Initialized single-org instance', ?3)",
@@ -1085,8 +1363,8 @@ async fn activate_instance_license(
     };
     let now = state.now_rfc3339();
     let Ok(changed) = conn.execute(
-        "UPDATE org_singleton SET license_json = ?1, updated_at = ?2 WHERE singleton_id = 1 AND organization_id IS NULL AND license_json IS NULL",
-        params![serde_json::to_string(&req.signed_license).unwrap(), now],
+        "UPDATE org_singleton SET license_json = ?1, seat_limit = ?2, updated_at = ?3 WHERE singleton_id = 1 AND organization_id IS NULL AND license_json IS NULL",
+        params![serde_json::to_string(&req.signed_license).unwrap(), req.signed_license.payload.seat_limit.map(i64::from), now],
     ) else {
         return failed();
     };
@@ -1150,10 +1428,28 @@ async fn renew_instance_license(
         Ok(false) => {}
     }
     let parse = chrono::DateTime::parse_from_rfc3339;
-    if old != req.signed_license && (old.payload.order_id == next.order_id
-        || !matches!((parse(&old.payload.issued_at), parse(&next.issued_at)), (Ok(a), Ok(b)) if b > a)
-        || (!refunded && !matches!((parse(&old.payload.expires_at), parse(&next.expires_at)), (Ok(a), Ok(b)) if b > a)))
-    {
+    let issued_newer = matches!(
+        (parse(&old.payload.issued_at), parse(&next.issued_at)),
+        (Ok(a), Ok(b)) if b > a
+    );
+    let expires_extended = matches!(
+        (parse(&old.payload.expires_at), parse(&next.expires_at)),
+        (Ok(a), Ok(b)) if b > a
+    );
+    let expires_preserved_or_extended = matches!(
+        (parse(&old.payload.expires_at), parse(&next.expires_at)),
+        (Ok(a), Ok(b)) if b >= a
+    );
+    let is_seat_addon_resign = !refunded
+        && next.license_id == old.payload.license_id
+        && next.order_id == old.payload.order_id
+        && next.seat_limit != old.payload.seat_limit
+        && issued_newer
+        && expires_preserved_or_extended;
+    let is_standard_renewal = old.payload.order_id != next.order_id
+        && issued_newer
+        && (refunded || expires_extended);
+    if old != req.signed_license && !is_seat_addon_resign && !is_standard_renewal {
         return err_json(StatusCode::CONFLICT, "STALE_LICENSE", "续费必须提供更新且延长有效期的授权");
     }
     if old == req.signed_license {
@@ -1165,8 +1461,8 @@ async fn renew_instance_license(
     }
     let now = state.now_rfc3339();
     if !matches!(conn.execute(
-        "UPDATE org_singleton SET license_json = ?1, policy_version = policy_version + 1, updated_at = ?2 WHERE singleton_id = 1",
-        params![serde_json::to_string(&req.signed_license).unwrap(), now],
+        "UPDATE org_singleton SET license_json = ?1, seat_limit = ?2, policy_version = policy_version + 1, updated_at = ?3 WHERE singleton_id = 1",
+        params![serde_json::to_string(&req.signed_license).unwrap(), next.seat_limit.map(i64::from), now],
     ), Ok(1)) {
         return failed();
     }
@@ -1423,16 +1719,20 @@ async fn get_current_member(
         FadeAction::RemoteDeployStaging, FadeAction::TemplateUseOrgPrivate,
         FadeAction::TemplateAuthorInternal, FadeAction::TemplateApproveInternal,
         FadeAction::TemplateSubmitPublic, FadeAction::BackupCreate, FadeAction::BackupRestore,
-        FadeAction::BastionUse, FadeAction::McpGatewayUse,
+        FadeAction::BastionUse, FadeAction::McpGatewayUse, FadeAction::TunnelManage,
+        FadeAction::GitManage,
     ].into_iter().filter(|action| caller.member.has_action(*action)).collect();
     let (_, lic_opt) = state.current_license_state(&conn);
-    let (org_name, cloud_unreach): (Option<String>, i64) = conn
+    let (org_name, cloud_unreach, seat_limit, max_template_bytes, storage_backend): (Option<String>, i64, Option<i64>, i64, String) = conn
         .query_row(
-            "SELECT organization_name, cloud_unreachable FROM org_singleton WHERE singleton_id = 1",
+            "SELECT organization_name, cloud_unreachable, seat_limit, max_template_bytes, storage_backend FROM org_singleton WHERE singleton_id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .unwrap_or((None, 0));
+        .unwrap_or((None, 0, None, 2_147_483_648, "org_server".to_string()));
+    let active_members_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM org_members WHERE status = 'active'", [], |r| r.get(0))
+        .unwrap_or(0);
     ok_json(json!({
         "ok": true,
         "console_actions": console_actions,
@@ -1442,7 +1742,11 @@ async fn get_current_member(
         "org_public_key_b64": state.public_key_b64(),
         "license_state": caller.license_state,
         "license_id": lic_opt.as_ref().map(|l| l.payload.license_id.clone()),
-        "license_expires_at": lic_opt.map(|l| l.payload.expires_at),
+        "license_expires_at": lic_opt.as_ref().map(|l| l.payload.expires_at.clone()),
+        "seat_limit": seat_limit.or_else(|| lic_opt.as_ref().and_then(|l| l.payload.seat_limit.map(i64::from))),
+        "active_members_count": active_members_count,
+        "max_template_bytes": max_template_bytes,
+        "storage_backend": storage_backend,
         "cloud_unreachable": cloud_unreach != 0,
         "offline_allowed": offline_allowed && caller.license_state != FadeLicenseState::ExpiredRestricted,
         "offline_lease_ttl_hours": ttl,
@@ -1701,6 +2005,9 @@ async fn accept_member_invitation(
     {
         return err_json(StatusCode::FORBIDDEN, "INVITATION_DENIED", "邀请人不再具有该授权");
     }
+    if let Err(r) = enforce_seat_limit(&conn) {
+        return r;
+    }
     let now = state.now_rfc3339();
     let grant = FadeOrgMemberGrant {
         member_id: member_id.clone(),
@@ -1792,7 +2099,10 @@ async fn create_member_direct(
     headers: HeaderMap,
     Json(req): Json<DirectCreateMemberReq>,
 ) -> impl IntoResponse {
-    let conn = state.conn.lock().expect("db");
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "无法开启成员创建事务");
+    };
     let caller = match authenticate_caller(&state, &conn, &headers) {
         Ok(c) => c,
         Err(r) => return r,
@@ -1814,6 +2124,9 @@ async fn create_member_direct(
     }
     if req.password.len() < 8 {
         return err_json(StatusCode::BAD_REQUEST, "WEAK_PASSWORD", "密码长度至少 8 位");
+    }
+    if let Err(r) = enforce_seat_limit(&conn) {
+        return r;
     }
     let member_id = format!("mem_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let now = state.now_rfc3339();
@@ -1855,14 +2168,19 @@ async fn create_member_direct(
     ) {
         return err_json(StatusCode::CONFLICT, "MEMBER_ALREADY_EXISTS", e.to_string());
     }
-    state.write_audit(
+    if let Err(r) = state.write_audit_checked(
         &conn,
         &caller.member.member_id,
         "member.create",
         &member_id,
         "allow",
         format!("Created org member `{}` with role `{}`", grant.login_handle, role.as_str()),
-    );
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "提交成员创建失败");
+    }
     ok_json(json!({ "ok": true, "member": grant }))
 }
 
@@ -1870,6 +2188,8 @@ async fn create_member_direct(
 pub struct UpdateMemberGrantsReq {
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(default)]
     pub extra_actions: Option<Vec<FadeAction>>,
     #[serde(default)]
@@ -1918,11 +2238,27 @@ async fn update_member_grants(
     let Ok(mut grant) = serde_json::from_str::<FadeOrgMemberGrant>(&raw) else {
         return err_json(StatusCode::CONFLICT, "INVALID_GRANT", "成员权限记录异常");
     };
-    if grant.status != "active" || (caller.member.role != FadeOrgRole::Owner
+    if grant.status == "revoked" || (caller.member.role != FadeOrgRole::Owner
         && (matches!(grant.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
             || target_member_id == caller.member.member_id))
     {
         return err_json(StatusCode::FORBIDDEN, "ROLE_DENIED", "不可修改该成员的权限");
+    }
+    if let Some(ref next_status) = req.status {
+        let norm_status = next_status.trim().to_ascii_lowercase();
+        if !matches!(norm_status.as_str(), "active" | "disabled") {
+            return err_json(StatusCode::BAD_REQUEST, "INVALID_STATUS", "status 仅支持 active 或 disabled");
+        }
+        if norm_status == "active" && grant.status == "disabled" {
+            if let Err(r) = enforce_seat_limit(&conn) {
+                return r;
+            }
+        } else if norm_status == "disabled" && grant.role == FadeOrgRole::Owner {
+            return err_json(StatusCode::FORBIDDEN, "ROLE_DENIED", "不可停用组织所有者");
+        }
+        grant.status = norm_status;
+    } else if grant.status != "active" {
+        return err_json(StatusCode::FORBIDDEN, "ROLE_DENIED", "不可修改非活跃成员的权限");
     }
     if let Some(ref r_str) = req.role {
         let Some(parsed) = FadeOrgRole::from_role_str(r_str) else {
@@ -1963,8 +2299,8 @@ async fn update_member_grants(
     grant.updated_at = state.now_rfc3339();
 
     if !matches!(conn.execute(
-        "UPDATE org_members SET role=?1,grant_json=?2,updated_at=?3 WHERE member_id=?4",
-        params![grant.role.as_str(), serde_json::to_string(&grant).unwrap(), grant.updated_at, target_member_id],
+        "UPDATE org_members SET role=?1,status=?2,grant_json=?3,updated_at=?4 WHERE member_id=?5",
+        params![grant.role.as_str(), grant.status, serde_json::to_string(&grant).unwrap(), grant.updated_at, target_member_id],
     ), Ok(1)) || !matches!(conn.execute(
         "UPDATE org_singleton SET policy_version=policy_version+1 WHERE singleton_id=1", [],
     ), Ok(1)) || !matches!(conn.execute(
@@ -1975,6 +2311,102 @@ async fn update_member_grants(
         return failed();
     }
     ok_json(json!({ "ok": true, "member": grant }))
+}
+
+async fn set_org_member_enabled(
+    state: OrgServerState,
+    headers: HeaderMap,
+    target_member_id: String,
+    enable: bool,
+) -> ApiResp {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "无法开启成员状态事务");
+    };
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::MemberAndDeviceManage, false) {
+        return r;
+    }
+    let Some(raw): Option<String> = conn
+        .query_row(
+            "SELECT grant_json FROM org_members WHERE member_id = ?1",
+            params![target_member_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+    else {
+        return err_json(StatusCode::NOT_FOUND, "MEMBER_NOT_FOUND", "目标成员不存在");
+    };
+    let Ok(mut grant) = serde_json::from_str::<FadeOrgMemberGrant>(&raw) else {
+        return err_json(StatusCode::CONFLICT, "INVALID_GRANT", "成员权限记录异常");
+    };
+    if grant.status == "revoked" {
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "ORG_MEMBER_REVOKED",
+            "已撤权成员不可重新启用",
+        );
+    }
+    if grant.role == FadeOrgRole::Owner
+        || (caller.member.role != FadeOrgRole::Owner && grant.role == FadeOrgRole::Admin)
+        || target_member_id == caller.member.member_id
+    {
+        return err_json(StatusCode::FORBIDDEN, "ROLE_DENIED", "不可修改该成员状态");
+    }
+    if enable && grant.status != "active"
+        && let Err(r) = enforce_seat_limit(&conn)
+    {
+        return r;
+    }
+    grant.status = if enable { "active".into() } else { "disabled".into() };
+    grant.policy_version += 1;
+    grant.updated_at = state.now_rfc3339();
+    if conn
+        .execute(
+            "UPDATE org_members SET status = ?1, grant_json = ?2, updated_at = ?3 WHERE member_id = ?4",
+            params![grant.status, serde_json::to_string(&grant).unwrap(), grant.updated_at, target_member_id],
+        )
+        .is_err()
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "更新成员状态失败");
+    }
+    if !enable {
+        let _ = conn.execute("DELETE FROM org_sessions WHERE member_id = ?1", params![target_member_id]);
+    }
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        if enable { "member.enable" } else { "member.disable" },
+        &target_member_id,
+        "allow",
+        format!("status={}", grant.status),
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "提交成员状态事务失败");
+    }
+    ok_json(json!({ "ok": true, "member": grant }))
+}
+
+async fn enable_org_member(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+) -> impl IntoResponse {
+    set_org_member_enabled(state, headers, member_id, true).await
+}
+
+async fn disable_org_member(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(member_id): AxumPath<String>,
+) -> impl IntoResponse {
+    set_org_member_enabled(state, headers, member_id, false).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -2795,6 +3227,12 @@ pub struct UpsertOrgTemplateReq {
     pub resource_kind: String,
     pub version: String,
     pub summary: String,
+    #[serde(default)]
+    pub visibility_mode: Option<String>,
+    #[serde(default)]
+    pub visible_department_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_member_ids: Vec<String>,
 }
 
 async fn list_org_templates(
@@ -2812,34 +3250,63 @@ async fn list_org_templates(
     {
         return err_json(StatusCode::FORBIDDEN, "ORG_TEMPLATE_READ_DENIED", "无权浏览组织私有模板库");
     }
-    let can_see_unapproved = caller.member.has_action(FadeAction::TemplateAuthorInternal)
-        || caller.member.has_action(FadeAction::TemplateApproveInternal);
     let mut stmt = conn
-        .prepare("SELECT template_id, name, resource_kind, visibility, latest_version, approved_internal, revisions_json, created_by, updated_at FROM org_templates ORDER BY updated_at DESC")
+        .prepare(
+            "SELECT template_id, name, resource_kind, visibility, latest_version, approved_internal,
+                    revisions_json, created_by, updated_at, review_status, visible_department_ids_json,
+                    visible_member_ids_json, archive_sha256, size_bytes, storage_backend, signature_b64,
+                    signer_public_key_b64, summary
+             FROM org_templates ORDER BY updated_at DESC",
+        )
         .unwrap();
     let list: Vec<Value> = stmt
         .query_map([], |r| {
             let approved: i64 = r.get(5)?;
             let revs: String = r.get(6)?;
-            Ok((
+            let vis: String = r.get(3)?;
+            let created_by: String = r.get(7)?;
+            let review_status: String = r.get(9)?;
+            let depts_raw: String = r.get(10)?;
+            let members_raw: String = r.get(11)?;
+            let depts: Vec<String> = serde_json::from_str(&depts_raw).unwrap_or_default();
+            let members: Vec<String> = serde_json::from_str(&members_raw).unwrap_or_default();
+            let visible = org_templates_stream::caller_can_view_template(
+                &caller,
                 approved != 0,
+                &vis,
+                &depts,
+                &members,
+                &created_by,
+            );
+            Ok((
+                visible,
                 json!({
                     "template_id": r.get::<_, String>(0)?,
                     "organization_id": caller.organization_id,
+                    "source_scope": "this_org",
                     "name": r.get::<_, String>(1)?,
                     "resource_kind": r.get::<_, String>(2)?,
-                    "visibility": r.get::<_, String>(3)?,
+                    "visibility": vis,
                     "latest_version": r.get::<_, String>(4)?,
                     "approved_internal": approved != 0,
+                    "review_status": review_status,
+                    "visible_department_ids": depts,
+                    "visible_member_ids": members,
+                    "archive_sha256": r.get::<_, Option<String>>(12)?,
+                    "size_bytes": r.get::<_, i64>(13)?,
+                    "storage_backend": r.get::<_, String>(14)?,
+                    "signature_b64": r.get::<_, Option<String>>(15)?,
+                    "signer_public_key_b64": r.get::<_, Option<String>>(16)?,
+                    "summary": r.get::<_, String>(17)?,
                     "revisions": serde_json::from_str::<Value>(&revs).unwrap_or_else(|_| json!([])),
-                    "created_by": r.get::<_, String>(7)?,
+                    "created_by": created_by,
                     "updated_at": r.get::<_, String>(8)?,
                 }),
             ))
         })
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|(approved, _)| *approved || can_see_unapproved)
+        .filter(|(visible, _)| *visible)
         .map(|(_, v)| v)
         .collect();
     ok_json(json!({ "ok": true, "templates": list }))
@@ -2892,19 +3359,31 @@ async fn upsert_org_template(
         "author": caller.member.login_handle,
         "created_at": now,
     }));
-    // `Q07`: Org templates ALWAYS stay `private` inside `org-server`!
+    let vis = match req.visibility_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("departments") => "departments",
+        Some("members") => "members",
+        Some("all_members") => "all_members",
+        _ => "private",
+    };
+    let vis_depts_json = serde_json::to_string(&req.visible_department_ids).unwrap();
+    let vis_members_json = serde_json::to_string(&req.visible_member_ids).unwrap();
+    // `Q07`: Org templates ALWAYS stay inside `org-server`!
     conn.execute(
-        "INSERT INTO org_templates (template_id, name, resource_kind, visibility, latest_version, approved_internal, revisions_json, created_by, updated_at)
-         VALUES (?1, ?2, ?3, 'private', ?4, 0, ?5, ?6, ?7)
-         ON CONFLICT(template_id) DO UPDATE SET name = excluded.name, latest_version = excluded.latest_version, approved_internal = 0, revisions_json = excluded.revisions_json, updated_at = excluded.updated_at",
+        "INSERT INTO org_templates (template_id, name, resource_kind, visibility, latest_version, approved_internal, revisions_json, created_by, updated_at, review_status, visible_department_ids_json, visible_member_ids_json, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'pending_review', ?9, ?10, ?11)
+         ON CONFLICT(template_id) DO UPDATE SET name = excluded.name, visibility = excluded.visibility, latest_version = excluded.latest_version, approved_internal = 0, review_status = 'pending_review', revisions_json = excluded.revisions_json, visible_department_ids_json = excluded.visible_department_ids_json, visible_member_ids_json = excluded.visible_member_ids_json, summary = excluded.summary, updated_at = excluded.updated_at",
         params![
             tid,
             req.name.trim(),
             req.resource_kind.trim(),
+            vis,
             req.version.trim(),
             serde_json::to_string(&revs).unwrap(),
             caller.member.member_id,
-            now
+            now,
+            vis_depts_json,
+            vis_members_json,
+            req.summary.trim(),
         ],
     )
     .unwrap();
@@ -2919,50 +3398,12 @@ async fn upsert_org_template(
     ok_json(json!({
         "ok": true,
         "template_id": tid,
-        "visibility": "private",
+        "visibility": vis,
+        "review_status": "pending_review",
         "latest_version": req.version.trim(),
         "revisions_count": revs.len(),
+        "source_scope": "this_org",
     }))
-}
-
-async fn approve_org_template(
-    State(state): State<OrgServerState>,
-    headers: HeaderMap,
-    AxumPath(template_id): AxumPath<String>,
-) -> impl IntoResponse {
-    let conn = state.conn.lock().expect("db");
-    let caller = match authenticate_caller(&state, &conn, &headers) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = enforce_org_action(
-        &state,
-        &conn,
-        &caller,
-        FadeAction::TemplateApproveInternal,
-        false,
-    ) {
-        return r;
-    }
-    let now = state.now_rfc3339();
-    let updated = conn
-        .execute(
-            "UPDATE org_templates SET approved_internal = 1, updated_at = ?1 WHERE template_id = ?2",
-            params![now, template_id],
-        )
-        .unwrap();
-    if updated == 0 {
-        return err_json(StatusCode::NOT_FOUND, "TEMPLATE_NOT_FOUND", "组织模板不存在");
-    }
-    state.write_audit(
-        &conn,
-        &caller.member.member_id,
-        "template.approve_internal",
-        &template_id,
-        "allow",
-        "Approved org template for internal organization members (visibility remains private)",
-    );
-    ok_json(json!({ "ok": true, "template_id": template_id, "approved_internal": true, "visibility": "private" }))
 }
 
 /// `Q07` & `F05-04`: Org Admin approves exporting a standalone sanitized release package for Cloud Portal public review,
@@ -3122,6 +3563,21 @@ async fn issue_revocation(
             params![now, req.member_id],
         ).is_err() || conn.execute(
             "UPDATE org_mcp_grants SET revoked_at=?1,policy_version=policy_version+1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_cf_grants SET revoked_at=?1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_cf_routes SET status='revoked',revoked_at=?1,updated_at=?1 WHERE member_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_tunnel_routes SET status='revoked',revoked_at=?1,updated_at=?1 WHERE member_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_git_grants SET revoked_at=?1,policy_version=policy_version+1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_git_proxy_tokens SET revoked_at=?1 WHERE member_id=?2 AND revoked_at IS NULL",
             params![now, req.member_id],
         ).is_err() { return failed(); }
     }
@@ -3608,6 +4064,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2026-12-17T00:00:00Z".into(),
                 expires_at: "2027-12-17T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -3839,6 +4297,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2028-02-01T00:00:00Z".into(),
                 expires_at: "2029-02-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -3921,6 +4381,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2025-01-01T00:00:00Z".into(),
                 expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -4206,6 +4668,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2025-01-01T00:00:00Z".into(),
                 expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -4640,6 +5104,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2025-01-01T00:00:00Z".into(),
                 expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -4737,6 +5203,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2025-01-01T00:00:00Z".into(),
                 expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )
@@ -4899,6 +5367,8 @@ mod tests {
                 buyer_grants_org_admin: false,
                 issued_at: "2025-01-01T00:00:00Z".into(),
                 expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
             },
             &cloud_kp,
         )

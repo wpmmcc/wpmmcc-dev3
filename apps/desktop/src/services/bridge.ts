@@ -1447,6 +1447,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "integrations_get",
   "tunnel_route_list",
   "backup_list",
+  "backup_plan_list",
   "fade_workspace_list",
   "fade_app_list",
   "fade_template_catalog_query",

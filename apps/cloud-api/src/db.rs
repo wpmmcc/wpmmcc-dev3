@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0024_industry_solutions_and_mcp_registry.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0025_org_instance_seats_commercial.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -532,6 +532,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             org_instance_id TEXT NOT NULL UNIQUE,
             plan_sku TEXT NOT NULL DEFAULT 'org_instance_annual',
             status TEXT NOT NULL,
+            seat_limit INTEGER,
             signed_license_json TEXT NOT NULL,
             activated_at TEXT,
             expires_at TEXT NOT NULL,
@@ -758,6 +759,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "templates", "author_delist_prior_review_status", "TEXT")?;
     ensure_sqlite_column(conn, "template_invite_codes", "disabled_at", "TEXT")?;
     ensure_sqlite_column(conn, "fade_org_instance_licenses", "activated_org_pubkey_b64", "TEXT")?;
+    ensure_sqlite_column(conn, "fade_org_instance_licenses", "seat_limit", "INTEGER")?;
     crate::official_catalog::init_sqlite_official_catalog_tables(conn)?;
     // PERF-02: create this only after legacy templates have acquired `is_official`.
     conn.execute_batch(

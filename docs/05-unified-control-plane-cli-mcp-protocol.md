@@ -87,7 +87,7 @@ flowchart TB
 
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[Phase 2A/2B/2C 控制面口径]**：`crates/protocol` 总命令描述符为 **234 条**（在 Phase 2B 的 223 条基础上新增 Phase 2C 的 `workflow.list` (`L0`)、`workflow.get` (`L0`)、`workflow.save` (`L1`)、`workflow.delete` (`L3` UI-only)、`workflow.inspect` (`L0` + MCP `workflow_inspect`)、`workflow.trigger` (`L2` + MCP `workflow_trigger`)、`workflow.run.status` (`L0`)、`workflow.run.cancel` (`L1`)、`workflow.runner.deploy` (`L2` 本地 / `L3` 远端)、`workflow.byo_model.list` (`L0`)、`workflow.byo_model.upsert` (`L1`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 20 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[Phase 2A/2B/2C/2D 控制面口径]**：`crates/protocol` 总命令描述符为 **244 条**（在 Phase 2C 的 234 条基础上新增 Phase 2D 的 `tunnel.reverse.bind` (`L2` 本地 / `L3` 远端)、`tunnel.caddy.deploy` (`L3`)、`backup.plan.upsert` (`L1`)、`backup.plan.list` (`L0`)、`backup.plan.run` (`L2`)、`git.repo.operate` (`L2` / 合并审批 `L3`)、`git.org_gitea.deploy` (`L3`)、`org.template.submit` (`L1`)、`org.template.review` (`L3` UI-only)、`org.template.policy.update` (`L3` UI-only)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 20 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -337,6 +337,40 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 | `workflow.run.status` / `workflow.run.cancel` | `L0Read` / `L1LocalSoftWrite` | 查询节点级脱敏日志/输出或取消运行中的工作流实例。 |
 | `workflow.runner.deploy` | 本地 `L2ControlledEnv`，远端 `L3HumanOnly` | 本机或已授权远端主机部署认证的 `wpmmcc-workflow-runner` 容器（默认回环绑定 + HMAC/Bearer 鉴权；远端目标强制人类 L3 确认）。 |
 | `workflow.byo_model.list` / `workflow.byo_model.upsert` | `L0Read` / `L1LocalSoftWrite` | 管理用户自带的 OpenAI/Anthropic 兼容接口配置（`api_key` 仅存入凭据保险库，官方二进制零内置默认地址、零内置密钥、零中转）。 |
+| `tunnel.reverse.bind` | 本地 `L2ControlledEnv`，远端 `L3HumanOnly` | 绑定个人/组织 Cloudflare Tunnel 或 SSH 反向隧道 + Caddy 自动 HTTPS/域名；校验严格 RFC-1123 域名并执行 `org_cf_grants` / `org_host_grants` 及撤权即时断链（`mcp_tool_name: None`）。 |
+| `tunnel.caddy.deploy` | `L3HumanOnly` | 在已授权服务器部署受限 `caddy:2-alpine` 容器，Admin API 严格仅绑定回环 `127.0.0.1:2019`（`mcp_tool_name: None`）。 |
+| `backup.plan.upsert` / `backup.plan.list` / `backup.plan.run` | `L1LocalSoftWrite` / `L0Read` / `L2ControlledEnv` | 管理与执行 S3 兼容（`oss`/`cos`/`obs`/`r2`/`s3`/`minio`）及 `webdav` 备份计划；启用 `WPMBAK1` 客户端 AEAD 加密与组织离职后备份所有权留存（`mcp_tool_name: None`）。 |
+| `git.repo.operate` | `L2ControlledEnv`（合并审批为 `L3HumanOnly`） | 个人 Git（`github`/`gitlab`/`gitee`/`gitea`，只读兼容 `forgejo`）与组织 Git 代理操作（`clone`/`fetch`/`push`/`branch_list`/`pr_create`/`pr_list`/`pr_merge`），执行分支保护与合并审批门禁（`mcp_tool_name: None`）。 |
+| `git.org_gitea.deploy` | `L3HumanOnly` | 在已授权组织服务器一键部署自托管 MIT Gitea 容器并将凭据托管至 `org-server` 加密保险库（`mcp_tool_name: None`）。 |
+| `org.template.submit` | `L1LocalSoftWrite` | 流式提交组织模板/Skill（默认上限 `2_147_483_648` 字节 = 2 GiB，经 `archive_path` 安全校验后入库 `pending_review`，`mcp_tool_name: None`）。 |
+| `org.template.review` / `org.template.policy.update` | `L3HumanOnly` (UI-only) | 仅限桌面人类管理员或授权模板管理员审批发布（实例密钥 Ed25519 签名 + 部门/成员可见范围）与调整组织模板存储上限策略（`mcp_tool_name: None`）。 |
+
+#### Phase 2D 加密备份计划与组织模板策略契约示例
+
+```json
+{
+  "backup_plan": {
+    "plan_id": "bplan_01JXYZ8K9M2N",
+    "workspace_id": "personal",
+    "name": "nightly-minio-encrypted",
+    "scope": "project",
+    "target_provider": "minio",
+    "addressing_style": "path_style",
+    "endpoint": "https://minio.example.invalid",
+    "bucket_or_root": "wpmmcc-backups",
+    "region": "us-east-1",
+    "schedule_cron": "0 2 * * *",
+    "retention_count": 7,
+    "encrypt": true,
+    "enabled": true,
+    "encryption_format": "WPMBAK1"
+  },
+  "org_template_policy": {
+    "max_template_bytes": 2147483648,
+    "storage_backend": "org_server_disk"
+  }
+}
+```
 
 #### Phase 2C `WorkflowDefinition` 落盘契约示例（`schema_version = 1`）
 

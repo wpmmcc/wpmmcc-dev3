@@ -20,7 +20,7 @@ use crate::{
     CloudError, CloudState, auth,
     db::{
         ONE_TB_BYTES, PRICE_MEMBERSHIP_CENTS, PRICE_MEMBERSHIP_CNY_FEN, PRICE_TOPUP_1TB_CENTS,
-        PRICE_TOPUP_1TB_CNY_FEN, is_user_active_paid_member, next_ledger_id,
+        PRICE_TOPUP_1TB_CNY_FEN, next_ledger_id,
     },
     payment_providers, verify_hmac_b64,
 };
@@ -224,9 +224,16 @@ pub async fn checkout(
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
     let clean_sku = req.sku.trim();
-    if clean_sku.starts_with("project_modular")
+    if clean_sku.starts_with("org_instance") || clean_sku.starts_with("org_seat_addon") {
+        return Err(CloudError::BadRequest(
+            "组织实例与账号席位授权请使用 /v1/fade/org-instances/checkout 或 /v1/fade/org-instances/seats/checkout"
+                .into(),
+        ));
+    }
+    if clean_sku == "membership_annual_15usd"
+        || clean_sku == "project_modular"
+        || clean_sku.starts_with("project_modular:")
         || clean_sku.starts_with("app_host")
-        || clean_sku.starts_with("org_instance")
         || clean_sku == "seat"
         || clean_sku.starts_with("seat:")
         || clean_sku.starts_with("seats")
@@ -235,28 +242,14 @@ pub async fn checkout(
         || req.shared_project_id.is_some()
         || req.project_name.is_some()
     {
-        return Err(CloudError::BadRequest(
-            "FADE_Q01_PER_INSTANCE_ONLY: 组织授权请使用实例专用入口；席位、项目模块与应用主机新购已关闭"
+        return Err(CloudError::LegacyModularRetired(
+            "个人功能已全面免费不限量，旧版个人会员、共享项目席位与权限模块新购已下线（历史已购权益保留至到期）；仅官方中继流量支持按量充值"
                 .into(),
         ));
     }
     let provider = normalize_provider(req.provider.as_deref())?;
     if provider == "sandbox" && !state.allow_mock_checkout_fallback {
         return Err(CloudError::Forbidden("沙箱支付未启用".into()));
-    }
-
-    if req.sku == "relay_topup_1tb_3usd" {
-        let is_paid = if let Some(pg) = &state.pg_store {
-            pg.is_active_paid_member(&authed.user_id).await?
-        } else {
-            let conn = state.db.conn.lock().expect("db lock");
-            is_user_active_paid_member(&conn, &authed.user_id)?
-        };
-        if !is_paid {
-            return Err(CloudError::ForbiddenQuota(
-                "加购 $3/1TB 中转流量包前须先开通 $15/年 付费会员".to_string(),
-            ));
-        }
     }
 
     let parsed_sku_gb = if let Some(raw_gb) = clean_sku.strip_prefix("traffic_topup_gb:") {
@@ -1316,8 +1309,9 @@ pub(crate) fn apply_paid_order_settlement_with_trade(
 }
 
 pub(crate) fn require_generic_order(sku: &str) -> Result<(), CloudError> {
-    if sku.trim().starts_with("org_instance") {
-        return Err(CloudError::Conflict("实例订单必须与授权同步结算或撤销，请使用实例专用入口".into()));
+    let clean = sku.trim();
+    if clean.starts_with("org_instance") || clean.starts_with("org_seat_addon") {
+        return Err(CloudError::Conflict("实例及组织席位订单必须与授权同步结算或撤销，请使用实例专用入口".into()));
     }
     Ok(())
 }

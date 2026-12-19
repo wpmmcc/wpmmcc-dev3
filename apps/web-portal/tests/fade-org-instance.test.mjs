@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   billingOrderGroup,
   checkoutFadeOrgInstance,
+  checkoutFadeOrgInstanceSeats,
   confirmFadeActivation,
   fetchApprovedPublicOrgTemplates,
   fetchFadeReleaseCatalog,
@@ -21,6 +22,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test("R19: separate traffic and preserve unrecognized order codes for reconciliation", () => {
   assert.equal(billingOrderGroup("org_instance_annual:fixture"), "instances");
+  assert.equal(billingOrderGroup("org_seat_addon:fixture:5"), "instances");
   assert.equal(billingOrderGroup("org_instance_annual_other"), "unknown");
   assert.equal(billingOrderGroup("project_modular:seats=3"), "legacy");
   assert.equal(billingOrderGroup("membership_annual_15usd"), "legacy");
@@ -154,4 +156,51 @@ test("R18: BillingPanel supports stripe, alipay, wechat_pay, sandbox parity and 
   }
   assert.match(billingSrc, /trafficGb\s*<\s*1/);
   assert.match(billingSrc, /历史套餐（仅查询与收据）/);
+  assert.match(billingSrc, /personal-free-unlimited-banner/);
+  assert.match(billingSrc, /preserved-legacy-entitlements-card/);
+});
+
+test("Decision #21: checkoutFadeOrgInstance accepts seatCount and checkoutFadeOrgInstanceSeats hits /v1/fade/org-instances/seats/checkout", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        order_id: "ord_seat_1",
+        org_instance_id: "oinst_1",
+        sku: "org_seat_addon",
+        seat_count: 5,
+        amount_cents: 50,
+        currency: "USD",
+        provider: "sandbox",
+        buyer_grants_org_admin: false,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  try {
+    await checkoutFadeOrgInstance("http://127.0.0.1:8787", "wpm_tok", "oinst_1", "sandbox", 25);
+    await checkoutFadeOrgInstanceSeats("http://127.0.0.1:8787", "wpm_tok", "oinst_1", 5, "sandbox");
+    assert.equal(calls.length, 2);
+    assert.equal(JSON.parse(calls[0].init.body).seat_count, 25);
+    assert.ok(calls[1].url.endsWith("/v1/fade/org-instances/seats/checkout"));
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      org_instance_id: "oinst_1",
+      seat_count: 5,
+      sku: "org_seat_addon",
+      provider: "sandbox",
+    });
+    const panelSrc = fs.readFileSync(
+      path.join(__dirname, "../src/components/FadeOrgInstanceLicensePanel.tsx"),
+      "utf8"
+    );
+    assert.ok(panelSrc.includes("实例授权 + 账号席位"));
+    assert.ok(panelSrc.includes("fade-org-seat-count-input"));
+    assert.ok(panelSrc.includes("checkoutFadeOrgInstanceSeats"));
+    assert.ok(panelSrc.includes("ORG_LICENSE_V2_FEATURE_LABELS"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

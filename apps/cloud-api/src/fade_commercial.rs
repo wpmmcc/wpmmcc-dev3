@@ -29,6 +29,9 @@ use crate::{CloudError, CloudState, admin, auth, billing};
 mod ledger;
 
 const SANDBOX_INSTANCE_CENTS: i64 = 100;
+const SANDBOX_SEAT_CENTS: i64 = 10;
+const DEFAULT_ORG_INSTANCE_SEATS: u32 = 10;
+const MAX_ORG_INSTANCE_SEATS: u32 = 100_000;
 
 fn require_instance_sandbox(state: &CloudState) -> Result<(), CloudError> {
     if !state.allow_mock_checkout_fallback {
@@ -46,6 +49,7 @@ pub fn init_sqlite_fade_tables(conn: &Connection) -> rusqlite::Result<()> {
             org_instance_id TEXT NOT NULL UNIQUE,
             plan_sku TEXT NOT NULL DEFAULT 'org_instance_annual',
             status TEXT NOT NULL,
+            seat_limit INTEGER,
             signed_license_json TEXT NOT NULL,
             activated_at TEXT,
             activated_org_pubkey_b64 TEXT,
@@ -96,16 +100,28 @@ pub struct FadeOrgInstanceCheckoutReq {
     pub sku: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
-    /// Strictly rejected if populated (`Q01` / `F08-02`)!
+    /// Optional initial account seat allocation for "Instance License + Account Seats" (Decision #21).
     #[serde(default)]
-    pub seat_count: Option<i64>,
+    pub seat_count: Option<u32>,
+    /// Strictly rejected if populated (`Q01` / `F08-02`)!
     #[serde(default)]
     pub permissions: Option<Vec<String>>,
     #[serde(default)]
     pub app_host_count: Option<i64>,
 }
 
-/// `POST /v1/fade/org-instances/checkout` (`F08-02`)
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FadeOrgInstanceSeatsCheckoutReq {
+    pub org_instance_id: String,
+    pub seat_count: u32,
+    #[serde(default)]
+    pub sku: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+/// `POST /v1/fade/org-instances/checkout` (`F08-02`, Phase 2D "Instance License + Account Seats")
 pub async fn checkout_org_instance_license(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -114,13 +130,19 @@ pub async fn checkout_org_instance_license(
     let authed = auth::authenticate_required(&state, &headers).await?;
     let sku = req.sku.as_deref().unwrap_or("org_instance_annual").trim();
     if sku != "org_instance_annual"
-        || req.seat_count.is_some()
         || req.permissions.is_some()
         || req.app_host_count.is_some()
     {
         return Err(CloudError::BadRequest(
-            "FADE_Q01_PER_INSTANCE_ONLY: 官网仅按组织后台实例销售授权，严禁按成员人数、项目功能模块或应用运行主机收费"
+            "FADE_Q01_PER_INSTANCE_ONLY: 官网组织授权仅按「实例授权 + 账号席位」销售，严禁按项目功能模块或应用运行主机收费"
                 .into(),
+        ));
+    }
+    if let Some(seats) = req.seat_count
+        && !(1..=MAX_ORG_INSTANCE_SEATS).contains(&seats)
+    {
+        return Err(CloudError::BadRequest(
+            "seat_count 必须在 1 ~ 100000 之间".into(),
         ));
     }
     let instance = req.org_instance_id.trim();
@@ -135,9 +157,55 @@ pub async fn checkout_org_instance_license(
             "正式实例支付渠道尚未启用（正式售价待确认）".into(),
         ));
     }
+    let amount_cents = SANDBOX_INSTANCE_CENTS
+        + req.seat_count
+            .map(|s| i64::from(s) * SANDBOX_SEAT_CENTS)
+            .unwrap_or(0);
     let order_id = format!("ord_fade_{}", &Uuid::new_v4().simple().to_string()[..16]);
     ledger::execute(&state, &authed.user_id, ledger::Request::Checkout {
-        instance, order: &order_id,
+        instance,
+        order: &order_id,
+        seat_count: req.seat_count,
+        amount_cents,
+    }).await
+}
+
+/// `POST /v1/fade/org-instances/seats/checkout` (Phase 2D `org_seat_addon`)
+pub async fn checkout_org_instance_seats(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<FadeOrgInstanceSeatsCheckoutReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let sku = req.sku.as_deref().unwrap_or("org_seat_addon").trim();
+    if sku != "org_seat_addon" {
+        return Err(CloudError::BadRequest(
+            "增购组织账号席位仅支持 sku = org_seat_addon".into(),
+        ));
+    }
+    if !(1..=MAX_ORG_INSTANCE_SEATS).contains(&req.seat_count) {
+        return Err(CloudError::BadRequest(
+            "seat_count 必须在 1 ~ 100000 之间".into(),
+        ));
+    }
+    let instance = req.org_instance_id.trim();
+    if !ledger::valid_instance(instance) {
+        return Err(CloudError::BadRequest("无效的 org_instance_id".into()));
+    }
+    let prov = billing::normalize_provider(req.provider.as_deref().or(Some("sandbox")))?;
+    require_instance_sandbox(&state)?;
+    if prov != "sandbox" {
+        return Err(CloudError::BadRequest(
+            "正式实例支付渠道尚未启用（正式售价待确认）".into(),
+        ));
+    }
+    let amount_cents = i64::from(req.seat_count) * SANDBOX_SEAT_CENTS;
+    let order_id = format!("ord_seat_{}", &Uuid::new_v4().simple().to_string()[..15]);
+    ledger::execute(&state, &authed.user_id, ledger::Request::SeatAddonCheckout {
+        instance,
+        order: &order_id,
+        add_seats: req.seat_count,
+        amount_cents,
     }).await
 }
 
@@ -227,12 +295,22 @@ pub async fn record_org_instance_activation(
     }).await
 }
 
-pub(crate) type BuyerLicenseRow = (String, String, String, String, Option<String>, String, i64, Option<String>);
+pub(crate) type BuyerLicenseRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    Option<i64>,
+    Option<String>,
+);
 
 // Both engines accept $1. Check the order owner as well as the license owner before returning signed data.
 pub(crate) const BUYER_LICENSES_SQL: &str =
     "SELECT l.license_id, l.order_id, l.org_instance_id, l.status, l.activated_at,
-            l.expires_at, l.renewed_count,
+            l.expires_at, l.renewed_count, CAST(l.seat_limit AS BIGINT),
             CASE WHEN l.status IN ('issued', 'activated') AND o.status = 'paid'
                       AND o.sku = 'org_instance_annual:' || l.org_instance_id
                  THEN l.signed_license_json END
@@ -241,14 +319,21 @@ pub(crate) const BUYER_LICENSES_SQL: &str =
      WHERE l.buyer_user_id = $1 ORDER BY l.updated_at DESC, l.license_id DESC";
 
 fn buyer_license_json(row: BuyerLicenseRow, issuer: &str) -> Result<Value, CloudError> {
-    let (license_id, order_id, instance_id, status, activated_at, expiry, count, raw) = row;
+    let (license_id, order_id, instance_id, status, activated_at, expiry, count, db_seat_limit, raw) = row;
     let signed = if let Some(raw) = raw {
         let license: SignedOrgInstanceLicense = serde_json::from_str(&raw)
             .map_err(|_| CloudError::Conflict("授权记录损坏，需人工核对".into()))?;
         let payload = &license.payload;
+        let version_ok = match payload.schema_version {
+            1 => payload.seat_limit.is_none() && payload.included_features.is_empty(),
+            2 => payload.seat_limit.is_some_and(|s| s >= 1)
+                && !payload.included_features.is_empty()
+                && db_seat_limit.is_none_or(|db_s| payload.seat_limit == u32::try_from(db_s).ok()),
+            _ => false,
+        };
         if payload.license_id != license_id || payload.order_id != order_id
             || payload.org_instance_id != instance_id || payload.expires_at != expiry
-            || payload.plan_sku != "org_instance_annual" || payload.schema_version != 1
+            || payload.plan_sku != "org_instance_annual" || !version_ok
             || license.issuer_public_key_b64 != issuer || license.verify_signature(Some(issuer)).is_err()
         {
             return Err(CloudError::Conflict("签名授权与订单记录不一致，需人工核对".into()));
@@ -257,10 +342,20 @@ fn buyer_license_json(row: BuyerLicenseRow, issuer: &str) -> Result<Value, Cloud
     } else {
         None
     };
+    let effective_seat_limit = signed
+        .as_ref()
+        .and_then(|s| s.payload.seat_limit)
+        .or_else(|| db_seat_limit.and_then(|s| u32::try_from(s).ok()));
+    let included_features: Vec<String> = signed
+        .as_ref()
+        .map(|s| s.payload.included_features.clone())
+        .unwrap_or_default();
     Ok(json!({
         "license_id": license_id, "order_id": order_id, "org_instance_id": instance_id,
         "status": status, "activated_at": activated_at, "expires_at": expiry,
-        "renewed_count": count, "buyer_has_org_login": false, "signed_license": signed,
+        "renewed_count": count, "seat_limit": effective_seat_limit,
+        "included_features": included_features,
+        "buyer_has_org_login": false, "signed_license": signed,
     }))
 }
 
@@ -276,7 +371,7 @@ pub async fn list_buyer_org_instances(
         let conn = state.db.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(BUYER_LICENSES_SQL)?;
         let rows = stmt.query_map(params![authed.user_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<BuyerLicenseRow>>>()?
     };
@@ -397,7 +492,7 @@ pub async fn get_legacy_billing_reconciliation(
             "net_cents": order_net(&order)?, "status": order.status, "created_at": order.created_at,
         });
         match order.sku.split(':').next().unwrap_or_default() {
-            "org_instance_annual" => instance_orders.push(entry),
+            "org_instance_annual" | "org_seat_addon" => instance_orders.push(entry),
             "traffic_topup_gb" | "traffic_topup" | "relay_topup_1tb_3usd" => traffic_orders.push(entry),
             "project_modular" | "membership_annual_15usd" | "seat" | "app_host" => legacy_orders.push(entry),
             _ => other_orders.push(entry),
@@ -410,7 +505,7 @@ pub async fn get_legacy_billing_reconciliation(
         "fade_org_instance_orders": instance_orders,
         "traffic_orders": traffic_orders,
         "unclassified_orders": other_orders,
-        "sqlite_postgres_schema_migration": "0022_fade_org_instance_licensing",
+        "sqlite_postgres_schema_migration": "0025_org_instance_seats_commercial",
     })))
 }
 
@@ -771,19 +866,32 @@ mod tests {
             .unwrap();
         let buyer_tok = reg["access_token"].as_str().expect("buyer access_token").to_string();
 
-        // 2. F08-02 (B01/Q01): Forbidden per-seat / per-module / per-app-host parameters must be rejected!
+        // 2. Decision #21: Org checkout accepts `seat_count`, while rejecting legacy `permissions` & `app_host_count`.
         let bad_seat = client
             .post(format!("{base}/v1/fade/org-instances/checkout"))
             .bearer_auth(&buyer_tok)
             .json(&json!({
                 "org_instance_id": "inst-acme-01",
-                "provider": "stripe",
-                "seat_count": 25
+                "provider": "sandbox",
+                "seat_count": 0
             }))
             .send()
             .await
             .unwrap();
         assert_eq!(bad_seat.status().as_u16(), 400);
+
+        let bad_perms = client
+            .post(format!("{base}/v1/fade/org-instances/checkout"))
+            .bearer_auth(&buyer_tok)
+            .json(&json!({
+                "org_instance_id": "inst-acme-01",
+                "provider": "stripe",
+                "permissions": ["dev"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_perms.status().as_u16(), 400);
 
         let bad_host = client
             .post(format!("{base}/v1/fade/org-instances/checkout"))
@@ -989,7 +1097,8 @@ mod tests {
         }
         let mismatch = (
             lic.payload.license_id.clone(), "different-order".to_string(), "inst-acme-01".to_string(),
-            "issued".to_string(), None, exp1.clone(), 0, Some(serde_json::to_string(&lic).unwrap()),
+            "issued".to_string(), None, exp1.clone(), 0, Some(DEFAULT_ORG_INSTANCE_SEATS as i64),
+            Some(serde_json::to_string(&lic).unwrap()),
         );
         assert!(matches!(buyer_license_json(mismatch, &lic.issuer_public_key_b64), Err(CloudError::Conflict(_))));
         let mut invalid = billing::load_order(&state, &order_id).await.unwrap().unwrap();
@@ -1271,7 +1380,9 @@ mod tests {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(q_bad.status().as_u16(), 400);
+                assert_eq!(q_bad.status().as_u16(), 410);
+                let q_bad_body: Value = q_bad.json().await.unwrap();
+                assert_eq!(q_bad_body["code"], "FADE_LEGACY_MODULAR_RETIRED");
 
                 let co_bad = client
                     .post(format!("{base}/v1/billing/checkout"))
@@ -1283,7 +1394,9 @@ mod tests {
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(co_bad.status().as_u16(), 400);
+                assert_eq!(co_bad.status().as_u16(), 410);
+                let co_bad_body: Value = co_bad.json().await.unwrap();
+                assert_eq!(co_bad_body["code"], "FADE_LEGACY_MODULAR_RETIRED");
             }
 
             let traf_co = client
@@ -1594,6 +1707,249 @@ mod tests {
             409,
             "post-restore missing license must fail closed (409), never falsely claim refunded=false"
         );
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn decision_21_org_instance_seats_checkout_addon_refund_and_v1_compat() {
+        let dir = std::env::temp_dir().join(format!("wpmmcc_d21_seats_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = CloudDb::open(&dir.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s_clone = state.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(s_clone)
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let reg: Value = client
+            .post(format!("{base}/v1/auth/register"))
+            .json(&json!({ "email": "d21-buyer@acme.example", "password": "BuyerPassword#2026" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let buyer_tok = reg["access_token"].as_str().unwrap().to_string();
+        let buyer_uid = reg["user_id"].as_str().unwrap().to_string();
+
+        // 1. Checkout Instance + 25 Account Seats -> amount = SANDBOX_INSTANCE_CENTS + 25 * SANDBOX_SEAT_CENTS
+        let co: Value = client
+            .post(format!("{base}/v1/fade/org-instances/checkout"))
+            .bearer_auth(&buyer_tok)
+            .json(&json!({
+                "org_instance_id": "inst-d21-01",
+                "provider": "sandbox",
+                "seat_count": 25
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(co["seat_count"], json!(25));
+        assert_eq!(co["amount_cents"], json!(SANDBOX_INSTANCE_CENTS + 25 * SANDBOX_SEAT_CENTS));
+        let inst_ord_id = co["order_id"].as_str().unwrap().to_string();
+
+        client
+            .post(format!("{base}/v1/fade/org-instances/orders/{inst_ord_id}/settle"))
+            .bearer_auth(&buyer_tok)
+            .json(&json!({ "notification_id": "d21_evt_1" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let list1: Value = client
+            .get(format!("{base}/v1/fade/org-instances"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list1["instances"].as_array().unwrap().len(), 1);
+        let lic1_json = &list1["instances"][0];
+        assert_eq!(lic1_json["seat_limit"], json!(25));
+        let lic1: wpmmcc_protocol::SignedOrgInstanceLicense =
+            serde_json::from_value(lic1_json["signed_license"].clone()).unwrap();
+        assert_eq!(lic1.payload.schema_version, 2);
+        assert_eq!(lic1.payload.seat_limit, Some(25));
+        assert_eq!(
+            lic1.payload.included_features,
+            wpmmcc_protocol::ORG_LICENSE_V2_INCLUDED_FEATURES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+        let issuer = state.official_template_public_key_b64();
+        lic1.verify_signature(Some(&issuer)).unwrap();
+
+        // 2. Add +10 Account Seats via POST /v1/fade/org-instances/seats/checkout
+        let addon_co: Value = client
+            .post(format!("{base}/v1/fade/org-instances/seats/checkout"))
+            .bearer_auth(&buyer_tok)
+            .json(&json!({
+                "org_instance_id": "inst-d21-01",
+                "provider": "sandbox",
+                "seat_count": 10
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(addon_co["seat_count"], json!(10));
+        assert_eq!(addon_co["amount_cents"], json!(10 * SANDBOX_SEAT_CENTS));
+        let addon_ord_id = addon_co["order_id"].as_str().unwrap().to_string();
+
+        client
+            .post(format!("{base}/v1/fade/org-instances/orders/{addon_ord_id}/settle"))
+            .bearer_auth(&buyer_tok)
+            .json(&json!({ "notification_id": "d21_evt_2" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let list2: Value = client
+            .get(format!("{base}/v1/fade/org-instances"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lic2_json = &list2["instances"][0];
+        assert_eq!(lic2_json["seat_limit"], json!(35));
+        let lic2: wpmmcc_protocol::SignedOrgInstanceLicense =
+            serde_json::from_value(lic2_json["signed_license"].clone()).unwrap();
+        assert_eq!(lic2.payload.schema_version, 2);
+        assert_eq!(lic2.payload.seat_limit, Some(35));
+        lic2.verify_signature(Some(&issuer)).unwrap();
+
+        // 3. Refunding seat addon deducts 10 seats -> 25 seats, keeping the base instance license active!
+        client
+            .post(format!("{base}/v1/fade/org-instances/orders/{addon_ord_id}/refund"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let list3: Value = client
+            .get(format!("{base}/v1/fade/org-instances"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list3["instances"][0]["status"], json!("issued"));
+        assert_eq!(list3["instances"][0]["seat_limit"], json!(25));
+        let lic3: wpmmcc_protocol::SignedOrgInstanceLicense =
+            serde_json::from_value(list3["instances"][0]["signed_license"].clone()).unwrap();
+        assert_eq!(lic3.payload.seat_limit, Some(25));
+        lic3.verify_signature(Some(&issuer)).unwrap();
+
+        // 4. Legacy v1 license without seat_limit stays backward-compatible in GET /v1/fade/org-instances
+        let now_str = Utc::now().to_rfc3339();
+        let exp_str = (Utc::now() + Duration::days(365)).to_rfc3339();
+        let legacy_payload = wpmmcc_protocol::OrgInstanceLicensePayload {
+            schema_version: 1,
+            license_id: "lic_v1_compat".into(),
+            org_instance_id: "inst-v1-compat".into(),
+            order_id: "ord_v1_compat".into(),
+            organization_id: None,
+            plan_sku: "org_instance_annual".into(),
+            buyer_grants_org_admin: false,
+            issued_at: now_str.clone(),
+            expires_at: exp_str.clone(),
+            seat_limit: None,
+            included_features: Vec::new(),
+        };
+        let legacy_signed = wpmmcc_protocol::SignedOrgInstanceLicense::sign_with_keypair(
+            legacy_payload,
+            &state.official_template_signing_key,
+        )
+        .unwrap();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, status, provider, paid_at, created_at)
+                 VALUES ('ord_v1_compat', ?1, 'org_instance_annual:inst-v1-compat', 100, 'USD', 'paid', 'sandbox', ?2, ?2)",
+                params![buyer_uid, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fade_org_instance_licenses (
+                    license_id, order_id, buyer_user_id, org_instance_id, status,
+                    expires_at, signed_license_json, seat_limit, created_at, updated_at
+                 ) VALUES ('lic_v1_compat', 'ord_v1_compat', ?1, 'inst-v1-compat', 'issued', ?2, ?3, NULL, ?4, ?4)",
+                params![buyer_uid, exp_str, serde_json::to_string(&legacy_signed).unwrap(), now_str],
+            )
+            .unwrap();
+        }
+        let list4: Value = client
+            .get(format!("{base}/v1/fade/org-instances"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let v1_entry = list4["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["license_id"] == "lic_v1_compat")
+            .expect("legacy v1 license must be returned");
+        assert!(v1_entry["seat_limit"].is_null());
+        let v1_signed: wpmmcc_protocol::SignedOrgInstanceLicense =
+            serde_json::from_value(v1_entry["signed_license"].clone()).unwrap();
+        assert_eq!(v1_signed.payload.schema_version, 1);
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

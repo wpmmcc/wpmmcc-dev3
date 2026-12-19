@@ -427,7 +427,8 @@ pub struct CloudflareTunnelConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct GitPlatformAuth {
-    /// `github` | `gitlab` | `gitee` | `forgejo`
+    /// `github` | `gitlab` | `gitee` | `gitea`
+    // compat: since 2026-12-19, remove from v1.0-ga — keeps `"forgejo"` accepted on read
     #[serde(default)]
     pub platform: String,
     #[serde(default)]
@@ -436,6 +437,21 @@ pub struct GitPlatformAuth {
     pub username: String,
     #[serde(default)]
     pub token_configured: bool,
+}
+
+impl GitPlatformAuth {
+    /// Normalize supported personal Git platforms (`github`, `gitlab`, `gitee`, `gitea`).
+    // compat: since 2026-12-19, remove from v1.0-ga — maps legacy `"forgejo"` on read to `"gitea"`
+    pub fn normalize_platform(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github" => Some("github"),
+            "gitlab" => Some("gitlab"),
+            "gitee" => Some("gitee"),
+            "gitea" => Some("gitea"),
+            "forgejo" => Some("gitea"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -1195,6 +1211,426 @@ pub struct WorkflowRunnerDeployResult {
     pub status: String,
 }
 
+// ============================================================================
+// Phase 2D Contracts: Tunnel + Caddy, Encrypted S3/WebDAV Backups,
+// Personal/Org Git + MIT Gitea, and 2 GiB Streaming Org Templates
+// ============================================================================
+
+/// Magic bytes prefix for client-side AEAD encrypted backup archives (`WPMBAK1` format, Decision #16).
+pub const WPMBAK1_MAGIC: &[u8; 7] = b"WPMBAK1";
+
+/// Default maximum organization template archive upload size (`2 GiB = 2_147_483_648` bytes, Decision #18).
+pub const DEFAULT_MAX_ORG_TEMPLATE_BYTES: u64 = 2_147_483_648;
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Validate `tunnel_domain` against strict RFC-1123 hostname rules to prevent Caddyfile / JSON config injection.
+pub fn validate_tunnel_domain(domain: &str) -> Result<(), String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("INVALID_TUNNEL_DOMAIN: hostname length must be 1..=253".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '{' | '}' | ';' | '#' | ':' | '/' | '\\' | '"' | '\'')
+    }) {
+        return Err("INVALID_TUNNEL_DOMAIN: forbidden control or injection characters".into());
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return Err("INVALID_TUNNEL_DOMAIN: FQDN must contain at least two labels".into());
+    }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err("INVALID_TUNNEL_DOMAIN: each DNS label must be 1..=63 chars".into());
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err("INVALID_TUNNEL_DOMAIN: labels must start and end with ASCII alphanumeric".into());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("INVALID_TUNNEL_DOMAIN: labels must use lowercase ASCII [a-z0-9-]".into());
+        }
+    }
+    Ok(())
+}
+
+/// Request payload for `tunnel.reverse.bind` (CF Tunnel + SSH reverse tunnel + Caddy HTTPS/domain).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TunnelReverseBindReq {
+    pub workspace_id: String,
+    /// `"local"` or registered `server_id`
+    pub target_host_id: String,
+    pub tunnel_domain: String,
+    pub local_target_url: String,
+    #[serde(default)]
+    pub remote_bind_port: Option<u16>,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// `"cf_tunnel"` | `"ssh_reverse_caddy"`
+    #[serde(default)]
+    pub tunnel_mode: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub enable_https: bool,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+/// Request payload for `tunnel.caddy.deploy` (loopback-only Caddy Admin API `127.0.0.1:2019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TunnelCaddyDeployReq {
+    pub workspace_id: String,
+    pub target_host_id: String,
+    /// Must stay loopback (`127.0.0.1:2019`)
+    #[serde(default)]
+    pub admin_listen_addr: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub upstream_port: Option<u16>,
+    #[serde(default = "default_true_bool")]
+    pub enable_https: bool,
+}
+
+/// Persisted public access route record (CF Tunnel or SSH reverse tunnel + Caddy HTTPS/domain).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TunnelRouteRecord {
+    pub route_id: String,
+    pub workspace_id: String,
+    /// `"cf_tunnel"` | `"ssh_reverse_caddy"`
+    pub tunnel_mode: String,
+    pub target_host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    pub tunnel_domain: String,
+    pub local_target_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_bind_port: Option<u16>,
+    #[serde(default)]
+    pub caddy_https_enabled: bool,
+    pub enabled: bool,
+    /// `"active"` | `"pending"` | `"stopped"` | `"revoked"` | `"error"`
+    pub status: String,
+    pub updated_at: String,
+}
+
+/// Supported S3-compatible and WebDAV backup target providers (Phase 2D Decision #16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupProviderKind {
+    Oss,
+    Cos,
+    Obs,
+    R2,
+    S3,
+    Minio,
+    Webdav,
+}
+
+/// Client-side AEAD encryption metadata header for `WPMBAK1` backup archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct BackupEncryptionMeta {
+    /// Fixed format tag `"WPMBAK1"`
+    pub magic: String,
+    /// `"chacha20_poly1305"`
+    pub cipher: String,
+    /// `"pbkdf2_hmac_sha256"` | `"org_escrow_wrapped"`
+    pub key_wrap_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    pub chunk_size_bytes: u32,
+    pub chunk_count: u32,
+    pub salt_b64: String,
+    pub wrapped_dek_b64: String,
+    pub dek_nonce_b64: String,
+    pub plaintext_sha256: String,
+    #[specta(type = f64)]
+    pub plaintext_bytes: u64,
+}
+
+/// Scheduled or on-demand encrypted backup plan (`backup.plan.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct BackupPlanRecord {
+    pub plan_id: String,
+    pub workspace_id: String,
+    pub name: String,
+    /// `"project"` | `"application"` | `"workspace"`
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    pub target_provider: BackupProviderKind,
+    /// `"virtual_hosted"` | `"path_style"` | `"webdav"`
+    #[serde(default)]
+    pub addressing_style: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub bucket_or_root: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_cron: Option<String>,
+    pub retention_count: u32,
+    pub encrypt: bool,
+    pub enabled: bool,
+    /// `"personal"` | `"org_escrowed"`
+    #[serde(default)]
+    pub ownership_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct BackupPlanUpsertReq {
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    pub workspace_id: String,
+    pub name: String,
+    /// `"project"` | `"application"` | `"workspace"`
+    pub scope: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    pub target_provider: BackupProviderKind,
+    #[serde(default)]
+    pub addressing_style: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub bucket_or_root: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub access_key_or_user: Option<String>,
+    #[serde(default)]
+    pub secret_key_or_password: Option<String>,
+    #[serde(default)]
+    pub encryption_passphrase: Option<String>,
+    #[serde(default)]
+    pub schedule_cron: Option<String>,
+    #[serde(default)]
+    pub retention_count: Option<u32>,
+    #[serde(default = "default_true_bool")]
+    pub encrypt: bool,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+/// Execute a backup plan (`backup.plan.run`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct BackupPlanRunReq {
+    pub workspace_id: String,
+    pub plan_id: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub encryption_passphrase: Option<String>,
+}
+
+/// Personal or Organization Git operation request (`git.repo.operate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct GitRepoOperateReq {
+    pub workspace_id: String,
+    /// `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"`
+    pub action: String,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub local_dir: Option<String>,
+    /// `"github"` | `"gitlab"` | `"gitee"` | `"gitea"` | `"org_gitea"`
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub pr_id: Option<String>,
+    #[serde(default)]
+    pub pr_title: Option<String>,
+    #[serde(default)]
+    pub pr_description: Option<String>,
+    #[serde(default)]
+    pub worktree_card_id: Option<String>,
+}
+
+/// Organization-managed Git repository record (`org-server.sqlite` v4 `org_git_repos`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgGitRepoRecord {
+    pub repo_id: String,
+    pub organization_id: String,
+    /// `"external_git"` | `"self_hosted_gitea"`
+    pub provider_kind: String,
+    pub platform: String,
+    pub repo_name: String,
+    pub remote_url: String,
+    pub default_branch: String,
+    #[serde(default)]
+    pub protected_branches: Vec<String>,
+    #[serde(default)]
+    pub require_merge_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_secret_id: Option<String>,
+    pub created_by: String,
+    pub updated_at: String,
+}
+
+/// Organization Git repository access grant (`org-server.sqlite` v4 `org_git_grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgGitGrantRecord {
+    pub grant_id: String,
+    pub repo_id: String,
+    /// `"member"` | `"department"`
+    pub subject_type: String,
+    pub subject_id: String,
+    /// `"read"` | `"write"` | `"maintainer"`
+    pub access_mode: String,
+    #[serde(default)]
+    pub can_approve_merge: bool,
+    #[specta(type = f64)]
+    pub policy_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// Organization Git merge request record (`org-server.sqlite` v4 `org_git_merge_requests`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgGitMergeRequestRecord {
+    pub mr_id: String,
+    pub repo_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author_member_id: String,
+    /// `"open"` | `"approved"` | `"merged"` | `"rejected"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by_member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One-click deployment request for self-hosted MIT Gitea container (`git.org_gitea.deploy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct GitOrgGiteaDeployReq {
+    pub workspace_id: String,
+    pub target_host_id: String,
+    #[serde(default)]
+    pub container_name: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub http_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub root_url: Option<String>,
+    #[serde(default)]
+    pub admin_username: Option<String>,
+}
+
+/// Submit an organization template or skill draft via streaming upload (`org.template.submit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgTemplateSubmitReq {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    pub name: String,
+    /// `"app_template"` | `"dev_template"` | `"skill"` | `"mcp"` | `"plugin"`
+    pub resource_kind: String,
+    pub version: String,
+    pub summary: String,
+    pub archive_path: String,
+    /// `"all_members"` | `"departments"` | `"members"`
+    #[serde(default)]
+    pub visibility_mode: Option<String>,
+    #[serde(default)]
+    pub visible_department_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_member_ids: Vec<String>,
+}
+
+/// Admin or delegated `template_admin` review decision for an org template (`org.template.review`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgTemplateReviewReq {
+    pub workspace_id: String,
+    pub template_id: String,
+    pub approved: bool,
+    #[serde(default)]
+    pub review_note: Option<String>,
+    /// `"all_members"` | `"departments"` | `"members"`
+    #[serde(default)]
+    pub visibility_mode: Option<String>,
+    #[serde(default)]
+    pub visible_department_ids: Vec<String>,
+    #[serde(default)]
+    pub visible_member_ids: Vec<String>,
+}
+
+fn default_max_org_template_bytes() -> u64 {
+    DEFAULT_MAX_ORG_TEMPLATE_BYTES
+}
+
+fn default_org_template_storage_backend() -> String {
+    "org_server_disk".to_string()
+}
+
+/// Organization template storage & size policy (`org.template.policy.update`, default 2 GiB).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgTemplatePolicyDto {
+    #[serde(default = "default_max_org_template_bytes")]
+    #[specta(type = f64)]
+    pub max_template_bytes: u64,
+    /// `"org_server_disk"` | `"org_s3_oss"`
+    #[serde(default = "default_org_template_storage_backend")]
+    pub storage_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_prefix: Option<String>,
+}
+
+impl Default for OrgTemplatePolicyDto {
+    fn default() -> Self {
+        Self {
+            max_template_bytes: DEFAULT_MAX_ORG_TEMPLATE_BYTES,
+            storage_backend: default_org_template_storage_backend(),
+            s3_bucket: None,
+            s3_prefix: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,5 +1773,58 @@ mod tests {
         let grant_round: OrgMcpGrantRecord =
             serde_json::from_str(&serde_json::to_string(&grant).unwrap()).unwrap();
         assert_eq!(grant, grant_round);
+    }
+
+    #[test]
+    fn phase2d_dtos_domain_validation_and_git_compat() {
+        assert_eq!(WPMBAK1_MAGIC, b"WPMBAK1");
+        assert_eq!(DEFAULT_MAX_ORG_TEMPLATE_BYTES, 2_147_483_648);
+
+        assert_eq!(GitPlatformAuth::normalize_platform("github"), Some("github"));
+        assert_eq!(GitPlatformAuth::normalize_platform("gitlab"), Some("gitlab"));
+        assert_eq!(GitPlatformAuth::normalize_platform("gitee"), Some("gitee"));
+        assert_eq!(GitPlatformAuth::normalize_platform("gitea"), Some("gitea"));
+        assert_eq!(GitPlatformAuth::normalize_platform("forgejo"), Some("gitea"));
+        assert_eq!(GitPlatformAuth::normalize_platform("unknown"), None);
+
+        assert!(validate_tunnel_domain("app.example.com").is_ok());
+        assert!(validate_tunnel_domain("sub-1.test.wanyu.cc").is_ok());
+        assert!(validate_tunnel_domain("localhost").is_err());
+        assert!(validate_tunnel_domain("bad host.com").is_err());
+        assert!(validate_tunnel_domain("bad.com;rm -rf /").is_err());
+        assert!(validate_tunnel_domain("bad.com{proxy}").is_err());
+        assert!(validate_tunnel_domain("bad.com\nreverse_proxy").is_err());
+
+        let policy: OrgTemplatePolicyDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy.max_template_bytes, 2_147_483_648);
+        assert_eq!(policy.storage_backend, "org_server_disk");
+
+        let plan = BackupPlanRecord {
+            plan_id: "bplan_1".into(),
+            workspace_id: "personal".into(),
+            name: "Nightly MinIO".into(),
+            scope: "project".into(),
+            target_id: Some("proj_1".into()),
+            project_dir: Some("/tmp/proj".into()),
+            target_provider: BackupProviderKind::Minio,
+            addressing_style: "path_style".into(),
+            endpoint: "https://minio.example.invalid".into(),
+            bucket_or_root: "backups".into(),
+            region: "us-east-1".into(),
+            prefix: "wpmmcc/".into(),
+            credential_ref: Some("vault:bplan_1".into()),
+            schedule_cron: Some("0 2 * * *".into()),
+            retention_count: 7,
+            encrypt: true,
+            enabled: true,
+            ownership_scope: "personal".into(),
+            last_run_at: None,
+            last_backup_id: None,
+            created_at: "2026-12-19T00:00:00Z".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let plan_round: BackupPlanRecord =
+            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(plan_round, plan);
     }
 }

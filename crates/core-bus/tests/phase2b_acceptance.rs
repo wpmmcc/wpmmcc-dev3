@@ -1060,6 +1060,8 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
                     buyer_grants_org_admin: false,
                     issued_at: "2026-12-01T00:00:00Z".into(),
                     expires_at: "2029-01-01T00:00:00Z".into(),
+                    seat_limit: None,
+                    included_features: vec![],
                 },
                 &cloud_kp,
             )

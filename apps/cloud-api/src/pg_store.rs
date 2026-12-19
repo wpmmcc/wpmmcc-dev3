@@ -87,6 +87,8 @@ pub const PG_MIGRATION_0023: &str =
     include_str!("../migrations/0023_official_curated_catalog_and_license_pin.sql");
 pub const PG_MIGRATION_0024: &str =
     include_str!("../migrations/0024_industry_solutions_and_mcp_registry.sql");
+pub const PG_MIGRATION_0025: &str =
+    include_str!("../migrations/0025_org_instance_seats_commercial.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -113,6 +115,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0022", PG_MIGRATION_0022),
     ("0023", PG_MIGRATION_0023),
     ("0024", PG_MIGRATION_0024),
+    ("0025", PG_MIGRATION_0025),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -1353,23 +1356,6 @@ impl PgMirrorStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| map_pg_err("校验会员有效期失败", e))?;
-        Ok(active)
-    }
-
-    async fn is_active_paid_member_tx(
-        tx: &mut Transaction<'_, Postgres>,
-        user_id: &str,
-    ) -> Result<bool, CloudError> {
-        let active: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM memberships
-                WHERE user_id = $1 AND status = 'active' AND expires_at > NOW()
-            )",
-        )
-        .bind(user_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| map_pg_err("事务内校验会员有效期失败", e))?;
         Ok(active)
     }
 
@@ -2904,13 +2890,6 @@ impl PgMirrorStore {
     }
 
     pub async fn check_can_publish_template(&self, user_id: &str) -> Result<(), CloudError> {
-        if !self.is_active_paid_member(user_id).await?
-            || !self.user_has_project_template_permission(user_id).await?
-        {
-            return Err(CloudError::ForbiddenQuota(
-                "发布与分享项目级模板 (.tplpkg) 需在官网项目维度勾选购买 project_template（项目模板）权限模块".to_string(),
-            ));
-        }
         let cur_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM templates WHERE owner_user_id = $1 AND status != 'deleted'",
         )
@@ -2920,7 +2899,7 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("统计用户已发布模板数失败", e))?;
         if cur_count >= MAX_PUBLISHED_TEMPLATES {
             return Err(CloudError::ForbiddenQuota(format!(
-                "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+                "已达到每个账号最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
             )));
         }
         Ok(())
@@ -2936,13 +2915,6 @@ impl PgMirrorStore {
                 .await
                 .map_err(|e| map_pg_err("获取用户模板配额事务咨询锁失败", e))?;
 
-            if !Self::is_active_paid_member_tx(&mut tx, rec.owner_user_id).await?
-                || !self.user_has_project_template_permission(rec.owner_user_id).await?
-            {
-                return Err(CloudError::ForbiddenQuota(
-                    "发布与分享项目级模板 (.tplpkg) 需在官网项目维度勾选购买 project_template（项目模板）权限模块".to_string(),
-                ));
-            }
             let cur_count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)::BIGINT FROM templates WHERE owner_user_id = $1 AND status != 'deleted'",
             )
@@ -2952,7 +2924,7 @@ impl PgMirrorStore {
             .map_err(|e| map_pg_err("事务内统计用户已发布模板数失败", e))?;
             if cur_count >= MAX_PUBLISHED_TEMPLATES {
                 return Err(CloudError::ForbiddenQuota(format!(
-                    "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+                    "已达到每个账号最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
                 )));
             }
         }
@@ -3304,7 +3276,7 @@ impl PgMirrorStore {
 
         let mut granted_count = 0u32;
         let mut skipped_unregistered = 0u32;
-        let mut skipped_unpaid = 0u32;
+        let skipped_unpaid = 0u32;
 
         for chunk in tokens.chunks(crate::templates::CSV_GRANT_CHUNK_SIZE) {
             let emails: Vec<String> = chunk
@@ -3352,10 +3324,6 @@ impl PgMirrorStore {
                 skipped_unregistered.saturating_add(pending.len() as u32);
 
             for uid in resolved_uids {
-                if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
-                    skipped_unpaid = skipped_unpaid.saturating_add(1);
-                    continue;
-                }
                 sqlx::query(
                     "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
                      VALUES ($1, $2, 'csv_batch', NOW(), NULL)
@@ -3450,11 +3418,6 @@ impl PgMirrorStore {
         code_hash: &str,
     ) -> Result<(String, bool), CloudError> {
         let mut tx = self.begin_tx().await?;
-        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "使用受邀兑换码领取指定模板权限前，请先开通 $15/年 付费会员".to_string(),
-            ));
-        }
 
         let row = sqlx::query(
             "SELECT template_id, max_uses::BIGINT, used_count::BIGINT,
@@ -3645,12 +3608,6 @@ impl PgMirrorStore {
             return Err(CloudError::NotFound("目标用户未注册".to_string()));
         };
 
-        if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "被授权用户须为有效付费会员".to_string(),
-            ));
-        }
-
         sqlx::query(
             "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
              VALUES ($1, $2, 'webhook', NOW(), NULL)
@@ -3804,11 +3761,6 @@ impl PgMirrorStore {
                 };
                 self.ensure_org_member(uid, &oid).await?;
             } else {
-                if !self.is_active_paid_member(uid).await? {
-                    return Err(CloudError::ForbiddenQuota(
-                        "仅限已获授权的项目席位获取该指定付费模板".to_string(),
-                    ));
-                }
                 if owner_id != uid {
                 let granted: Option<i32> = sqlx::query_scalar(
                     "SELECT 1 FROM template_grants WHERE template_id = $1 AND grantee_user_id = $2 AND revoked_at IS NULL",
@@ -4112,12 +4064,6 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("获取用户共享项目配额事务咨询锁失败", e))?;
 
-        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "共享项目协同为 $15/年 付费会员权益".to_string(),
-            ));
-        }
-
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
         )
@@ -4263,12 +4209,6 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("获取被邀请用户共享项目数事务咨询锁失败", e))?;
 
-        if !Self::is_active_paid_member_tx(&mut tx, &target_uid).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "被邀请成员须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
-
         let cur_members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
         )
@@ -4355,7 +4295,7 @@ impl PgMirrorStore {
             return Err(CloudError::Unauthorized("仅共享项目所有者可发送协作邀请".to_string()));
         }
 
-        let (proj_seat_limit, is_modular_proj) =
+        let (proj_seat_limit, _is_modular_proj) =
             Self::get_project_seat_limit_tx(&mut tx, proj_id).await?;
         let cur_members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
@@ -4366,7 +4306,7 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("统计共享项目成员数失败", e))?;
         if cur_members >= proj_seat_limit {
             return Err(CloudError::ForbiddenQuota(format!(
-                "当前共享项目已达已购席位上限 ({proj_seat_limit} 名成员)"
+                "当前共享项目已达成员上限 ({proj_seat_limit} 名成员)"
             )));
         }
 
@@ -4412,7 +4352,6 @@ impl PgMirrorStore {
 
             if target_status == "active"
                 && target_uid != owner_id
-                && (is_modular_proj || Self::is_active_paid_member_tx(&mut tx, &target_uid).await?)
             {
                 let already_member: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
@@ -4754,13 +4693,8 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("获取用户项目配额锁失败", e))?;
 
-        let (proj_seat_limit, is_modular_proj) =
+        let (proj_seat_limit, _is_modular_proj) =
             Self::get_project_seat_limit_tx(&mut tx, &proj_id).await?;
-        if !is_modular_proj && !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "接受协作邀请须由项目所有者在官网开通按需成员席位".to_string(),
-            ));
-        }
 
         let already_member: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
@@ -4783,7 +4717,7 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("统计共享项目成员数失败", e))?;
         if cur_members >= proj_seat_limit {
             return Err(CloudError::ForbiddenQuota(format!(
-                "当前共享项目已达已购席位上限 ({proj_seat_limit} 名成员)"
+                "当前共享项目已达成员上限 ({proj_seat_limit} 名成员)"
             )));
         }
 
@@ -5015,11 +4949,6 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("验证新所有者成员资格失败", e))?;
         if !is_active_member {
             return Err(CloudError::NotFound("目标成员不在该共享项目中".to_string()));
-        }
-        if !Self::is_active_paid_member_tx(&mut tx, new_owner_uid).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "新项目所有者须为有效付费会员（$15/年）".to_string(),
-            ));
         }
 
         let new_epoch: i64 = sqlx::query_scalar(
@@ -5287,16 +5216,6 @@ impl PgMirrorStore {
         if has_grants > 0 {
             let membership_time = membership_now(&mut *tx).await?;
             Self::recompute_membership_from_grants_tx(&mut tx, user_id, membership_time).await?;
-        }
-        let (_, is_modular_proj) = Self::get_project_seat_limit_tx(&mut tx, proj_id).await?;
-        let has_traffic_topup = Self::has_modular_traffic_topup_tx(&mut tx, user_id).await?;
-        if !Self::is_active_paid_member_tx(&mut tx, user_id).await?
-            && !has_traffic_topup
-            && !is_modular_proj
-        {
-            return Err(CloudError::ForbiddenQuota(
-                "签发官方中转 RelayTicket 须先充值跨设备流量（1 GB 起充）或加入按需项目席位".to_string(),
-            ));
         }
         Self::ensure_project_member_tx(&mut tx, proj_id, user_id).await?;
 
@@ -7832,11 +7751,6 @@ impl PgMirrorStore {
         now_str: &str,
     ) -> Result<(), CloudError> {
         let mut tx = self.begin_tx().await?;
-        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "共享项目协同为付费席位权益".to_string(),
-            ));
-        }
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
         )
@@ -7994,26 +7908,6 @@ impl PgMirrorStore {
             Some(sl) if sl >= 1 => Ok((sl, true)),
             _ => Ok((MAX_MEMBERS_PER_SHARED_PROJECT, false)),
         }
-    }
-
-    async fn has_modular_traffic_topup_tx(
-        tx: &mut Transaction<'_, Postgres>,
-        user_id: &str,
-    ) -> Result<bool, CloudError> {
-        let cnt: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::BIGINT
-             FROM quota_topup_batches b
-             JOIN modular_orders_meta m ON m.order_id = b.order_id
-             WHERE b.user_id = $1
-               AND b.status = 'active'
-               AND b.remaining_bytes > 0
-               AND m.plan_type = 'traffic_topup'",
-        )
-        .bind(user_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| map_pg_err("查询用户独立流量充值批次失败", e))?;
-        Ok(cnt > 0)
     }
 
     async fn recompute_modular_project_entitlements_tx(
@@ -10335,6 +10229,11 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
             return Err(format!("0024 PostgreSQL 迁移缺少增量定义 `{item}`"));
         }
     }
+    for item in ["seat_limit", "'org_seat_addon'", "'org_seat_addon:%'"] {
+        if !PG_MIGRATION_0025.contains(item) {
+            return Err(format!("0025 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
     Ok(found)
 }
 
@@ -10363,7 +10262,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 24);
+        assert_eq!(MIGRATIONS.len(), 25);
         for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
             assert_eq!(*id, format!("{:04}", index + 1));
         }
@@ -10371,6 +10270,9 @@ mod tests {
             assert!(sql.contains("'org_instance_annual'"));
             assert!(sql.contains("'org_instance_annual:%'"));
         }
+        assert!(PG_MIGRATION_0025.contains("'org_seat_addon'"));
+        assert!(PG_MIGRATION_0025.contains("'org_seat_addon:%'"));
+        assert!(PG_MIGRATION_0025.contains("seat_limit"));
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

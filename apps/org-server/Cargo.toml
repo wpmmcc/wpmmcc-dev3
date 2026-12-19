@@ -15,6 +15,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 ring = { workspace = true }
 reqwest = { workspace = true }
@@ -24,7 +25,9 @@ russh-sftp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -34,3 +37,4 @@ wpmmcc-pm-engine = { workspace = true }
 wpmmcc-protocol = { workspace = true }
 wpmmcc-recipe-parser = { workspace = true }
 wpmmcc-remote-deploy = { workspace = true }
+zstd = { workspace = true }
