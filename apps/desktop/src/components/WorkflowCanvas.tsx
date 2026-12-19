@@ -706,10 +706,17 @@ function WorkflowCanvasInner({
         }}
         fitView
         deleteKeyCode={["Backspace", "Delete"]}
+        ariaLabelConfig={{
+          "controls.ariaLabel": t("wfControlsAriaLabel"),
+          "controls.zoomIn.ariaLabel": t("wfControlsZoomIn"),
+          "controls.zoomOut.ariaLabel": t("wfControlsZoomOut"),
+          "controls.fitView.ariaLabel": t("wfControlsFitView"),
+          "controls.interactive.ariaLabel": t("wfControlsToggleInteractive"),
+        }}
         proOptions={{ hideAttribution: true }}
       >
         <Background gap={18} size={1} color="#cbd5e1" />
-        <Controls />
+        <Controls aria-label={t("wfControlsAriaLabel")} />
         <MiniMap pannable zoomable />
       </ReactFlow>
     </div>

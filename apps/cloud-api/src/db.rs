@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0025_org_instance_seats_commercial.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0026_phase3_search_pg_trgm.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -356,6 +356,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             author_delist_prior_review_status TEXT,
             org_id TEXT,
             created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT '',
             UNIQUE (owner_user_id, slug)
         );
 
@@ -757,14 +758,35 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     // H05 / PUB-03 §4.3: author delist remembers prior status so relist cannot auto-approve.
     ensure_sqlite_column(conn, "templates", "author_delist_prior_status", "TEXT")?;
     ensure_sqlite_column(conn, "templates", "author_delist_prior_review_status", "TEXT")?;
+    ensure_sqlite_column(conn, "templates", "updated_at", "TEXT NOT NULL DEFAULT ''")?;
+    conn.execute(
+        "UPDATE templates SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = ''",
+        [],
+    )?;
     ensure_sqlite_column(conn, "template_invite_codes", "disabled_at", "TEXT")?;
     ensure_sqlite_column(conn, "fade_org_instance_licenses", "activated_org_pubkey_b64", "TEXT")?;
     ensure_sqlite_column(conn, "fade_org_instance_licenses", "seat_limit", "INTEGER")?;
     crate::official_catalog::init_sqlite_official_catalog_tables(conn)?;
-    // PERF-02: create this only after legacy templates have acquired `is_official`.
+    // PERF-02 + Phase 3 (T05 / D5): visibility, recency keyset, and normalized search indexes.
+    // SQLite has no pg_trgm; LOWER(...) expression indexes + composite visibility indexes keep
+    // exact/prefix/visibility scans fast while preserving 1-2 char CJK LIKE accuracy.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_templates_list_keyset
-            ON templates (status, visibility, is_official, created_at DESC, id DESC);",
+            ON templates (status, visibility, is_official, created_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_templates_status_vis_updated_id
+            ON templates (status, visibility, updated_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_templates_status_vis_official_updated_id
+            ON templates (status, visibility, is_official DESC, updated_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_templates_lower_name
+            ON templates (LOWER(name));
+         CREATE INDEX IF NOT EXISTS idx_templates_lower_slug
+            ON templates (LOWER(slug));
+         CREATE INDEX IF NOT EXISTS idx_templates_status_vis_cat_source
+            ON templates (status, visibility, is_official, primary_category, category, profile);
+         CREATE INDEX IF NOT EXISTS idx_official_oss_cat_lower_name
+            ON official_oss_catalog (status, LOWER(name), LOWER(slug));
+         CREATE INDEX IF NOT EXISTS idx_official_skill_cat_lower_name
+            ON official_skill_catalog (lifecycle_state, LOWER(name), LOWER(slug));",
     )?;
 
     // Idempotently seed virtual system owner account for platform official templates.

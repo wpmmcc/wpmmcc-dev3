@@ -3385,9 +3385,29 @@ pub struct UpsertOrgTemplateReq {
     pub reuse_artifact_sha256: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ListOrgTemplatesQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    resource_kind: Option<String>,
+}
+
+fn normalize_org_template_search(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 async fn list_org_templates(
     State(state): State<OrgServerState>,
     headers: HeaderMap,
+    Query(query): Query<ListOrgTemplatesQuery>,
 ) -> impl IntoResponse {
     let conn = state.conn.lock().expect("db");
     let caller = match authenticate_caller(&state, &conn, &headers) {
@@ -3409,10 +3429,10 @@ async fn list_org_templates(
                     signer_public_key_b64, summary, published_version, published_sha256,
                     published_size_bytes, published_signature_b64, published_signer_public_key_b64,
                     metadata_revision, filename
-             FROM org_templates ORDER BY updated_at DESC",
+             FROM org_templates ORDER BY updated_at DESC, template_id ASC",
         )
         .unwrap();
-    let list: Vec<Value> = stmt
+    let mut visible_list: Vec<Value> = stmt
         .query_map([], |r| {
             let approved: i64 = r.get(5)?;
             let revs_raw: String = r.get(6)?;
@@ -3524,7 +3544,85 @@ async fn list_org_templates(
         .filter(|(visible, _)| *visible)
         .map(|(_, v)| v)
         .collect();
-    ok_json(json!({ "ok": true, "templates": list }))
+
+    // T05: Optional resource_kind filter (applied strictly after permission filtering).
+    if let Some(rk) = query
+        .resource_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        visible_list.retain(|item| item["resource_kind"].as_str().unwrap_or("") == rk);
+    }
+
+    // T05: Case-insensitive substring filter over name, description/summary, template_id, kind, filename, tags.
+    let q_norm = query
+        .q
+        .as_deref()
+        .map(normalize_org_template_search)
+        .unwrap_or_default();
+    if !q_norm.is_empty() {
+        visible_list.retain(|item| {
+            let fields = [
+                item["name"].as_str().unwrap_or(""),
+                item["description"].as_str().unwrap_or(""),
+                item["summary"].as_str().unwrap_or(""),
+                item["template_id"].as_str().unwrap_or(""),
+                item["resource_kind"].as_str().unwrap_or(""),
+                item["filename"].as_str().unwrap_or(""),
+                item["tags_json"].as_str().unwrap_or(""),
+            ];
+            if fields
+                .iter()
+                .any(|f| normalize_org_template_search(f).contains(&q_norm))
+            {
+                return true;
+            }
+            if let Some(tags) = item.get("tags").and_then(Value::as_array)
+                && tags.iter().any(|t| {
+                    t.as_str()
+                        .is_some_and(|s| normalize_org_template_search(s).contains(&q_norm))
+                })
+            {
+                return true;
+            }
+            false
+        });
+    }
+
+    // Stable deterministic ordering: updated_at DESC, template_id ASC.
+    visible_list.sort_by(|a, b| {
+        let a_ts = a["updated_at"].as_str().unwrap_or("");
+        let b_ts = b["updated_at"].as_str().unwrap_or("");
+        b_ts.cmp(a_ts).then_with(|| {
+            let a_id = a["template_id"].as_str().unwrap_or("");
+            let b_id = b["template_id"].as_str().unwrap_or("");
+            a_id.cmp(b_id)
+        })
+    });
+
+    let total_visible = visible_list.len();
+    let offset = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.strip_prefix("offset:").unwrap_or(s).parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let start = offset.min(total_visible);
+    let end = start.saturating_add(limit).min(total_visible);
+    let page = visible_list[start..end].to_vec();
+    let has_more = end < total_visible;
+    let next_cursor = has_more.then(|| end.to_string());
+
+    ok_json(json!({
+        "ok": true,
+        "templates": page,
+        "total_visible": total_visible,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }))
 }
 
 async fn upsert_org_template(
@@ -6406,5 +6504,149 @@ mod tests {
         assert_eq!(old_shared.status(), StatusCode::OK);
         assert_eq!(old_shared.headers().get("x-handoff-kind").unwrap(), "chunked");
         assert_eq!(old_shared.bytes().await.unwrap().as_ref(), v1_chunk_bytes);
+    }
+
+    #[tokio::test]
+    async fn t05_org_templates_query_filtering_pagination_and_total_visible() {
+        let rng = SystemRandom::new();
+        let cloud_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let cloud_kp = Ed25519KeyPair::from_pkcs8(cloud_pkcs8.as_ref()).unwrap();
+
+        let (base, state, _tmp) = spawn_test_org_server("oinst_t05").await;
+        *state.trusted_cloud_pubkey_b64.lock().unwrap() =
+            Some(B64.encode(cloud_kp.public_key().as_ref()));
+        let client = reqwest::Client::new();
+
+        let lic = SignedOrgInstanceLicense::sign_with_keypair(
+            OrgInstanceLicensePayload {
+                schema_version: 1,
+                license_id: "lic_t05".into(),
+                order_id: "ord_t05".into(),
+                org_instance_id: "oinst_t05".into(),
+                organization_id: Some("org_t05".into()),
+                plan_sku: "org_instance_annual".into(),
+                buyer_grants_org_admin: false,
+                issued_at: "2025-01-01T00:00:00Z".into(),
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                seat_limit: None,
+                included_features: vec![],
+            },
+            &cloud_kp,
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/org/bootstrap"))
+                .header(
+                    "x-org-bootstrap-token",
+                    state.bootstrap_token.as_deref().unwrap()
+                )
+                .json(&json!({
+                    "organization_name": "T05 Org",
+                    "organization_id": "org_t05",
+                    "first_admin_login": "owner@t05.local",
+                    "first_admin_password": "Password123!",
+                    "first_admin_display_name": "Owner",
+                    "signed_license": lic,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let owner_login: Value = client
+            .post(format!("{base}/v1/org/auth/login"))
+            .json(&json!({"login_handle": "owner@t05.local", "password": "Password123!"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let owner_tok = owner_login["access_token"].as_str().unwrap().to_string();
+
+        for (tid, name, summary) in [
+            ("tpl_t05_alpha", "Alpha Billing Starter", "Internal billing kit"),
+            ("tpl_t05_beta", "Beta Analytics Pack", "BI dashboard starter"),
+        ] {
+            let resp = client
+                .post(format!("{base}/v1/org/templates"))
+                .bearer_auth(&owner_tok)
+                .json(&json!({
+                    "template_id": tid,
+                    "name": name,
+                    "resource_kind": "app_template",
+                    "version": "1.0.0",
+                    "summary": summary,
+                    "visibility": "all_members",
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // 1. Unmatched query + limit=1 MUST return 0 items!
+        let miss: Value = client
+            .get(format!("{base}/v1/org/templates?q=NoSuchTitle&limit=1"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(miss["templates"].as_array().unwrap().len(), 0);
+        assert_eq!(miss["total_visible"], 0);
+        assert_eq!(miss["has_more"], false);
+        assert!(miss["next_cursor"].is_null());
+
+        // 2. limit=1 MUST return at most 1 template with total_visible=2, has_more=true, next_cursor="1"!
+        let page1: Value = client
+            .get(format!("{base}/v1/org/templates?limit=1"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page1["templates"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["total_visible"], 2);
+        assert_eq!(page1["has_more"], true);
+        let cur = page1["next_cursor"].as_str().unwrap().to_string();
+        assert_eq!(cur, "1");
+        let first_id = page1["templates"][0]["template_id"].as_str().unwrap().to_string();
+
+        // 3. Follow cursor to page 2 -> returns remaining item with has_more=false
+        let page2: Value = client
+            .get(format!("{base}/v1/org/templates?limit=1&cursor={cur}"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page2["templates"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["total_visible"], 2);
+        assert_eq!(page2["has_more"], false);
+        assert!(page2["next_cursor"].is_null());
+        let second_id = page2["templates"][0]["template_id"].as_str().unwrap().to_string();
+        assert_ne!(first_id, second_id);
+
+        // 4. Case-insensitive substring query matches exact subset
+        let hit: Value = client
+            .get(format!("{base}/v1/org/templates?q=BILLING"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hit["total_visible"], 1);
+        assert_eq!(hit["templates"][0]["template_id"], "tpl_t05_alpha");
     }
 }

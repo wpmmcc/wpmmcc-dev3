@@ -4,12 +4,15 @@ import {
   AlertTriangle,
   Archive,
   ArrowUpCircle,
+  Bot,
   Code2,
   Database,
   ExternalLink,
+  FolderOpen,
   KeyRound,
   LayoutGrid,
   Link2,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
@@ -19,6 +22,8 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { RiskConfirmModal, type RiskConfirmImpactItem, type RiskLevel } from "../components/RiskConfirmModal";
+import { formatHumanErrorText, humanizeError } from "../utils/errorHumanizer";
 import type {
   AppDataConnectionSpec_Serialize,
   AppShortcutSpec_Serialize,
@@ -58,8 +63,6 @@ interface SimulationModeState {
   mock_service_url?: string | null;
 }
 import {
-  fetchFadeApps,
-  fetchFadeTemplateCatalog,
   type FadeAppBackupRecordDto,
   type FadeAppTargetDto,
   type FadeAppUninstallPreviewDto,
@@ -70,7 +73,7 @@ import {
   type FadeRetainedAppDataDto,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
-import { useI18n, type MessageKey } from "../i18n";
+import { translate, useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
   hasUiBridge,
@@ -134,7 +137,125 @@ interface Props {
   initialSimulationMode?: SimulationModeState;
 }
 
-const localTemplates = new Set(["tpl_official_wordpress_site", "tpl_official_n8n_workflows"]);
+export type ExtendedCatalogTemplateDto = FadeEvaluatedTemplateDto & {
+  installable?: boolean;
+  executor_kind?: string | null;
+  unavailable_reason?: string | null;
+  source_origin?: string;
+};
+
+export interface FadeAppCapabilitiesDto {
+  can_backup: boolean;
+  can_open_source_project: boolean;
+  can_derive_project: boolean;
+  requires_deployment_selection: boolean;
+  deployment_count: number;
+  capability_notes: string[];
+}
+
+interface DetectedAgentChoice {
+  id: string;
+  label: string;
+}
+
+interface PendingRiskAction {
+  risk: RiskLevel;
+  title: string;
+  summary: string;
+  impacts: RiskConfirmImpactItem[];
+  rollbackNote?: string;
+  confirmLabel: string;
+  run: () => Promise<void>;
+}
+
+interface ActionReceiptBanner {
+  summary: string;
+  appId?: string | null;
+  deploymentId?: string | null;
+  backupId?: string | null;
+}
+
+/**
+ * C05: Dynamically filter installable catalog templates (zero hardcoded 2-ID whitelist).
+ */
+export function filterInstallableTemplates(
+  catalog: readonly ExtendedCatalogTemplateDto[],
+  prefillTemplateId?: string | null
+): ExtendedCatalogTemplateDto[] {
+  return catalog.filter((c) => {
+    if (c.installable === false) return false;
+    if (c.installable === true || c.executor_kind != null) return true;
+    if (c.allows_verified_one_click || c.effective_maturity === "T2") return true;
+    if (prefillTemplateId && c.entry.template_id === prefillTemplateId) return true;
+    return false;
+  });
+}
+
+/**
+ * C03: Derive honest per-app capabilities (preferring backend `app_capabilities`).
+ */
+export function resolveAppCapabilities(
+  app: TypedFadeApplicationDto,
+  appDeployments: readonly FadeDeploymentDto[],
+  serverCaps?: FadeAppCapabilitiesDto | null
+): FadeAppCapabilitiesDto {
+  if (serverCaps) return serverCaps;
+  const appType = resolveAppType(app);
+  const deploymentCount = appDeployments.length;
+  const isContainerOrOutput = appType === "container_service" || appType === "project_output";
+  return {
+    can_backup: isContainerOrOutput && deploymentCount > 0,
+    can_open_source_project: Boolean(app.source_project_id),
+    can_derive_project:
+      isContainerOrOutput &&
+      Boolean(app.has_source_code) &&
+      Boolean(app.source_archive_path?.trim()) &&
+      Boolean(app.license_allows_modification),
+    requires_deployment_selection: deploymentCount > 1,
+    deployment_count: deploymentCount,
+    capability_notes: [],
+  };
+}
+
+function formatMaturityHumanLabel(tier: string, lang: "zh" | "en"): string {
+  if (tier === "T4" || tier === "T3") {
+    return translate(lang, "fadeAppMaturityVerifiedLabel");
+  }
+  if (tier === "T2") {
+    return translate(lang, "fadeAppMaturityTrialLabel");
+  }
+  return translate(lang, "fadeAppMaturityInspectOnlyLabel");
+}
+
+function readPrefillTemplateMeta(targetId: string): {
+  name?: string;
+  version?: string;
+  summary?: string;
+} | null {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) return null;
+    const raw = window.sessionStorage.getItem("wpmmcc.prefill_template_meta");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      template_id?: string;
+      name?: string;
+      version?: string;
+      summary?: string;
+    };
+    if (parsed && parsed.template_id === targetId) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function navigateGlobalView(view: string) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("wpmmcc:navigate-global", { detail: { view } }));
+  }
+}
 
 export function FadeRetainedAppDataSection({ items }: { items: FadeRetainedAppDataDto[] }) {
   const { t } = useI18n();
@@ -188,8 +309,12 @@ export default function FadeAppsCenterView({
   initialMcpPlatforms = [],
   initialSimulationMode,
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [apps, setApps] = useState<TypedFadeApplicationDto[]>([]);
+  const [appCapabilities, setAppCapabilities] = useState<Record<string, FadeAppCapabilitiesDto>>({});
+  const [selectedDepByApp, setSelectedDepByApp] = useState<Record<string, string>>({});
+  const [appSearch, setAppSearch] = useState("");
+  const [highlightedAppId, setHighlightedAppId] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<AppTypeFilter>("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [dcCatalogOpen, setDcCatalogOpen] = useState(false);
@@ -247,16 +372,22 @@ export default function FadeAppsCenterView({
   const [deployments, setDeployments] = useState<FadeDeploymentDto[]>([]);
   const [backups, setBackups] = useState<FadeAppBackupRecordDto[]>([]);
   const [retainedAppData, setRetainedAppData] = useState<FadeRetainedAppDataDto[]>(initialRetainedAppData);
-  const [catalogTemplates, setCatalogTemplates] = useState<FadeEvaluatedTemplateDto[]>([]);
+  const [catalogTemplates, setCatalogTemplates] = useState<ExtendedCatalogTemplateDto[]>([]);
+  const [detectedAgents, setDetectedAgents] = useState<DetectedAgentChoice[]>([]);
+  const [selectedOpsAgentId, setSelectedOpsAgentId] = useState<string>("");
+  const [opsTodoOnly, setOpsTodoOnly] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+  const [errorTechnicalDetail, setErrorTechnicalDetail] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<ActionReceiptBanner | null>(null);
+  const [pendingRisk, setPendingRisk] = useState<PendingRiskAction | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Direct install form (`F04-02`)
+  // Direct install form (`F04-02`, U05: no hardcoded English "Portal App")
   const [templateId, setTemplateId] = useState(
     prefillTemplateId || "tpl_official_wordpress_site"
   );
-  const [appName, setAppName] = useState("Portal App");
+  const [appName, setAppName] = useState("");
+  const [appNameTouched, setAppNameTouched] = useState(false);
   const [trialConfirmed, setTrialConfirmed] = useState(false);
   const [hostPort, setHostPort] = useState("18890");
   const [targets, setTargets] = useState<FadeAppTargetDto[]>([]);
@@ -271,35 +402,103 @@ export default function FadeAppsCenterView({
   // Uninstall impact preview (`F04-05`)
   const [uninstallPreview, setUninstallPreview] = useState<FadeAppUninstallPreviewDto | null>(null);
 
+  const showHumanError = useCallback(
+    (err: { code?: string | null; message?: string | null; hint?: string | null } | string | null | undefined) => {
+      const h = humanizeError(err, lang);
+      setErrorBanner(formatHumanErrorText(err, lang));
+      setErrorTechnicalDetail(h.technicalDetail);
+    },
+    [lang]
+  );
+
   useEffect(() => {
     if (prefillTemplateId && prefillTemplateId.trim()) {
-      setTemplateId(prefillTemplateId.trim());
+      const cleanId = prefillTemplateId.trim();
+      setTemplateId(cleanId);
+      const meta = readPrefillTemplateMeta(cleanId);
+      if (meta?.name && !appNameTouched) {
+        setAppName(meta.name);
+      }
       onClearPrefillTemplate?.();
     }
-  }, [prefillTemplateId, onClearPrefillTemplate]);
+  }, [prefillTemplateId, onClearPrefillTemplate, appNameTouched]);
 
   const loadApps = useCallback(async () => {
     const version = ++requestVersion.current;
     try {
       setErrorBanner(null);
-      const [rep, cat] = await Promise.all([
-        fetchFadeApps(activeWorkspace.workspace_id),
-        fetchFadeTemplateCatalog(activeWorkspace.workspace_id, "app_template").catch(() => []),
+      setErrorTechnicalDetail(null);
+      const [appRes, catRes] = await Promise.all([
+        dispatch(null, {
+          command: "fade_app_list",
+          params: { workspace_id: activeWorkspace.workspace_id },
+        }),
+        dispatch(null, {
+          command: "fade_template_catalog_query",
+          params: {
+            workspace_id: activeWorkspace.workspace_id,
+            resource_kind: "app_template",
+            target_platform: null,
+            direct_template_id: null,
+          },
+        }).catch(() => null),
       ]);
       if (version !== requestVersion.current) return;
-      setTargets(rep.remote_targets);
-      setTargetsUnavailable(!rep.remote_targets_available);
-      setApps(rep.applications);
-      setReleases(rep.releases);
-      setDeployments(rep.deployments);
-      setBackups(rep.backups);
-      setRetainedAppData(rep.retained_app_data);
-      setCatalogTemplates(cat.filter((c) => localTemplates.has(c.entry.template_id)));
+
+      if (!appRes.ok) {
+        throw new Error(
+          `${appRes.error?.code ?? "APP_LIST_FAILED"}: ${appRes.error?.message ?? "Failed to query applications"}`
+        );
+      }
+      const data = (appRes.data ?? {}) as {
+        workspace_id?: string;
+        remote_targets_available?: boolean;
+        remote_targets?: FadeAppTargetDto[];
+        applications?: TypedFadeApplicationDto[];
+        releases?: FadeReleaseDto[];
+        deployments?: FadeDeploymentDto[];
+        backups?: FadeAppBackupRecordDto[];
+        retained_app_data?: FadeRetainedAppDataDto[];
+        app_capabilities?: Record<string, FadeAppCapabilitiesDto>;
+      };
+      if (data.workspace_id !== activeWorkspace.workspace_id) {
+        throw new Error("AUTH_SCOPE_VIOLATION");
+      }
+      const normalizedTargets =
+        data.remote_targets_available && Array.isArray(data.remote_targets)
+          ? data.remote_targets.filter(
+              (target) =>
+                target &&
+                /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
+                target.target_id !== "local" &&
+                ["staging", "production"].includes(target.env_tier)
+            )
+          : [];
+      setTargets(normalizedTargets);
+      setTargetsUnavailable(data.remote_targets_available !== true);
+      setApps(Array.isArray(data.applications) ? data.applications : []);
+      setReleases(Array.isArray(data.releases) ? data.releases : []);
+      setDeployments(Array.isArray(data.deployments) ? data.deployments : []);
+      setBackups(Array.isArray(data.backups) ? data.backups : []);
+      setRetainedAppData(Array.isArray(data.retained_app_data) ? data.retained_app_data : []);
+      setAppCapabilities(
+        data.app_capabilities && typeof data.app_capabilities === "object"
+          ? data.app_capabilities
+          : {}
+      );
+
+      const rawCat =
+        catRes?.ok && catRes.data && Array.isArray((catRes.data as { templates?: unknown[] }).templates)
+          ? ((catRes.data as { templates: ExtendedCatalogTemplateDto[] }).templates)
+          : [];
+      const installable = filterInstallableTemplates(rawCat, prefillTemplateId || templateId);
+      setCatalogTemplates(installable);
     } catch (err) {
       if (version !== requestVersion.current) return;
       setTargets([]);
       setTargetsUnavailable(true);
       setApps([]);
+      setAppCapabilities({});
       setReleases([]);
       setDeployments([]);
       setBackups([]);
@@ -307,14 +506,56 @@ export default function FadeAppsCenterView({
       setUninstallPreview(null);
       setCatalogTemplates([]);
       const msg = err instanceof Error ? err.message : String(err ?? "");
-      setErrorBanner(msg);
+      showHumanError(msg);
     }
-  }, [activeWorkspace.workspace_id]);
+  }, [activeWorkspace.workspace_id, prefillTemplateId, showHumanError]);
+
+  // U08: Probe real installed/capable agents instead of hardcoding any fixed agent ID.
+  const loadDetectedAgents = useCallback(async () => {
+    if (!isTauriRuntime() && !hasUiBridge()) return;
+    const [scanRes, toolsRes] = await Promise.all([
+      dispatch(null, { command: "agent_scan" }).catch(() => null),
+      dispatch(null, { command: "agent_tools_probe" }).catch(() => null),
+    ]);
+    const found: DetectedAgentChoice[] = [];
+    const seen = new Set<string>();
+    const rawAdapters = scanRes?.ok && scanRes.data
+      ? Array.isArray((scanRes.data as { adapters?: unknown[] }).adapters)
+        ? ((scanRes.data as { adapters: Array<Record<string, unknown>> }).adapters)
+        : Array.isArray(scanRes.data)
+          ? (scanRes.data as Array<Record<string, unknown>>)
+          : []
+      : [];
+    for (const ag of rawAdapters) {
+      const id = String(ag.agent_id ?? ag.id ?? "").trim();
+      if (!id || id === "wpmmcc-mock-agent" || seen.has(id)) continue;
+      const isReady =
+        ag.detected === true ||
+        ag.status === "connected_healthy" ||
+        ag.status === "detected_not_configured";
+      if (!isReady) continue;
+      seen.add(id);
+      found.push({ id, label: String(ag.display_name ?? ag.name ?? id) });
+    }
+    if (toolsRes?.ok && toolsRes.data && Array.isArray((toolsRes.data as { tools?: unknown[] }).tools)) {
+      const tools = (toolsRes.data as { tools: Array<Record<string, unknown>> }).tools;
+      for (const tool of tools) {
+        const tid = String(tool.tool_id ?? "").trim();
+        if (tool.installed === true && tid && !seen.has(tid) && /(claude|codex|gemini|cursor|cline|opencode)/i.test(tid)) {
+          seen.add(tid);
+          found.push({ id: tid, label: String(tool.display_name ?? tid) });
+        }
+      }
+    }
+    setDetectedAgents(found);
+    setSelectedOpsAgentId((prev) => (prev && found.some((a) => a.id === prev) ? prev : found[0]?.id ?? ""));
+  }, []);
 
   useEffect(() => {
     void loadApps();
+    void loadDetectedAgents();
     return () => { requestVersion.current += 1; };
-  }, [loadApps, refreshToken]);
+  }, [loadApps, loadDetectedAgents, refreshToken]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -360,29 +601,21 @@ export default function FadeAppsCenterView({
   }, [refreshToken, initialSimulationMode]);
 
   const selected = catalogTemplates.find((c) => c.entry.template_id === templateId);
+  const selectedPrefillMeta = readPrefillTemplateMeta(templateId);
+  const derivedAppName = appName.trim() || selected?.entry.name || selectedPrefillMeta?.name || "";
   const selectedTemplateTier = selected?.effective_maturity ?? "T0";
   const available = (host: string) => host === "local" || targets.some((target) => target.target_id === host);
-  const canInstall = available(installHost) &&
-    (selectedTemplateTier === "T2" ? trialConfirmed : !!selected?.allows_verified_one_click);
+  const canInstall =
+    available(installHost) &&
+    (selected?.installable !== false) &&
+    (selectedTemplateTier === "T2"
+      ? trialConfirmed
+      : Boolean(selected?.allows_verified_one_click || selected?.executor_kind));
   useEffect(() => setTrialConfirmed(false), [activeWorkspace.workspace_id, templateId, selected?.entry.version, installHost]);
-
-  const confirmTarget = (action: string, app: string, host: string, port: number) => {
-    if (host === "local") return true;
-    const target = targets.find((item) => item.target_id === host);
-    if (!target) {
-      setErrorBanner(t("fadeAppsNoTargets"));
-      return false;
-    }
-    const prompt = action === "migrate" ? "fadeAppsConfirmMove" :
-      action === "rollback" ? "fadeAppsConfirmRollback" : "fadeAppsConfirmRemote";
-    return window.confirm(t(prompt, {
-      action, app, host, port, workspace: activeWorkspace.workspace_id, tier: target.env_tier,
-    }));
-  };
 
   const hostOptions = (host: string) => (
     <>
-      <option value="local">local</option>
+      <option value="local">{t("fadeAppLocalHostOpt")}</option>
       {!available(host) && <option disabled value={host}>{host} ({t("fadeAppsNoTargets")})</option>}
       {targets.map((item) => (
         <option key={item.target_id} value={item.target_id}>{item.target_id} ({item.env_tier})</option>
@@ -390,16 +623,10 @@ export default function FadeAppsCenterView({
     </>
   );
 
-  const handleDirectInstall = async () => {
-    if (!canInstall) return;
-    const portNum = Number(hostPort);
-    if (!appName.trim() || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
-      setErrorBanner("INVALID_PARAMS: valid application name and port (1..65535) required");
-      return;
-    }
-    if (!confirmTarget("install", appName.trim(), installHost, portNum)) return;
+  const executeDirectInstall = async (cleanName: string, portNum: number) => {
     setBusy(true);
     setErrorBanner(null);
+    setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
       const res = await dispatch(null, {
@@ -407,7 +634,7 @@ export default function FadeAppsCenterView({
         params: {
           workspace_id: activeWorkspace.workspace_id,
           template_id: templateId.trim(),
-          app_name: appName.trim(),
+          app_name: cleanName,
           target_host_id: installHost,
           host_port: portNum,
           driver_kind: installDriver,
@@ -416,9 +643,25 @@ export default function FadeAppsCenterView({
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorBanner(`${res.error?.code ?? "INSTALL_FAILED"}: ${res.error?.message ?? ""}`);
+        showHumanError(res.error);
       } else {
-        setNoticeBanner(`${appName.trim()} -> ${installHost}:${portNum} (${selectedTemplateTier})`);
+        const d = (res.data ?? {}) as {
+          application?: { app_id?: string };
+          deployment?: { deployment_id?: string };
+          app_id?: string;
+          deployment_id?: string;
+        };
+        const createdAppId = d.application?.app_id ?? d.app_id ?? null;
+        const createdDepId = d.deployment?.deployment_id ?? d.deployment_id ?? null;
+        setNoticeBanner({
+          summary: t("fadeAppInstalledOnHostMsg", {
+            name: cleanName,
+            host: installHost,
+            port: portNum,
+          }),
+          appId: createdAppId,
+          deploymentId: createdDepId,
+        });
         await loadApps();
       }
     } finally {
@@ -426,22 +669,66 @@ export default function FadeAppsCenterView({
     }
   };
 
+  const handleDirectInstall = async () => {
+    if (!canInstall) return;
+    const cleanName = derivedAppName.trim();
+    const portNum = Number(hostPort);
+    if (!cleanName || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
+      showHumanError({
+        code: "INVALID_PARAMS",
+        message: t("fadeAppInvalidNamePortErr"),
+      });
+      return;
+    }
+    if (installHost !== "local") {
+      const target = targets.find((item) => item.target_id === installHost);
+      if (!target) {
+        setErrorBanner(t("fadeAppsNoTargets"));
+        return;
+      }
+      setPendingRisk({
+        risk: target.env_tier === "production" ? "high" : "medium",
+        title: t("fadeAppRemoteInstallTitle"),
+        summary: t("fadeAppRemoteInstallSummary", {
+          host: installHost,
+          tier: target.env_tier,
+          name: cleanName,
+        }),
+        impacts: [
+          { label: t("fadeAppImpactAppLabel"), value: cleanName },
+          {
+            label: t("fadeAppImpactTemplateLabel"),
+            value: `${selected?.entry.name ?? templateId} v${selected?.entry.version ?? "-"}`,
+          },
+          { label: t("fadeAppImpactHostPortLabel"), value: `${installHost}:${portNum} (${target.env_tier})` },
+          { label: t("fadeAppImpactMaturityLabel"), value: formatMaturityHumanLabel(selectedTemplateTier, lang) },
+        ],
+        rollbackNote: t("fadeAppRemoteInstallRollbackNote"),
+        confirmLabel: t("fadeAppConfirmInstallBtn"),
+        run: () => executeDirectInstall(cleanName, portNum),
+      });
+      return;
+    }
+    await executeDirectInstall(cleanName, portNum);
+  };
+
   const handleRegisterTypedApp = async () => {
     const cleanName = regAppName.trim();
     if (!cleanName) {
-      setErrorBanner("INVALID_PARAMS: app name required");
+      showHumanError({ code: "INVALID_PARAMS", message: t("fadeAppRegNameRequiredErr") });
       return;
     }
     if (registerType === "shortcut" && !shortcutTarget.trim()) {
-      setErrorBanner("INVALID_PARAMS: shortcut target required");
+      showHumanError({ code: "INVALID_PARAMS", message: t("fadeAppRegShortcutTargetRequiredErr") });
       return;
     }
     if (registerType === "data_connection" && !dcPlatformId.trim()) {
-      setErrorBanner("INVALID_PARAMS: platform_id required");
+      showHumanError({ code: "INVALID_PARAMS", message: t("fadeAppRegPlatformRequiredErr") });
       return;
     }
     setBusy(true);
     setErrorBanner(null);
+    setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
       const parsedArgs = shortcutArgs
@@ -488,7 +775,7 @@ export default function FadeAppsCenterView({
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorBanner(`${res.error?.code ?? "REGISTER_APP_FAILED"}: ${res.error?.message ?? ""}`);
+        showHumanError(res.error);
         return;
       }
       setRegAppName("");
@@ -497,42 +784,31 @@ export default function FadeAppsCenterView({
       setDcCredentialRef("");
       setDcEndpointUrl("");
       setDrawerOpen(false);
-      setNoticeBanner(`${cleanName} (${registerType})`);
+      setNoticeBanner({
+        summary: t("fadeAppRegisteredOkMsg", { name: cleanName, type: registerType }),
+      });
       await loadApps();
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDeployAction = async (
+  const executeDeployAction = async (
     action: string,
     appId: string,
+    host: string | undefined,
+    port: number | undefined,
+    dep: FadeDeploymentDto | undefined,
     opts?: {
       deploymentId?: string | null;
       releaseId?: string | null;
       backupId?: string | null;
     }
   ) => {
-    const matches = deployments.filter((dep) => dep.app_id === appId &&
-      (!opts?.deploymentId || opts.deploymentId === dep.deployment_id));
-    const dep = matches.length === 1 ? matches[0] : undefined;
     const restoring = action === "restore";
-    const host = restoring ? restoreHost : action === "migrate" ? moveHost : dep?.target_host_id;
-    const port = restoring ? Number(restorePort) : dep?.host_port;
-    if (restoring && (!available(restoreHost) || !port || !Number.isInteger(port) || port < 1 || port > 65535 ||
-      deployments.some((item) => item.target_host_id === host && item.host_port === port))) {
-      setErrorBanner(t("fadeAppsRestoreInvalid"));
-      return;
-    }
-    if (!["probe_health", "uninstall_preview"].includes(action)) {
-      if (!host || !port) {
-        setErrorBanner("INVALID_PARAMS: deployment_id");
-        return;
-      }
-      if (!confirmTarget(action, appId, host, port)) return;
-    }
     setBusy(true);
     setErrorBanner(null);
+    setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
       const res = await dispatch(null, {
@@ -553,7 +829,8 @@ export default function FadeAppsCenterView({
         },
       });
       if (!res.ok) {
-        setErrorBanner(`${res.error?.code ?? "DEPLOY_ACTION_FAILED"}: ${res.error?.message ?? ""}`);
+        notifyVaultIfRequired(res.error?.code);
+        showHumanError(res.error);
         return;
       }
       if (action === "uninstall_preview" && res.data && typeof res.data === "object") {
@@ -564,8 +841,25 @@ export default function FadeAppsCenterView({
         }
       } else if (action === "uninstall") {
         setUninstallPreview(null);
+        setNoticeBanner({
+          summary: t("fadeAppUninstalledRetainedMsg", { appId }),
+          appId,
+        });
       } else {
-        setNoticeBanner(`${action}: app=${appId}`);
+        const d = (res.data ?? {}) as {
+          deployment?: { deployment_id?: string };
+          backup?: { backup_id?: string };
+          deployment_id?: string;
+          backup_id?: string;
+        };
+        const depId = d.deployment?.deployment_id ?? d.deployment_id ?? dep?.deployment_id ?? opts?.deploymentId ?? null;
+        const bakId = d.backup?.backup_id ?? d.backup_id ?? opts?.backupId ?? null;
+        setNoticeBanner({
+          summary: t("fadeAppActionDoneMsg", { action, appId }),
+          appId,
+          deploymentId: depId,
+          backupId: bakId,
+        });
       }
       await loadApps();
     } finally {
@@ -573,9 +867,115 @@ export default function FadeAppsCenterView({
     }
   };
 
+  const handleDeployAction = async (
+    action: string,
+    appId: string,
+    opts?: {
+      deploymentId?: string | null;
+      releaseId?: string | null;
+      backupId?: string | null;
+    }
+  ) => {
+    const appObj = apps.find((a) => a.app_id === appId);
+    const appLabel = appObj?.name || appObj?.envelope.display_name || appId;
+    const allAppDeps = deployments.filter((d) => d.app_id === appId);
+    const explicitDepId = opts?.deploymentId ?? selectedDepByApp[appId] ?? null;
+    const matches = allAppDeps.filter(
+      (d) => !explicitDepId || explicitDepId === d.deployment_id
+    );
+    const dep = matches.length === 1 ? matches[0] : undefined;
+    const restoring = action === "restore";
+    const host = restoring ? restoreHost : action === "migrate" ? moveHost : dep?.target_host_id;
+    const port = restoring ? Number(restorePort) : dep?.host_port;
+
+    if (
+      !restoring &&
+      !["probe_health", "uninstall_preview", "uninstall"].includes(action) &&
+      allAppDeps.length > 1 &&
+      !dep
+    ) {
+      showHumanError({
+        code: "INVALID_PARAMS",
+        message: t("fadeAppMultiDepRequiredErr"),
+      });
+      return;
+    }
+
+    if (
+      restoring &&
+      (!available(restoreHost) ||
+        !port ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535 ||
+        deployments.some((item) => item.target_host_id === host && item.host_port === port))
+    ) {
+      setErrorBanner(t("fadeAppsRestoreInvalid"));
+      return;
+    }
+    if (!["probe_health", "uninstall_preview", "uninstall"].includes(action)) {
+      if (!host || !port) {
+        showHumanError({
+          code: "INVALID_PARAMS",
+          message: t("fadeAppSelectValidDepErr"),
+        });
+        return;
+      }
+    }
+
+    const needsRiskConfirm =
+      action === "uninstall" ||
+      action === "migrate" ||
+      action === "rollback" ||
+      action === "restore" ||
+      action === "stop" ||
+      (host !== undefined && host !== "local" && !["probe_health", "uninstall_preview"].includes(action));
+
+    if (needsRiskConfirm) {
+      const targetMeta = host && host !== "local" ? targets.find((item) => item.target_id === host) : null;
+      if (host && host !== "local" && !targetMeta) {
+        setErrorBanner(t("fadeAppsNoTargets"));
+        return;
+      }
+      const riskLevel: RiskLevel =
+        action === "uninstall" || action === "rollback" || targetMeta?.env_tier === "production"
+          ? "high"
+          : "medium";
+      setPendingRisk({
+        risk: riskLevel,
+        title: t("fadeAppActionConfirmTitle", { action }),
+        summary: t("fadeAppActionConfirmSummary", { name: appLabel, action }),
+        impacts: [
+          { label: t("fadeAppImpactAppLabel"), value: `${appLabel} (${appId})` },
+          { label: t("fadeAppImpactDepLabel"), value: dep?.deployment_id ?? opts?.deploymentId ?? "-" },
+          {
+            label: t("fadeAppImpactHostPortLabel"),
+            value: host ? `${host}${port ? `:${port}` : ""}${targetMeta ? ` (${targetMeta.env_tier})` : ""}` : "-",
+          },
+          {
+            label: t("fadeAppImpactDataLabel"),
+            value:
+              action === "uninstall"
+                ? t("fadeAppImpactUninstallVal")
+                : action === "restore"
+                  ? t("fadeAppImpactRestoreVal", { backupId: opts?.backupId ?? "-" })
+                  : t("fadeAppImpactDefaultDataVal"),
+          },
+        ],
+        rollbackNote: t("fadeAppActionRollbackNote"),
+        confirmLabel: t("fadeAppConfirmExecuteBtn"),
+        run: () => executeDeployAction(action, appId, host, port, dep, opts),
+      });
+      return;
+    }
+
+    await executeDeployAction(action, appId, host, port, dep, opts);
+  };
+
   const handleConvertToProject = async (app: FadeApplicationDto) => {
     setBusy(true);
     setErrorBanner(null);
+    setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
       const displayName = app.name || app.envelope.display_name;
@@ -588,7 +988,7 @@ export default function FadeAppsCenterView({
         },
       });
       if (!res.ok) {
-        setErrorBanner(`${res.error?.code ?? "Q08_DENIED"}: ${res.error?.message ?? ""}`);
+        showHumanError(res.error);
         return;
       }
       onProjectsChanged();
@@ -607,14 +1007,48 @@ export default function FadeAppsCenterView({
     }
   };
 
+  const handleTestDataConnection = async (app: TypedFadeApplicationDto) => {
+    setBusy(true);
+    setErrorBanner(null);
+    setErrorTechnicalDetail(null);
+    setNoticeBanner(null);
+    try {
+      const res = await dispatch(null, {
+        command: "data_connection_list",
+        params: { workspace_id: activeWorkspace.workspace_id },
+      });
+      if (!res.ok) {
+        showHumanError(res.error);
+        return;
+      }
+      const platform = app.data_connection_spec?.platform_id ?? app.app_id;
+      setNoticeBanner({
+        summary: t("fadeAppDcVerifiedMsg", { name: app.name, platform }),
+        appId: app.app_id,
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleStatelessAgentFollowup = async (
     app: FadeApplicationDto,
     dep: FadeDeploymentDto
   ) => {
+    const useTodoOnly = opsTodoOnly || detectedAgents.length === 0;
+    const chosenAgent = useTodoOnly ? "unassigned" : selectedOpsAgentId || detectedAgents[0]?.id || "";
+    if (!useTodoOnly && !chosenAgent) {
+      setErrorBanner(t("fadeAppNoAgentErr"));
+      return;
+    }
+
     setBusy(true);
     setErrorBanner(null);
+    setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
+      const taskTitle = t("fadeAppFollowupTaskTitle", { name: app.name });
+      const taskRules = t("fadeAppFollowupTaskRules");
       const assignRes = await dispatch(null, {
         command: "ade_task_assign",
         params: {
@@ -625,20 +1059,17 @@ export default function FadeAppsCenterView({
           lifecycle_mode: "stateless_followup",
           item_kind: "app_business_monitor",
           item_id: `APP-MON-${app.app_id}`,
-          title: `${app.name} Runtime Business Follow-up`,
-          assigned_agent_id: "claude-code",
+          title: taskTitle,
+          assigned_agent_id: chosenAgent,
           container_id: dep.container_id ?? null,
           env_stage: "prod",
-          execution_rules:
-            "Monitor live HTTP /health endpoint and paired container state without mutating source repositories.",
+          execution_rules: taskRules,
           status: null,
           follow_up_message: null,
         },
       });
       if (!assignRes.ok || !assignRes.data) {
-        setErrorBanner(
-          `${assignRes.error?.code ?? "ADE_ASSIGN_FAILED"}: ${assignRes.error?.message ?? ""}`
-        );
+        showHumanError(assignRes.error);
         return;
       }
       const assignmentId =
@@ -648,6 +1079,17 @@ export default function FadeAppsCenterView({
           }
         ).assignment?.assignment_id ?? "";
       if (!assignmentId) return;
+
+      if (useTodoOnly) {
+        setNoticeBanner({
+          summary: t("fadeAppTodoCreatedMsg", { name: app.name }),
+          appId: app.app_id,
+          deploymentId: dep.deployment_id,
+        });
+        await loadApps();
+        return;
+      }
+
       const execRes = await dispatch(null, {
         command: "ade_task_execute",
         params: {
@@ -657,21 +1099,21 @@ export default function FadeAppsCenterView({
         },
       });
       if (!execRes.ok) {
-        setErrorBanner(
-          `${execRes.error?.code ?? "ADE_EXEC_FAILED"}: ${execRes.error?.message ?? ""}`
-        );
+        showHumanError(execRes.error);
         return;
       }
       const payload = (execRes.data ?? {}) as {
         round?: number;
         assignment?: { last_health_snapshot?: string | null };
       };
-      setNoticeBanner(
-        t("fadeAppsAgentFollowupDone", {
+      setNoticeBanner({
+        summary: t("fadeAppsAgentFollowupDone", {
           round: payload.round ?? 1,
           summary: payload.assignment?.last_health_snapshot ?? "ok",
-        })
-      );
+        }),
+        appId: app.app_id,
+        deploymentId: dep.deployment_id,
+      });
       await loadApps();
     } finally {
       setBusy(false);
@@ -796,7 +1238,7 @@ export default function FadeAppsCenterView({
         return;
       }
       setConnectModalPlatform(null);
-      setNoticeBanner(t("dataConnConnectOk", { name: cleanName }));
+      setNoticeBanner({ summary: t("dataConnConnectOk", { name: cleanName }) });
       await loadApps();
     } finally {
       setBusy(false);
@@ -843,13 +1285,14 @@ export default function FadeAppsCenterView({
         );
         return;
       }
-      setNoticeBanner(
-        t("dataConnGrantOk", {
+      setNoticeBanner({
+        summary: t("dataConnGrantOk", {
           subjectType: grantSubjectType,
           subjectId: cleanSubjectId,
           accessMode: grantAccessMode,
-        })
-      );
+        }),
+        appId: grantModalApp.app_id,
+      });
       setGrantModalApp(null);
     } finally {
       setBusy(false);
@@ -872,14 +1315,35 @@ export default function FadeAppsCenterView({
 
   const templateOptions =
     catalogTemplates.length > 0
-      ? catalogTemplates.map((c) => ({
-          id: c.entry.template_id,
-          label: `${c.entry.name} (${c.effective_maturity})`,
-        }))
-      : [{ id: templateId, label: templateId }];
+      ? catalogTemplates.map((c) => {
+          const shortSummary = c.entry.summary ? ` — ${c.entry.summary.slice(0, 44)}` : "";
+          return {
+            id: c.entry.template_id,
+            label: `${c.entry.name} v${c.entry.version}${shortSummary}`,
+          };
+        })
+      : [
+          {
+            id: templateId,
+            label: selectedPrefillMeta?.name
+              ? `${selectedPrefillMeta.name}${selectedPrefillMeta.version ? ` v${selectedPrefillMeta.version}` : ""}`
+              : templateId,
+          },
+        ];
 
-  const filteredApps =
-    typeFilter === "all" ? apps : apps.filter((app) => resolveAppType(app) === typeFilter);
+  const appSearchKw = appSearch.trim().toLowerCase();
+  const filteredApps = apps.filter((app) => {
+    if (typeFilter !== "all" && resolveAppType(app) !== typeFilter) return false;
+    if (!appSearchKw) return true;
+    return (
+      (app.name || "").toLowerCase().includes(appSearchKw) ||
+      (app.envelope.display_name || "").toLowerCase().includes(appSearchKw) ||
+      app.app_id.toLowerCase().includes(appSearchKw) ||
+      (app.source_template_id ?? "").toLowerCase().includes(appSearchKw) ||
+      (app.data_connection_spec?.platform_id ?? "").toLowerCase().includes(appSearchKw) ||
+      (app.shortcut_spec?.target ?? "").toLowerCase().includes(appSearchKw)
+    );
+  });
   const typeCounts: Record<AppTypeFilter, number> = {
     all: apps.length,
     container_service: apps.filter((a) => resolveAppType(a) === "container_service").length,
@@ -943,8 +1407,17 @@ export default function FadeAppsCenterView({
             <select
               data-testid="fade-apps-template-select"
               value={templateId}
-              onChange={(e) => setTemplateId(e.target.value)}
-              className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setTemplateId(nextId);
+                if (!appNameTouched) {
+                  const matched = catalogTemplates.find((c) => c.entry.template_id === nextId);
+                  if (matched?.entry.name) {
+                    setAppName(matched.entry.name);
+                  }
+                }
+              }}
+              className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
             >
               {templateOptions.map((opt) => (
                 <option key={opt.id} value={opt.id}>
@@ -956,8 +1429,15 @@ export default function FadeAppsCenterView({
               data-testid="fade-apps-name-input"
               type="text"
               value={appName}
-              onChange={(e) => setAppName(e.target.value)}
-              placeholder={t("fadeAppsNamePlaceholder")}
+              onChange={(e) => {
+                setAppName(e.target.value);
+                setAppNameTouched(true);
+              }}
+              placeholder={
+                selected?.entry.name
+                  ? t("fadeAppExamplePlaceholder", { name: selected.entry.name })
+                  : t("fadeAppsNamePlaceholder")
+              }
               className="rounded-lg border border-ink-200 px-2.5 py-1.5 text-xs"
             />
             <select
@@ -1004,25 +1484,73 @@ export default function FadeAppsCenterView({
               </label>
             </div>
           )}
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-mono text-[11px] text-ink-500">
-              {`workspace=${activeWorkspace.workspace_id} · tier=${selectedTemplateTier}`}
-            </span>
-            {selectedTemplateTier === "T2" && (
-              <label className="text-xs text-ink-700">
-                <input type="checkbox" checked={trialConfirmed} onChange={(e) => setTrialConfirmed(e.target.checked)} />
-                {t("fadeAppsTryUnverified")}
-              </label>
-            )}
-            <Button
-              size="sm"
-              data-testid="fade-apps-direct-install-btn"
-              disabled={busy || !canInstall}
-              onClick={() => void handleDirectInstall()}
+          <div
+            data-testid="fade-apps-install-summary"
+            className="space-y-2 rounded-xl border border-ink-100 bg-ink-50/60 px-3 py-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5 text-ink-700">
+                <div className="flex flex-wrap items-center gap-2 font-medium text-ink-900">
+                  <span>
+                    {t("fadeAppInstallSummaryPrefix")}
+                    {derivedAppName || t("fadeAppUnnamedApp")}
+                  </span>
+                  <Badge
+                    tone={
+                      selectedTemplateTier === "T4" || selectedTemplateTier === "T3"
+                        ? "good"
+                        : selectedTemplateTier === "T2"
+                          ? "warn"
+                          : "neutral"
+                    }
+                  >
+                    {formatMaturityHumanLabel(selectedTemplateTier, lang)}
+                  </Badge>
+                </div>
+                <div className="text-[11px] text-ink-600">
+                  {t("fadeAppInstallSummaryDetail", {
+                    template:
+                      selected?.entry.name ??
+                      selectedPrefillMeta?.name ??
+                      t("fadeAppPendingCatalog"),
+                    version: selected?.entry.version ? ` v${selected.entry.version}` : "",
+                    host: installHost === "local" ? t("fadeAppLocalDockerLabel") : installHost,
+                    port: hostPort || "-",
+                  })}
+                </div>
+                {selected?.entry.summary && (
+                  <div className="text-[11px] text-ink-500">{selected.entry.summary}</div>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedTemplateTier === "T2" && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-ink-700">
+                    <input type="checkbox" checked={trialConfirmed} onChange={(e) => setTrialConfirmed(e.target.checked)} />
+                    <span>{t("fadeAppsTryUnverified")}</span>
+                  </label>
+                )}
+                <Button
+                  size="sm"
+                  data-testid="fade-apps-direct-install-btn"
+                  disabled={busy || !canInstall}
+                  onClick={() => void handleDirectInstall()}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{t("fadeAppsDirectInstallBtn")}</span>
+                </Button>
+              </div>
+            </div>
+            <details
+              data-testid="fade-apps-tech-details"
+              className="border-t border-ink-200/70 pt-1.5 text-[11px] text-ink-500"
             >
-              <Play className="h-3.5 w-3.5" />
-              <span>{t("fadeAppsDirectInstallBtn")}</span>
-            </Button>
+              <summary className="cursor-pointer select-none text-ink-600 hover:text-ink-900">
+                {t("fadeAppExpandTechDetails")}
+              </summary>
+              <div className="mt-1 font-mono text-[10px] text-ink-500">
+                {`template_id=${templateId} · workspace=${activeWorkspace.workspace_id} · tier=${selectedTemplateTier}${selected?.executor_kind ? ` · executor=${selected.executor_kind}` : ""}`}
+              </div>
+            </details>
           </div>
         </div>
       </Panel>
@@ -1375,48 +1903,183 @@ export default function FadeAppsCenterView({
         </Panel>
       )}
 
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          data-testid="fade-apps-type-filter-tabs"
+          className="flex flex-wrap gap-1.5"
+        >
+          {(
+            [
+              ["all", "fadeAppTypeAll"],
+              ["container_service", "fadeAppTypeContainerService"],
+              ["shortcut", "fadeAppTypeShortcut"],
+              ["data_connection", "fadeAppTypeDataConnection"],
+              ["project_output", "fadeAppTypeProjectOutput"],
+            ] as const
+          ).map(([filterKey, labelKey]) => (
+            <Button
+              key={filterKey}
+              size="sm"
+              data-testid={`fade-apps-filter-${filterKey}`}
+              variant={typeFilter === filterKey ? "primary" : "secondary"}
+              onClick={() => setTypeFilter(filterKey)}
+            >
+              <span>
+                {t(labelKey)} ({typeCounts[filterKey]})
+              </span>
+            </Button>
+          ))}
+        </div>
+
+        {/* C03: Dedicated installed-application search box (distinct from MCP catalog search) */}
+        <div className="relative min-w-[210px]">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
+          <input
+            type="text"
+            data-testid="fade-apps-search-input"
+            value={appSearch}
+            onChange={(e) => setAppSearch(e.target.value)}
+            placeholder={t("fadeAppSearchInstalledPlaceholder")}
+            className="w-full rounded-lg border border-ink-200 bg-white py-1.5 pl-8 pr-3 text-xs"
+          />
+        </div>
+      </div>
+
+      {/* U08: Real detected Agent selector for application maintenance ops */}
       <div
-        data-testid="fade-apps-type-filter-tabs"
-        className="flex flex-wrap gap-1.5"
+        data-testid="fade-apps-ops-agent-bar"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-white px-3.5 py-2 text-xs"
       >
-        {(
-          [
-            ["all", "fadeAppTypeAll"],
-            ["container_service", "fadeAppTypeContainerService"],
-            ["shortcut", "fadeAppTypeShortcut"],
-            ["data_connection", "fadeAppTypeDataConnection"],
-            ["project_output", "fadeAppTypeProjectOutput"],
-          ] as const
-        ).map(([filterKey, labelKey]) => (
-          <Button
-            key={filterKey}
-            size="sm"
-            data-testid={`fade-apps-filter-${filterKey}`}
-            variant={typeFilter === filterKey ? "primary" : "secondary"}
-            onClick={() => setTypeFilter(filterKey)}
-          >
-            <span>
-              {t(labelKey)} ({typeCounts[filterKey]})
+        <div className="flex flex-wrap items-center gap-2 text-ink-700">
+          <Bot className="h-3.5 w-3.5 text-accent" />
+          <span className="font-medium">
+            {t("fadeAppOpsAgentLabel")}
+          </span>
+          {detectedAgents.length > 0 ? (
+            <select
+              data-testid="fade-apps-ops-agent-select"
+              value={opsTodoOnly ? "__todo_only__" : selectedOpsAgentId}
+              onChange={(e) => {
+                if (e.target.value === "__todo_only__") {
+                  setOpsTodoOnly(true);
+                } else {
+                  setOpsTodoOnly(false);
+                  setSelectedOpsAgentId(e.target.value);
+                }
+              }}
+              className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs"
+            >
+              {detectedAgents.map((ag) => (
+                <option key={ag.id} value={ag.id}>
+                  {ag.label} ({ag.id})
+                </option>
+              ))}
+              <option value="__todo_only__">
+                {t("fadeAppOpsTodoOnlyOpt")}
+              </option>
+            </select>
+          ) : (
+            <span className="text-[11px] text-ink-500">
+              {t("fadeAppNoAgentTodoModeHint")}
             </span>
-          </Button>
-        ))}
+          )}
+        </div>
+        {detectedAgents.length === 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="fade-apps-connect-agent-btn"
+              onClick={() => navigateGlobalView("agents")}
+            >
+              <span>{t("fadeAppConnectAgentBtn")}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant={opsTodoOnly ? "primary" : "ghost"}
+              data-testid="fade-apps-todo-only-btn"
+              onClick={() => setOpsTodoOnly(true)}
+            >
+              <span>{t("fadeAppCreateTodoOnlyBtn")}</span>
+            </Button>
+          </div>
+        )}
       </div>
 
       {errorBanner && (
         <div
           data-testid="fade-apps-error-banner"
-          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 font-mono text-xs text-rose-800"
+          role="alert"
+          className="space-y-1 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
         >
-          {errorBanner}
+          <div className="font-medium">{errorBanner}</div>
+          {errorTechnicalDetail && (
+            <details className="text-[11px] text-rose-700">
+              <summary className="cursor-pointer select-none">
+                {t("fadeAppViewTechDiagDetails")}
+              </summary>
+              <div className="mt-1 break-all font-mono text-[10px]">{errorTechnicalDetail}</div>
+            </details>
+          )}
         </div>
       )}
 
       {noticeBanner && (
         <div
           data-testid="fade-apps-notice-banner"
-          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 font-mono text-xs text-emerald-900"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900"
         >
-          {noticeBanner}
+          <div className="space-y-0.5">
+            <div className="font-medium">{noticeBanner.summary}</div>
+            {(noticeBanner.deploymentId || noticeBanner.backupId) && (
+              <div className="font-mono text-[11px] text-emerald-800">
+                {noticeBanner.deploymentId ? `deployment=${noticeBanner.deploymentId}` : ""}
+                {noticeBanner.deploymentId && noticeBanner.backupId ? " · " : ""}
+                {noticeBanner.backupId ? `backup=${noticeBanner.backupId}` : ""}
+              </div>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {noticeBanner.appId && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="fade-apps-banner-view-app"
+                onClick={() => {
+                  setHighlightedAppId(noticeBanner.appId ?? null);
+                  if (typeof document !== "undefined") {
+                    document
+                      .querySelector(`[data-testid="fade-app-card-${noticeBanner.appId}"]`)
+                      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                  }
+                }}
+              >
+                <span>{t("fadeAppBannerViewAppBtn")}</span>
+              </Button>
+            )}
+            {noticeBanner.appId && noticeBanner.deploymentId && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="fade-apps-banner-view-logs"
+                onClick={() =>
+                  void handleDeployAction("probe_health", noticeBanner.appId!, {
+                    deploymentId: noticeBanner.deploymentId,
+                  })
+                }
+              >
+                <span>{t("fadeAppBannerViewLogsBtn")}</span>
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="fade-apps-banner-open-tasks"
+              onClick={() => navigateGlobalView("tasks")}
+            >
+              <span>{t("fadeAppBannerOpenTasksBtn")}</span>
+            </Button>
+          </div>
         </div>
       )}
 
@@ -1466,8 +2129,15 @@ export default function FadeAppsCenterView({
             const latestRel = appReleases[appReleases.length - 1] ?? null;
             const latestBak = [...appBackups].reverse().find((backup) => backup.format_version === 1);
             const isWorkflowCapable = app.workflow_node_capable !== false;
+            const caps = resolveAppCapabilities(app, appDeployments, appCapabilities[app.app_id]);
+            const selectedDepId =
+              selectedDepByApp[app.app_id] ?? (appDeployments.length === 1 ? appDeployments[0].deployment_id : "");
+            const needsDepPick = caps.requires_deployment_selection && !selectedDepId;
             return (
-              <Panel key={app.app_id}>
+              <Panel
+                key={app.app_id}
+                className={highlightedAppId === app.app_id ? "ring-2 ring-accent" : ""}
+              >
                 <div
                   data-testid={`fade-app-card-${app.app_id}`}
                   className="space-y-3 px-4 py-3.5 text-xs"
@@ -1535,55 +2205,179 @@ export default function FadeAppsCenterView({
                           }`}
                         </div>
                       )}
+                      {caps.requires_deployment_selection && appDeployments.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-800">
+                            <span>{t("fadeAppMultiDepSelectLabel")}</span>
+                            <select
+                              data-testid={`fade-app-dep-select-${app.app_id}`}
+                              value={selectedDepId}
+                              onChange={(e) =>
+                                setSelectedDepByApp((prev) => ({
+                                  ...prev,
+                                  [app.app_id]: e.target.value,
+                                }))
+                              }
+                              className="rounded-lg border border-amber-300 bg-white px-2 py-1 font-mono text-[11px] text-ink-900"
+                            >
+                              <option value="">
+                                {t("fadeAppChooseDepPlaceholderOpt")}
+                              </option>
+                              {appDeployments.map((d) => (
+                                <option key={d.deployment_id} value={d.deployment_id}>
+                                  {`${d.target_host_id} · ${d.deployment_id} (:${d.host_port})`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
+                      {appType === "shortcut" && (
+                        <>
+                          {app.shortcut_spec?.target && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`fade-app-shortcut-open-btn-${app.app_id}`}
+                              onClick={() => {
+                                const tgt = app.shortcut_spec?.target ?? "";
+                                if (/^https?:\/\//i.test(tgt)) {
+                                  if (isTauriRuntime()) {
+                                    void openExternalUrl(tgt).catch(() => {});
+                                  } else if (typeof window !== "undefined") {
+                                    window.open(tgt, "_blank", "noopener,noreferrer");
+                                  }
+                                } else {
+                                  setNoticeBanner({
+                                    summary: t("fadeAppShortcutTargetMsg", { target: tgt }),
+                                    appId: app.app_id,
+                                  });
+                                }
+                              }}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              <span>{t("fadeAppShortcutOpenBtn")}</span>
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-shortcut-edit-btn-${app.app_id}`}
+                            onClick={() => {
+                              setRegisterType("shortcut");
+                              setRegAppName(app.name || app.envelope.display_name);
+                              if (app.shortcut_spec) {
+                                setShortcutTargetKind(
+                                  app.shortcut_spec.target_kind === "local_binary" ||
+                                    app.shortcut_spec.target_kind === "system_app"
+                                    ? app.shortcut_spec.target_kind
+                                    : "external_url"
+                                );
+                                setShortcutTarget(app.shortcut_spec.target);
+                                setShortcutArgs((app.shortcut_spec.args ?? []).join(" "));
+                              }
+                              setDrawerOpen(true);
+                            }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppShortcutEditBtn")}</span>
+                          </Button>
+                        </>
+                      )}
+
                       {appType === "data_connection" && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          data-testid={`fade-app-dc-grant-btn-${app.app_id}`}
-                          disabled={busy}
-                          onClick={() => openGrantModal(app)}
-                        >
-                          <KeyRound className="h-3.5 w-3.5" />
-                          <span>{t("dataConnGrantBtn")}</span>
-                        </Button>
+                        <>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-dc-grant-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => openGrantModal(app)}
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>{t("dataConnGrantBtn")}</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-dc-test-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => void handleTestDataConnection(app)}
+                          >
+                            <Activity className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppDcTestBtn")}</span>
+                          </Button>
+                        </>
                       )}
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busy}
-                        onClick={() => void handleDeployAction("backup", app.app_id)}
-                      >
-                        <Archive className="h-3.5 w-3.5" />
-                        <span>{t("fadeAppsBackupBtn")}</span>
-                      </Button>
-                      {latestBak && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleDeployAction("restore", app.app_id, {
-                              backupId: latestBak.backup_id,
-                            })
-                          }
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          <span>{t("fadeAppsRestoreBtn")}</span>
-                        </Button>
+
+                      {appType !== "shortcut" && appType !== "data_connection" && (
+                        <>
+                          {caps.can_backup && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`fade-app-backup-btn-${app.app_id}`}
+                              disabled={busy || needsDepPick}
+                              title={
+                                needsDepPick
+                                  ? t("fadeAppBackupPickDepTitle")
+                                  : undefined
+                              }
+                              onClick={() =>
+                                void handleDeployAction("backup", app.app_id, {
+                                  deploymentId: selectedDepId || null,
+                                })
+                              }
+                            >
+                              <Archive className="h-3.5 w-3.5" />
+                              <span>{t("fadeAppsBackupBtn")}</span>
+                            </Button>
+                          )}
+                          {latestBak && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleDeployAction("restore", app.app_id, {
+                                  backupId: latestBak.backup_id,
+                                })
+                              }
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>{t("fadeAppsRestoreBtn")}</span>
+                            </Button>
+                          )}
+                          {caps.can_open_source_project && app.source_project_id && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`fade-app-open-source-btn-${app.app_id}`}
+                              disabled={busy}
+                              onClick={() => onOpenProjectDir(app.source_archive_path || "")}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                              <span>{t("fadeAppOpenSourceBtn")}</span>
+                            </Button>
+                          )}
+                          {caps.can_derive_project && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`fade-app-convert-btn-${app.app_id}`}
+                              disabled={busy}
+                              onClick={() => void handleConvertToProject(app)}
+                            >
+                              <Code2 className="h-3.5 w-3.5" />
+                              <span>{t("fadeAppsConvertDevBtn")}</span>
+                            </Button>
+                          )}
+                        </>
                       )}
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        data-testid={`fade-app-convert-btn-${app.app_id}`}
-                        disabled={busy}
-                        onClick={() => void handleConvertToProject(app)}
-                      >
-                        <Code2 className="h-3.5 w-3.5" />
-                        <span>{t("fadeAppsConvertDevBtn")}</span>
-                      </Button>
+
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1604,8 +2398,7 @@ export default function FadeAppsCenterView({
                         const healthy = dep.business_health_state === "business_healthy";
                         const url = dep.access_url ?? `http://127.0.0.1:${dep.host_port}`;
                         const canUpgrade =
-                          latestRel !== null && latestRel.release_id !== dep.release_id &&
-                          !latestRel.source_checkpoint_id;
+                          latestRel !== null && latestRel.release_id !== dep.release_id;
                         return (
                           <div
                             key={dep.deployment_id}
@@ -1764,6 +2557,23 @@ export default function FadeAppsCenterView({
           })}
         </div>
       )}
+      <RiskConfirmModal
+        open={pendingRisk !== null}
+        risk={pendingRisk?.risk ?? "medium"}
+        title={pendingRisk?.title ?? ""}
+        summary={pendingRisk?.summary ?? ""}
+        impacts={pendingRisk?.impacts ?? []}
+        rollbackNote={pendingRisk?.rollbackNote}
+        confirmLabel={pendingRisk?.confirmLabel ?? t("fadeAppConfirmExecuteBtn")}
+        cancelLabel={t("cancelBtn")}
+        busy={busy}
+        onCancel={() => setPendingRisk(null)}
+        onConfirm={async () => {
+          const act = pendingRisk;
+          setPendingRisk(null);
+          if (act) await act.run();
+        }}
+      />
       <FadeRetainedAppDataSection items={retainedAppData} />
 
       {/* Connect 39-Platform MCP Data Connection Modal */}

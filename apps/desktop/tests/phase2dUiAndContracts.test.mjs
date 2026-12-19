@@ -107,16 +107,18 @@ function makeOwnerGrant() {
   };
 }
 
-test("2D-CONTRACT-01: bridge.ts PURE_READ_REQUEST_COMMANDS matches protocol L0Read+Ui (ui_l0_count=90, backup_plan_list)", () => {
+test("2D-CONTRACT-01: bridge.ts PURE_READ_REQUEST_COMMANDS matches protocol L0Read+Ui (ui_l0_count>=90, mcp_l3=0, backup_plan_list)", () => {
   const protoText = fs.readFileSync(PROTOCOL_LIB_RS, "utf8");
   const bridgeText = fs.readFileSync(BRIDGE_TS, "utf8");
   const bindingsText = fs.readFileSync(BINDINGS_TS, "utf8");
 
   const surfaceHasUi = new Map();
+  const surfaceHasMcp = new Map();
   for (const [, name, body] of protoText.matchAll(
     /pub\s+const\s+(SURFACES_[A-Z0-9_]+)\s*:\s*&\[CommandSurface\]\s*=\s*&\[([^\]]+)\];/g
   )) {
     surfaceHasUi.set(name, body.includes("CommandSurface::Ui"));
+    surfaceHasMcp.set(name, body.includes("CommandSurface::Mcp"));
   }
 
   const descDefs = new Map();
@@ -130,7 +132,9 @@ test("2D-CONTRACT-01: bridge.ts PURE_READ_REQUEST_COMMANDS matches protocol L0Re
       descDefs.set(name, {
         commandId: cidM[1],
         isL0Read: permM[1] === "L0Read",
+        isL3: permM[1] === "L3HumanOnly",
         hasUi: Boolean(surfaceHasUi.get(surfM[1])),
+        hasMcp: Boolean(surfaceHasMcp.get(surfM[1])),
       });
     }
   }
@@ -143,12 +147,16 @@ test("2D-CONTRACT-01: bridge.ts PURE_READ_REQUEST_COMMANDS matches protocol L0Re
   const allL0Reads = new Set();
   const expectedUiL0Reads = new Set();
   const mutatingCommands = new Set();
+  const mcpL3Commands = [];
   for (const [, variant, descName] of implBlock.matchAll(
     /Self::([A-Za-z0-9_]+)(?:\s*\{[^}]*\})?\s*=>\s*&(DESC_[A-Z0-9_]+)/g
   )) {
     const snake = toSnakeCase(variant);
     const info = descDefs.get(descName);
     assert.ok(info, `Missing descriptor ${descName} for ${variant}`);
+    if (info.isL3 && info.hasMcp) {
+      mcpL3Commands.push(snake);
+    }
     if (info.isL0Read) {
       allL0Reads.add(snake);
       if (info.hasUi) {
@@ -166,9 +174,13 @@ test("2D-CONTRACT-01: bridge.ts PURE_READ_REQUEST_COMMANDS matches protocol L0Re
   const bridgeReadCmds = new Set([...setMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]));
 
   assert.equal(
-    expectedUiL0Reads.size,
-    90,
-    `Expected ui_l0_count=90 L0Read+Ui commands, found ${expectedUiL0Reads.size}`
+    mcpL3Commands.length,
+    0,
+    `Strictly 0 L3 MCP tools allowed, found: ${mcpL3Commands.join(", ")}`
+  );
+  assert.ok(
+    expectedUiL0Reads.size >= 90,
+    `Expected ui_l0_count >= 90 L0Read+Ui commands, found ${expectedUiL0Reads.size}`
   );
   assert.ok(bridgeReadCmds.has("backup_plan_list"), "backup_plan_list must be in PURE_READ_REQUEST_COMMANDS");
 

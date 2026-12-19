@@ -104,8 +104,8 @@ use wpmmcc_pm_engine::{
     },
     atomic_write_bytes_in_sandbox, create_dir_in_sandbox,
     github_scan::{
-        detect_workspace_layout, ensure_missing_governance_files, import_public_git_project,
-        soft_scan_public_git,
+        GitImportError, detect_workspace_layout, ensure_missing_governance_files,
+        import_public_git_project_with_commit_lock, soft_scan_public_git,
     },
     watcher::EchoSuppressor,
 };
@@ -1080,6 +1080,7 @@ impl CommandBus {
                     | CommandRequest::ProjectList
                     | CommandRequest::ProjectDelete { .. }
                     | CommandRequest::ProjectSearch { .. }
+                    | CommandRequest::WorkspaceObjectSearch { .. }
                     | CommandRequest::ProjectOrphanVolumesList
                     | CommandRequest::ProjectOrphanVolumeClear { .. }
                     | CommandRequest::TemplatePreview { .. }
@@ -2313,6 +2314,26 @@ impl CommandBus {
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
+            CommandRequest::WorkspaceObjectSearch {
+                workspace_id,
+                query,
+                types,
+                limit,
+            } => {
+                return match self
+                    .handle_workspace_object_search(
+                        caller,
+                        workspace_id.as_deref(),
+                        query,
+                        types.as_deref(),
+                        *limit,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
             CommandRequest::TemplatePreview { template_path } => {
                 return match preview_template(Path::new(template_path)) {
                     Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
@@ -2412,7 +2433,30 @@ impl CommandBus {
                         self.emit("github.soft_scanned", project_id, pack);
                         ok_json(command_id, project_id.map(str::to_string), &rep, vec![], started)
                     }
-                    Err(e) => CommandEnvelope::failure(
+                    Err(GitImportError::CommitDrift(drift)) => {
+                        let detail = serde_json::json!({
+                            "code": "GIT_PREVIEW_COMMIT_DRIFT",
+                            "expected_commit_sha": drift.expected_commit_sha,
+                            "actual_commit_sha": drift.actual_commit_sha,
+                        });
+                        CommandEnvelope::failure_with_data(
+                            command_id,
+                            None,
+                            detail,
+                            CommandError {
+                                code: ErrorCode::VersionConflict,
+                                message: format!(
+                                    "GIT_PREVIEW_COMMIT_DRIFT: 预览后分支提交已漂移（expected_commit_sha={}，actual_commit_sha={}），已清理临时克隆并中止导入",
+                                    drift.expected_commit_sha, drift.actual_commit_sha
+                                ),
+                                hint: "请重新预览仓库确认最新提交、子模块与许可信息后再导入创建项目。"
+                                    .to_string(),
+                                retryable: true,
+                            },
+                            meta_elapsed(started),
+                        )
+                    }
+                    Err(GitImportError::Pm(e)) => CommandEnvelope::failure(
                         command_id,
                         None,
                         pm_err_to_cmd_err(e),
@@ -2843,6 +2887,8 @@ impl CommandBus {
                 primary_category,
                 category,
                 source,
+                query,
+                tag,
                 limit,
                 cursor,
             } => {
@@ -2853,6 +2899,8 @@ impl CommandBus {
                         primary_category.as_deref(),
                         category.as_deref(),
                         source.as_deref(),
+                        query.as_deref(),
+                        tag.as_deref(),
                         *limit,
                         cursor.as_deref(),
                     )
@@ -5004,7 +5052,7 @@ impl CommandBus {
                 title,
                 content,
                 expected_sha256,
-            } => self.handle_asset_upsert(
+            } => match self.handle_asset_upsert_with_conflict(
                 &project_root,
                 &project,
                 asset_type,
@@ -5012,7 +5060,25 @@ impl CommandBus {
                 &title,
                 &content,
                 expected_sha256.as_deref(),
-            ),
+            ) {
+                Ok(ok) => Ok(ok),
+                Err((err, Some(conflict_data))) => {
+                    return CommandEnvelope::failure_with_data(
+                        command_id,
+                        pid,
+                        conflict_data,
+                        err,
+                        meta_elapsed(started),
+                    );
+                }
+                Err((err, None)) => Err(err),
+            },
+            CommandRequest::ProjectDocRead { doc_kind, doc_id } => {
+                self.handle_project_doc_read(&project_root, &doc_kind, &doc_id)
+            }
+            CommandRequest::ProjectDocList { doc_kind } => {
+                self.handle_project_doc_list(&project_root, doc_kind.as_deref())
+            }
             CommandRequest::ProjectReindex => {
                 let existed_before = self
                     .index
@@ -5554,6 +5620,7 @@ impl CommandBus {
             | CommandRequest::ProjectList
             | CommandRequest::ProjectDelete { .. }
             | CommandRequest::ProjectSearch { .. }
+            | CommandRequest::WorkspaceObjectSearch { .. }
             | CommandRequest::ProjectOrphanVolumesList
             | CommandRequest::ProjectOrphanVolumeClear { .. }
             | CommandRequest::TemplatePreview { .. }
@@ -10465,7 +10532,7 @@ impl CommandBus {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_asset_upsert(
+    fn handle_asset_upsert_with_conflict(
         &self,
         root: &Path,
         project: &WpmmccProject,
@@ -10474,80 +10541,119 @@ impl CommandBus {
         title: &str,
         content: &str,
         expected_sha256: Option<&str>,
-    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), (CommandError, Option<serde_json::Value>)>
+    {
         if sandbox::is_protected_read_only_path(id) {
-            return Err(CommandError {
-                code: ErrorCode::GuardrailReadOnlyAsset,
-                message: format!("受保护文件 {id} 为只读红线，禁止写入"),
-                hint: "standards/constitution.md、wpmmcc.json 与 .env* 不允许通过 asset.upsert 修改。"
-                    .to_string(),
-                retryable: false,
-            });
+            return Err((
+                CommandError {
+                    code: ErrorCode::GuardrailReadOnlyAsset,
+                    message: format!("受保护文件 {id} 为只读红线，禁止写入"),
+                    hint: "standards/constitution.md、wpmmcc.json 与 .env* 不允许通过 asset.upsert 修改。"
+                        .to_string(),
+                    retryable: false,
+                },
+                None,
+            ));
         }
 
         let safe_id = id.trim_matches('/');
         if safe_id.is_empty() {
-            return Err(invalid_params("资产 ID 不能为空"));
+            return Err((invalid_params("资产 ID 不能为空"), None));
         }
 
         if matches!(asset_type, AssetType::RunManifest) {
             wpmmcc_protocol::parse_and_validate_run_manifest(content).map_err(|msg| {
-                CommandError {
-                    code: ErrorCode::ValidationFailed,
-                    message: format!("run.json 校验失败: {msg}"),
-                    hint: "请修正 run.json 中的 targets、inputs、service_id、workdir 或未知字段后重试。"
-                        .to_string(),
-                    retryable: false,
-                }
+                (
+                    CommandError {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!("run.json 校验失败: {msg}"),
+                        hint: "请修正 run.json 中的 targets、inputs、service_id、workdir 或未知字段后重试。"
+                            .to_string(),
+                        retryable: false,
+                    },
+                    None,
+                )
             })?;
         }
 
-        let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
-        let rel = match asset_type {
-            AssetType::Requirement => format!("specs/req-{safe_id}.md"),
-            AssetType::Doc => format!("docs/{safe_id}.md"),
-            AssetType::Knowledge => format!("knowledge/{safe_id}.md"),
-            AssetType::RunManifest => "run.json".to_string(),
+        let _lock = ProjectWriteLock::acquire(root).map_err(|e| (pm_err_to_cmd_err(e), None))?;
+        let (doc_kind_str, rel) = match asset_type {
+            AssetType::Requirement => ("requirement", format!("specs/req-{safe_id}.md")),
+            AssetType::Doc => ("doc", format!("docs/{safe_id}.md")),
+            AssetType::Knowledge => ("knowledge", format!("knowledge/{safe_id}.md")),
+            AssetType::RunManifest => ("run_manifest", "run.json".to_string()),
         };
 
-        let target = sandbox::safe_join_in_sandbox(root, &rel)?;
+        let target = sandbox::safe_join_in_sandbox(root, &rel).map_err(|e| (e, None))?;
         let body = match asset_type {
             AssetType::RunManifest => content.to_string(),
             _ => format!("# {title}\n\n{content}\n"),
         };
 
-        // R11: optimistic concurrency — existing files require a baseline; stale → VersionConflict.
+        // R11 + F09: optimistic concurrency — existing files require a matching baseline;
+        // missing or stale SHA → `VersionConflict` with current baseline content & sha256 for 3-way merge!
         if target.is_file() {
             let current = fs::read(&target).map_err(|e| {
-                internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}"))
+                (
+                    internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}")),
+                    None,
+                )
             })?;
             let actual = sha256_hex_bytes(&current);
+            let current_content = String::from_utf8_lossy(&current).into_owned();
+            let updated_at = file_mtime_rfc3339(&target);
             let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(CommandError {
-                    code: ErrorCode::VersionConflict,
-                    message: format!(
-                        "文档冲突：资产 {rel} 已存在（SHA-256={actual}），缺少 expected_sha256 基线，拒绝静默覆盖"
-                    ),
-                    hint: "请先读取磁盘内容，保存时带上当前 content_sha256 作为 expected_sha256；新建文件可省略基线。"
-                        .to_string(),
-                    retryable: false,
+                let conflict_payload = serde_json::json!({
+                    "conflict": true,
+                    "path": rel,
+                    "doc_kind": doc_kind_str,
+                    "doc_id": safe_id,
+                    "expected_sha256": serde_json::Value::Null,
+                    "current_sha256": actual,
+                    "current_content": current_content,
+                    "updated_at": updated_at,
                 });
+                return Err((
+                    CommandError {
+                        code: ErrorCode::VersionConflict,
+                        message: format!(
+                            "文档冲突：资产 {rel} 已存在（SHA-256={actual}），缺少 expected_sha256 基线，拒绝静默覆盖"
+                        ),
+                        hint: "请先读取磁盘内容，保存时带上当前 content_sha256 作为 expected_sha256；新建文件可省略基线。"
+                            .to_string(),
+                        retryable: false,
+                    },
+                    Some(conflict_payload),
+                ));
             };
             if !actual.eq_ignore_ascii_case(expected) {
-                return Err(CommandError {
-                    code: ErrorCode::VersionConflict,
-                    message: format!(
-                        "文档冲突：磁盘内容 SHA-256={actual} 与提交基线 {expected} 不一致，拒绝静默覆盖"
-                    ),
-                    hint: "请重新读取文档、合并双方改动后再次保存，并带上最新 expected_sha256。"
-                        .to_string(),
-                    retryable: false,
+                let conflict_payload = serde_json::json!({
+                    "conflict": true,
+                    "path": rel,
+                    "doc_kind": doc_kind_str,
+                    "doc_id": safe_id,
+                    "expected_sha256": expected,
+                    "current_sha256": actual,
+                    "current_content": current_content,
+                    "updated_at": updated_at,
                 });
+                return Err((
+                    CommandError {
+                        code: ErrorCode::VersionConflict,
+                        message: format!(
+                            "文档冲突：磁盘内容 SHA-256={actual} 与提交基线 {expected} 不一致，拒绝静默覆盖"
+                        ),
+                        hint: "请重新读取文档、合并双方改动后再次保存，并带上最新 expected_sha256。"
+                            .to_string(),
+                        retryable: false,
+                    },
+                    Some(conflict_payload),
+                ));
             }
         }
 
         sandbox::atomic_write_str(&target, &body)
-            .map_err(|e| internal_err(&format!("写入资产 {rel} 失败: {e}")))?;
+            .map_err(|e| (internal_err(&format!("写入资产 {rel} 失败: {e}")), None))?;
 
         let written_sha = sha256_hex_bytes(body.as_bytes());
         let mut warnings = Vec::new();
@@ -10560,6 +10666,1103 @@ impl CommandBus {
             serde_json::json!({ "path": rel, "content_sha256": written_sha }),
             warnings,
         ))
+    }
+
+    /// F09: Read an existing project governance document (`doc` | `requirement` | `knowledge` | `run_manifest`)
+    /// along with its exact on-disk `content`, `content_sha256` baseline, and `updated_at`.
+    fn handle_project_doc_read(
+        &self,
+        root: &Path,
+        doc_kind: &str,
+        doc_id: &str,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let canonical_kind = canonicalize_project_doc_kind(doc_kind)?;
+        let (clean_id, rel) = resolve_project_doc_rel_path(canonical_kind, doc_id)?;
+        let target = sandbox::safe_join_in_sandbox(root, &rel)?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("项目文档 `{rel}` 不存在"),
+                    hint: "请先通过 project_doc_list 查看已有文档列表或新建文档。".to_string(),
+                    retryable: false,
+                }
+            } else {
+                internal_err(&format!("读取项目文档元数据 `{rel}` 失败: {e}"))
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!("拒绝读取非普通文件或符号链接文档 `{rel}`"),
+                hint: "仅允许读取项目目录内的常规文档文件。".to_string(),
+                retryable: false,
+            });
+        }
+        let bytes = fs::read(&target)
+            .map_err(|e| internal_err(&format!("读取项目文档 `{rel}` 失败: {e}")))?;
+        let content_sha256 = sha256_hex_bytes(&bytes);
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let updated_at = file_mtime_rfc3339(&target);
+        let title = extract_markdown_h1_title(&content);
+        Ok((
+            serde_json::json!({
+                "doc_id": clean_id,
+                "doc_kind": canonical_kind,
+                "path": rel,
+                "title": title,
+                "content": content,
+                "content_sha256": content_sha256,
+                "updated_at": updated_at,
+            }),
+            vec![],
+        ))
+    }
+
+    /// F09: List project governance documents with their SHA-256 baselines and updated timestamps.
+    fn handle_project_doc_list(
+        &self,
+        root: &Path,
+        doc_kind_filter: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let kinds: Vec<&'static str> = match doc_kind_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => vec![canonicalize_project_doc_kind(raw)?],
+            None => vec!["doc", "requirement", "knowledge", "run_manifest"],
+        };
+        let mut docs: Vec<serde_json::Value> = Vec::new();
+
+        for kind in kinds {
+            match kind {
+                "run_manifest" => {
+                    let rel = "run.json";
+                    if let Ok(target) = sandbox::safe_join_in_sandbox(root, rel)
+                        && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
+                        && let Ok(bytes) = fs::read(&target)
+                    {
+                        docs.push(serde_json::json!({
+                            "doc_id": "run.json",
+                            "doc_kind": "run_manifest",
+                            "path": rel,
+                            "title": "run.json",
+                            "content_sha256": sha256_hex_bytes(&bytes),
+                            "updated_at": file_mtime_rfc3339(&target),
+                            "size_bytes": bytes.len() as u64,
+                        }));
+                    }
+                }
+                "doc" | "requirement" | "knowledge" => {
+                    let (subdir, prefix) = match kind {
+                        "doc" => ("docs", ""),
+                        "requirement" => ("specs", "req-"),
+                        _ => ("knowledge", ""),
+                    };
+                    let dir = root.join(subdir);
+                    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let Ok(entries) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut names: Vec<String> = Vec::new();
+                    for entry in entries.flatten() {
+                        let Ok(meta) = entry.metadata() else { continue };
+                        let Ok(sym) = fs::symlink_metadata(entry.path()) else { continue };
+                        if sym.file_type().is_symlink() || !meta.is_file() {
+                            continue;
+                        }
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if fname.ends_with(".md") && fname.starts_with(prefix) {
+                            names.push(fname);
+                        }
+                    }
+                    names.sort();
+                    for fname in names {
+                        let rel = format!("{subdir}/{fname}");
+                        let Ok(target) = sandbox::safe_join_in_sandbox(root, &rel) else {
+                            continue;
+                        };
+                        let Ok(bytes) = fs::read(&target) else { continue };
+                        let doc_id = fname
+                            .strip_prefix(prefix)
+                            .unwrap_or(&fname)
+                            .strip_suffix(".md")
+                            .unwrap_or(&fname)
+                            .to_string();
+                        let text = String::from_utf8_lossy(&bytes);
+                        let title = extract_markdown_h1_title(&text);
+                        docs.push(serde_json::json!({
+                            "doc_id": doc_id,
+                            "doc_kind": kind,
+                            "path": rel,
+                            "title": title,
+                            "content_sha256": sha256_hex_bytes(&bytes),
+                            "updated_at": file_mtime_rfc3339(&target),
+                            "size_bytes": bytes.len() as u64,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok((serde_json::json!({ "docs": docs }), vec![]))
+    }
+
+    /// C01 + C08: Unified workspace-scoped object search across projects, applications, containers,
+    /// templates, agents, servers, tasks, and workflows (UI/CLI only; zero cross-workspace leaks).
+    async fn handle_workspace_object_search(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        query: &str,
+        types: Option<&[String]>,
+        limit: Option<u32>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let reg = self.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&reg.active_workspace_id)
+            .to_string();
+        let ws = self.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            wpmmcc_protocol::FadeAction::ProjectReadMeta,
+            caller,
+            false,
+        )?;
+
+        let query_norm = normalize_workspace_search_key(query);
+        let max_per_group = limit.unwrap_or(20).clamp(1, 100) as usize;
+        let all_types = [
+            "project",
+            "application",
+            "container",
+            "template",
+            "agent",
+            "server",
+            "task",
+            "workflow",
+        ];
+        let wanted_types: Vec<&'static str> = match types.filter(|t| !t.is_empty()) {
+            Some(list) => {
+                let mut selected = Vec::new();
+                for raw in list {
+                    let canon = match raw.trim().to_ascii_lowercase().as_str() {
+                        "project" | "projects" => Some("project"),
+                        "application" | "applications" | "app" | "apps" => Some("application"),
+                        "container" | "containers" => Some("container"),
+                        "template" | "templates" => Some("template"),
+                        "agent" | "agents" => Some("agent"),
+                        "server" | "servers" | "host" | "hosts" => Some("server"),
+                        "task" | "tasks" => Some("task"),
+                        "workflow" | "workflows" => Some("workflow"),
+                        _ => None,
+                    };
+                    if let Some(c) = canon
+                        && !selected.contains(&c)
+                    {
+                        selected.push(c);
+                    }
+                }
+                selected
+            }
+            None => all_types.to_vec(),
+        };
+
+        if query_norm.is_empty() {
+            return Ok(serde_json::json!({
+                "workspace_id": ws_id,
+                "query": query,
+                "total_hits": 0,
+                "groups": [],
+                "degraded_sources": [],
+            }));
+        }
+
+        let part = self.load_workspace_partition(&ws_id)?;
+        let ws_v2_dir = self.v2_store_dir_for_ws(&ws_id)?;
+        let member_grant = if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization {
+            reg.member_grants.get(&ws_id)
+        } else {
+            None
+        };
+        let is_org_privileged = member_grant.is_some_and(|g| {
+            matches!(
+                g.role,
+                wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
+            )
+        });
+
+        let mut degraded_sources: Vec<serde_json::Value> = Vec::new();
+        let mut groups: Vec<serde_json::Value> = Vec::new();
+        let mut total_hits: usize = 0;
+
+        for obj_type in wanted_types {
+            let mut scored_hits: Vec<(u32, String, String, serde_json::Value)> = Vec::new();
+
+            match obj_type {
+                "project" => {
+                    let mut seen_ids = std::collections::BTreeSet::new();
+                    for p in &part.projects {
+                        if let Some(mg) = member_grant
+                            && !is_org_privileged
+                            && !mg.granted_project_ids.is_empty()
+                            && !mg.granted_project_ids.contains(&p.envelope.asset_id)
+                        {
+                            continue;
+                        }
+                        seen_ids.insert(p.envelope.asset_id.clone());
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("display_name", &p.envelope.display_name, HitTier::PrimaryName),
+                                ("project_id", &p.envelope.asset_id, HitTier::StableId),
+                                ("path", &p.project_dir, HitTier::Secondary),
+                            ],
+                        ) {
+                            let hit = serde_json::json!({
+                                "object_type": "project",
+                                "stable_id": p.envelope.asset_id,
+                                "display_name": p.envelope.display_name,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("{} · {}", ws.display_name, p.project_dir),
+                                "source": if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization { "this_org" } else { "personal" },
+                                "version": p.source_version,
+                                "matched_field": matched_field,
+                                "target_route": format!("/projects/{}", p.envelope.asset_id),
+                                "available_actions": ["open", "inspect"],
+                                "score": score,
+                            });
+                            scored_hits.push((
+                                score,
+                                p.envelope.display_name.clone(),
+                                p.envelope.asset_id.clone(),
+                                hit,
+                            ));
+                        }
+                    }
+
+                    // For Personal workspace only, also search un-partitioned local indexed projects
+                    // while strictly excluding any project claimed by an Organization workspace!
+                    if ws_id == wpmmcc_protocol::PERSONAL_WORKSPACE_ID {
+                        let mut org_claimed_ids = std::collections::BTreeSet::new();
+                        let mut org_claimed_dirs = std::collections::BTreeSet::new();
+                        for other_ws in &reg.workspaces {
+                            if other_ws.workspace_id != wpmmcc_protocol::PERSONAL_WORKSPACE_ID
+                                && let Ok(other_part) =
+                                    self.load_workspace_partition(&other_ws.workspace_id)
+                            {
+                                for op in other_part.projects {
+                                    org_claimed_ids.insert(op.envelope.asset_id);
+                                    org_claimed_dirs.insert(op.project_dir);
+                                }
+                            }
+                        }
+                        match self.index.list_projects() {
+                            Ok(indexed) => {
+                                for p in indexed {
+                                    if seen_ids.contains(&p.project_id)
+                                        || org_claimed_ids.contains(&p.project_id)
+                                        || org_claimed_dirs.contains(&p.root_path)
+                                    {
+                                        continue;
+                                    }
+                                    seen_ids.insert(p.project_id.clone());
+                                    if let Some((score, matched_field)) = score_workspace_hit(
+                                        &query_norm,
+                                        &[
+                                            ("display_name", &p.name, HitTier::PrimaryName),
+                                            ("project_id", &p.project_id, HitTier::StableId),
+                                            ("path", &p.root_path, HitTier::Secondary),
+                                        ],
+                                    ) {
+                                        let hit = serde_json::json!({
+                                            "object_type": "project",
+                                            "stable_id": p.project_id,
+                                            "display_name": p.name,
+                                            "workspace_id": ws_id,
+                                            "disambiguation": format!("{} · {}", ws.display_name, p.root_path),
+                                            "source": "personal",
+                                            "version": serde_json::Value::Null,
+                                            "matched_field": matched_field,
+                                            "target_route": format!("/projects/{}", p.project_id),
+                                            "available_actions": ["open", "inspect"],
+                                            "score": score,
+                                        });
+                                        scored_hits.push((
+                                            score,
+                                            p.name.clone(),
+                                            p.project_id.clone(),
+                                            hit,
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                degraded_sources.push(serde_json::json!({
+                                    "source": "project_index",
+                                    "reason": format!("项目索引读取失败: {e}"),
+                                }));
+                            }
+                        }
+                    }
+                }
+
+                "application" => {
+                    for app in &part.applications {
+                        if let Some(mg) = member_grant
+                            && !is_org_privileged
+                            && !mg.granted_app_ids.is_empty()
+                            && !mg.granted_app_ids.contains(&app.app_id)
+                        {
+                            continue;
+                        }
+                        let app_type_str = match app.app_type {
+                            wpmmcc_protocol::FadeAppType::ContainerService => "container_service",
+                            wpmmcc_protocol::FadeAppType::Shortcut => "shortcut",
+                            wpmmcc_protocol::FadeAppType::DataConnection => "data_connection",
+                            wpmmcc_protocol::FadeAppType::ProjectOutput => "project_output",
+                        };
+                        let src_pid = app.source_project_id.as_deref().unwrap_or("");
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("app_name", &app.name, HitTier::PrimaryName),
+                                ("app_id", &app.app_id, HitTier::StableId),
+                                ("app_type", app_type_str, HitTier::Secondary),
+                                ("source_project_id", src_pid, HitTier::Secondary),
+                            ],
+                        ) {
+                            let active_ver = app.active_release_id.as_deref().and_then(|rid| {
+                                part.releases
+                                    .iter()
+                                    .find(|r| r.release_id == rid)
+                                    .map(|r| r.version.clone())
+                            });
+                            let dep_count = part
+                                .deployments
+                                .iter()
+                                .filter(|d| d.app_id == app.app_id)
+                                .count();
+                            let cap = fade_runtime::compute_fade_app_capabilities(
+                                app,
+                                &part.deployments,
+                                &part.projects,
+                            );
+                            let mut actions = vec!["open"];
+                            if cap["can_backup"] == serde_json::json!(true) {
+                                actions.push("backup");
+                            }
+                            if cap["can_open_source_project"] == serde_json::json!(true) {
+                                actions.push("open_source_project");
+                            }
+                            let hit = serde_json::json!({
+                                "object_type": "application",
+                                "stable_id": app.app_id,
+                                "display_name": app.name,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("{app_type_str} · {dep_count} 个部署"),
+                                "source": app.origin_kind,
+                                "version": active_ver,
+                                "matched_field": matched_field,
+                                "target_route": format!("/apps/{}", app.app_id),
+                                "available_actions": actions,
+                                "score": score,
+                            });
+                            scored_hits.push((score, app.name.clone(), app.app_id.clone(), hit));
+                        }
+                    }
+                }
+
+                "container" => {
+                    let containers_file = ws_v2_dir.join("containers.json");
+                    let sidecar_file = ws_v2_dir.join(v2_hub::CONTAINER_RUNTIME_SIDECAR_FILE);
+                    let sidecar = v2_hub::load_container_runtime_sidecar(&sidecar_file)
+                        .unwrap_or_default();
+                    match v2_hub::read_json_vec::<wpmmcc_protocol::ManagedContainerRecord>(
+                        &containers_file,
+                    ) {
+                        Ok(containers) => {
+                            for c in containers {
+                                if let Some(mg) = member_grant
+                                    && !is_org_privileged
+                                {
+                                    if let Some(ref aid) = c.app_id
+                                        && !mg.granted_app_ids.is_empty()
+                                        && !mg.granted_app_ids.contains(aid)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(ref pid) = c.project_id
+                                        && !mg.granted_project_ids.is_empty()
+                                        && !mg.granted_project_ids.contains(pid)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(ref sid) = c.server_id
+                                        && !mg.granted_host_ids.is_empty()
+                                        && !mg.granted_host_ids.contains(sid)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let sc = sidecar.entries.get(&c.container_id);
+                                let engine_name =
+                                    sc.map(|e| e.engine_container_id.as_str()).unwrap_or("");
+                                let compose_svc = sc
+                                    .and_then(|e| e.compose_project_name.as_deref())
+                                    .unwrap_or("");
+                                let host_label = c
+                                    .server_name
+                                    .as_deref()
+                                    .or(c.server_id.as_deref())
+                                    .unwrap_or(&c.target_kind);
+                                if let Some((score, matched_field)) = score_workspace_hit(
+                                    &query_norm,
+                                    &[
+                                        ("display_name", &c.name, HitTier::PrimaryName),
+                                        ("container_id", &c.container_id, HitTier::StableId),
+                                        ("engine_name", engine_name, HitTier::StableId),
+                                        ("compose_service", compose_svc, HitTier::Secondary),
+                                        ("host", host_label, HitTier::Secondary),
+                                        ("image", &c.image, HitTier::Description),
+                                    ],
+                                ) {
+                                    let hit = serde_json::json!({
+                                        "object_type": "container",
+                                        "stable_id": c.container_id,
+                                        "display_name": c.name,
+                                        "workspace_id": ws_id,
+                                        "disambiguation": format!("{host_label} · {} · :{}", c.status, c.host_port),
+                                        "source": c.binding_kind,
+                                        "version": serde_json::Value::Null,
+                                        "matched_field": matched_field,
+                                        "target_route": format!("/containers/{}", c.container_id),
+                                        "available_actions": ["open", "inspect"],
+                                        "score": score,
+                                    });
+                                    scored_hits.push((
+                                        score,
+                                        c.name.clone(),
+                                        c.container_id.clone(),
+                                        hit,
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            degraded_sources.push(serde_json::json!({
+                                "source": "containers",
+                                "reason": e.message,
+                            }));
+                        }
+                    }
+                }
+
+                "template" => {
+                    let plat = fade_runtime::native_platform();
+                    let mut seen_tpl_ids = std::collections::BTreeSet::new();
+
+                    // 1) Builtin official / curated templates
+                    for entry in fade_runtime::builtin_fade_public_templates() {
+                        if !seen_tpl_ids.insert(entry.template_id.clone()) {
+                            continue;
+                        }
+                        let origin = fade_runtime::compute_template_source_origin(&entry);
+                        let tier = entry.effective_maturity_for(&entry.version, &plat);
+                        let (installable, _, _) =
+                            self.compute_template_installability(&entry, tier);
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("display_name", &entry.name, HitTier::PrimaryName),
+                                ("template_id", &entry.template_id, HitTier::StableId),
+                                ("resource_kind", &entry.resource_kind, HitTier::Secondary),
+                                ("summary", &entry.summary, HitTier::Description),
+                            ],
+                        ) {
+                            let mut actions = vec!["view"];
+                            if installable {
+                                actions.push("install");
+                            } else if entry.resource_kind == "dev_template" {
+                                actions.push("import_dev");
+                            }
+                            let hit = serde_json::json!({
+                                "object_type": "template",
+                                "stable_id": entry.template_id,
+                                "display_name": entry.name,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("{origin} · {} · {:?}", entry.resource_kind, tier),
+                                "source": origin,
+                                "version": if entry.version.is_empty() { serde_json::Value::Null } else { serde_json::json!(entry.version) },
+                                "matched_field": matched_field,
+                                "target_route": format!("/templates/{}", entry.template_id),
+                                "available_actions": actions,
+                                "score": score,
+                            });
+                            scored_hits.push((score, entry.name, entry.template_id, hit));
+                        }
+                    }
+
+                    // 2) Synced OSS & Skill catalog entries (if cached)
+                    if let Some(cached) = self.load_cached_official_catalog() {
+                        for it in &cached.oss_items {
+                            if !(it.status.is_empty() || it.status == "active") {
+                                continue;
+                            }
+                            let tid = if it.slug.trim().is_empty() {
+                                format!("oss_tpl_item-{}", it.id)
+                            } else {
+                                format!("oss_tpl_{}-{}", it.slug.trim(), it.id)
+                            };
+                            if !seen_tpl_ids.insert(tid.clone()) {
+                                continue;
+                            }
+                            if let Some((score, matched_field)) = score_workspace_hit(
+                                &query_norm,
+                                &[
+                                    ("display_name", &it.name, HitTier::PrimaryName),
+                                    ("template_id", &tid, HitTier::StableId),
+                                    ("slug", &it.slug, HitTier::Secondary),
+                                    ("tags", &it.tags, HitTier::Secondary),
+                                    ("description", &it.desc, HitTier::Description),
+                                ],
+                            ) {
+                                let hit = serde_json::json!({
+                                    "object_type": "template",
+                                    "stable_id": tid,
+                                    "display_name": it.name,
+                                    "workspace_id": ws_id,
+                                    "disambiguation": format!("official_indexed · {}", it.cat),
+                                    "source": "official_indexed",
+                                    "version": serde_json::Value::Null,
+                                    "matched_field": matched_field,
+                                    "target_route": format!("/templates/{tid}"),
+                                    "available_actions": ["view", "analyze"],
+                                    "score": score,
+                                });
+                                scored_hits.push((score, it.name.clone(), tid, hit));
+                            }
+                        }
+                        for sk in &cached.skill_items {
+                            let tid = format!("skill:{}", sk.id);
+                            if !seen_tpl_ids.insert(tid.clone()) {
+                                continue;
+                            }
+                            if let Some((score, matched_field)) = score_workspace_hit(
+                                &query_norm,
+                                &[
+                                    ("display_name", &sk.name, HitTier::PrimaryName),
+                                    ("skill_id", &sk.id, HitTier::StableId),
+                                    ("slug", &sk.slug, HitTier::Secondary),
+                                    ("category", &sk.category_name, HitTier::Secondary),
+                                    ("description", &sk.description, HitTier::Description),
+                                ],
+                            ) {
+                                let hit = serde_json::json!({
+                                    "object_type": "template",
+                                    "stable_id": tid,
+                                    "display_name": sk.name,
+                                    "workspace_id": ws_id,
+                                    "disambiguation": format!("official_indexed · skill · {}", sk.category_name),
+                                    "source": "official_indexed",
+                                    "version": serde_json::Value::Null,
+                                    "matched_field": matched_field,
+                                    "target_route": format!("/skills/{}", sk.id),
+                                    "available_actions": ["view", "mount"],
+                                    "score": score,
+                                });
+                                scored_hits.push((score, sk.name.clone(), tid, hit));
+                            }
+                        }
+                    }
+
+                    // 3) Org private templates ONLY for Organization workspaces
+                    if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization {
+                        match (
+                            ws.org_server_url.as_ref(),
+                            reg.org_tokens.get(&ws.workspace_id),
+                        ) {
+                            (Some(url), Some(tok)) => {
+                                let endpoint =
+                                    format!("{}/v1/org/templates", url.trim_end_matches('/'));
+                                let client = reqwest::Client::builder()
+                                    .timeout(Duration::from_secs(5))
+                                    .build()
+                                    .unwrap_or_else(|_| reqwest::Client::new());
+                                match client
+                                    .get(&endpoint)
+                                    .bearer_auth(tok)
+                                    .query(&[
+                                        ("q", query.trim()),
+                                        ("limit", &max_per_group.to_string()),
+                                    ])
+                                    .send()
+                                    .await
+                                {
+                                    Ok(resp) if resp.status().is_success() => {
+                                        match resp.json::<serde_json::Value>().await {
+                                            Ok(val) => {
+                                                if let Some(arr) = val["templates"].as_array() {
+                                                    for item in arr {
+                                                        let tid = item["template_id"]
+                                                            .as_str()
+                                                            .unwrap_or("")
+                                                            .to_string();
+                                                        if tid.is_empty()
+                                                            || !seen_tpl_ids.insert(tid.clone())
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let tname = item["name"]
+                                                            .as_str()
+                                                            .unwrap_or(&tid)
+                                                            .to_string();
+                                                        let tkind = item["resource_kind"]
+                                                            .as_str()
+                                                            .unwrap_or("app_template");
+                                                        let tdesc = item["summary"]
+                                                            .as_str()
+                                                            .or_else(|| {
+                                                                item["description"].as_str()
+                                                            })
+                                                            .unwrap_or("");
+                                                        let tver = item["latest_version"]
+                                                            .as_str()
+                                                            .map(str::to_string);
+                                                        if let Some((score, matched_field)) =
+                                                            score_workspace_hit(
+                                                                &query_norm,
+                                                                &[
+                                                                    (
+                                                                        "display_name",
+                                                                        &tname,
+                                                                        HitTier::PrimaryName,
+                                                                    ),
+                                                                    (
+                                                                        "template_id",
+                                                                        &tid,
+                                                                        HitTier::StableId,
+                                                                    ),
+                                                                    (
+                                                                        "resource_kind",
+                                                                        tkind,
+                                                                        HitTier::Secondary,
+                                                                    ),
+                                                                    (
+                                                                        "description",
+                                                                        tdesc,
+                                                                        HitTier::Description,
+                                                                    ),
+                                                                ],
+                                                            )
+                                                        {
+                                                            let hit = serde_json::json!({
+                                                                "object_type": "template",
+                                                                "stable_id": tid,
+                                                                "display_name": tname,
+                                                                "workspace_id": ws_id,
+                                                                "disambiguation": format!("this_org · {tkind}"),
+                                                                "source": "this_org",
+                                                                "version": tver,
+                                                                "matched_field": matched_field,
+                                                                "target_route": format!("/templates/{tid}"),
+                                                                "available_actions": ["view"],
+                                                                "score": score,
+                                                            });
+                                                            scored_hits
+                                                                .push((score, tname, tid, hit));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                degraded_sources.push(serde_json::json!({
+                                                    "source": "org_templates",
+                                                    "reason": format!("解析组织模板列表失败: {e}"),
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    Ok(resp) => {
+                                        degraded_sources.push(serde_json::json!({
+                                            "source": "org_templates",
+                                            "reason": format!("组织模板服务返回 HTTP {}", resp.status().as_u16()),
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        degraded_sources.push(serde_json::json!({
+                                            "source": "org_templates",
+                                            "reason": format!("组织模板服务不可达: {e}"),
+                                        }));
+                                    }
+                                }
+                            }
+                            _ => {
+                                degraded_sources.push(serde_json::json!({
+                                    "source": "org_templates",
+                                    "reason": "组织模板服务缺少连接地址或有效令牌",
+                                }));
+                            }
+                        }
+                    }
+                }
+
+                "agent" => {
+                    // C06/C08 security invariant: search ONLY adapter display_name, adapter_id, and CLI tool_name.
+                    // NEVER read or search agent-configs.json credentials, accounts, or config bodies!
+                    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                    let mcp_bin = self.resolve_effective_mcp_bin();
+                    let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                    let adapters = wpmmcc_agent_adapters::scan_agents_scoped(
+                        &home,
+                        None,
+                        &mcp_bin,
+                        Some(&adapters_override),
+                    );
+                    let mut seen_agents = std::collections::BTreeSet::new();
+                    for a in adapters {
+                        if !seen_agents.insert(a.id.clone()) {
+                            continue;
+                        }
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("display_name", &a.name, HitTier::PrimaryName),
+                                ("adapter_id", &a.id, HitTier::StableId),
+                            ],
+                        ) {
+                            let hit = serde_json::json!({
+                                "object_type": "agent",
+                                "stable_id": a.id,
+                                "display_name": a.name,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("adapter · {} · {}", a.region, a.status),
+                                "source": "agent_adapter",
+                                "version": serde_json::Value::Null,
+                                "matched_field": matched_field,
+                                "target_route": format!("/agents/{}", a.id),
+                                "available_actions": ["open", "configure"],
+                                "score": score,
+                            });
+                            scored_hits.push((score, a.name, a.id, hit));
+                        }
+                    }
+                    let cli_tools: [(&str, &str, &str); 14] = [
+                        ("git", "Git & Worktree", "git"),
+                        ("ripgrep", "Ripgrep (rg)", "rg"),
+                        ("fd", "fd-find (fd)", "fd"),
+                        ("jq", "jq JSON 处理器", "jq"),
+                        ("uv", "Astral uv", "uv"),
+                        ("node", "Node.js 运行时", "node"),
+                        ("pnpm", "pnpm 包管理器", "pnpm"),
+                        ("python3", "Python 3", "python3"),
+                        ("gh", "GitHub CLI (gh)", "gh"),
+                        ("tmux", "tmux 终端复用", "tmux"),
+                        ("curl", "cURL 网络探针", "curl"),
+                        ("podman", "Podman 无根容器", "podman"),
+                        ("docker", "Docker Engine", "docker"),
+                        ("cloudflared", "Cloudflare Tunnel", "cloudflared"),
+                    ];
+                    for (tool_id, display_name, bin_name) in cli_tools {
+                        let stable_id = format!("tool:{tool_id}");
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("display_name", display_name, HitTier::PrimaryName),
+                                ("tool_name", tool_id, HitTier::StableId),
+                                ("tool_name", bin_name, HitTier::Secondary),
+                            ],
+                        ) {
+                            let hit = serde_json::json!({
+                                "object_type": "agent",
+                                "stable_id": stable_id,
+                                "display_name": display_name,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("cli_tool · {bin_name}"),
+                                "source": "agent_cli_tool",
+                                "version": serde_json::Value::Null,
+                                "matched_field": matched_field,
+                                "target_route": format!("/agents?tool={tool_id}"),
+                                "available_actions": ["inspect"],
+                                "score": score,
+                            });
+                            scored_hits.push((
+                                score,
+                                display_name.to_string(),
+                                stable_id,
+                                hit,
+                            ));
+                        }
+                    }
+                }
+
+                "server" => {
+                    let servers_file = ws_v2_dir.join("servers.json");
+                    let mut seen_server_ids = std::collections::BTreeSet::new();
+                    match v2_hub::read_json_vec::<wpmmcc_protocol::RemoteServerRecord>(
+                        &servers_file,
+                    ) {
+                        Ok(servers) => {
+                            for s in servers {
+                                if let Some(mg) = member_grant
+                                    && !is_org_privileged
+                                    && !mg.granted_host_ids.is_empty()
+                                    && !mg.granted_host_ids.contains(&s.server_id)
+                                {
+                                    continue;
+                                }
+                                seen_server_ids.insert(s.server_id.clone());
+                                let linked = s.linked_target_id.as_deref().unwrap_or("");
+                                if let Some((score, matched_field)) = score_workspace_hit(
+                                    &query_norm,
+                                    &[
+                                        ("display_name", &s.name, HitTier::PrimaryName),
+                                        ("server_id", &s.server_id, HitTier::StableId),
+                                        ("target_id", linked, HitTier::StableId),
+                                        ("host", &s.host, HitTier::Secondary),
+                                    ],
+                                ) {
+                                    let hit = serde_json::json!({
+                                        "object_type": "server",
+                                        "stable_id": s.server_id,
+                                        "display_name": s.name,
+                                        "workspace_id": ws_id,
+                                        "disambiguation": format!("{}:{} · {}", s.host, s.port, s.status),
+                                        "source": if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization { "org_server" } else { "personal_server" },
+                                        "version": s.os_arch,
+                                        "matched_field": matched_field,
+                                        "target_route": format!("/servers/{}", s.server_id),
+                                        "available_actions": ["open", "probe"],
+                                        "score": score,
+                                    });
+                                    scored_hits.push((score, s.name, s.server_id, hit));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            degraded_sources.push(serde_json::json!({
+                                "source": "servers",
+                                "reason": e.message,
+                            }));
+                        }
+                    }
+
+                    // Personal workspace ONLY: include unmirrored `remote-targets.json` entries.
+                    if ws_id == wpmmcc_protocol::PERSONAL_WORKSPACE_ID
+                        && let Ok(ts) =
+                            wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+                    {
+                        for tgt in ts.targets {
+                            if seen_server_ids.contains(&tgt.target_id) {
+                                continue;
+                            }
+                            if let Some((score, matched_field)) = score_workspace_hit(
+                                &query_norm,
+                                &[
+                                    ("display_name", &tgt.display_name, HitTier::PrimaryName),
+                                    ("target_id", &tgt.target_id, HitTier::StableId),
+                                    ("host", &tgt.host, HitTier::Secondary),
+                                ],
+                            ) {
+                                let hit = serde_json::json!({
+                                    "object_type": "server",
+                                    "stable_id": tgt.target_id,
+                                    "display_name": tgt.display_name,
+                                    "workspace_id": ws_id,
+                                    "disambiguation": format!("{}:{} · {}", tgt.host, tgt.port, tgt.env_tier),
+                                    "source": "remote_target",
+                                    "version": serde_json::Value::Null,
+                                    "matched_field": matched_field,
+                                    "target_route": format!("/servers/{}", tgt.target_id),
+                                    "available_actions": ["open", "probe"],
+                                    "score": score,
+                                });
+                                scored_hits.push((score, tgt.display_name, tgt.target_id, hit));
+                            }
+                        }
+                    }
+                }
+
+                "task" => {
+                    let ade_file = ws_v2_dir.join("ade-assignments.json");
+                    let mut seen_task_ids = std::collections::BTreeSet::new();
+                    match v2_hub::read_json_vec::<wpmmcc_protocol::AdeTaskAssignment>(&ade_file) {
+                        Ok(tasks) => {
+                            for t in tasks {
+                                if let Some(mg) = member_grant
+                                    && !is_org_privileged
+                                {
+                                    if !t.project_id.is_empty()
+                                        && !mg.granted_project_ids.is_empty()
+                                        && !mg.granted_project_ids.contains(&t.project_id)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(ref aid) = t.app_id
+                                        && !mg.granted_app_ids.is_empty()
+                                        && !mg.granted_app_ids.contains(aid)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                seen_task_ids.insert(t.assignment_id.clone());
+                                if let Some((score, matched_field)) = score_workspace_hit(
+                                    &query_norm,
+                                    &[
+                                        ("title", &t.title, HitTier::PrimaryName),
+                                        ("assignment_id", &t.assignment_id, HitTier::StableId),
+                                        ("target_id", &t.target_id, HitTier::Secondary),
+                                        ("project_id", &t.project_id, HitTier::Secondary),
+                                    ],
+                                ) {
+                                    let hit = serde_json::json!({
+                                        "object_type": "task",
+                                        "stable_id": t.assignment_id,
+                                        "display_name": t.title,
+                                        "workspace_id": ws_id,
+                                        "disambiguation": format!("ade · {} · {}", t.scope_kind, t.status),
+                                        "source": "ade_task",
+                                        "version": serde_json::Value::Null,
+                                        "matched_field": matched_field,
+                                        "target_route": format!("/tasks/{}", t.assignment_id),
+                                        "available_actions": ["open", "inspect"],
+                                        "score": score,
+                                    });
+                                    scored_hits.push((score, t.title, t.assignment_id, hit));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            degraded_sources.push(serde_json::json!({
+                                "source": "ade_tasks",
+                                "reason": e.message,
+                            }));
+                        }
+                    }
+
+                    for qt in &part.tasks {
+                        if seen_task_ids.contains(&qt.task_id) {
+                            continue;
+                        }
+                        if let Some((score, matched_field)) = score_workspace_hit(
+                            &query_norm,
+                            &[
+                                ("title", &qt.title, HitTier::PrimaryName),
+                                ("task_id", &qt.task_id, HitTier::StableId),
+                                ("target_id", &qt.pinned_target_asset_id, HitTier::Secondary),
+                            ],
+                        ) {
+                            let hit = serde_json::json!({
+                                "object_type": "task",
+                                "stable_id": qt.task_id,
+                                "display_name": qt.title,
+                                "workspace_id": ws_id,
+                                "disambiguation": format!("queue · {} · {}", qt.task_kind, qt.status),
+                                "source": "fade_task_queue",
+                                "version": serde_json::Value::Null,
+                                "matched_field": matched_field,
+                                "target_route": format!("/tasks/{}", qt.task_id),
+                                "available_actions": ["open", "inspect"],
+                                "score": score,
+                            });
+                            scored_hits.push((score, qt.title.clone(), qt.task_id.clone(), hit));
+                        }
+                    }
+                }
+
+                "workflow" => {
+                    let wf_req = CommandRequest::WorkflowList {
+                        workspace_id: Some(ws_id.clone()),
+                    };
+                    match Box::pin(self.handle_workflow_command(caller, None, &wf_req)).await {
+                        Ok(val) => {
+                            if let Some(arr) = val["workflows"].as_array() {
+                                for wf in arr {
+                                    let wfid = wf["workflow_id"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let wfname = wf["name"]
+                                        .as_str()
+                                        .unwrap_or(&wfid)
+                                        .to_string();
+                                    let wfdesc = wf["description"].as_str().unwrap_or("");
+                                    let target_host = wf["target_execution_host"]
+                                        .as_str()
+                                        .or_else(|| wf["target_host"].as_str())
+                                        .unwrap_or("local");
+                                    let node_cnt = wf["nodes"]
+                                        .as_array()
+                                        .map(|a| a.len())
+                                        .unwrap_or(0);
+                                    if let Some((score, matched_field)) = score_workspace_hit(
+                                        &query_norm,
+                                        &[
+                                            ("display_name", &wfname, HitTier::PrimaryName),
+                                            ("workflow_id", &wfid, HitTier::StableId),
+                                            ("description", wfdesc, HitTier::Description),
+                                        ],
+                                    ) {
+                                        let hit = serde_json::json!({
+                                            "object_type": "workflow",
+                                            "stable_id": wfid,
+                                            "display_name": wfname,
+                                            "workspace_id": ws_id,
+                                            "disambiguation": format!("{node_cnt} 节点 · {target_host}"),
+                                            "source": "workflow",
+                                            "version": wf["schema_version"].clone(),
+                                            "matched_field": matched_field,
+                                            "target_route": format!("/workflows/{wfid}"),
+                                            "available_actions": ["open", "inspect"],
+                                            "score": score,
+                                        });
+                                        scored_hits.push((score, wfname, wfid, hit));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            degraded_sources.push(serde_json::json!({
+                                "source": "workflows",
+                                "reason": e.message,
+                            }));
+                        }
+                    }
+                }
+
+                _ => {}
+            }
+
+            if !scored_hits.is_empty() {
+                scored_hits.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                scored_hits.truncate(max_per_group);
+                total_hits += scored_hits.len();
+                let hits: Vec<serde_json::Value> =
+                    scored_hits.into_iter().map(|(_, _, _, h)| h).collect();
+                groups.push(serde_json::json!({
+                    "object_type": obj_type,
+                    "hits": hits,
+                }));
+            }
+        }
+
+        Ok(serde_json::json!({
+            "workspace_id": ws_id,
+            "query": query,
+            "total_hits": total_hits,
+            "groups": groups,
+            "degraded_sources": degraded_sources,
+        }))
     }
 
     fn handle_change_delta_list(
@@ -12075,6 +13278,8 @@ impl CommandBus {
         primary_category: Option<&str>,
         category: Option<&str>,
         source: Option<&str>,
+        query: Option<&str>,
+        tag: Option<&str>,
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> Result<serde_json::Value, CommandError> {
@@ -12092,6 +13297,12 @@ impl CommandBus {
         }
         if let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) {
             query_params.push(("source", s.to_string()));
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            query_params.push(("q", q.to_string()));
+        }
+        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            query_params.push(("tag", t.to_string()));
         }
         // PERF-02 forward: keyset pagination (cloud-api clamps limit).
         if let Some(n) = limit {
@@ -18769,17 +19980,28 @@ fn merge_env_example_content(existing: Option<&str>, generated: &str) -> String 
 async fn handle_github_soft_scan(
     index: &LocalIndex,
     scan: &CommandRequest,
-) -> Result<serde_json::Value, PmError> {
+) -> Result<serde_json::Value, GitImportError> {
     let CommandRequest::GithubSoftScan {
-        repo_url, branch, base_dir, local_path, dest_dir, ensure_governance, project_name,
+        repo_url,
+        branch,
+        base_dir,
+        local_path,
+        dest_dir,
+        ensure_governance,
+        project_name,
         project_profile,
+        expected_commit_sha,
     } = scan else {
-        return Err(PmError::InvalidParam("需要 github.soft_scan 请求。".to_string()));
+        return Err(PmError::InvalidParam("需要 github.soft_scan 请求。".to_string()).into());
     };
     let local = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
     let dest = dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
     let url = repo_url.as_deref();
     let branch = branch.as_deref();
+    let expected_sha = expected_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let require_url = || url.ok_or_else(|| PmError::InvalidParam(
         "github.soft_scan 需要 --url 或 --local-path。".to_string(),
     ));
@@ -18798,7 +20020,18 @@ async fn handle_github_soft_scan(
             let root = fs::canonicalize(root)?;
             let detection = detect_workspace_layout(&root, base_dir, url, branch);
             if !detection.scan_ok {
-                return Err(PmError::InvalidParam(detection.errors.join("; ")));
+                return Err(PmError::InvalidParam(detection.errors.join("; ")).into());
+            }
+            if let Some(expected) = expected_sha {
+                let actual = detection.resolved_commit_sha.as_deref().unwrap_or("");
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(GitImportError::CommitDrift(
+                        wpmmcc_pm_engine::github_scan::GitCommitDrift {
+                            expected_commit_sha: expected.to_string(),
+                            actual_commit_sha: actual.to_string(),
+                        },
+                    ));
+                }
             }
             // Never use an existing checkout to move another project's index/trust to this path.
             let profile = match fs::symlink_metadata(root.join("wpmmcc.json")) {
@@ -18808,11 +20041,11 @@ async fn handle_github_soft_scan(
                     if let Some(indexed) = index.get_project(&existing.project_id)?
                         && fs::canonicalize(&indexed.root_path).ok().as_ref() != Some(&root)
                     {
-                        return Err(PmError::InvalidParam("该项目身份已在另一目录登记。".to_string()));
+                        return Err(PmError::InvalidParam("该项目身份已在另一目录登记。".to_string()).into());
                     }
                     existing.profile
                 }
-                Ok(_) => return Err(PmError::SecurityBlocked("wpmmcc.json 不是普通文件。".to_string())),
+                Ok(_) => return Err(PmError::SecurityBlocked("wpmmcc.json 不是普通文件。".to_string()).into()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => profile,
                 Err(e) => return Err(e.into()),
             };
@@ -18823,8 +20056,16 @@ async fn handle_github_soft_scan(
             let root = dest.ok_or_else(|| PmError::InvalidParam(
                 "--ensure-governance 需要 --local-path 或 --dest-dir。".to_string(),
             ))?;
-            let (detection, governance) =
-                import_public_git_project(require_url()?, branch, base_dir, root, name, profile).await?;
+            let (detection, governance) = import_public_git_project_with_commit_lock(
+                require_url()?,
+                branch,
+                base_dir,
+                root,
+                name,
+                profile,
+                expected_sha,
+            )
+            .await?;
             (fs::canonicalize(root)?, detection, governance)
         }
     };
@@ -18836,6 +20077,149 @@ async fn handle_github_soft_scan(
         "project": project,
         "project_dir": root,
     }))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HitTier {
+    PrimaryName,
+    StableId,
+    Secondary,
+    Description,
+}
+
+fn normalize_workspace_search_key(raw: &str) -> String {
+    let mapped: String = raw
+        .chars()
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            other => other,
+        })
+        .collect();
+    mapped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn score_workspace_hit(
+    query_norm: &str,
+    fields: &[(&'static str, &str, HitTier)],
+) -> Option<(u32, &'static str)> {
+    let mut best: Option<(u32, &'static str)> = None;
+    for &(field_name, raw_value, tier) in fields {
+        let norm = normalize_workspace_search_key(raw_value);
+        if norm.is_empty() {
+            continue;
+        }
+        let score = if norm == query_norm {
+            match tier {
+                HitTier::PrimaryName => 1000,
+                HitTier::StableId => 960,
+                HitTier::Secondary => 450,
+                HitTier::Description => 260,
+            }
+        } else if norm.starts_with(query_norm) {
+            match tier {
+                HitTier::PrimaryName => 750,
+                HitTier::StableId => 700,
+                HitTier::Secondary => 360,
+                HitTier::Description => 200,
+            }
+        } else if norm.contains(query_norm) {
+            match tier {
+                HitTier::PrimaryName => 540,
+                HitTier::StableId => 500,
+                HitTier::Secondary => 300,
+                HitTier::Description => 150,
+            }
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(prev, _)| score > prev) {
+            best = Some((score, field_name));
+        }
+    }
+    best
+}
+
+fn canonicalize_project_doc_kind(raw: &str) -> Result<&'static str, CommandError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "doc" | "docs" => Ok("doc"),
+        "requirement" | "req" | "spec" | "specs" => Ok("requirement"),
+        "knowledge" => Ok("knowledge"),
+        "run_manifest" | "run.json" | "run" => Ok("run_manifest"),
+        other => Err(invalid_params(&format!(
+            "不支持的文档类型 `{other}`（支持 doc | requirement | knowledge | run_manifest）"
+        ))),
+    }
+}
+
+fn resolve_project_doc_rel_path(
+    canonical_kind: &str,
+    doc_id: &str,
+) -> Result<(String, String), CommandError> {
+    if canonical_kind == "run_manifest" {
+        return Ok(("run.json".to_string(), "run.json".to_string()));
+    }
+    let trimmed = doc_id.trim().trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(invalid_params("文档 ID 不能为空且不得包含非法路径字符"));
+    }
+    if sandbox::is_protected_read_only_path(trimmed) {
+        return Err(CommandError {
+            code: ErrorCode::GuardrailReadOnlyAsset,
+            message: format!("受保护路径 `{trimmed}` 不允许通过项目文档接口访问"),
+            hint: "请使用 docs/、specs/、knowledge/ 或 run.json 内的项目文档 ID。".to_string(),
+            retryable: false,
+        });
+    }
+    let stripped_ext = trimmed.strip_suffix(".md").unwrap_or(trimmed);
+    let clean_id = if canonical_kind == "requirement" {
+        stripped_ext.strip_prefix("req-").unwrap_or(stripped_ext)
+    } else {
+        stripped_ext
+    };
+    if clean_id.is_empty() || clean_id.contains('/') {
+        return Err(invalid_params("文档 ID 格式非法"));
+    }
+    let rel = match canonical_kind {
+        "requirement" => format!("specs/req-{clean_id}.md"),
+        "doc" => format!("docs/{clean_id}.md"),
+        "knowledge" => format!("knowledge/{clean_id}.md"),
+        _ => return Err(invalid_params("不支持的文档类型")),
+    };
+    Ok((clean_id.to_string(), rel))
+}
+
+fn file_mtime_rfc3339(path: &Path) -> String {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|st| chrono::DateTime::<Utc>::from(st).to_rfc3339())
+        .unwrap_or_else(|| Utc::now().to_rfc3339())
+}
+
+fn extract_markdown_h1_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        break;
+    }
+    None
 }
 
 /// EXEC-HIST-SWALLOW: map execution-history index insert/update Err → advisory
@@ -21624,6 +23008,8 @@ mod tests {
                     primary_category: None,
                     category: None,
                     source: None,
+                    query: None,
+                    tag: None,
                     limit: None,
                     cursor: None,
                 },
@@ -21646,6 +23032,8 @@ mod tests {
                     primary_category: None,
                     category: Some("cms & docs".into()),
                     source: Some("official".into()),
+                    query: None,
+                    tag: None,
                     limit: Some(25),
                     cursor: Some("cur_page1".into()),
                 },
@@ -21721,6 +23109,8 @@ mod tests {
                     primary_category: None,
                     category: None,
                     source: None,
+                    query: None,
+                    tag: None,
                     limit: None,
                     cursor: None,
                 },

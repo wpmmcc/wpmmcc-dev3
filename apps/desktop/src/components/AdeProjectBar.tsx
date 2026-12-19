@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Bug,
   CheckCircle2,
   FileCode2,
   KanbanSquare,
+  Lock,
   MessageSquarePlus,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
 } from "lucide-react";
-import { useI18n } from "../i18n";
+import { translate, useI18n } from "../i18n";
 import { dispatch, type IndexedProjectDto } from "../services/bridge";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 
 interface AdeDiffLineCommentDto {
   file_path: string;
@@ -34,9 +38,113 @@ interface AdeAssignmentItem {
   worktree_path?: string | null;
   changed_files?: string[];
   diff_patch?: string;
+  diff_sha256?: string | null;
+  base_sha?: string | null;
   review_comments?: AdeDiffLineCommentDto[];
   active_account_used?: string | null;
   safety_checkpoint_path?: string | null;
+}
+
+export interface AdeDiffLockSnapshot {
+  diff_sha256: string;
+  base_sha: string;
+  recorded_at?: string | null;
+}
+
+export interface AdeReviewConflictAlert {
+  kind: "diff_stale" | "main_dirty" | "partial_failed" | "generic";
+  title: string;
+  summary: string;
+  nextStep: string;
+  failedOps: string[];
+  checkpointPath?: string | null;
+  technicalDetail: string;
+}
+
+/**
+ * F03: Parse ADE merge/review conflict errors (`ADE_REVIEW_DIFF_STALE`,
+ * `ADE_MAIN_DIRTY_CONFLICT`, `ADE_MERGE_PARTIAL_FAILED`, `failed_ops`) into
+ * structured humanized alerts.
+ */
+export function parseAdeReviewConflict(
+  error: { code?: string | null; message?: string | null; hint?: string | null } | string | null | undefined,
+  lang: "zh" | "en" = "zh"
+): AdeReviewConflictAlert {
+  const rawCode = typeof error === "object" && error ? String(error.code ?? "") : "";
+  const rawMsg =
+    typeof error === "string"
+      ? error
+      : error && typeof error === "object"
+        ? String(error.message ?? "")
+        : "";
+  const rawHint = typeof error === "object" && error ? String(error.hint ?? "") : "";
+  const combined = `${rawCode} ${rawMsg} ${rawHint}`;
+
+  let failedOps: string[] = [];
+  let checkpointPath: string | null = null;
+  const jsonStart = rawMsg.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(jsonStart)) as {
+        failed_ops?: unknown[];
+        safety_checkpoint_path?: string;
+      };
+      if (Array.isArray(parsed.failed_ops)) {
+        failedOps = parsed.failed_ops.map((x) => String(x));
+      }
+      if (typeof parsed.safety_checkpoint_path === "string") {
+        checkpointPath = parsed.safety_checkpoint_path;
+      }
+    } catch {
+      // ignore non-JSON tail
+    }
+  }
+
+  if (combined.includes("ADE_REVIEW_DIFF_STALE")) {
+    return {
+      kind: "diff_stale",
+      title: translate(lang, "adeRevDiffStaleTitle"),
+      summary: translate(lang, "adeRevDiffStaleSummary"),
+      nextStep: translate(lang, "adeRevDiffStaleNext"),
+      failedOps,
+      checkpointPath,
+      technicalDetail: `${rawCode ? `${rawCode}: ` : ""}${rawMsg}`,
+    };
+  }
+
+  if (combined.includes("ADE_MAIN_DIRTY_CONFLICT")) {
+    return {
+      kind: "main_dirty",
+      title: translate(lang, "adeRevMainDirtyTitle"),
+      summary: translate(lang, "adeRevMainDirtySummary"),
+      nextStep: translate(lang, "adeRevMainDirtyNext"),
+      failedOps,
+      checkpointPath,
+      technicalDetail: `${rawCode ? `${rawCode}: ` : ""}${rawMsg}`,
+    };
+  }
+
+  if (combined.includes("ADE_MERGE_PARTIAL_FAILED") || failedOps.length > 0) {
+    return {
+      kind: "partial_failed",
+      title: translate(lang, "adeRevPartialFailedTitle"),
+      summary: translate(lang, "adeRevPartialFailedSummary"),
+      nextStep: rawHint || translate(lang, "adeRevPartialFailedNext"),
+      failedOps,
+      checkpointPath,
+      technicalDetail: `${rawCode ? `${rawCode}: ` : ""}${rawMsg}`,
+    };
+  }
+
+  return {
+    kind: "generic",
+    title: translate(lang, "adeRevGenericFailedTitle"),
+    summary: formatHumanErrorText(error, lang),
+    nextStep: rawHint || "",
+    failedOps,
+    checkpointPath,
+    technicalDetail: `${rawCode ? `${rawCode}: ` : ""}${rawMsg}`,
+  };
 }
 
 interface Props {
@@ -46,7 +154,7 @@ interface Props {
 }
 
 export default function AdeProjectBar({ projectDir, activeProject, refreshToken }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [assignments, setAssignments] = useState<AdeAssignmentItem[]>([]);
   const [itemKind, setItemKind] = useState<"board_task" | "test_bug">("board_task");
   const [itemId, setItemId] = useState("TASK-101");
@@ -58,8 +166,10 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Diff review state
+  // Diff review + F03 SHA lock state
   const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [diffLocks, setDiffLocks] = useState<Record<string, AdeDiffLockSnapshot>>({});
+  const [reviewConflict, setReviewConflict] = useState<AdeReviewConflictAlert | null>(null);
   const [draftFile, setDraftFile] = useState("src/index.ts");
   const [draftLine, setDraftLine] = useState(1);
   const [draftComment, setDraftComment] = useState("");
@@ -72,9 +182,20 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
       params: { filter_project_id: activeProject?.project_id ?? null },
     });
     if (res.ok && res.data) {
-      setAssignments(
-        ((res.data as { assignments?: AdeAssignmentItem[] }).assignments) ?? []
-      );
+      const list = ((res.data as { assignments?: AdeAssignmentItem[] }).assignments) ?? [];
+      setAssignments(list);
+      setDiffLocks((prev) => {
+        const next = { ...prev };
+        for (const item of list) {
+          if (item.diff_sha256 && item.base_sha && !next[item.assignment_id]) {
+            next[item.assignment_id] = {
+              diff_sha256: item.diff_sha256,
+              base_sha: item.base_sha,
+            };
+          }
+        }
+        return next;
+      });
     }
   }, [activeProject?.project_id, projectDir]);
 
@@ -84,10 +205,60 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
     }
   }, [loadAssignments, projectDir, refreshToken]);
 
+  const refreshDiffLockSnapshot = useCallback(
+    async (assignmentId: string) => {
+      setReviewConflict(null);
+      try {
+        const res = await dispatch(projectDir, {
+          command: "ade_task_diff",
+          params: { assignment_id: assignmentId },
+        } as unknown as Parameters<typeof dispatch>[1]);
+        if (res.ok && res.data && typeof res.data === "object") {
+          const d = res.data as {
+            diff_sha256?: string;
+            base_sha?: string;
+            diff_patch?: string;
+            changed_files?: string[];
+            recorded_at?: string;
+          };
+          if (d.diff_sha256 && d.base_sha) {
+            setDiffLocks((prev) => ({
+              ...prev,
+              [assignmentId]: {
+                diff_sha256: d.diff_sha256!,
+                base_sha: d.base_sha!,
+                recorded_at: d.recorded_at ?? null,
+              },
+            }));
+          }
+          if (d.diff_patch !== undefined || Array.isArray(d.changed_files)) {
+            setAssignments((prev) =>
+              prev.map((a) =>
+                a.assignment_id === assignmentId
+                  ? {
+                      ...a,
+                      diff_patch: d.diff_patch ?? a.diff_patch,
+                      changed_files: d.changed_files ?? a.changed_files,
+                      diff_sha256: d.diff_sha256 ?? a.diff_sha256,
+                      base_sha: d.base_sha ?? a.base_sha,
+                    }
+                  : a
+              )
+            );
+          }
+        }
+      } catch {
+        // Fallback silently to existing assignment diff snapshot
+      }
+    },
+    [projectDir]
+  );
+
   const handleAssign = async () => {
     if (!title.trim() || !itemId.trim()) return;
     setBusy(true);
     setNotice(null);
+    setReviewConflict(null);
     try {
       const res = await dispatch(projectDir, {
         command: "ade_task_assign",
@@ -108,7 +279,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         setTitle("");
         await loadAssignments();
       } else {
-        setNotice(res.error?.message ?? t("v2OpFailed"));
+        setNotice(formatHumanErrorText(res.error, lang));
       }
     } finally {
       setBusy(false);
@@ -118,6 +289,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
   const handleExecute = async (assignment: AdeAssignmentItem) => {
     setBusy(true);
     setNotice(null);
+    setReviewConflict(null);
     try {
       const res = await dispatch(projectDir, {
         command: "ade_task_execute",
@@ -131,7 +303,18 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         const d = res.data as {
           assignment?: AdeAssignmentItem;
           account_used?: string;
+          diff_sha256?: string;
+          base_sha?: string;
         };
+        if (d.diff_sha256 && d.base_sha) {
+          setDiffLocks((prev) => ({
+            ...prev,
+            [assignment.assignment_id]: {
+              diff_sha256: d.diff_sha256!,
+              base_sha: d.base_sha!,
+            },
+          }));
+        }
         const filesCount = d.assignment?.changed_files?.length ?? 0;
         setNotice(
           t("v2AdeExecutedMsg", {
@@ -145,7 +328,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         }
         await loadAssignments();
       } else {
-        setNotice(res.error?.message ?? t("v2OpFailed"));
+        setNotice(formatHumanErrorText(res.error, lang));
       }
     } finally {
       setBusy(false);
@@ -171,28 +354,59 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
   ) => {
     setBusy(true);
     setNotice(null);
+    setReviewConflict(null);
     try {
+      const lock = diffLocks[assignmentId];
+      const reviewParams: Record<string, unknown> = {
+        assignment_id: assignmentId,
+        decision,
+        reviewer_note: reviewerNote.trim() || null,
+        line_comments: pendingComments,
+      };
+      if (decision === "approve_merge" && lock) {
+        reviewParams.expected_diff_sha256 = lock.diff_sha256;
+        reviewParams.expected_base_sha = lock.base_sha;
+      }
       const res = await dispatch(projectDir, {
         command: "ade_task_review",
-        params: {
-          assignment_id: assignmentId,
-          decision,
-          reviewer_note: reviewerNote.trim() || null,
-          line_comments: pendingComments,
-        },
-      });
+        params: reviewParams,
+      } as unknown as Parameters<typeof dispatch>[1]);
       if (res.ok) {
+        const d = (res.data ?? {}) as {
+          failed_ops?: string[];
+          merged_files?: string[];
+          safety_checkpoint_path?: string;
+          diff_sha256?: string;
+          base_sha?: string;
+        };
+        if (Array.isArray(d.failed_ops) && d.failed_ops.length > 0) {
+          setReviewConflict({
+            kind: "partial_failed",
+            title: t("adeRevFailedOpsTitle"),
+            summary: t("adeRevFailedOpsSummary", { count: d.failed_ops.length }),
+            nextStep: t("adeRevFailedOpsNext"),
+            failedOps: d.failed_ops,
+            checkpointPath: d.safety_checkpoint_path ?? null,
+            technicalDetail: d.failed_ops.join("; "),
+          });
+          return;
+        }
         setPendingComments([]);
         setReviewerNote("");
         if (decision === "approve_merge") {
           setReviewingId(null);
-          setNotice(t("v2AdeMergedMsg"));
+          const mergedCount = d.merged_files?.length;
+          setNotice(
+            mergedCount !== undefined
+              ? `${t("v2AdeMergedMsg")} (${t("adeRevAppliedFilesLocally", { count: mergedCount })}${d.diff_sha256 ? ` · diff=${d.diff_sha256.slice(0, 12)}` : ""})`
+              : t("v2AdeMergedMsg")
+          );
         } else {
           setNotice(t("v2AdeReviewSavedMsg"));
         }
         await loadAssignments();
       } else {
-        setNotice(res.error?.message ?? t("v2OpFailed"));
+        setReviewConflict(parseAdeReviewConflict(res.error, lang));
       }
     } finally {
       setBusy(false);
@@ -201,6 +415,15 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
 
   const activeReviewItem =
     assignments.find((a) => a.assignment_id === reviewingId) ?? null;
+  const activeLock = activeReviewItem
+    ? diffLocks[activeReviewItem.assignment_id] ??
+      (activeReviewItem.diff_sha256 && activeReviewItem.base_sha
+        ? {
+            diff_sha256: activeReviewItem.diff_sha256,
+            base_sha: activeReviewItem.base_sha,
+          }
+        : null)
+    : null;
 
   return (
     <Panel>
@@ -228,6 +451,52 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
       {notice && (
         <div className="mx-4 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
           {notice}
+        </div>
+      )}
+
+      {reviewConflict && (
+        <div
+          data-testid="ade-review-conflict-alert"
+          role="alert"
+          className="mx-4 mt-3 space-y-2 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-rose-900">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+              <span>{reviewConflict.title}</span>
+            </div>
+            {activeReviewItem && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="ade-conflict-refresh-diff-btn"
+                disabled={busy}
+                onClick={() => void refreshDiffLockSnapshot(activeReviewItem.assignment_id)}
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>{t("adeRevRefreshRelockBtn")}</span>
+              </Button>
+            )}
+          </div>
+          <p className="text-[11px] text-rose-900">{reviewConflict.summary}</p>
+          {reviewConflict.nextStep && (
+            <p className="text-[11px] text-rose-800">{reviewConflict.nextStep}</p>
+          )}
+          {reviewConflict.failedOps.length > 0 && (
+            <div
+              data-testid="ade-failed-ops-list"
+              className="space-y-0.5 rounded-lg border border-rose-200 bg-white/80 p-2 font-mono text-[10px] text-rose-900"
+            >
+              {reviewConflict.failedOps.map((op, i) => (
+                <div key={`fop-${i}`}>{op}</div>
+              ))}
+            </div>
+          )}
+          {reviewConflict.checkpointPath && (
+            <div className="font-mono text-[10px] text-rose-800">
+              {`safety_checkpoint=${reviewConflict.checkpointPath}`}
+            </div>
+          )}
         </div>
       )}
 
@@ -362,6 +631,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
                           if (a.changed_files && a.changed_files.length > 0) {
                             setDraftFile(a.changed_files[0]);
                           }
+                          void refreshDiffLockSnapshot(a.assignment_id);
                         }
                       }}
                     >
@@ -386,9 +656,44 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
             <div className="font-semibold text-ink-900">
               {`${t("v2AdeDiffModalTitle")} — ${activeReviewItem.item_id}`}
             </div>
-            <div className="font-mono text-[11px] text-ink-500">
-              {activeReviewItem.worktree_path ?? "-"}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="font-mono text-[11px] text-ink-500">
+                {activeReviewItem.worktree_path ?? "-"}
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="ade-refresh-diff-btn"
+                disabled={busy}
+                onClick={() => void refreshDiffLockSnapshot(activeReviewItem.assignment_id)}
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>{t("adeRevRefreshDiffShaBtn")}</span>
+              </Button>
             </div>
+          </div>
+
+          {/* F03: Diff SHA-256 & Baseline SHA Lock Bar */}
+          <div
+            data-testid="ade-diff-sha-lock-bar"
+            className="flex flex-wrap items-center gap-3 rounded-lg border border-ink-200 bg-white px-3 py-2 font-mono text-[11px] text-ink-700"
+          >
+            <span className="inline-flex items-center gap-1 font-sans font-medium text-ink-800">
+              <Lock className="h-3.5 w-3.5 text-emerald-600" />
+              {t("adeRevDiffShaLockLabel")}
+            </span>
+            <span title={activeLock?.diff_sha256 ?? ""}>
+              diff_sha256=
+              <strong className="text-ink-900">
+                {activeLock?.diff_sha256 ? activeLock.diff_sha256.slice(0, 16) : "-"}
+              </strong>
+            </span>
+            <span title={activeLock?.base_sha ?? ""}>
+              base_sha=
+              <strong className="text-ink-900">
+                {activeLock?.base_sha ? activeLock.base_sha.slice(0, 16) : "-"}
+              </strong>
+            </span>
           </div>
 
           <pre className="max-h-56 overflow-auto rounded-xl border border-ink-200 bg-ink-900 p-3 font-mono text-[11px] leading-relaxed text-ink-100">

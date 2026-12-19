@@ -33,6 +33,47 @@ const ENV_TEMPLATE_NAMES: &[&str] = &[
     ".env.local.example",
 ];
 
+const LOCKFILE_NAMES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile.lock",
+    "go.sum",
+    "composer.lock",
+    "Gemfile.lock",
+];
+
+/// F01: Structured commit drift payload when cloned HEAD differs from the previewed commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitDrift {
+    pub expected_commit_sha: String,
+    pub actual_commit_sha: String,
+}
+
+/// F01: Typed error returned by `import_public_git_project_with_commit_lock`.
+#[derive(Debug)]
+pub enum GitImportError {
+    CommitDrift(GitCommitDrift),
+    Pm(PmError),
+}
+
+impl From<PmError> for GitImportError {
+    fn from(value: PmError) -> Self {
+        Self::Pm(value)
+    }
+}
+
+impl From<std::io::Error> for GitImportError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Pm(PmError::Io(value))
+    }
+}
+
 /// Scan an already-checked-out workspace (or any local directory).
 pub fn detect_workspace_layout(
     root: &Path,
@@ -141,6 +182,18 @@ pub fn detect_workspace_layout(
         warnings.push("基目录同时存在 Compose 与 Dockerfile：优先建议 Compose".to_string());
     }
 
+    let resolved_commit_sha = resolve_git_head_sha(root);
+    let submodules_present = is_regular_file_no_symlink(&root.join(".gitmodules"));
+    if submodules_present {
+        warnings.push("检测到 .gitmodules（浅克隆未自动拉取子模块，请在导入后确认子模块依赖）".to_string());
+    }
+    let lfs_detected = detect_git_lfs(root, &scan_root);
+    if lfs_detected {
+        warnings.push("检测到 Git LFS 配置/指针文件（请确认本机已安装并配置 git-lfs）".to_string());
+    }
+    let detected_license = detect_repo_license(root, &scan_root);
+    let lockfiles = detect_lockfiles(root, &scan_root, &base);
+
     DetectionReport {
         repo_url: repo_url.map(str::to_string),
         branch: branch.map(str::to_string),
@@ -155,6 +208,11 @@ pub fn detect_workspace_layout(
         suggested_port,
         warnings,
         errors: vec![],
+        resolved_commit_sha,
+        submodules_present,
+        lfs_detected,
+        detected_license,
+        lockfiles,
     }
 }
 
@@ -292,6 +350,11 @@ fn failed_detection(
         suggested_port: None,
         warnings: vec![],
         errors: vec![error.into()],
+        resolved_commit_sha: None,
+        submodules_present: false,
+        lfs_detected: false,
+        detected_license: None,
+        lockfiles: vec![],
     }
 }
 
@@ -340,15 +403,45 @@ pub async fn import_public_git_project(
     project_name: &str,
     profile: ProjectProfile,
 ) -> Result<(DetectionReport, GovernanceWriteReport), PmError> {
+    match import_public_git_project_with_commit_lock(
+        url,
+        branch,
+        base_dir,
+        dest,
+        project_name,
+        profile,
+        None,
+    )
+    .await
+    {
+        Ok(res) => Ok(res),
+        Err(GitImportError::Pm(e)) => Err(e),
+        Err(GitImportError::CommitDrift(drift)) => Err(PmError::InvalidParam(format!(
+            "GIT_PREVIEW_COMMIT_DRIFT: expected={}, actual={}",
+            drift.expected_commit_sha, drift.actual_commit_sha
+        ))),
+    }
+}
+
+/// F01: Install a public Git checkout into a new/empty directory while enforcing optional commit lock.
+/// If `expected_commit_sha` is supplied and the cloned HEAD differs, cleans up scratch dir without
+/// touching `dest` and returns `GitImportError::CommitDrift`.
+pub async fn import_public_git_project_with_commit_lock(
+    url: &str,
+    branch: Option<&str>,
+    base_dir: &str,
+    dest: &Path,
+    project_name: &str,
+    profile: ProjectProfile,
+    expected_commit_sha: Option<&str>,
+) -> Result<(DetectionReport, GovernanceWriteReport), GitImportError> {
     let url = validate_public_git_url(url)?;
     let base = normalize_base_dir(base_dir)?;
     if !dest.is_absolute()
         || dest.file_name().is_none()
         || dest.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(PmError::InvalidParam(
-            "导入需要一个绝对项目目录。".to_string(),
-        ));
+        return Err(PmError::InvalidParam("导入需要一个绝对项目目录。".to_string()).into());
     }
     check_empty_import_destination(dest)?;
     let parent = dest
@@ -358,6 +451,20 @@ pub async fn import_public_git_project(
     let scratch = ScanScratch::new(parent)?;
     let checkout = scratch.0.join("checkout");
     let mut detection = soft_scan_public_git(url, branch, &base, Some(&checkout)).await?;
+
+    if let Some(expected) = expected_commit_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual = detection.resolved_commit_sha.as_deref().unwrap_or("");
+        if !detection.clone_ok || !actual.eq_ignore_ascii_case(expected) {
+            // `scratch` drops automatically here, cleaning up the cloned checkout; `dest` is untouched.
+            return Err(GitImportError::CommitDrift(GitCommitDrift {
+                expected_commit_sha: expected.to_string(),
+                actual_commit_sha: actual.to_string(),
+            }));
+        }
+    }
 
     // A public checkout must never supply the local project identity or private runtime state.
     let reserved = ["wpmmcc.json", ".wpmmcc-dev"]
@@ -747,6 +854,219 @@ fn read_first_expose_port(dockerfile: &Path) -> Option<u32> {
     None
 }
 
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn read_bounded_utf8_no_symlink(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    if !is_regular_file_no_symlink(path) {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(max_bytes)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Resolve the exact HEAD commit SHA (`git rev-parse HEAD`) only when `root` itself contains `.git`.
+pub fn resolve_git_head_sha(root: &Path) -> Option<String> {
+    let git_entry = root.join(".git");
+    if fs::symlink_metadata(&git_entry).is_err() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("GIT_")
+            || upper.starts_with("WPMMCC_")
+            || upper.starts_with("__WPMMCC_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args(["rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
+fn detect_git_lfs(root: &Path, scan_root: &Path) -> bool {
+    for dir in [root, scan_root] {
+        if is_regular_file_no_symlink(&dir.join(".lfsconfig")) {
+            return true;
+        }
+        if let Some(attrs) = read_bounded_utf8_no_symlink(&dir.join(".gitattributes"), 64 * 1024)
+            && attrs
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .any(|l| l.contains("filter=lfs"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect SPDX/human license identifier from project manifests or LICENSE text (no symlink follow).
+pub fn detect_repo_license(root: &Path, scan_root: &Path) -> Option<String> {
+    let dirs: Vec<&Path> = if scan_root == root {
+        vec![root]
+    } else {
+        vec![scan_root, root]
+    };
+    for dir in &dirs {
+        // 1. package.json -> "license": "MIT"
+        if let Some(raw) = read_bounded_utf8_no_symlink(&dir.join("package.json"), 128 * 1024)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(lic) = val
+                .get("license")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(lic.to_string());
+        }
+        // 2. Cargo.toml -> [package].license or [workspace.package].license
+        if let Some(raw) = read_bounded_utf8_no_symlink(&dir.join("Cargo.toml"), 128 * 1024)
+            && let Some(lic) = extract_toml_section_license(&raw, &["package", "workspace.package"])
+        {
+            return Some(lic);
+        }
+        // 3. pyproject.toml -> [project].license
+        if let Some(raw) = read_bounded_utf8_no_symlink(&dir.join("pyproject.toml"), 128 * 1024)
+            && let Some(lic) = extract_toml_section_license(&raw, &["project"])
+        {
+            return Some(lic);
+        }
+    }
+    // 4. LICENSE / LICENSE.md / LICENSE.txt
+    for dir in &dirs {
+        for fname in ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"] {
+            if let Some(text) = read_bounded_utf8_no_symlink(&dir.join(fname), 32 * 1024) {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("apache license") && lower.contains("version 2.0") {
+                    return Some("Apache-2.0".to_string());
+                }
+                if lower.contains("mit license")
+                    || lower.contains("permission is hereby granted, free of charge")
+                {
+                    return Some("MIT".to_string());
+                }
+                if lower.contains("gnu general public license") && lower.contains("version 3") {
+                    return Some("GPL-3.0".to_string());
+                }
+                if lower.contains("gnu general public license") && lower.contains("version 2") {
+                    return Some("GPL-2.0".to_string());
+                }
+                if lower.contains("mozilla public license") && lower.contains("2.0") {
+                    return Some("MPL-2.0".to_string());
+                }
+                if lower.contains("bsd 3-clause")
+                    || lower.contains("neither the name of the copyright holder")
+                {
+                    return Some("BSD-3-Clause".to_string());
+                }
+                if lower.contains("isc license") {
+                    return Some("ISC".to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_toml_section_license(raw: &str, allowed_sections: &[&str]) -> Option<String> {
+    let mut section = String::new();
+    for line in raw.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with('[') && stripped.ends_with(']') {
+            section = stripped
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        if !allowed_sections.iter().any(|s| *s == section) {
+            continue;
+        }
+        if let Some((k, v)) = stripped.split_once('=')
+            && k.trim() == "license"
+        {
+            let val = v.trim();
+            // Handle simple string: license = "MIT"
+            if let Some(inner) = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            {
+                let trimmed = inner.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            // Handle inline table: license = { text = "MIT" }
+            if val.starts_with('{') && val.ends_with('}') {
+                for kv in val[1..val.len() - 1].split(',') {
+                    if let Some((ik, iv)) = kv.split_once('=')
+                        && ik.trim() == "text"
+                    {
+                        let inner = iv.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                        if !inner.is_empty() {
+                            return Some(inner.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_lockfiles(root: &Path, scan_root: &Path, base: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for name in LOCKFILE_NAMES {
+        if is_regular_file_no_symlink(&root.join(name)) {
+            found.push((*name).to_string());
+        }
+        if scan_root != root && is_regular_file_no_symlink(&scan_root.join(name)) {
+            let rel = join_rel(base, name);
+            if !found.contains(&rel) {
+                found.push(rel);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,5 +1200,55 @@ mod tests {
             ensure_missing_governance_files(&g.0, "Demo", ProjectProfile::Web, &det).unwrap();
         assert!(rep2.skipped.iter().any(|p| p == "wpmmcc.json"));
         assert!(rep2.skipped.iter().any(|p| p == "AGENTS.md"));
+    }
+
+    #[test]
+    fn f01_detection_captures_commit_submodules_lfs_license_and_lockfiles() {
+        let g = Guard::new("f01-meta");
+        atomic_write_bytes(
+            g.0.join("package.json").as_path(),
+            br#"{"name":"demo","license":"BSD-3-Clause"}"#,
+        )
+        .unwrap();
+        atomic_write_bytes(g.0.join("pnpm-lock.yaml").as_path(), b"lockfileVersion: '9.0'\n")
+            .unwrap();
+        atomic_write_bytes(
+            g.0.join(".gitmodules").as_path(),
+            b"[submodule \"sub\"]\n  path = sub\n  url = https://example.com/sub.git\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            g.0.join(".gitattributes").as_path(),
+            b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&g.0)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "--template="]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let rep = detect_workspace_layout(&g.0, "", None, None);
+        assert!(
+            rep.resolved_commit_sha
+                .as_deref()
+                .is_some_and(|s| s.len() == 40),
+            "expected 40-char commit sha, got {:?}",
+            rep.resolved_commit_sha
+        );
+        assert!(rep.submodules_present);
+        assert!(rep.lfs_detected);
+        assert_eq!(rep.detected_license.as_deref(), Some("BSD-3-Clause"));
+        assert_eq!(rep.lockfiles, vec!["pnpm-lock.yaml".to_string()]);
     }
 }

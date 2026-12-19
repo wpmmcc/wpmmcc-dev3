@@ -89,6 +89,8 @@ pub const PG_MIGRATION_0024: &str =
     include_str!("../migrations/0024_industry_solutions_and_mcp_registry.sql");
 pub const PG_MIGRATION_0025: &str =
     include_str!("../migrations/0025_org_instance_seats_commercial.sql");
+pub const PG_MIGRATION_0026: &str =
+    include_str!("../migrations/0026_phase3_search_pg_trgm.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -116,6 +118,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0023", PG_MIGRATION_0023),
     ("0024", PG_MIGRATION_0024),
     ("0025", PG_MIGRATION_0025),
+    ("0026", PG_MIGRATION_0026),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -2800,61 +2803,189 @@ impl PgMirrorStore {
         filters: &TemplateListFilters,
     ) -> Result<crate::templates::TemplateListPage, CloudError> {
         let fetch_limit = i64::from(filters.limit.saturating_add(1));
-        let (c_off, c_at, c_id) = match &filters.cursor {
-            Some(c) => (Some(c.is_official), Some(c.created_at.as_str()), Some(c.id.as_str())),
-            None => (None, None, None),
+
+        // Permission & visibility filter executes FIRST inside `visible`, BEFORE any
+        // keyword/tag filter, ranking, counting (`total_visible`), or cursor pagination.
+        // `LOWER(...) ILIKE` leverages pg_trgm GIN indexes for >=3 chars and falls back
+        // accurately to standard ILIKE for 1-2 char CJK short queries.
+        macro_rules! pg_template_list_sql {
+            ($tail:literal) => {
+                concat!(
+                    "WITH visible AS (
+                        SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
+                               t.latest_version, t.status, t.description,
+                               to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at_str,
+                               to_char(COALESCE(t.updated_at, t.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS eff_updated_at_str,
+                               t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
+                        FROM templates t
+                        WHERE t.status = 'active'
+                          AND (
+                            t.visibility = 'free_public'
+                            OR ($1::text IS NOT NULL AND (
+                                 t.owner_user_id = $1
+                                 OR EXISTS (
+                                     SELECT 1 FROM template_grants g
+                                     WHERE g.template_id = t.id AND g.grantee_user_id = $1 AND g.revoked_at IS NULL
+                                 )
+                                 OR (
+                                     t.visibility = 'org' AND t.org_id IS NOT NULL AND EXISTS (
+                                         SELECT 1 FROM org_members om
+                                         WHERE om.org_id = t.org_id AND om.user_id = $1
+                                     )
+                                 )
+                            ))
+                          )
+                    ),
+                    filtered AS (
+                        SELECT v.*,
+                               CASE
+                                 WHEN $8::text IS NULL THEN 0::BIGINT
+                                 WHEN LOWER(v.name) = $8 OR LOWER(v.slug) = $8 THEN 0::BIGINT
+                                 WHEN LOWER(v.name) LIKE $9 ESCAPE '\\' OR LOWER(v.slug) LIKE $9 ESCAPE '\\' THEN 1::BIGINT
+                                 WHEN EXISTS (
+                                     SELECT 1
+                                     FROM jsonb_array_elements_text(
+                                         CASE
+                                             WHEN LEFT(BTRIM(COALESCE(v.tags_json, '')), 1) = '['
+                                             THEN v.tags_json::jsonb
+                                             ELSE '[]'::jsonb
+                                         END
+                                     ) AS tag_elem(val)
+                                     WHERE LOWER(BTRIM(tag_elem.val)) = $8
+                                 ) THEN 2::BIGINT
+                                 WHEN LOWER(v.name) ILIKE $10 ESCAPE '\\' OR LOWER(v.slug) ILIKE $10 ESCAPE '\\' THEN 3::BIGINT
+                                 WHEN LOWER(COALESCE(v.tags_json, '')) ILIKE $10 ESCAPE '\\' THEN 4::BIGINT
+                                 ELSE 5::BIGINT
+                               END AS match_rank
+                        FROM visible v
+                        WHERE ($2::text IS NULL OR v.profile = $2)
+                          AND ($3::text IS NULL OR v.primary_category = $3)
+                          AND ($4::text IS NULL OR v.category = $4 OR v.primary_category = $4)
+                          AND ($5::boolean IS NULL OR v.is_official = $5)
+                          AND ($6::text IS NULL OR v.visibility = $6)
+                          AND ($7::text IS NULL OR EXISTS (
+                               SELECT 1
+                               FROM jsonb_array_elements_text(
+                                   CASE
+                                       WHEN LEFT(BTRIM(COALESCE(v.tags_json, '')), 1) = '['
+                                       THEN v.tags_json::jsonb
+                                       ELSE '[]'::jsonb
+                                   END
+                               ) AS tag_elem(val)
+                               WHERE LOWER(BTRIM(tag_elem.val)) = $7
+                          ))
+                          AND ($10::text IS NULL OR (
+                               LOWER(v.name) ILIKE $10 ESCAPE '\\'
+                               OR LOWER(v.slug) ILIKE $10 ESCAPE '\\'
+                               OR LOWER(COALESCE(v.description, '')) ILIKE $10 ESCAPE '\\'
+                               OR LOWER(COALESCE(v.tags_json, '')) ILIKE $10 ESCAPE '\\'
+                               OR LOWER(COALESCE(v.upstream_url, '')) ILIKE $10 ESCAPE '\\'
+                          ))
+                    ) ",
+                    $tail
+                )
+            };
+        }
+
+        const PG_COUNT_SQL: &str = pg_template_list_sql!("SELECT COUNT(*)::BIGINT FROM filtered");
+        const PG_RANKED_PAGE_SQL: &str = pg_template_list_sql!(
+            "SELECT f.id, f.owner_user_id, f.slug, f.name, f.profile, f.visibility,
+                    f.latest_version, f.status, f.description, f.created_at_str,
+                    f.is_official, f.primary_category, f.category, f.tags_json, f.license,
+                    f.upstream_url, f.eff_updated_at_str, f.match_rank
+             FROM filtered f
+             WHERE (
+               $11::bigint IS NULL OR
+               (f.match_rank > $11) OR
+               (f.match_rank = $11 AND f.eff_updated_at_str < $12) OR
+               (f.match_rank = $11 AND f.eff_updated_at_str = $12 AND f.id < $13)
+             )
+             ORDER BY f.match_rank ASC, f.eff_updated_at_str DESC, f.id DESC
+             LIMIT $14"
+        );
+        const PG_BROWSE_PAGE_SQL: &str = pg_template_list_sql!(
+            "SELECT f.id, f.owner_user_id, f.slug, f.name, f.profile, f.visibility,
+                    f.latest_version, f.status, f.description, f.created_at_str,
+                    f.is_official, f.primary_category, f.category, f.tags_json, f.license,
+                    f.upstream_url, f.eff_updated_at_str, f.match_rank
+             FROM filtered f
+             WHERE (
+               $11::boolean IS NULL OR
+               (f.is_official < $11) OR
+               (f.is_official = $11 AND f.eff_updated_at_str < $12) OR
+               (f.is_official = $11 AND f.eff_updated_at_str = $12 AND f.id < $13)
+             )
+             ORDER BY f.is_official DESC, f.eff_updated_at_str DESC, f.id DESC
+             LIMIT $14"
+        );
+
+        let total_visible_i64: i64 = sqlx::query_scalar(PG_COUNT_SQL)
+            .bind(user_id)
+            .bind(filters.profile.as_deref())
+            .bind(filters.primary_category.as_deref())
+            .bind(filters.category.as_deref())
+            .bind(filters.is_official)
+            .bind(filters.visibility.as_deref())
+            .bind(filters.tag_norm.as_deref())
+            .bind(filters.q_norm.as_deref())
+            .bind(filters.q_prefix.as_deref())
+            .bind(filters.q_like.as_deref())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("统计可见模板数量失败", e))?;
+        let total_visible = total_visible_i64.max(0) as u64;
+
+        let rows = if filters.q_norm.is_some() {
+            let (c_rank, c_at, c_id) = match &filters.cursor {
+                Some(c) => (Some(c.rank), Some(c.updated_at.as_str()), Some(c.id.as_str())),
+                None => (None, None, None),
+            };
+            sqlx::query(PG_RANKED_PAGE_SQL)
+                .bind(user_id)
+                .bind(filters.profile.as_deref())
+                .bind(filters.primary_category.as_deref())
+                .bind(filters.category.as_deref())
+                .bind(filters.is_official)
+                .bind(filters.visibility.as_deref())
+                .bind(filters.tag_norm.as_deref())
+                .bind(filters.q_norm.as_deref())
+                .bind(filters.q_prefix.as_deref())
+                .bind(filters.q_like.as_deref())
+                .bind(c_rank)
+                .bind(c_at)
+                .bind(c_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("检索模板目录失败", e))?
+        } else {
+            let (c_off, c_at, c_id) = match &filters.cursor {
+                Some(c) => (
+                    Some(c.is_official),
+                    Some(c.updated_at.as_str()),
+                    Some(c.id.as_str()),
+                ),
+                None => (None, None, None),
+            };
+            sqlx::query(PG_BROWSE_PAGE_SQL)
+                .bind(user_id)
+                .bind(filters.profile.as_deref())
+                .bind(filters.primary_category.as_deref())
+                .bind(filters.category.as_deref())
+                .bind(filters.is_official)
+                .bind(filters.visibility.as_deref())
+                .bind(filters.tag_norm.as_deref())
+                .bind(filters.q_norm.as_deref())
+                .bind(filters.q_prefix.as_deref())
+                .bind(filters.q_like.as_deref())
+                .bind(c_off)
+                .bind(c_at)
+                .bind(c_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("查询模板目录失败", e))?
         };
-        let rows = sqlx::query(
-            "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
-                    t.latest_version, t.status, t.description,
-                    to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
-             FROM templates t
-             WHERE t.status = 'active'
-               AND (
-                 t.visibility = 'free_public'
-                 OR ($1::text IS NOT NULL AND (
-                      t.owner_user_id = $1
-                      OR EXISTS (
-                          SELECT 1 FROM template_grants g
-                          WHERE g.template_id = t.id AND g.grantee_user_id = $1 AND g.revoked_at IS NULL
-                      )
-                 ))
-               )
-               AND ($2::text IS NULL OR t.profile = $2)
-               AND ($3::text IS NULL OR t.primary_category = $3)
-               AND ($4::text IS NULL OR t.category = $4 OR t.primary_category = $4)
-               AND ($5::boolean IS NULL OR t.is_official = $5)
-               AND ($6::text IS NULL OR t.visibility = $6)
-               AND ($7::text IS NULL OR (
-                    t.name ILIKE $7 ESCAPE '\\'
-                    OR t.slug ILIKE $7 ESCAPE '\\'
-                    OR t.description ILIKE $7 ESCAPE '\\'
-                    OR t.tags_json ILIKE $7 ESCAPE '\\'
-               ))
-               AND (
-                 $8::boolean IS NULL OR
-                 (t.is_official < $8) OR
-                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') < $9) OR
-                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') = $9 AND t.id < $10)
-               )
-             ORDER BY t.is_official DESC, t.created_at DESC, t.id DESC
-             LIMIT $11",
-        )
-        .bind(user_id)
-        .bind(filters.profile.as_deref())
-        .bind(filters.primary_category.as_deref())
-        .bind(filters.category.as_deref())
-        .bind(filters.is_official)
-        .bind(filters.visibility.as_deref())
-        .bind(filters.q_like.as_deref())
-        .bind(c_off)
-        .bind(c_at)
-        .bind(c_id)
-        .bind(fetch_limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| map_pg_err("查询模板目录失败", e))?;
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
@@ -2867,26 +2998,36 @@ impl PgMirrorStore {
             } else {
                 raw_primary
             };
-            out.push(TemplateCatalogItem {
-                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
-                owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
-                slug: r.try_get::<String, _>(2).map_err(map_row_err)?,
-                name: r.try_get::<String, _>(3).map_err(map_row_err)?,
-                profile: r.try_get::<String, _>(4).map_err(map_row_err)?,
-                visibility: r.try_get::<String, _>(5).map_err(map_row_err)?,
-                latest_version: r.try_get::<String, _>(6).map_err(map_row_err)?,
-                status: r.try_get::<String, _>(7).map_err(map_row_err)?,
-                description: r.try_get::<String, _>(8).map_err(map_row_err)?,
-                created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
-                is_official: r.try_get::<bool, _>(10).map_err(map_row_err)?,
-                primary_category,
-                category,
-                tags,
-                license: r.try_get::<String, _>(14).map_err(map_row_err)?,
-                upstream_url: r.try_get::<String, _>(15).map_err(map_row_err)?,
-            });
+            let rank = r.try_get::<i64, _>(17).map_err(map_row_err)?;
+            out.push((
+                TemplateCatalogItem {
+                    id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                    owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                    slug: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                    name: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                    profile: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                    visibility: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                    latest_version: r.try_get::<String, _>(6).map_err(map_row_err)?,
+                    status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                    description: r.try_get::<String, _>(8).map_err(map_row_err)?,
+                    created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
+                    updated_at: r.try_get::<String, _>(16).map_err(map_row_err)?,
+                    is_official: r.try_get::<bool, _>(10).map_err(map_row_err)?,
+                    primary_category,
+                    category,
+                    tags,
+                    license: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                    upstream_url: r.try_get::<String, _>(15).map_err(map_row_err)?,
+                },
+                rank,
+            ));
         }
-        Ok(crate::templates::paginate_template_rows(out, filters.limit))
+        Ok(crate::templates::paginate_ranked_template_rows(
+            out,
+            filters.limit,
+            total_visible,
+            &filters.filter_fingerprint,
+        ))
     }
 
     pub async fn check_can_publish_template(&self, user_id: &str) -> Result<(), CloudError> {
@@ -2929,8 +3070,8 @@ impl PgMirrorStore {
             }
         }
         sqlx::query(
-            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20, $21::timestamptz)",
+            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20, $21::timestamptz, $21::timestamptz)",
         )
         .bind(rec.tpl_id)
         .bind(rec.owner_user_id)
@@ -3121,7 +3262,8 @@ impl PgMirrorStore {
                      security_scan_json = $5,
                      status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
                      review_status = $7,
-                     rejection_reason = ''
+                     rejection_reason = '',
+                     updated_at = $9::timestamptz
                  WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
             )
             .bind(rec.tpl_id)
@@ -3132,6 +3274,7 @@ impl PgMirrorStore {
             .bind(rec.status)
             .bind(rec.review_status)
             .bind(is_admin_update)
+            .bind(rec.created_at)
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?
@@ -3139,12 +3282,14 @@ impl PgMirrorStore {
             // PUB-07 gray: keep prior latest_version so authorized users are not auto-pushed.
             sqlx::query(
                 "UPDATE templates
-                 SET security_scan_json = $2
+                 SET security_scan_json = $2,
+                     updated_at = $4::timestamptz
                  WHERE id = $1 AND ($3 OR status NOT IN ('suspended', 'banned'))",
             )
             .bind(rec.tpl_id)
             .bind(rec.security_scan_json)
             .bind(is_admin_update)
+            .bind(rec.created_at)
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("写入灰度版本扫描报告失败", e))?
@@ -3883,7 +4028,8 @@ impl PgMirrorStore {
                  SET status = 'suspended',
                      review_status = 'suspended',
                      author_delist_prior_status = $2,
-                     author_delist_prior_review_status = $3
+                     author_delist_prior_review_status = $3,
+                     updated_at = NOW()
                  WHERE id = $1 AND status != 'deleted'",
             )
             .bind(tpl_id)
@@ -3944,7 +4090,8 @@ impl PgMirrorStore {
              SET status = $2,
                  review_status = $3,
                  author_delist_prior_status = NULL,
-                 author_delist_prior_review_status = NULL
+                 author_delist_prior_review_status = NULL,
+                 updated_at = NOW()
              WHERE id = $1 AND status = 'suspended'",
         )
         .bind(tpl_id)
@@ -10234,6 +10381,22 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
             return Err(format!("0025 PostgreSQL 迁移缺少增量定义 `{item}`"));
         }
     }
+    for item in [
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+        "gin_trgm_ops",
+        "idx_templates_name_trgm",
+        "idx_templates_slug_trgm",
+        "idx_templates_description_trgm",
+        "idx_templates_tags_trgm",
+        "idx_templates_upstream_url_trgm",
+        "idx_templates_status_vis_updated_id",
+        "idx_official_oss_catalog_name_trgm",
+        "idx_official_skill_catalog_name_trgm",
+    ] {
+        if !PG_MIGRATION_0026.contains(item) {
+            return Err(format!("0026 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
     Ok(found)
 }
 
@@ -10262,7 +10425,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 25);
+        assert_eq!(MIGRATIONS.len(), 26);
         for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
             assert_eq!(*id, format!("{:04}", index + 1));
         }
@@ -10273,6 +10436,9 @@ mod tests {
         assert!(PG_MIGRATION_0025.contains("'org_seat_addon'"));
         assert!(PG_MIGRATION_0025.contains("'org_seat_addon:%'"));
         assert!(PG_MIGRATION_0025.contains("seat_limit"));
+        assert!(PG_MIGRATION_0026.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+        assert!(PG_MIGRATION_0026.contains("gin_trgm_ops"));
+        assert!(PG_MIGRATION_0026.contains("idx_templates_status_vis_updated_id"));
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

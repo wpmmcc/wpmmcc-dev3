@@ -3,6 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use wpmmcc_protocol::{ErrorCode, WorkflowDefinition, WorkflowNode, WorkflowNodeKind, WorkflowRunRecord};
 use wpmmcc_workflow_engine::ssrf::{
@@ -59,6 +60,64 @@ struct Cli {
     org_server_url: Option<String>,
 }
 
+const TERMINAL_PERSISTENCE_WARNING: &str = "terminal_state_write_failed_reconcile_required";
+
+#[derive(Clone)]
+struct ActiveRunHandle {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RunRevisionMeta {
+    definition_sha256: Option<String>,
+    revision_id: Option<String>,
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "succeeded" | "failed" | "cancelled")
+}
+
+fn run_record_json(
+    rec: &WorkflowRunRecord,
+    warning: Option<&str>,
+    rev_meta: Option<&RunRevisionMeta>,
+    extra: Option<serde_json::Map<String, Value>>,
+) -> Value {
+    let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(meta) = rev_meta {
+            if let Some(ref sha) = meta.definition_sha256 {
+                obj.insert("definition_sha256".to_string(), json!(sha));
+            }
+            if let Some(ref rev) = meta.revision_id {
+                obj.insert("revision_id".to_string(), json!(rev));
+            }
+        }
+        if let Some(w) = warning {
+            obj.insert("persistence_warning".to_string(), json!(w));
+        }
+        if let Some(extra_map) = extra {
+            for (k, v) in extra_map {
+                obj.insert(k, v);
+            }
+        }
+    }
+    val
+}
+
+fn persistence_failed_response(detail: impl Into<String>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error_code": "PERSISTENCE_FAILED",
+            "error": "PERSISTENCE_FAILED",
+            "message": detail.into(),
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Clone)]
 struct RunnerState {
     auth_token: Option<String>,
@@ -67,7 +126,9 @@ struct RunnerState {
     org_server_url: Option<String>,
     workflows: Arc<Mutex<HashMap<String, WorkflowDefinition>>>,
     runs: Arc<Mutex<HashMap<String, WorkflowRunRecord>>>,
-    cancel_senders: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_runs: Arc<Mutex<HashMap<String, ActiveRunHandle>>>,
+    persistence_warnings: Arc<Mutex<HashMap<String, String>>>,
+    run_revisions: Arc<Mutex<HashMap<String, RunRevisionMeta>>>,
 }
 
 impl RunnerState {
@@ -84,7 +145,9 @@ impl RunnerState {
             org_server_url: org_server_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             workflows: Arc::new(Mutex::new(HashMap::new())),
             runs: Arc::new(Mutex::new(HashMap::new())),
-            cancel_senders: Arc::new(Mutex::new(HashMap::new())),
+            active_runs: Arc::new(Mutex::new(HashMap::new())),
+            persistence_warnings: Arc::new(Mutex::new(HashMap::new())),
+            run_revisions: Arc::new(Mutex::new(HashMap::new())),
         };
         state.load_and_reconcile_disk_state();
         state
@@ -96,8 +159,12 @@ impl RunnerState {
         };
         let wf_dir = dir.join("workflows");
         let runs_dir = dir.join("runs");
-        let _ = fs::create_dir_all(&wf_dir);
-        let _ = fs::create_dir_all(&runs_dir);
+        if let Err(e) = fs::create_dir_all(&wf_dir) {
+            warn!(dir = %wf_dir.display(), error = %e, "could not initialize runner workflows directory");
+        }
+        if let Err(e) = fs::create_dir_all(&runs_dir) {
+            warn!(dir = %runs_dir.display(), error = %e, "could not initialize runner runs directory");
+        }
 
         if let Ok(entries) = fs::read_dir(&wf_dir) {
             let mut map = self.workflows.lock().unwrap();
@@ -119,12 +186,18 @@ impl RunnerState {
                     && let Ok(raw) = fs::read_to_string(entry.path())
                     && let Ok(mut rec) = serde_json::from_str::<WorkflowRunRecord>(&raw)
                 {
-                    if rec.status == "running" {
+                    if matches!(rec.status.as_str(), "running" | "queued" | "cancelling") {
                         rec.status = "failed".to_string();
                         rec.error_code = Some("InterruptedByRestart".to_string());
                         rec.error_message = Some("runner restarted during execution".to_string());
                         rec.finished_at = Some(now.clone());
-                        let _ = write_json_file_no_secrets(&entry.path(), &rec);
+                        if let Err(e) = write_json_file_no_secrets(&entry.path(), &rec) {
+                            warn!(
+                                run_id = %rec.run_id,
+                                error = %e,
+                                "failed to rewrite reconciled interrupted run on startup"
+                            );
+                        }
                     }
                     map.insert(rec.run_id.clone(), rec);
                 }
@@ -132,31 +205,64 @@ impl RunnerState {
         }
     }
 
-    fn persist_workflow(&self, wf: &WorkflowDefinition) {
-        if let Some(dir) = &self.data_dir
-            && let Some(safe_id) = sanitize_file_id(&wf.workflow_id)
-        {
-            let path = dir.join("workflows").join(format!("{safe_id}.json"));
-            let _ = write_json_file_no_secrets(&path, wf);
-        }
+    fn persist_workflow(&self, wf: &WorkflowDefinition) -> Result<(), String> {
+        let Some(dir) = &self.data_dir else {
+            return Ok(());
+        };
+        let safe_id = sanitize_file_id(&wf.workflow_id)
+            .ok_or_else(|| format!("invalid workflow_id '{}' for disk persistence", wf.workflow_id))?;
+        let path = dir.join("workflows").join(format!("{safe_id}.json"));
+        write_json_file_no_secrets(&path, wf)
+            .map_err(|e| format!("failed to persist workflow '{}' to {}: {e}", wf.workflow_id, path.display()))
     }
 
-    fn persist_run(&self, run: &WorkflowRunRecord) {
-        if let Some(dir) = &self.data_dir
-            && let Some(safe_id) = sanitize_file_id(&run.run_id)
-        {
-            let path = dir.join("runs").join(format!("{safe_id}.json"));
-            let _ = write_json_file_no_secrets(&path, run);
-        }
+    fn persist_run(&self, run: &WorkflowRunRecord) -> Result<(), String> {
+        let Some(dir) = &self.data_dir else {
+            return Ok(());
+        };
+        let safe_id = sanitize_file_id(&run.run_id)
+            .ok_or_else(|| format!("invalid run_id '{}' for disk persistence", run.run_id))?;
+        let path = dir.join("runs").join(format!("{safe_id}.json"));
+        write_json_file_no_secrets(&path, run)
+            .map_err(|e| format!("failed to persist run '{}' to {}: {e}", run.run_id, path.display()))
+    }
+
+    fn record_terminal_run(&self, run_id: &str, final_rec: &WorkflowRunRecord) -> Option<String> {
+        let warning = match self.persist_run(final_rec) {
+            Ok(()) => {
+                self.persistence_warnings.lock().unwrap().remove(run_id);
+                None
+            }
+            Err(e) => {
+                error!(
+                    run_id = %run_id,
+                    status = %final_rec.status,
+                    error = %e,
+                    "failed to persist terminal workflow run state"
+                );
+                let w = TERMINAL_PERSISTENCE_WARNING.to_string();
+                self.persistence_warnings
+                    .lock()
+                    .unwrap()
+                    .insert(run_id.to_string(), w.clone());
+                Some(w)
+            }
+        };
+        self.runs
+            .lock()
+            .unwrap()
+            .insert(run_id.to_string(), final_rec.clone());
+        warning
     }
 }
 
 fn sanitize_file_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
+        || trimmed.contains("..")
         || !trimmed
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         return None;
     }
@@ -322,6 +428,10 @@ struct ExecuteRunReq {
     run_id: Option<String>,
     #[serde(default)]
     org_auth_bearer: Option<String>,
+    #[serde(default)]
+    definition_sha256: Option<String>,
+    #[serde(default)]
+    revision_id: Option<String>,
 }
 
 fn default_trigger_kind() -> String {
@@ -330,8 +440,16 @@ fn default_trigger_kind() -> String {
 
 #[derive(Debug, Deserialize)]
 struct ExecuteQuery {
-    #[serde(default, rename = "async")]
+    #[serde(default)]
     async_mode: bool,
+    #[serde(default, rename = "async")]
+    async_flag: bool,
+}
+
+impl ExecuteQuery {
+    fn is_async(&self) -> bool {
+        self.async_mode || self.async_flag
+    }
 }
 
 fn verify_request_auth(
@@ -457,7 +575,10 @@ async fn register_workflow(
     }
 
     let wf_id = req.workflow.workflow_id.clone();
-    state.persist_workflow(&req.workflow);
+    if let Err(e) = state.persist_workflow(&req.workflow) {
+        error!(workflow_id = %wf_id, error = %e, "fail-closed: workflow registration persistence failed");
+        return persistence_failed_response(e);
+    }
     state.workflows.lock().unwrap().insert(wf_id.clone(), req.workflow);
     (StatusCode::OK, Json(json!({ "registered": true, "workflow_id": wf_id }))).into_response()
 }
@@ -521,17 +642,38 @@ async fn execute_run_handler(
         finished_at: None,
     };
 
+    // F07 Fail-Closed: persist accepted run state BEFORE executing ANY node or side effect.
+    if let Err(e) = state.persist_run(&initial_rec) {
+        error!(run_id = %run_id, error = %e, "fail-closed: refusing to execute workflow because initial persistence failed");
+        return persistence_failed_response(e);
+    }
+
+    let rev_meta = RunRevisionMeta {
+        definition_sha256: req.definition_sha256.clone(),
+        revision_id: req.revision_id.clone(),
+    };
+    if rev_meta.definition_sha256.is_some() || rev_meta.revision_id.is_some() {
+        state
+            .run_revisions
+            .lock()
+            .unwrap()
+            .insert(run_id.clone(), rev_meta.clone());
+    }
+
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
     state.runs.lock().unwrap().insert(run_id.clone(), initial_rec.clone());
-    state.cancel_senders.lock().unwrap().insert(run_id.clone(), cancel_tx);
-    state.persist_run(&initial_rec);
+    state.active_runs.lock().unwrap().insert(
+        run_id.clone(),
+        ActiveRunHandle { cancel_tx, done_rx },
+    );
 
     let executor = RemoteNodeExecutor {
         org_server_url: state.org_server_url.clone(),
         org_auth_bearer: req.org_auth_bearer.clone(),
     };
 
-    if query.async_mode {
+    if query.is_async() {
         let state_bg = state.clone();
         let run_id_bg = run_id.clone();
         let fallback_rec = initial_rec.clone();
@@ -556,11 +698,12 @@ async fn execute_run_handler(
                     ..fallback_rec
                 },
             };
-            state_bg.cancel_senders.lock().unwrap().remove(&run_id_bg);
-            state_bg.persist_run(&final_rec);
-            state_bg.runs.lock().unwrap().insert(run_id_bg, final_rec);
+            let _ = state_bg.record_terminal_run(&run_id_bg, &final_rec);
+            state_bg.active_runs.lock().unwrap().remove(&run_id_bg);
+            let _ = done_tx.send(true);
         });
-        return (StatusCode::ACCEPTED, Json(initial_rec)).into_response();
+        let payload = run_record_json(&initial_rec, None, Some(&rev_meta), None);
+        return (StatusCode::ACCEPTED, Json(payload)).into_response();
     }
 
     let final_rec = match execute_workflow(
@@ -583,10 +726,11 @@ async fn execute_run_handler(
             ..initial_rec
         },
     };
-    state.cancel_senders.lock().unwrap().remove(&run_id);
-    state.persist_run(&final_rec);
-    state.runs.lock().unwrap().insert(run_id, final_rec.clone());
-    (StatusCode::OK, Json(final_rec)).into_response()
+    let warning = state.record_terminal_run(&run_id, &final_rec);
+    state.active_runs.lock().unwrap().remove(&run_id);
+    let _ = done_tx.send(true);
+    let payload = run_record_json(&final_rec, warning.as_deref(), Some(&rev_meta), None);
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 async fn get_run_handler(
@@ -600,7 +744,12 @@ async fn get_run_handler(
     }
     let found = state.runs.lock().unwrap().get(&run_id).cloned();
     match found {
-        Some(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Some(rec) => {
+            let warning = state.persistence_warnings.lock().unwrap().get(&run_id).cloned();
+            let rev_meta = state.run_revisions.lock().unwrap().get(&run_id).cloned();
+            let payload = run_record_json(&rec, warning.as_deref(), rev_meta.as_ref(), None);
+            (StatusCode::OK, Json(payload)).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "NotFound", "message": format!("run '{run_id}' not found")})),
@@ -619,10 +768,86 @@ async fn cancel_run_handler(
     if let Err(err_resp) = verify_request_auth(&state, &Method::POST, &path, &headers, &body) {
         return err_resp.into_response();
     }
-    if let Some(tx) = state.cancel_senders.lock().unwrap().get(&run_id) {
-        let _ = tx.send(true);
+
+    let current = {
+        let map = state.runs.lock().unwrap();
+        let Some(rec) = map.get(&run_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "NotFound", "message": format!("run '{run_id}' not found")})),
+            )
+                .into_response();
+        };
+        rec.clone()
+    };
+
+    // F06: Never clobber an already-terminal run (`succeeded` / `failed` / `cancelled`).
+    if is_terminal_status(&current.status) {
+        let warning = state.persistence_warnings.lock().unwrap().get(&run_id).cloned();
+        let rev_meta = state.run_revisions.lock().unwrap().get(&run_id).cloned();
+        let mut extra = serde_json::Map::new();
+        extra.insert("ok".to_string(), json!(true));
+        extra.insert("cancelled".to_string(), json!(current.status == "cancelled"));
+        extra.insert("already_terminal".to_string(), json!(true));
+        extra.insert("cancel_state".to_string(), json!(current.status));
+        let payload = run_record_json(&current, warning.as_deref(), rev_meta.as_ref(), Some(extra));
+        return (StatusCode::OK, Json(payload)).into_response();
     }
-    let updated = {
+
+    let active_opt = state.active_runs.lock().unwrap().get(&run_id).cloned();
+    if let Some(mut handle) = active_opt {
+        let _ = handle.cancel_tx.send(true);
+        // Mark `cancelling` in memory only if still non-terminal while awaiting real stop confirmation.
+        let cancelling_snapshot = {
+            let mut map = state.runs.lock().unwrap();
+            if let Some(rec) = map.get_mut(&run_id)
+                && !is_terminal_status(&rec.status)
+            {
+                rec.status = "cancelling".to_string();
+                Some(rec.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = cancelling_snapshot
+            && let Err(e) = state.persist_run(&snap)
+        {
+            warn!(run_id = %run_id, error = %e, "failed to persist cancelling transition");
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.done_rx.wait_for(|done| *done))
+            .await;
+
+        let latest = state
+            .runs
+            .lock()
+            .unwrap()
+            .get(&run_id)
+            .cloned()
+            .unwrap_or(current);
+        let warning = state.persistence_warnings.lock().unwrap().get(&run_id).cloned();
+        let rev_meta = state.run_revisions.lock().unwrap().get(&run_id).cloned();
+        let mut extra = serde_json::Map::new();
+        extra.insert("ok".to_string(), json!(true));
+        if latest.status == "cancelled" {
+            extra.insert("cancelled".to_string(), json!(true));
+            extra.insert("already_terminal".to_string(), json!(false));
+            extra.insert("cancel_state".to_string(), json!("cancelled"));
+        } else if is_terminal_status(&latest.status) {
+            extra.insert("cancelled".to_string(), json!(false));
+            extra.insert("already_terminal".to_string(), json!(true));
+            extra.insert("cancel_state".to_string(), json!(latest.status));
+        } else {
+            extra.insert("cancelled".to_string(), json!(false));
+            extra.insert("already_terminal".to_string(), json!(false));
+            extra.insert("cancel_state".to_string(), json!("cancelling"));
+        }
+        let payload = run_record_json(&latest, warning.as_deref(), rev_meta.as_ref(), Some(extra));
+        return (StatusCode::OK, Json(payload)).into_response();
+    }
+
+    // No active handle found; re-check if it reached terminal state before falling back.
+    let (latest, became_cancelled) = {
         let mut map = state.runs.lock().unwrap();
         let Some(rec) = map.get_mut(&run_id) else {
             return (
@@ -631,16 +856,35 @@ async fn cancel_run_handler(
             )
                 .into_response();
         };
-        if rec.status == "running" {
+        if is_terminal_status(&rec.status) {
+            (rec.clone(), false)
+        } else if rec.status == "queued" {
             rec.status = "cancelled".to_string();
             rec.error_code = Some("ExecutionFailed".to_string());
-            rec.error_message = Some("cancelled via runner cancel endpoint".to_string());
+            rec.error_message = Some("cancelled before execution started".to_string());
             rec.finished_at = Some(Utc::now().to_rfc3339());
+            (rec.clone(), true)
+        } else {
+            rec.status = "cancelling".to_string();
+            (rec.clone(), false)
         }
-        rec.clone()
     };
-    state.persist_run(&updated);
-    (StatusCode::OK, Json(updated)).into_response()
+    let warning = if became_cancelled {
+        state.record_terminal_run(&run_id, &latest)
+    } else {
+        state.persistence_warnings.lock().unwrap().get(&run_id).cloned()
+    };
+    let rev_meta = state.run_revisions.lock().unwrap().get(&run_id).cloned();
+    let mut extra = serde_json::Map::new();
+    extra.insert("ok".to_string(), json!(true));
+    extra.insert("cancelled".to_string(), json!(latest.status == "cancelled"));
+    extra.insert(
+        "already_terminal".to_string(),
+        json!(!became_cancelled && is_terminal_status(&latest.status)),
+    );
+    extra.insert("cancel_state".to_string(), json!(latest.status));
+    let payload = run_record_json(&latest, warning.as_deref(), rev_meta.as_ref(), Some(extra));
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 async fn webhook_trigger_handler(
@@ -686,23 +930,73 @@ async fn webhook_trigger_handler(
         })
     };
 
+    let run_id = format!("wfrun_{}", Uuid::new_v4().simple());
+    let initial_rec = WorkflowRunRecord {
+        run_id: run_id.clone(),
+        workflow_id: wf.workflow_id.clone(),
+        workspace_id: wf.workspace_id.clone(),
+        trigger_kind: "webhook".to_string(),
+        target_execution_host: wf.target_execution_host.clone(),
+        status: "running".to_string(),
+        node_logs: Vec::new(),
+        final_output: None,
+        error_code: None,
+        error_message: None,
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+    };
+    if let Err(e) = state.persist_run(&initial_rec) {
+        error!(run_id = %run_id, error = %e, "fail-closed: refusing to execute webhook workflow because initial persistence failed");
+        return persistence_failed_response(e);
+    }
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+    state.runs.lock().unwrap().insert(run_id.clone(), initial_rec.clone());
+    state.active_runs.lock().unwrap().insert(
+        run_id.clone(),
+        ActiveRunHandle { cancel_tx, done_rx },
+    );
+
     let executor = RemoteNodeExecutor {
         org_server_url: state.org_server_url.clone(),
         org_auth_bearer: None,
     };
-    let run_id = format!("wfrun_{}", Uuid::new_v4().simple());
-    match execute_workflow(&wf, Some(run_id.clone()), inputs, "webhook", &executor, &[], None).await
-    {
+    let res = execute_workflow(
+        &wf,
+        Some(run_id.clone()),
+        inputs,
+        "webhook",
+        &executor,
+        &[],
+        Some(cancel_rx),
+    )
+    .await;
+    match res {
         Ok(rec) => {
-            state.persist_run(&rec);
-            state.runs.lock().unwrap().insert(run_id, rec.clone());
-            (StatusCode::OK, Json(rec)).into_response()
+            let warning = state.record_terminal_run(&run_id, &rec);
+            state.active_runs.lock().unwrap().remove(&run_id);
+            let _ = done_tx.send(true);
+            let payload = run_record_json(&rec, warning.as_deref(), None, None);
+            (StatusCode::OK, Json(payload)).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error_code": format!("{:?}", e.error_code()), "message": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => {
+            let failed = WorkflowRunRecord {
+                status: "failed".to_string(),
+                error_code: Some(format!("{:?}", e.error_code())),
+                error_message: Some(e.to_string()),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                ..initial_rec
+            };
+            let _ = state.record_terminal_run(&run_id, &failed);
+            state.active_runs.lock().unwrap().remove(&run_id);
+            let _ = done_tx.send(true);
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error_code": format!("{:?}", e.error_code()), "message": e.to_string()})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -927,5 +1221,235 @@ mod tests {
             assert!(!txt.contains("hmac-super-secret"));
         }
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn f06_f07_fail_closed_persistence_terminal_warning_and_non_clobbering_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let side_effect_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = side_effect_hits.clone();
+        let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let hook_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/side-effect",
+                post(move || {
+                    let c = hits_clone.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "executed": true }))
+                    }
+                }),
+            );
+            let _ = axum::serve(hook_listener, app).await;
+        });
+
+        let side_effect_wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_side_effect".into(),
+            workspace_id: "ws_test".into(),
+            name: "Side Effect WF".into(),
+            description: String::new(),
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "t".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "t".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "call".into(),
+                    kind: WorkflowNodeKind::N8n,
+                    label: "call".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "webhook_url": format!("http://127.0.0.1:{}/side-effect", hook_addr.port()),
+                        "method": "POST",
+                        "payload": { "ok": true }
+                    }),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                edge_id: "e1".into(),
+                source: "t".into(),
+                target: "call".into(),
+                source_handle: None,
+                condition_expr: None,
+            }],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-19T00:00:00Z".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        };
+
+        // 1) Unwritable data_dir (regular file blocking directory creation) MUST fail closed with 503
+        //    and execute ZERO nodes (0 side-effect HTTP hits).
+        let temp_root = std::env::temp_dir().join(format!("wf-runner-f07-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&temp_root).unwrap();
+        let unwritable_path = temp_root.join("blocked-data-dir");
+        fs::write(&unwritable_path, "not-a-directory").unwrap();
+
+        let bad_state = RunnerState::new(
+            Some("tok-f07".into()),
+            None,
+            Some(unwritable_path),
+            None,
+        );
+        let bad_addr = spawn_runner(bad_state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let resp_503 = client
+            .post(format!("http://127.0.0.1:{}/v1/runs/execute", bad_addr.port()))
+            .bearer_auth("tok-f07")
+            .json(&json!({ "workflow": side_effect_wf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let err_body: Value = resp_503.json().await.unwrap();
+        assert_eq!(err_body["error_code"], json!("PERSISTENCE_FAILED"));
+        assert_eq!(
+            side_effect_hits.load(Ordering::SeqCst),
+            0,
+            "fail-closed persistence MUST prevent any node execution or side effect"
+        );
+
+        // 2) Writable data_dir: execute async_mode=true, wait for completion, then cancel ->
+        //    MUST NOT clobber `succeeded` to `cancelled` and MUST return `already_terminal: true`.
+        let good_dir = temp_root.join("good-data");
+        let good_state = RunnerState::new(
+            Some("tok-f07".into()),
+            None,
+            Some(good_dir.clone()),
+            None,
+        );
+        let good_addr = spawn_runner(good_state).await;
+
+        let async_resp = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/runs/execute?async_mode=true",
+                good_addr.port()
+            ))
+            .bearer_auth("tok-f07")
+            .json(&json!({ "workflow": side_effect_wf }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(async_resp.status(), StatusCode::ACCEPTED);
+        let accepted: Value = async_resp.json().await.unwrap();
+        let run_id = accepted["run_id"].as_str().unwrap().to_string();
+
+        // Poll until succeeded
+        let mut final_status = String::new();
+        for _ in 0..40 {
+            let st: Value = client
+                .get(format!("http://127.0.0.1:{}/v1/runs/{run_id}", good_addr.port()))
+                .bearer_auth("tok-f07")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            final_status = st["status"].as_str().unwrap_or("").to_string();
+            if final_status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_status, "succeeded");
+        assert_eq!(side_effect_hits.load(Ordering::SeqCst), 1);
+
+        // Cancelling already-succeeded run MUST keep `succeeded` and return `already_terminal: true`.
+        let cancel_resp: Value = client
+            .post(format!(
+                "http://127.0.0.1:{}/v1/runs/{run_id}/cancel",
+                good_addr.port()
+            ))
+            .bearer_auth("tok-f07")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp["status"], json!("succeeded"));
+        assert_eq!(cancel_resp["already_terminal"], json!(true));
+        assert_eq!(cancel_resp["cancelled"], json!(false));
+
+        // 3) Terminal persistence failure warning: sabotage `runs` dir during node execution so
+        //    initial accept succeeds, node runs, and terminal write fails -> response & GET expose
+        //    `persistence_warning = "terminal_state_write_failed_reconcile_required"`.
+        let warn_dir = temp_root.join("warn-data");
+        let warn_runs_dir = warn_dir.join("runs");
+        let sabotage_dir = warn_runs_dir.clone();
+        let sab_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sab_addr = sab_listener.local_addr().unwrap();
+        let sab_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/sabotage",
+                post(move || {
+                    let target = sabotage_dir.clone();
+                    async move {
+                        let _ = fs::remove_dir_all(&target);
+                        let _ = fs::write(&target, "blocked-during-run");
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            );
+            let _ = axum::serve(sab_listener, app).await;
+        });
+
+        let warn_state = RunnerState::new(Some("tok-f07".into()), None, Some(warn_dir), None);
+        let warn_addr = spawn_runner(warn_state).await;
+        let mut warn_wf = side_effect_wf.clone();
+        warn_wf.workflow_id = "wf_term_warn".into();
+        warn_wf.nodes[1].config = json!({
+            "webhook_url": format!("http://127.0.0.1:{}/sabotage", sab_addr.port()),
+            "method": "POST",
+            "payload": {}
+        });
+
+        let warn_exec: Value = client
+            .post(format!("http://127.0.0.1:{}/v1/runs/execute", warn_addr.port()))
+            .bearer_auth("tok-f07")
+            .json(&json!({ "workflow": warn_wf }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(warn_exec["status"], json!("succeeded"));
+        assert_eq!(
+            warn_exec["persistence_warning"],
+            json!("terminal_state_write_failed_reconcile_required")
+        );
+        let warn_run_id = warn_exec["run_id"].as_str().unwrap();
+        let warn_get: Value = client
+            .get(format!("http://127.0.0.1:{}/v1/runs/{warn_run_id}", warn_addr.port()))
+            .bearer_auth("tok-f07")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            warn_get["persistence_warning"],
+            json!("terminal_state_write_failed_reconcile_required")
+        );
+
+        sab_task.abort();
+        hook_task.abort();
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

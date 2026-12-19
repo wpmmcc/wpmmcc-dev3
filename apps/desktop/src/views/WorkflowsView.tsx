@@ -37,6 +37,7 @@ import {
 import { useI18n } from "../i18n";
 import { dispatch, hasUiBridge, isTauriRuntime } from "../services/bridge";
 import { Badge, Button, EmptyHint, Field, Panel, PanelHeader } from "../shell/primitives";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 
 type TypedFadeApp = FadeApplicationDto & {
   app_type?: string;
@@ -160,27 +161,90 @@ function createDraftWorkflow(
   };
 }
 
-function unwrapWorkflowDefinition(data: unknown): WorkflowDefinitionDto | null {
+type ExtendedWorkflowDefinitionDto = WorkflowDefinitionDto & {
+  revision_id?: string | null;
+  published_revision_id?: string | null;
+  definition_sha256?: string | null;
+};
+
+type ExtendedWorkflowRunRecordDto = WorkflowRunRecordDto & {
+  revision_id?: string | null;
+  definition_sha256?: string | null;
+  cancel_state?: string | null;
+  already_terminal?: boolean;
+  cancelled?: boolean;
+};
+
+function serializeWorkflowComparable(wf: WorkflowDefinitionDto | null): string {
+  if (!wf) return "";
+  return JSON.stringify({
+    workflow_id: wf.workflow_id,
+    name: wf.name,
+    description: wf.description,
+    nodes: wf.nodes,
+    edges: wf.edges,
+    target_execution_host: wf.target_execution_host,
+  });
+}
+
+function unwrapWorkflowDefinition(data: unknown): ExtendedWorkflowDefinitionDto | null {
   if (!data || typeof data !== "object") return null;
   const rec = data as Record<string, unknown>;
-  const candidate = (rec.workflow ?? rec.definition ?? rec) as WorkflowDefinitionDto;
+  const candidate = (rec.workflow ?? rec.definition ?? rec) as ExtendedWorkflowDefinitionDto;
   if (candidate && typeof candidate.workflow_id === "string" && Array.isArray(candidate.nodes)) {
-    return candidate;
+    return {
+      ...candidate,
+      revision_id:
+        (typeof rec.revision_id === "string" ? rec.revision_id : null) ??
+        candidate.revision_id ??
+        candidate.published_revision_id ??
+        null,
+      definition_sha256:
+        (typeof rec.definition_sha256 === "string" ? rec.definition_sha256 : null) ??
+        candidate.definition_sha256 ??
+        null,
+    };
   }
   return null;
 }
 
-function unwrapWorkflowRun(data: unknown): WorkflowRunRecordDto | null {
+function unwrapWorkflowRun(data: unknown): ExtendedWorkflowRunRecordDto | null {
   if (!data || typeof data !== "object") return null;
   const rec = data as Record<string, unknown>;
-  const candidate = (rec.run ?? rec) as WorkflowRunRecordDto;
+  const candidate = (rec.run ?? rec) as ExtendedWorkflowRunRecordDto;
   if (candidate && typeof candidate.run_id === "string") {
     return {
       ...candidate,
+      status:
+        (typeof rec.status === "string" && rec.status ? rec.status : candidate.status) || "queued",
       node_logs: Array.isArray(candidate.node_logs) ? candidate.node_logs : [],
+      revision_id:
+        (typeof rec.revision_id === "string" ? rec.revision_id : null) ??
+        candidate.revision_id ??
+        null,
+      definition_sha256:
+        (typeof rec.definition_sha256 === "string" ? rec.definition_sha256 : null) ??
+        candidate.definition_sha256 ??
+        null,
+      cancel_state:
+        typeof rec.cancel_state === "string" ? rec.cancel_state : candidate.cancel_state ?? null,
+      already_terminal:
+        typeof rec.already_terminal === "boolean"
+          ? rec.already_terminal
+          : candidate.already_terminal,
+      cancelled: typeof rec.cancelled === "boolean" ? rec.cancelled : candidate.cancelled,
     };
   }
   return null;
+}
+
+function isActivePollStatus(status: string): boolean {
+  return (
+    status === "queued" ||
+    status === "running" ||
+    status === "cancelling" ||
+    status === "cancel_pending_reconcile"
+  );
 }
 
 function formatJsonSafe(val: unknown): string {
@@ -194,11 +258,10 @@ function formatJsonSafe(val: unknown): string {
 }
 
 export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) {
-  const { t } = useI18n();
-  const [workflows, setWorkflows] = useState<WorkflowDefinitionDto[]>([]);
-  const [draft, setDraft] = useState<WorkflowDefinitionDto>(() =>
-    createDraftWorkflow(activeWorkspace.workspace_id, t("wfNodeTriggerManual"), 0)
-  );
+  const { t, lang } = useI18n();
+  const [workflows, setWorkflows] = useState<ExtendedWorkflowDefinitionDto[]>([]);
+  // U11: When workspace has NO saved workflows, draft starts as null (no phantom `workflow-1` or "1 node"!).
+  const [draft, setDraft] = useState<ExtendedWorkflowDefinitionDto | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
@@ -209,7 +272,13 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
   const [agentOptions, setAgentOptions] = useState<AgentAdapterOption[]>([]);
   const [byoConfigs, setByoConfigs] = useState<ByoModelProviderConfigDto[]>([]);
 
-  const [activeRun, setActiveRun] = useState<WorkflowRunRecordDto | null>(null);
+  const [activeRun, setActiveRun] = useState<ExtendedWorkflowRunRecordDto | null>(null);
+  const [runHistory, setRunHistory] = useState<ExtendedWorkflowRunRecordDto[]>([]);
+  const [runsHasMore, setRunsHasMore] = useState(false);
+  const [runsNextOffset, setRunsNextOffset] = useState<number | null>(null);
+  const [loadingMoreRuns, setLoadingMoreRuns] = useState(false);
+  const [runUnsavedPromptOpen, setRunUnsavedPromptOpen] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -236,14 +305,30 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
   const [nodeSchemaRaw, setNodeSchemaRaw] = useState<string>("{}");
   const workspaceIdRef = useRef(activeWorkspace.workspace_id);
   workspaceIdRef.current = activeWorkspace.workspace_id;
+  const savedComparableRef = useRef<Record<string, string>>({});
+
+  const isSavedWorkflow = Boolean(
+    draft && workflows.some((w) => w.workflow_id === draft.workflow_id)
+  );
+  const isDirty = useMemo(() => {
+    if (!draft) return false;
+    const baseline = savedComparableRef.current[draft.workflow_id];
+    if (!baseline) return true;
+    return serializeWorkflowComparable(draft) !== baseline;
+  }, [draft, workflows]);
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  const activeNodes = draft?.nodes ?? [];
+  const activeEdges = draft?.edges ?? [];
 
   const selectedNode = useMemo(
-    () => draft.nodes.find((n) => n.node_id === selectedNodeId) ?? null,
-    [draft.nodes, selectedNodeId]
+    () => activeNodes.find((n) => n.node_id === selectedNodeId) ?? null,
+    [activeNodes, selectedNodeId]
   );
   const selectedEdge = useMemo(
-    () => draft.edges.find((e) => e.edge_id === selectedEdgeId) ?? null,
-    [draft.edges, selectedEdgeId]
+    () => activeEdges.find((e) => e.edge_id === selectedEdgeId) ?? null,
+    [activeEdges, selectedEdgeId]
   );
 
   useEffect(() => {
@@ -264,6 +349,26 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
     return map;
   }, [activeRun]);
 
+  const applyRunsPage = useCallback(
+    (rawData: Record<string, unknown>, append: boolean) => {
+      const rawRuns = Array.isArray(rawData.runs)
+        ? (rawData.runs as unknown[])
+            .map((r) => unwrapWorkflowRun(r))
+            .filter((r): r is ExtendedWorkflowRunRecordDto => r !== null)
+        : [];
+      setRunHistory((prev) => {
+        if (!append) return rawRuns;
+        const seen = new Set(prev.map((r) => r.run_id));
+        return [...prev, ...rawRuns.filter((r) => !seen.has(r.run_id))];
+      });
+      setRunsHasMore(rawData.has_more === true);
+      setRunsNextOffset(
+        typeof rawData.next_offset === "number" ? rawData.next_offset : null
+      );
+    },
+    []
+  );
+
   const loadWorkspaceResources = useCallback(async () => {
     if (!isTauriRuntime() && !hasUiBridge()) {
       return;
@@ -281,12 +386,28 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
     if (workspaceIdRef.current !== wsId) return;
 
     if (wfRes?.ok && wfRes.data && typeof wfRes.data === "object") {
-      const list = (wfRes.data as { workflows?: WorkflowDefinitionDto[] }).workflows;
+      const dataObj = wfRes.data as Record<string, unknown>;
+      const list = dataObj.workflows as ExtendedWorkflowDefinitionDto[] | undefined;
       if (Array.isArray(list)) {
-        setWorkflows(list);
-        if (list.length > 0) {
-          setDraft((prev) => list.find((w) => w.workflow_id === prev.workflow_id) ?? list[0]);
+        const nextSnapMap: Record<string, string> = {};
+        for (const w of list) {
+          nextSnapMap[w.workflow_id] = serializeWorkflowComparable(w);
         }
+        savedComparableRef.current = nextSnapMap;
+        setWorkflows(list);
+        // F05: Do NOT discard dirty draft on list refresh!
+        if (!isDirtyRef.current) {
+          if (list.length > 0) {
+            setDraft((prev) =>
+              prev ? list.find((w) => w.workflow_id === prev.workflow_id) ?? list[0] : list[0]
+            );
+          } else {
+            setDraft(null);
+          }
+        }
+      }
+      if (Array.isArray(dataObj.runs)) {
+        applyRunsPage(dataObj, false);
       }
     }
 
@@ -330,14 +451,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         setByoConfigs(cfgs);
       }
     }
-  }, [activeWorkspace.workspace_id]);
+  }, [activeWorkspace.workspace_id, applyRunsPage]);
 
   useEffect(() => {
     void loadWorkspaceResources();
   }, [loadWorkspaceResources, refreshToken]);
 
   useEffect(() => {
-    if (!activeRun || (activeRun.status !== "queued" && activeRun.status !== "running")) {
+    if (!activeRun || !isActivePollStatus(activeRun.status)) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -347,7 +468,12 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
       }).then((res) => {
         if (res?.ok) {
           const parsed = unwrapWorkflowRun(res.data);
-          if (parsed) setActiveRun(parsed);
+          if (parsed) {
+            setActiveRun(parsed);
+            setRunHistory((prev) =>
+              prev.map((r) => (r.run_id === parsed.run_id ? parsed : r))
+            );
+          }
         }
       });
     }, 1200);
@@ -361,7 +487,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
       posY?: number,
       preset?: { label?: string; config?: Record<string, unknown> }
     ) => {
-      const idx = draft.nodes.length;
+      const baseDraft =
+        draft ??
+        createDraftWorkflow(
+          activeWorkspace.workspace_id,
+          t("wfNodeTriggerManual"),
+          workflows.length
+        );
+      const idx = draft ? baseDraft.nodes.length : 0;
       const nodeId = `n_${kind}_${Date.now().toString(36)}_${idx}`;
       const meta = getNodeMeta(kind);
       const nextNode: WorkflowNodeDto = {
@@ -375,9 +508,20 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         retry_count: 0,
       };
       setDraft((prev) => {
-        const nextNodes = [...prev.nodes, nextNode];
+        const target =
+          prev ??
+          {
+            ...createDraftWorkflow(
+              activeWorkspace.workspace_id,
+              t("wfNodeTriggerManual"),
+              workflows.length
+            ),
+            nodes: [],
+            triggers: [],
+          };
+        const nextNodes = [...target.nodes, nextNode];
         return {
-          ...prev,
+          ...target,
           nodes: nextNodes,
           triggers: extractTriggersFromNodes(nextNodes),
         };
@@ -386,13 +530,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
       setSelectedEdgeId(null);
       setErrorMsg(null);
     },
-    [draft.nodes.length, t]
+    [activeWorkspace.workspace_id, draft, t, workflows.length]
   );
 
   const updateSelectedNode = useCallback(
     (updater: (node: WorkflowNodeDto) => WorkflowNodeDto) => {
       if (!selectedNodeId) return;
       setDraft((prev) => {
+        if (!prev) return prev;
         const nextNodes = prev.nodes.map((n) => (n.node_id === selectedNodeId ? updater(n) : n));
         return {
           ...prev,
@@ -418,6 +563,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
   const removeSelectedNode = useCallback(() => {
     if (!selectedNodeId) return;
     setDraft((prev) => {
+      if (!prev) return prev;
       const nextNodes = prev.nodes.filter((n) => n.node_id !== selectedNodeId);
       const nextEdges = prev.edges.filter(
         (e) => e.source !== selectedNodeId && e.target !== selectedNodeId
@@ -434,25 +580,37 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
 
   const removeSelectedEdge = useCallback(() => {
     if (!selectedEdgeId) return;
-    setDraft((prev) => ({
-      ...prev,
-      edges: prev.edges.filter((e) => e.edge_id !== selectedEdgeId),
-    }));
+    setDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        edges: prev.edges.filter((e) => e.edge_id !== selectedEdgeId),
+      };
+    });
     setSelectedEdgeId(null);
   }, [selectedEdgeId]);
 
+  // F05: Validate DAG MUST NEVER claim workflow was saved (`wfSavedOk`)!
   const handleValidateDag = useCallback(() => {
     setErrorMsg(null);
     setNotice(null);
+    if (!draft || draft.nodes.length === 0) {
+      setErrorMsg(t("wfDagEmptyValidateErr"));
+      return false;
+    }
     if (hasWorkflowCycle(draft.nodes, draft.edges)) {
       setErrorMsg(t("wfCycleDetectedErr"));
       return false;
     }
-    setNotice(t("wfSavedOk", { name: draft.name || draft.workflow_id }));
+    setNotice(t("wfValidatePassUnsaved"));
     return true;
-  }, [draft.edges, draft.name, draft.nodes, draft.workflow_id, t]);
+  }, [draft, t]);
 
-  const handleSaveWorkflow = useCallback(async (): Promise<WorkflowDefinitionDto | null> => {
+  const handleSaveWorkflow = useCallback(async (): Promise<ExtendedWorkflowDefinitionDto | null> => {
+    if (!draft) {
+      setErrorMsg(t("wfDraftRequiredSaveErr"));
+      return null;
+    }
     setErrorMsg(null);
     setNotice(null);
     if (hasWorkflowCycle(draft.nodes, draft.edges)) {
@@ -474,11 +632,12 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         if (res.error?.code === "TOPOLOGY_CYCLE_DETECTED") {
           setErrorMsg(t("wfCycleDetectedErr"));
         } else {
-          setErrorMsg(`${res.error?.code ?? "SAVE_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+          setErrorMsg(formatHumanErrorText(res.error, lang));
         }
         return null;
       }
       const saved = unwrapWorkflowDefinition(res.data) ?? payload;
+      savedComparableRef.current[saved.workflow_id] = serializeWorkflowComparable(saved);
       setDraft(saved);
       setWorkflows((prev) => {
         const exists = prev.some((w) => w.workflow_id === saved.workflow_id);
@@ -491,39 +650,105 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
     } finally {
       setBusy(false);
     }
-  }, [activeWorkspace.workspace_id, draft, t]);
+  }, [activeWorkspace.workspace_id, draft, lang, t]);
+
+  // F05: Trigger saved/published workflow directly by workflow_id WITHOUT calling workflow_save!
+  const triggerPublishedWorkflowById = useCallback(
+    async (workflowId: string) => {
+      setBusy(true);
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const res = await dispatchWorkflowCmd("workflow_trigger", {
+          workflow_id: workflowId,
+          workspace_id: activeWorkspace.workspace_id,
+          inputs: {},
+          trigger_kind: "manual",
+        });
+        if (!res.ok) {
+          notifyVaultIfRequired(res.error?.code);
+          setErrorMsg(formatHumanErrorText(res.error, lang));
+          return;
+        }
+        const run = unwrapWorkflowRun(res.data);
+        if (run) {
+          setActiveRun(run);
+          setRunHistory((prev) => [run, ...prev.filter((r) => r.run_id !== run.run_id)]);
+          setNotice(t("wfTriggeredOk", { runId: run.run_id }));
+        }
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeWorkspace.workspace_id, lang, t]
+  );
 
   const handleTriggerRun = useCallback(async () => {
     setErrorMsg(null);
     setNotice(null);
+    if (!draft) {
+      setErrorMsg(t("wfDraftRequiredRunErr"));
+      return;
+    }
     if (hasWorkflowCycle(draft.nodes, draft.edges)) {
       setErrorMsg(t("wfCycleDetectedErr"));
       return;
     }
-    setBusy(true);
+    // F05: If already saved with no unsaved edits, trigger directly without calling workflow_save!
+    if (isSavedWorkflow && !isDirty) {
+      await triggerPublishedWorkflowById(draft.workflow_id);
+      return;
+    }
+    // If dirty or brand-new unsaved draft, ask explicitly: "保存并运行" vs "仅运行已保存版本"
+    setRunUnsavedPromptOpen(true);
+  }, [draft, isDirty, isSavedWorkflow, lang, t, triggerPublishedWorkflowById]);
+
+  const handleSaveAndRun = useCallback(async () => {
+    setRunUnsavedPromptOpen(false);
+    const saved = await handleSaveWorkflow();
+    if (!saved) return;
+    await triggerPublishedWorkflowById(saved.workflow_id);
+  }, [handleSaveWorkflow, triggerPublishedWorkflowById]);
+
+  const handleRunPublishedOnly = useCallback(async () => {
+    setRunUnsavedPromptOpen(false);
+    if (!draft || !isSavedWorkflow) return;
+    await triggerPublishedWorkflowById(draft.workflow_id);
+  }, [draft, isSavedWorkflow, triggerPublishedWorkflowById]);
+
+  const handleLoadMoreRunHistory = useCallback(async () => {
+    if (loadingMoreRuns || !runsHasMore) return;
+    setLoadingMoreRuns(true);
     try {
-      const saved = await handleSaveWorkflow();
-      if (!saved) return;
-      const res = await dispatchWorkflowCmd("workflow_trigger", {
-        workflow_id: saved.workflow_id,
+      const cmd = draft && isSavedWorkflow ? "workflow_get" : "workflow_list";
+      const params: Record<string, unknown> = {
         workspace_id: activeWorkspace.workspace_id,
-        inputs: {},
-        trigger_kind: "manual",
-      });
-      if (!res.ok) {
-        notifyVaultIfRequired(res.error?.code);
-        setErrorMsg(`${res.error?.code ?? "TRIGGER_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
-        return;
+        limit: 20,
+        offset: runsNextOffset ?? runHistory.length,
+      };
+      if (cmd === "workflow_get" && draft) {
+        params.workflow_id = draft.workflow_id;
       }
-      const run = unwrapWorkflowRun(res.data);
-      if (run) {
-        setActiveRun(run);
-        setNotice(t("wfTriggeredOk", { runId: run.run_id }));
+      const res = await dispatchWorkflowCmd(cmd, params);
+      if (res.ok && res.data && typeof res.data === "object") {
+        applyRunsPage(res.data as Record<string, unknown>, true);
+      } else if (!res.ok) {
+        setErrorMsg(formatHumanErrorText(res.error, lang));
       }
     } finally {
-      setBusy(false);
+      setLoadingMoreRuns(false);
     }
-  }, [activeWorkspace.workspace_id, draft.edges, draft.nodes, handleSaveWorkflow, t]);
+  }, [
+    activeWorkspace.workspace_id,
+    applyRunsPage,
+    draft,
+    isSavedWorkflow,
+    lang,
+    loadingMoreRuns,
+    runHistory.length,
+    runsHasMore,
+    runsNextOffset,
+  ]);
 
   const handleRefreshRunStatus = useCallback(async () => {
     if (!activeRun) return;
@@ -533,33 +758,59 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
     });
     if (res.ok) {
       const run = unwrapWorkflowRun(res.data);
-      if (run) setActiveRun(run);
+      if (run) {
+        setActiveRun(run);
+        setRunHistory((prev) => prev.map((r) => (r.run_id === run.run_id ? run : r)));
+      }
     } else {
-      setErrorMsg(`${res.error?.code ?? "STATUS_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+      setErrorMsg(formatHumanErrorText(res.error, lang));
     }
-  }, [activeRun, activeWorkspace.workspace_id, t]);
+  }, [activeRun, activeWorkspace.workspace_id, lang]);
 
+  // F06: Never pretend an unconfirmed cancel succeeded; surface cancelling / cancel_pending_reconcile honestly!
   const handleCancelRun = useCallback(async () => {
     if (!activeRun) return;
     setBusy(true);
+    setErrorMsg(null);
+    setNotice(null);
     try {
       const res = await dispatchWorkflowCmd("workflow_run_cancel", {
         run_id: activeRun.run_id,
         workspace_id: activeWorkspace.workspace_id,
       });
       if (res.ok) {
+        const rec = (res.data ?? {}) as Record<string, unknown>;
         const run = unwrapWorkflowRun(res.data);
-        if (run) setActiveRun(run);
-        setNotice(t("wfInspectorCancelledOk", { runId: activeRun.run_id }));
+        if (run) {
+          setActiveRun(run);
+          setRunHistory((prev) => prev.map((r) => (r.run_id === run.run_id ? run : r)));
+        }
+        const st = run?.status ?? (typeof rec.status === "string" ? rec.status : "");
+        const cancelled = rec.cancelled === true || st === "cancelled";
+        const alreadyTerminal = rec.already_terminal === true;
+        const cancelState = typeof rec.cancel_state === "string" ? rec.cancel_state : st;
+        const msg = typeof rec.message === "string" ? rec.message : "";
+        if (cancelled) {
+          setNotice(t("wfInspectorCancelledOk", { runId: activeRun.run_id }));
+        } else if (cancelState === "cancel_pending_reconcile" || st === "cancel_pending_reconcile") {
+          setErrorMsg(msg || t("wfCancelPendingReconcileMsg"));
+        } else if (st === "cancelling") {
+          setNotice(t("wfCancellingRunMsg", { runId: activeRun.run_id }));
+        } else if (alreadyTerminal) {
+          setNotice(t("wfCancelAlreadyTerminalMsg", { status: st }));
+        } else {
+          setNotice(t("wfCancelStatusMsg", { status: st || "pending" }));
+        }
       } else {
-        setErrorMsg(`${res.error?.code ?? "CANCEL_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+        setErrorMsg(formatHumanErrorText(res.error, lang));
       }
     } finally {
       setBusy(false);
     }
-  }, [activeRun, activeWorkspace.workspace_id, t]);
+  }, [activeRun, activeWorkspace.workspace_id, lang, t]);
 
   const handleConfirmDeleteWorkflow = useCallback(async () => {
+    if (!draft) return;
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -569,16 +820,17 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         workspace_id: activeWorkspace.workspace_id,
       });
       if (!res.ok) {
-        setErrorMsg(`${res.error?.code ?? "DELETE_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+        setErrorMsg(formatHumanErrorText(res.error, lang));
         return;
       }
       setDeleteModalOpen(false);
+      delete savedComparableRef.current[targetId];
       setWorkflows((prev) => {
         const remaining = prev.filter((w) => w.workflow_id !== targetId);
         if (remaining.length > 0) {
           setDraft(remaining[0]);
         } else {
-          setDraft(createDraftWorkflow(activeWorkspace.workspace_id, t("wfNodeTriggerManual"), 0));
+          setDraft(null);
         }
         return remaining;
       });
@@ -588,7 +840,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
     } finally {
       setBusy(false);
     }
-  }, [activeWorkspace.workspace_id, draft.workflow_id, t]);
+  }, [activeWorkspace.workspace_id, draft, lang, t]);
 
   const handleUpsertByoConfig = useCallback(async () => {
     if (!byoName.trim() || !byoBaseUrl.trim() || !byoModel.trim()) {
@@ -773,7 +1025,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                 size="sm"
                 variant="secondary"
                 data-testid="wf-save-btn"
-                disabled={busy}
+                disabled={busy || !draft}
                 onClick={() => void handleSaveWorkflow()}
               >
                 <Save className="h-3.5 w-3.5" />
@@ -782,17 +1034,21 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
               <Button
                 size="sm"
                 data-testid="wf-run-btn"
-                disabled={busy}
+                disabled={busy || !draft}
                 onClick={() => void handleTriggerRun()}
               >
                 <Play className="h-3.5 w-3.5" />
-                <span>{t("wfRunBtn")}</span>
+                <span>
+                  {isSavedWorkflow && !isDirty
+                    ? t("wfRunPublishedBtn")
+                    : t("wfRunBtn")}
+                </span>
               </Button>
               <Button
                 size="sm"
                 variant="danger"
                 data-testid="wf-delete-btn"
-                disabled={busy}
+                disabled={busy || !draft || !isSavedWorkflow}
                 onClick={() => setDeleteModalOpen(true)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -806,7 +1062,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
           <Field label={t("shellGlobalWorkflows")}>
             <select
               data-testid="wf-select"
-              value={draft.workflow_id}
+              value={draft?.workflow_id ?? ""}
               onChange={(e) => {
                 const found = workflows.find((w) => w.workflow_id === e.target.value);
                 if (found) {
@@ -818,9 +1074,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
               }}
               className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
             >
-              {workflows.every((w) => w.workflow_id !== draft.workflow_id) && (
+              {!draft && (
+                <option value="">
+                  {t("wfSelectEmptyOpt")}
+                </option>
+              )}
+              {draft && !isSavedWorkflow && (
                 <option value={draft.workflow_id}>
-                  {draft.name || draft.workflow_id}
+                  {`${draft.name || draft.workflow_id} (${t("wfUnsavedDraftLabel")})`}
                 </option>
               )}
               {workflows.map((w) => (
@@ -835,20 +1096,27 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
             <input
               data-testid="wf-name-input"
               type="text"
-              value={draft.name}
-              onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
-              className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 text-xs"
+              value={draft?.name ?? ""}
+              disabled={!draft}
+              placeholder={t("wfNameEmptyPlaceholder")}
+              onChange={(e) =>
+                setDraft((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+              }
+              className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 text-xs disabled:bg-ink-50"
             />
           </Field>
 
           <Field label={t("wfExecutionHostLabel")}>
             <select
               data-testid="wf-host-select"
-              value={draft.target_execution_host}
+              value={draft?.target_execution_host ?? "local"}
+              disabled={!draft}
               onChange={(e) =>
-                setDraft((prev) => ({ ...prev, target_execution_host: e.target.value }))
+                setDraft((prev) =>
+                  prev ? { ...prev, target_execution_host: e.target.value } : prev
+                )
               }
-              className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+              className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:bg-ink-50"
             >
               <option value="local">{t("wfExecutionHostLocal")}</option>
               {servers.map((srv) => (
@@ -860,9 +1128,24 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
           </Field>
 
           <Field label={t("wfInspectorStatus")}>
-            <div className="flex items-center gap-2 pt-1">
-              <Badge tone="accent">{draft.nodes.length} nodes</Badge>
-              <Badge tone="neutral">{draft.edges.length} edges</Badge>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <Badge tone="accent">{activeNodes.length} nodes</Badge>
+              <Badge tone="neutral">{activeEdges.length} edges</Badge>
+              {draft && !isSavedWorkflow && (
+                <span data-testid="wf-unsaved-draft-badge">
+                  <Badge tone="warn">{t("wfUnsavedDraftLabel")}</Badge>
+                </span>
+              )}
+              {draft && isSavedWorkflow && isDirty && (
+                <span data-testid="wf-unsaved-changes-badge">
+                  <Badge tone="warn">{t("wfUnsavedChangesLabel")}</Badge>
+                </span>
+              )}
+              {draft?.revision_id && (
+                <span data-testid="wf-published-revision-badge">
+                  <Badge tone="good">{draft.revision_id}</Badge>
+                </span>
+              )}
               <Button
                 size="sm"
                 variant="ghost"
@@ -875,8 +1158,8 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
           </Field>
         </div>
 
-        {workflows.length === 0 && (
-          <div className="px-4 pb-3">
+        {workflows.length === 0 && !draft && (
+          <div data-testid="wf-empty-workspace-hint" className="px-4 pb-3">
             <EmptyHint>{t("wfEmptyHint")}</EmptyHint>
           </div>
         )}
@@ -998,23 +1281,31 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         <div className="space-y-4 lg:col-span-6">
           <Panel className="p-3">
             <WorkflowCanvas
-              nodes={draft.nodes}
-              edges={draft.edges}
+              nodes={activeNodes}
+              edges={activeEdges}
               selectedNodeId={selectedNodeId}
               selectedEdgeId={selectedEdgeId}
               runLogsByNodeId={runLogsByNodeId}
               onChangeNodes={(nextNodes) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  nodes: nextNodes,
-                  triggers: extractTriggersFromNodes(nextNodes),
-                }))
+                setDraft((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        nodes: nextNodes,
+                        triggers: extractTriggersFromNodes(nextNodes),
+                      }
+                    : prev
+                )
               }
               onChangeEdges={(nextEdges) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  edges: nextEdges,
-                }))
+                setDraft((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        edges: nextEdges,
+                      }
+                    : prev
+                )
               }
               onSelectNode={setSelectedNodeId}
               onSelectEdge={setSelectedEdgeId}
@@ -1043,7 +1334,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                       <RefreshCw className="h-3.5 w-3.5" />
                       <span>{t("wfInspectorRefreshBtn")}</span>
                     </Button>
-                    {(activeRun.status === "queued" || activeRun.status === "running") && (
+                    {isActivePollStatus(activeRun.status) && (
                       <Button
                         size="sm"
                         variant="danger"
@@ -1052,14 +1343,18 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                         onClick={() => void handleCancelRun()}
                       >
                         <Square className="h-3.5 w-3.5" />
-                        <span>{t("wfInspectorCancelBtn")}</span>
+                        <span>
+                          {activeRun.status === "cancel_pending_reconcile"
+                            ? t("wfReconcileCancelBtn")
+                            : t("wfInspectorCancelBtn")}
+                        </span>
                       </Button>
                     )}
                   </div>
                 )
               }
             />
-            <div className="p-4 text-xs">
+            <div className="p-4 text-xs space-y-3">
               {!activeRun ? (
                 <EmptyHint>{t("wfInspectorEmpty")}</EmptyHint>
               ) : (
@@ -1080,12 +1375,41 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                               : "warn"
                       }
                     >
-                      {t("wfInspectorStatus")}: {activeRun.status}
+                      {t("wfInspectorStatus")}:{" "}
+                      {activeRun.status === "cancelling"
+                        ? t("wfStatusCancelling")
+                        : activeRun.status === "cancel_pending_reconcile"
+                          ? t("wfStatusCancelPendingReconcile")
+                          : activeRun.status}
                     </Badge>
                     <span>
                       <strong>{t("wfInspectorTriggerKind")}:</strong> {activeRun.trigger_kind}
                     </span>
+                    {(activeRun.revision_id || activeRun.definition_sha256) && (
+                      <span
+                        data-testid="wf-run-revision-meta"
+                        className="font-mono text-[10px] text-ink-600"
+                      >
+                        {activeRun.revision_id ? `rev=${activeRun.revision_id}` : ""}
+                        {activeRun.revision_id && activeRun.definition_sha256 ? " · " : ""}
+                        {activeRun.definition_sha256
+                          ? `sha256=${activeRun.definition_sha256.slice(0, 12)}`
+                          : ""}
+                      </span>
+                    )}
                   </div>
+
+                  {(activeRun.status === "cancelling" ||
+                    activeRun.status === "cancel_pending_reconcile") && (
+                    <div
+                      data-testid="wf-run-cancel-honest-banner"
+                      className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
+                    >
+                      {activeRun.status === "cancel_pending_reconcile"
+                        ? t("wfCancelPendingReconcileBanner")
+                        : t("wfCancellingBanner")}
+                    </div>
+                  )}
 
                   {activeRun.error_message && (
                     <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-mono text-[11px] text-rose-800">
@@ -1148,6 +1472,73 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                   </div>
                 </div>
               )}
+                  <div className="space-y-2">
+                    {runHistory.length > 0 && (
+                      <div
+                        data-testid="wf-run-history"
+                        className="space-y-2 border-t border-ink-100 pt-3"
+                      >
+                        <div className="text-[11px] font-semibold text-ink-600">
+                          {t("wfRunHistoryCountTitle", { count: runHistory.length })}
+                        </div>
+                        <div className="space-y-1.5">
+                          {runHistory.map((runItem) => (
+                            <button
+                              key={runItem.run_id}
+                              type="button"
+                              data-testid={`wf-run-history-item-${runItem.run_id}`}
+                              onClick={() => setActiveRun(runItem)}
+                              className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                                activeRun?.run_id === runItem.run_id
+                                  ? "border-accent bg-accent-soft/40"
+                                  : "border-ink-200 bg-white hover:bg-ink-50"
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center gap-2 font-mono">
+                                <span className="font-semibold text-ink-900">{runItem.run_id}</span>
+                                {runItem.revision_id && (
+                                  <span className="text-ink-500">{runItem.revision_id}</span>
+                                )}
+                                {runItem.definition_sha256 && (
+                                  <span className="text-ink-400">
+                                    {runItem.definition_sha256.slice(0, 8)}
+                                  </span>
+                                )}
+                              </div>
+                              <Badge
+                                tone={
+                                  runItem.status === "succeeded"
+                                    ? "good"
+                                    : runItem.status === "failed"
+                                      ? "danger"
+                                      : "warn"
+                                }
+                              >
+                                {runItem.status}
+                              </Badge>
+                            </button>
+                          ))}
+                        </div>
+                        {runsHasMore && (
+                          <div className="pt-1">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid="wf-run-history-load-more-btn"
+                              disabled={loadingMoreRuns}
+                              onClick={() => void handleLoadMoreRunHistory()}
+                            >
+                              <span>
+                                {loadingMoreRuns
+                                  ? t("wfLoadingMoreRunsBtn")
+                                  : t("wfLoadMoreRunsBtn")}
+                              </span>
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
             </div>
           </Panel>
         </div>
@@ -1534,14 +1925,18 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                     type="text"
                     value={selectedEdge.condition_expr ?? ""}
                     onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        edges: prev.edges.map((ed) =>
-                          ed.edge_id === selectedEdge.edge_id
-                            ? { ...ed, condition_expr: e.target.value || null }
-                            : ed
-                        ),
-                      }))
+                      setDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              edges: prev.edges.map((ed) =>
+                                ed.edge_id === selectedEdge.edge_id
+                                  ? { ...ed, condition_expr: e.target.value || null }
+                                  : ed
+                              ),
+                            }
+                          : prev
+                      )
                     }
                     placeholder="approve"
                     className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
@@ -1549,18 +1944,77 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                 </Field>
               </div>
             ) : (
-              <EmptyHint>{t("wfInspectorEmpty")}</EmptyHint>
+              <div data-testid="wf-node-inspector-empty">
+                <EmptyHint>
+                  {t("wfNodeInspectorEmptyHint")}
+                </EmptyHint>
+              </div>
             )}
           </div>
         </Panel>
       </div>
 
+      {/* F05: Unsaved changes Run choice modal */}
+      {runUnsavedPromptOpen && draft && (
+        <div
+          data-testid="wf-run-unsaved-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/50 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-ink-900">
+                {isSavedWorkflow
+                  ? t("wfUnsavedModalTitle")
+                  : t("wfUnsavedDraftModalTitle")}
+              </h3>
+              <p className="text-ink-600">
+                {isSavedWorkflow
+                  ? t("wfUnsavedModalDesc")
+                  : t("wfUnsavedDraftModalDesc")}
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setRunUnsavedPromptOpen(false)}
+              >
+                <span>{t("cancelBtn")}</span>
+              </Button>
+              {isSavedWorkflow && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-run-published-only-btn"
+                  disabled={busy}
+                  onClick={() => void handleRunPublishedOnly()}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{t("wfRunSavedOnlyBtn")}</span>
+                </Button>
+              )}
+              <Button
+                size="sm"
+                data-testid="wf-run-save-and-run-btn"
+                disabled={busy}
+                onClick={() => void handleSaveAndRun()}
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>{t("wfSaveAndRunBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Delete Workflow Confirmation (L3HumanOnly) */}
       <ConfirmL3Modal
-        open={deleteModalOpen}
-        title={t("wfDeleteConfirmTitle", { name: draft.name || draft.workflow_id })}
+        open={deleteModalOpen && draft !== null}
+        title={t("wfDeleteConfirmTitle", { name: draft?.name || draft?.workflow_id || "" })}
         description={t("wfDeleteConfirmDesc")}
-        targetSummary={`${draft.workflow_id} (${activeWorkspace.workspace_id})`}
+        targetSummary={`${draft?.workflow_id ?? ""} (${activeWorkspace.workspace_id})`}
         confirmLabel={t("wfDeleteBtn")}
         danger
         busy={busy}

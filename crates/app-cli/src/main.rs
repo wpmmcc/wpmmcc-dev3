@@ -3693,6 +3693,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 ensure_governance,
                 project_name: Some(project_name),
                 project_profile: project_profile.map(Into::into),
+                expected_commit_sha: None,
             },
         },
         Commands::Runtime { action } => match action {
@@ -3715,7 +3716,13 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         },
         Commands::Container { action } => match action {
             ContainerSub::Presets => CommandRequest::ContainerPresetsList,
-            ContainerSub::List { server_id, project_id } => CommandRequest::ContainerList { server_id, project_id },
+            ContainerSub::List { server_id, project_id } => CommandRequest::ContainerList {
+                server_id,
+                project_id,
+                query: None,
+                status: None,
+                app_id: None,
+            },
             ContainerSub::Create { name, target, server_id, preset, binding, git_url, project_id, env_stage, compose_yaml } => CommandRequest::ContainerCreate {
                 name,
                 target_kind: target,
@@ -3961,6 +3968,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 primary_category,
                 category,
                 source,
+                query: None,
+                tag: None,
                 limit,
                 cursor,
             },
@@ -4103,6 +4112,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 credential_ref: None,
                 runtime_kind: runtime,
                 workspace_dir: None,
+                host_key_sha256: None,
+                ssh_password: None,
+                ssh_privkey: None,
             },
             ServerSub::Probe { id } => CommandRequest::ServerProbe { server_id: id },
             ServerSub::Remove { id, force } => CommandRequest::ServerRemove { server_id: id, force },

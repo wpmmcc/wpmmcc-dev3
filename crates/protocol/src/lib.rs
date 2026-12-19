@@ -232,6 +232,26 @@ impl<T> CommandEnvelope<T> {
             meta,
         }
     }
+
+    /// Construct a failed response envelope carrying structured conflict/diagnostic data (e.g. F01/F09).
+    pub fn failure_with_data(
+        command_id: impl Into<String>,
+        project_id: Option<String>,
+        data: T,
+        error: CommandError,
+        meta: ResponseMeta,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            ok: false,
+            command_id: command_id.into(),
+            project_id,
+            advisory_warnings: Vec::new(),
+            data: Some(data),
+            error: Some(error),
+            meta,
+        }
+    }
 }
 
 /// Typed live control-plane event emitted by `CommandBus` / `OwnerServer` with monotonic sequence cursor.
@@ -1786,6 +1806,21 @@ pub struct DetectionReport {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// F01: Resolved Git HEAD commit SHA captured during preview/scan (`git rev-parse HEAD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_commit_sha: Option<String>,
+    /// F01: Whether `.gitmodules` is present (shallow clone does not auto-fetch submodules).
+    #[serde(default)]
+    pub submodules_present: bool,
+    /// F01: Whether Git LFS configuration/pointers were detected (`.gitattributes` / `.lfsconfig`).
+    #[serde(default)]
+    pub lfs_detected: bool,
+    /// F01: Detected repository license identifier (from manifest or LICENSE file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_license: Option<String>,
+    /// F01: Detected dependency lockfiles in repository/base directory.
+    #[serde(default)]
+    pub lockfiles: Vec<String>,
 }
 
 /// One Agent/IDE behavior file surfaced in template preview (IMP-06-NARROW).
@@ -3596,6 +3631,10 @@ pub enum CommandRequest {
         /// Project profile for new metadata. Defaults to Web for older callers.
         #[serde(default)]
         project_profile: Option<ProjectProfile>,
+        /// F01: Optional commit SHA captured during preview; import aborts with `VersionConflict`
+        /// (`GIT_PREVIEW_COMMIT_DRIFT`) if the cloned branch moved.
+        #[serde(default)]
+        expected_commit_sha: Option<String>,
     },
     TemplateTrustReset {
         #[serde(default)]
@@ -3791,6 +3830,12 @@ pub enum CommandRequest {
         category: Option<String>,
         #[serde(default)]
         source: Option<String>,
+        /// T05: Forward keyword search query (`q`) to `cloud-api` `/v1/templates`.
+        #[serde(default)]
+        query: Option<String>,
+        /// T05: Forward tag filter (`tag`) to `cloud-api` `/v1/templates`.
+        #[serde(default)]
+        tag: Option<String>,
         /// PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50).
         #[serde(default)]
         limit: Option<u32>,
@@ -4162,6 +4207,15 @@ pub enum CommandRequest {
         runtime_kind: String,
         #[serde(default)]
         workspace_dir: Option<String>,
+        /// U07: Optional pinned SSH host key SHA-256 fingerprint to atomically link a unified `StoredRemoteTarget`.
+        #[serde(default)]
+        host_key_sha256: Option<String>,
+        /// U07: Optional SSH password stored directly into Vault (never persisted in plaintext JSON).
+        #[serde(default)]
+        ssh_password: Option<String>,
+        /// U07: Optional SSH private key PEM stored directly into Vault (never persisted in plaintext JSON).
+        #[serde(default)]
+        ssh_privkey: Option<String>,
     },
     ServerProbe {
         server_id: String,
@@ -4177,6 +4231,15 @@ pub enum CommandRequest {
         server_id: Option<String>,
         #[serde(default)]
         project_id: Option<String>,
+        /// C04: Case-insensitive filter over display name, engine container name/ID, and compose service.
+        #[serde(default)]
+        query: Option<String>,
+        /// C04: Optional runtime status filter (`running` | `stopped` | `degraded` | `engine_unavailable` | `unreachable`).
+        #[serde(default)]
+        status: Option<String>,
+        /// C04: Optional linked FADE application ID filter.
+        #[serde(default)]
+        app_id: Option<String>,
     },
     ContainerCreate {
         name: String,
@@ -4490,11 +4553,21 @@ pub enum CommandRequest {
     FadeProjectPublishRelease {
         workspace_id: String,
         project_id: String,
+        /// C02: Optional explicit target application ID when a project produces multiple apps.
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
         app_name: String,
         version: String,
         default_port: u16,
         #[serde(default)]
         license_spdx: Option<String>,
+        /// C02: Optional explicit SPDX license identifier (overrides auto-detected manifest license).
+        #[serde(default)]
+        license: Option<String>,
+        /// C02: Optional relative subdirectory/target inside the project root to package.
+        #[serde(default)]
+        build_target: Option<String>,
         #[serde(default)]
         notes: Option<String>,
     },
@@ -4803,6 +4876,28 @@ pub enum CommandRequest {
     OrgTemplatePolicyUpdate {
         workspace_id: String,
         policy: OrgTemplatePolicyDto,
+    },
+    // --- Phase 3 Batch 2 Contracts (C01/C08 Unified Search, F09 Project Doc Read/List) ---
+    /// C01/C08: Unified workspace-scoped object search across projects, apps, containers, templates,
+    /// agents, servers, tasks, and workflows (UI/CLI only; strictly never exposed on MCP).
+    WorkspaceObjectSearch {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        query: String,
+        #[serde(default)]
+        types: Option<Vec<String>>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// F09: Read a project document (`doc` | `requirement` | `knowledge` | `run_manifest`) with its SHA-256 baseline.
+    ProjectDocRead {
+        doc_kind: String,
+        doc_id: String,
+    },
+    /// F09: List project governance documents with their SHA-256 baselines and updated timestamps.
+    ProjectDocList {
+        #[serde(default)]
+        doc_kind: Option<String>,
     },
 }
 
@@ -5152,6 +5247,9 @@ const DESC_GIT_ORG_GITEA_DEPLOY: CommandDescriptor = desc("git.org_gitea.deploy"
 const DESC_ORG_TEMPLATE_SUBMIT: CommandDescriptor = desc("org.template.submit", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.org_template_submit.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_ORG_TEMPLATE_REVIEW: CommandDescriptor = desc("org.template.review", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.org_template_review.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
 const DESC_ORG_TEMPLATE_POLICY_UPDATE: CommandDescriptor = desc("org.template.policy.update", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.org_template_policy_update.v2", "wpmmcc.res.org_template_policy.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
+const DESC_WORKSPACE_OBJECT_SEARCH: CommandDescriptor = desc("workspace.object_search", PermissionLevel::L0Read, None, "wpmmcc.cmd.workspace_object_search.v2", "wpmmcc.res.workspace_object_search.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_DOC_READ: CommandDescriptor = desc("project.doc.read", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_doc_read.v2", "wpmmcc.res.project_doc.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_DOC_LIST: CommandDescriptor = desc("project.doc.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_doc_list.v2", "wpmmcc.res.project_doc_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5399,6 +5497,9 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_ORG_TEMPLATE_SUBMIT,
     DESC_ORG_TEMPLATE_REVIEW,
     DESC_ORG_TEMPLATE_POLICY_UPDATE,
+    DESC_WORKSPACE_OBJECT_SEARCH,
+    DESC_PROJECT_DOC_READ,
+    DESC_PROJECT_DOC_LIST,
 ];
 
 impl CommandRequest {
@@ -5651,6 +5752,9 @@ impl CommandRequest {
             Self::OrgTemplateSubmit { .. } => &DESC_ORG_TEMPLATE_SUBMIT,
             Self::OrgTemplateReview { .. } => &DESC_ORG_TEMPLATE_REVIEW,
             Self::OrgTemplatePolicyUpdate { .. } => &DESC_ORG_TEMPLATE_POLICY_UPDATE,
+            Self::WorkspaceObjectSearch { .. } => &DESC_WORKSPACE_OBJECT_SEARCH,
+            Self::ProjectDocRead { .. } => &DESC_PROJECT_DOC_READ,
+            Self::ProjectDocList { .. } => &DESC_PROJECT_DOC_LIST,
         }
     }
 
@@ -5752,7 +5856,10 @@ impl CommandRequest {
             | Self::WorkflowInspect { .. }
             | Self::WorkflowRunStatus { .. }
             | Self::ByoModelConfigList { .. }
-            | Self::BackupPlanList { .. } => PermissionLevel::L0Read,
+            | Self::BackupPlanList { .. }
+            | Self::WorkspaceObjectSearch { .. }
+            | Self::ProjectDocRead { .. }
+            | Self::ProjectDocList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -6019,6 +6126,8 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                query: None,
+                tag: None,
                 limit: None,
                 cursor: None,
             },
@@ -6196,13 +6305,15 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                query: None,
+                tag: None,
                 limit: None,
                 cursor: None,
             }
         );
 
         let filtered_req: CommandRequest = serde_json::from_str(
-            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official","limit":25,"cursor":"cur_abc"}}"#,
+            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official","query":"wordpress","tag":"blog","limit":25,"cursor":"cur_abc"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -6213,6 +6324,8 @@ mod tests {
                 primary_category: None,
                 category: Some("cms".into()),
                 source: Some("official".into()),
+                query: Some("wordpress".into()),
+                tag: Some("blog".into()),
                 limit: Some(25),
                 cursor: Some("cur_abc".into()),
             }
@@ -6385,7 +6498,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 244);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 247);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -6602,6 +6715,7 @@ mod tests {
                 ensure_governance: false,
                 project_name: None,
                 project_profile: None,
+                expected_commit_sha: None,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,
@@ -6734,6 +6848,8 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                query: None,
+                tag: None,
                 limit: None,
                 cursor: None,
             },
@@ -7008,11 +7124,20 @@ mod tests {
                 credential_ref: None,
                 runtime_kind: "docker".into(),
                 workspace_dir: None,
+                host_key_sha256: None,
+                ssh_password: None,
+                ssh_privkey: None,
             },
             CommandRequest::ServerProbe { server_id: "srv_1".into() },
             CommandRequest::ServerRemove { server_id: "srv_1".into(), force: false },
             CommandRequest::ContainerPresetsList,
-            CommandRequest::ContainerList { server_id: None, project_id: None },
+            CommandRequest::ContainerList {
+                server_id: None,
+                project_id: None,
+                query: None,
+                status: None,
+                app_id: None,
+            },
             CommandRequest::ContainerCreate {
                 name: "c1".into(),
                 target_kind: "local".into(),
@@ -7208,10 +7333,13 @@ mod tests {
             CommandRequest::FadeProjectPublishRelease {
                 workspace_id: "personal".into(),
                 project_id: "proj_1".into(),
+                app_id: None,
                 app_name: "App".into(),
                 version: "1.0.0".into(),
                 default_port: 18081,
                 license_spdx: None,
+                license: None,
+                build_target: None,
                 notes: None,
             },
             CommandRequest::FadeAppDeployManage {
@@ -7566,6 +7694,19 @@ mod tests {
             CommandRequest::OrgTemplatePolicyUpdate {
                 workspace_id: "org_ws_1_1".into(),
                 policy: OrgTemplatePolicyDto::default(),
+            },
+            CommandRequest::WorkspaceObjectSearch {
+                workspace_id: None,
+                query: "demo".into(),
+                types: None,
+                limit: Some(20),
+            },
+            CommandRequest::ProjectDocRead {
+                doc_kind: "doc".into(),
+                doc_id: "rules".into(),
+            },
+            CommandRequest::ProjectDocList {
+                doc_kind: None,
             },
         ];
 

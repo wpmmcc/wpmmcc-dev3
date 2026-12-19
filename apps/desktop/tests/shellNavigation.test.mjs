@@ -234,23 +234,27 @@ test("SSR AppChrome gates org_admin by workspace, puts L3 badge on home, and hig
       `Missing activity-label-${id}`
     );
   }
+  assert.ok(zhPersonalHtml.includes('data-testid="activity-group-core"'));
+  assert.ok(zhPersonalHtml.includes('data-testid="activity-group-secondary"'));
+  assert.equal(zhPersonalHtml.includes('data-testid="activity-group-org"'), false);
   assert.equal(zhPersonalHtml.includes('data-testid="activity-btn-org_admin"'), false);
 
   const zhOrgHtml = renderWithLocale(
     "zh",
     createElement(AppChrome, { ...baseProps, isOrgWorkspace: true })
   );
+  assert.ok(zhOrgHtml.includes('data-testid="activity-group-org"'));
   for (const id of GLOBAL_VIEWS.map((v) => v.id)) {
     assert.ok(zhOrgHtml.includes(`data-testid="activity-btn-${id}"`), `Missing org ${id}`);
   }
 
   assert.ok(zhPersonalHtml.includes('data-testid="activity-l3-badge"'));
   const homeIdx = zhPersonalHtml.indexOf('data-testid="activity-btn-home"');
-  const projectsIdx = zhPersonalHtml.indexOf('data-testid="activity-btn-projects"');
+  const homeEndIdx = zhPersonalHtml.indexOf("</button>", homeIdx);
   const l3Idx = zhPersonalHtml.indexOf('data-testid="activity-l3-badge"');
-  assert.ok(homeIdx >= 0 && projectsIdx >= 0 && l3Idx >= 0);
+  assert.ok(homeIdx >= 0 && homeEndIdx > homeIdx && l3Idx >= 0);
   assert.ok(
-    l3Idx > homeIdx && l3Idx < projectsIdx,
+    l3Idx > homeIdx && l3Idx < homeEndIdx,
     "L3 badge should sit inside home activity button"
   );
 

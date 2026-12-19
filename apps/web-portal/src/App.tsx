@@ -15,6 +15,7 @@ import {
   apiRequest,
   DEFAULT_CLOUD_API,
   fetchRegistryBundle,
+  fetchTemplatesPage,
   logoutSession,
   normalizeApiBase,
   parseDesktopConnectParams,
@@ -121,6 +122,8 @@ export default function App() {
   );
   const [me, setMe] = useState<PortalMe | null>(null);
   const [templates, setTemplates] = useState<PortalTemplateItem[]>([]);
+  const [templatesTotalVisible, setTemplatesTotalVisible] = useState<number | null>(null);
+  const [templatesRefreshNonce, setTemplatesRefreshNonce] = useState(0);
   const [registryBundle, setRegistryBundle] = useState<PortalRegistryBundleResp | null>(null);
   const [sharedProjects, setSharedProjects] = useState<PortalSharedProject[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -157,16 +160,13 @@ export default function App() {
       setRefreshing(true);
       try {
         const [tplResp, regBundleResp] = await Promise.all([
-          apiRequest<{ templates: PortalTemplateItem[] }>(
-            base,
-            "/v1/templates",
-            activeTok,
-            { signal }
-          ),
+          fetchTemplatesPage(base, activeTok, { limit: 24 }, signal),
           fetchRegistryBundle(base, signal).catch(() => null),
         ]);
         if (signal.aborted) return false;
-        setTemplates(Array.isArray(tplResp.templates) ? tplResp.templates : []);
+        setTemplates(tplResp.templates);
+        setTemplatesTotalVisible(tplResp.total_visible);
+        setTemplatesRefreshNonce((n) => n + 1);
         if (regBundleResp) {
           setRegistryBundle(regBundleResp);
         }
@@ -503,7 +503,7 @@ export default function App() {
                 ))}
               </div>
               <span className="text-[11px] text-slate-500">
-                当前目录共 {templates.length} 个可用模板
+                当前目录共 {templatesTotalVisible ?? templates.length} 个可用模板
               </span>
             </div>
 
@@ -549,6 +549,7 @@ export default function App() {
                 token={token}
                 currentUserId={me?.user_id}
                 templates={templates}
+                refreshNonce={templatesRefreshNonce}
                 onRefreshTemplates={async (): Promise<void> => {
                   await refreshPortal(token, apiBase);
                 }}

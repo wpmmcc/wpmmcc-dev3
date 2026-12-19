@@ -2,13 +2,19 @@ import { ArrowRight, FolderPlus } from "lucide-react";
 import { useI18n, type MessageKey } from "../i18n";
 import type { IndexedProjectDto } from "../services/bridge";
 import ProjectRail from "./ProjectRail";
-import { projectProfileLabelKey, type GlobalViewId } from "./navigation";
+import {
+  groupedGlobalViewsForWorkspace,
+  projectProfileLabelKey,
+  type GlobalViewId,
+} from "./navigation";
 import { Button } from "./primitives";
 
 interface Props {
   activeGlobal: GlobalViewId;
+  isOrgWorkspace?: boolean;
   projects: readonly IndexedProjectDto[];
   activeProjectDir: string;
+  onSelectGlobal?: (view: GlobalViewId) => void;
   onSelectProject: (dir: string) => void;
   onOpenWizard: () => void;
   onAddExisting: () => void;
@@ -36,8 +42,10 @@ const CONTEXT_GUIDE: Record<
 
 export default function GlobalSidePanel({
   activeGlobal,
+  isOrgWorkspace = false,
   projects,
   activeProjectDir,
+  onSelectGlobal,
   onSelectProject,
   onOpenWizard,
   onAddExisting,
@@ -46,6 +54,7 @@ export default function GlobalSidePanel({
   onDeleteProject,
 }: Props) {
   const { t } = useI18n();
+  const navGroups = groupedGlobalViewsForWorkspace(isOrgWorkspace);
 
   if (activeGlobal === "home" || activeGlobal === "projects") {
     return (
@@ -74,7 +83,43 @@ export default function GlobalSidePanel({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-2">
+      <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
+        {onSelectGlobal && (
+          <div data-testid="sidepanel-nav-groups" className="space-y-2">
+            {navGroups.map((group) => (
+              <div
+                key={group.id}
+                data-testid={`sidepanel-nav-group-${group.id}`}
+                className="space-y-1"
+              >
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-ink-400">
+                  {t(group.labelKey)}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {group.items.map((item) => {
+                    const active = item.id === activeGlobal;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => onSelectGlobal(item.id)}
+                        className={`rounded-md border px-2 py-0.5 text-[11px] transition ${
+                          active
+                            ? "border-accent/40 bg-accent-soft font-semibold text-accent-strong"
+                            : "border-ink-200 bg-white text-ink-600 hover:bg-ink-50 hover:text-ink-900"
+                        }`}
+                      >
+                        {t(item.labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="space-y-2">
         <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-400">
           {t("shellQuickJumpTitle")}
         </div>
@@ -111,6 +156,7 @@ export default function GlobalSidePanel({
             })}
           </div>
         )}
+        </div>
       </div>
 
       <div className="border-t border-ink-100 p-3">

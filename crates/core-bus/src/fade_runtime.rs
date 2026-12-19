@@ -51,6 +51,8 @@ mod app_backup;
 mod remote_app;
 mod direct_move;
 
+pub use compose_app::validate_compose_recipe_security;
+
 fn stop_live_deployment_process(deployment_id: &str) -> Result<bool, CommandError> {
     stop_owned_process(deployment_id, None)
 }
@@ -756,7 +758,7 @@ with ReusableTCPServer(("127.0.0.1", PORT), Handler) as httpd:
     Ok(pid)
 }
 
-fn native_platform() -> String {
+pub(crate) fn native_platform() -> String {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -765,7 +767,7 @@ fn native_platform() -> String {
     format!("{}-{arch}", std::env::consts::OS)
 }
 
-fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
+pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
     vec![
         FadeTemplateCatalogEntry {
             template_id: "tpl_official_wordpress_site".into(),
@@ -794,6 +796,20 @@ fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
             official_maintained: true,
             verifications: vec![],
             summary: "n8n Compose，尚无平台实装证明".into(),
+        },
+        FadeTemplateCatalogEntry {
+            template_id: "tpl_official_wiki_experimental".into(),
+            catalog_scope: "public_official".into(),
+            organization_id: None,
+            resource_kind: "app_template".into(),
+            name: "Official Experimental Wiki (T2 Generic Compose)".into(),
+            version: "0.3.0".into(),
+            license_spdx: "MIT".into(),
+            has_stack_detected: true,
+            has_generated_deploy_config: true,
+            official_maintained: true,
+            verifications: vec![],
+            summary: "通用安全校验 Compose 配方示例（T2：显式确认可尝试安装）".into(),
         },
         FadeTemplateCatalogEntry {
             template_id: "tpl_closed_binary_appliance".into(),
@@ -854,7 +870,308 @@ fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
     ]
 }
 
+/// T06: Fine-grained template source taxonomy (`official_curated` | `official_indexed` | `community` | `this_org`).
+pub(crate) fn compute_template_source_origin(entry: &FadeTemplateCatalogEntry) -> &'static str {
+    match entry.catalog_scope.as_str() {
+        "org_private" => "this_org",
+        "public_official" if entry.official_maintained => "official_curated",
+        "oss_catalog" => "official_indexed",
+        "public" if entry.template_id.starts_with("oss_tpl_") => "official_indexed",
+        "public_community" => "community",
+        _ if entry.official_maintained => "official_curated",
+        _ => "community",
+    }
+}
+
+/// C03: Honest per-app capability metadata for `FadeAppsCenter` (`fade_app_list`).
+pub(crate) fn compute_fade_app_capabilities(
+    app: &FadeApplication,
+    deployments: &[FadeDeployment],
+    projects: &[FadeProjectRecord],
+) -> Value {
+    let app_deps: Vec<&FadeDeployment> = deployments
+        .iter()
+        .filter(|d| d.app_id == app.app_id)
+        .collect();
+    let deployment_count = app_deps.len();
+    let requires_deployment_selection = deployment_count > 1;
+    let mut notes: Vec<String> = Vec::new();
+
+    let can_backup = match app.app_type {
+        wpmmcc_protocol::FadeAppType::Shortcut => {
+            notes.push("快捷方式应用不含受管容器与数据卷，不支持容器备份。".into());
+            false
+        }
+        wpmmcc_protocol::FadeAppType::DataConnection => {
+            notes.push("数据连接应用仅保存受控连接配置，不支持容器数据卷备份。".into());
+            false
+        }
+        wpmmcc_protocol::FadeAppType::ContainerService
+        | wpmmcc_protocol::FadeAppType::ProjectOutput => {
+            if deployment_count == 0 {
+                notes.push("当前应用尚未生成部署实例，无可备份的运行数据。".into());
+                false
+            } else {
+                if requires_deployment_selection {
+                    notes.push(format!(
+                        "当前应用共有 {deployment_count} 个部署实例，备份时必须显式指定 deployment_id。"
+                    ));
+                }
+                true
+            }
+        }
+    };
+
+    let can_open_source_project = app
+        .source_project_id
+        .as_deref()
+        .is_some_and(|pid| projects.iter().any(|p| p.envelope.asset_id == pid));
+
+    let can_derive_project = match app.app_type {
+        wpmmcc_protocol::FadeAppType::Shortcut | wpmmcc_protocol::FadeAppType::DataConnection => {
+            notes.push("快捷方式与数据连接应用不支持派生为开发项目。".into());
+            false
+        }
+        wpmmcc_protocol::FadeAppType::ContainerService
+        | wpmmcc_protocol::FadeAppType::ProjectOutput => {
+            if !app.has_source_code
+                || app
+                    .source_archive_path
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                notes.push("该应用缺少可编辑源码包，不支持从运行态派生开发项目 (Q08)。".into());
+                false
+            } else if !app.license_allows_modification {
+                notes.push(format!(
+                    "当前许可证 `{}` 不允许二次修改或派生开发项目 (Q08)。",
+                    app.license_spdx
+                ));
+                false
+            } else {
+                true
+            }
+        }
+    };
+
+    json!({
+        "can_backup": can_backup,
+        "can_open_source_project": can_open_source_project,
+        "can_derive_project": can_derive_project,
+        "requires_deployment_selection": requires_deployment_selection,
+        "deployment_count": deployment_count,
+        "capability_notes": notes,
+    })
+}
+
+fn license_allows_modification(lic: &str) -> bool {
+    let lower = lic.trim().to_ascii_lowercase();
+    !(lower.is_empty()
+        || lower == "unlicensed"
+        || lower.contains("no-modify")
+        || lower.contains("proprietary"))
+}
+
+fn resolve_project_publish_license(
+    explicit_license: Option<&str>,
+    explicit_license_spdx: Option<&str>,
+    proj_root: &Path,
+    package_root: &Path,
+) -> String {
+    if let Some(lic) = explicit_license
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return lic.to_string();
+    }
+    if let Some(lic) = explicit_license_spdx
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return lic.to_string();
+    }
+    if let Ok(raw) = fs::read_to_string(proj_root.join("wpmmcc.json"))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(lic) = val
+            .get("license")
+            .or_else(|| val.get("license_spdx"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return lic.to_string();
+    }
+    if let Some(detected) =
+        wpmmcc_pm_engine::github_scan::detect_repo_license(proj_root, package_root)
+    {
+        return detected;
+    }
+    "UNLICENSED".to_string()
+}
+
+fn should_skip_release_entry_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".wpmmcc-dev" | ".DS_Store"
+    )
+}
+
+fn build_deterministic_release_tar_gz(package_root: &Path) -> Result<(Vec<u8>, String), CommandError> {
+    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
+    let walker = walkdir::WalkDir::new(package_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !should_skip_release_entry_name(&name)
+        });
+
+    for entry_res in walker {
+        let entry = entry_res.map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("扫描项目发布目录失败: {e}"),
+                "",
+            )
+        })?;
+        if entry.depth() == 0 || entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(package_root).map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("计算项目相对路径失败: {e}"),
+                "",
+            )
+        })?;
+        let rel_posix = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_posix.is_empty() {
+            continue;
+        }
+        #[cfg(unix)]
+        let is_exec = {
+            use std::os::unix::fs::PermissionsExt;
+            entry
+                .metadata()
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        #[cfg(not(unix))]
+        let is_exec = false;
+        files.push((rel_posix, entry.path().to_path_buf(), is_exec));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut tree_hasher = Sha256::new();
+    let gz = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::default());
+    let mut tar_builder = tar::Builder::new(gz);
+    tar_builder.mode(tar::HeaderMode::Deterministic);
+
+    for (rel_posix, abs_path, is_exec) in &files {
+        let bytes = fs::read(abs_path).map_err(|e| {
+            fade_err(
+                ErrorCode::InternalError,
+                format!("读取项目发布文件 `{rel_posix}` 失败: {e}"),
+                "",
+            )
+        })?;
+        tree_hasher.update((rel_posix.len() as u64).to_be_bytes());
+        tree_hasher.update(rel_posix.as_bytes());
+        tree_hasher.update((bytes.len() as u64).to_be_bytes());
+        tree_hasher.update(&bytes);
+
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(if *is_exec { 0o755 } else { 0o644 });
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, rel_posix, &bytes[..])
+            .map_err(|e| {
+                fade_err(
+                    ErrorCode::InternalError,
+                    format!("写入发布归档条目 `{rel_posix}` 失败: {e}"),
+                    "",
+                )
+            })?;
+    }
+
+    let gz_encoder = tar_builder.into_inner().map_err(|e| {
+        fade_err(
+            ErrorCode::InternalError,
+            format!("完成 tar 归档失败: {e}"),
+            "",
+        )
+    })?;
+    let tar_gz_bytes = gz_encoder.finish().map_err(|e| {
+        fade_err(
+            ErrorCode::InternalError,
+            format!("完成 gzip 压缩失败: {e}"),
+            "",
+        )
+    })?;
+    let tree_sha = format!("{:x}", tree_hasher.finalize());
+    Ok((tar_gz_bytes, tree_sha))
+}
+
 impl CommandBus {
+    pub(crate) fn compute_template_installability(
+        &self,
+        entry: &FadeTemplateCatalogEntry,
+        tier: wpmmcc_protocol::TemplateMaturityTier,
+    ) -> (bool, Option<String>, Option<String>) {
+        match tier {
+            wpmmcc_protocol::TemplateMaturityTier::T0 => (
+                false,
+                None,
+                Some("该模板为 T0 仅资料索引，尚无技术栈与部署配置，仅支持查看分析。".into()),
+            ),
+            wpmmcc_protocol::TemplateMaturityTier::T1 => (
+                false,
+                Some("dev_import".into()),
+                Some("该模板为 T1 开发起点模板，仅支持导入开发项目，不可一键直装为应用。".into()),
+            ),
+            _ if entry.resource_kind == "dev_template" => (
+                false,
+                Some("dev_import".into()),
+                Some("开发模板仅支持导入为开发项目，不可一键直装。".into()),
+            ),
+            _ if entry.template_id == "tpl_closed_binary_appliance" => (
+                false,
+                None,
+                Some("闭源二进制示例缺少受校验的 Compose 执行器。".into()),
+            ),
+            _ => {
+                if let Some(recipe) = self.resolve_template_compose_recipe(&entry.template_id) {
+                    (true, Some(recipe.executor_kind.to_string()), None)
+                } else {
+                    (
+                        false,
+                        None,
+                        Some("该模板尚未提供通过安全校验的 Compose 执行配方。".into()),
+                    )
+                }
+            }
+        }
+    }
     pub fn is_fade_command(req: &CommandRequest) -> bool {
         matches!(
             req,
@@ -1073,6 +1390,10 @@ impl CommandBus {
             format!("app-{safe_name}-{}", dep.host_port)
         };
 
+        let resolved_recipe = app
+            .source_template_id
+            .as_deref()
+            .and_then(|tid| self.resolve_template_compose_recipe(tid));
         let rec = wpmmcc_protocol::ManagedContainerRecord {
             container_id: cid.clone(),
             name: ctr_name,
@@ -1088,10 +1409,12 @@ impl CommandBus {
                 None
             },
             base_preset: "app-runtime".into(),
-            image: match app.source_template_id.as_deref() {
-                Some("tpl_official_wordpress_site") if matches!(dep.driver_kind.as_str(), "docker_compose" | "remote_ssh_compose") => "docker.io/library/wordpress:php8.3-apache".into(),
-                Some("tpl_official_n8n_workflows") if matches!(dep.driver_kind.as_str(), "docker_compose" | "remote_ssh_compose") => "docker.io/n8nio/n8n:1.72.1".into(),
-                _ => format!("wpmmcc-app/{}:{release_ver}", app.app_id),
+            image: if matches!(dep.driver_kind.as_str(), "docker_compose" | "remote_ssh_compose")
+                && let Some(ref r) = resolved_recipe
+            {
+                r.image.clone()
+            } else {
+                format!("wpmmcc-app/{}:{release_ver}", app.app_id)
             },
             binding_kind: "app_deployment".into(),
             git_url: None,
@@ -1102,7 +1425,7 @@ impl CommandBus {
             env_stage: Some("prod".into()),
             host_port: dep.host_port,
             container_port: if matches!(dep.driver_kind.as_str(), "docker_compose" | "remote_ssh_compose") {
-                if app.source_template_id.as_deref() == Some("tpl_official_n8n_workflows") { 5678 } else { 80 }
+                resolved_recipe.as_ref().map(|r| r.container_port).unwrap_or(80)
             } else { dep.host_port },
             status,
             runtime_driver: driver_desc,
@@ -2337,12 +2660,18 @@ impl CommandBus {
                         ));
                     }
                 }
+                let mut app_capabilities = serde_json::Map::new();
+                for app in &part.applications {
+                    let cap = compute_fade_app_capabilities(app, &part.deployments, &part.projects);
+                    app_capabilities.insert(app.app_id.clone(), cap);
+                }
                 let targets = self.app_target_choices(&reg, &ws_id, caller);
                 Ok(json!({
                     "workspace_id": ws_id,
                     "remote_targets_available": targets.is_ok(),
                     "remote_targets": targets.unwrap_or_default(),
                     "applications": part.applications,
+                    "app_capabilities": Value::Object(app_capabilities),
                     "releases": part.releases,
                     "deployments": part.deployments,
                     "projects": part.projects,
@@ -2877,12 +3206,29 @@ impl CommandBus {
             CommandRequest::FadeProjectPublishRelease {
                 workspace_id,
                 project_id,
+                app_id: req_app_id,
                 app_name,
                 version,
                 default_port,
                 license_spdx,
+                license,
+                build_target,
                 notes,
             } => {
+                let clean_ver = version.trim();
+                if clean_ver.is_empty()
+                    || clean_ver.contains('/')
+                    || clean_ver.contains('\\')
+                    || clean_ver.contains("..")
+                    || clean_ver.chars().any(char::is_control)
+                {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        format!("非法的发布版本号 `{version}`"),
+                        "请提供不含路径分隔符的有效版本号（如 1.0.0）。",
+                    ));
+                }
+
                 let mut part = self.load_workspace_partition(&workspace_id)?;
                 self.require_project_claim(&reg, &workspace_id, project_id.trim())?;
                 let proj_env = part
@@ -2911,8 +3257,154 @@ impl CommandBus {
                         )
                     })?;
 
+                let proj_root = PathBuf::from(&proj_rec.project_dir);
+                if !proj_root.is_dir() {
+                    return Err(fade_err(
+                        ErrorCode::ProjectNotFound,
+                        format!("项目源码目录不存在或不可读取: {}", proj_rec.project_dir),
+                        "请确认项目本地目录存在后再执行发布打包。",
+                    ));
+                }
+
+                // Resolve optional relative build_target strictly inside proj_root
+                let clean_target = build_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.replace('\\', "/"));
+                let package_root = if let Some(ref bt) = clean_target {
+                    if bt.starts_with('/')
+                        || bt.contains(':')
+                        || Path::new(bt)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(fade_err(
+                            ErrorCode::GuardrailPathOutOfSandbox,
+                            format!("build_target `{bt}` 必须位于项目目录内部"),
+                            "",
+                        ));
+                    }
+                    let joined = proj_root.join(bt);
+                    let canon_root = fs::canonicalize(&proj_root).map_err(|e| {
+                        fade_err(ErrorCode::InternalError, format!("解析项目路径失败: {e}"), "")
+                    })?;
+                    let canon_target = fs::canonicalize(&joined).map_err(|_| {
+                        fade_err(
+                            ErrorCode::InvalidParams,
+                            format!("build_target `{bt}` 不存在"),
+                            "",
+                        )
+                    })?;
+                    if !canon_target.starts_with(&canon_root) || !canon_target.is_dir() {
+                        return Err(fade_err(
+                            ErrorCode::GuardrailPathOutOfSandbox,
+                            format!("build_target `{bt}` 越出项目目录边界或不是目录"),
+                            "",
+                        ));
+                    }
+                    canon_target
+                } else {
+                    proj_root.clone()
+                };
+
+                // C02: Resolve real license from explicit param or project manifests (`wpmmcc.json`, `package.json`, `Cargo.toml`, `LICENSE`).
+                // Never silently stamp "Apache-2.0"! Only fall back to "UNLICENSED".
+                let lic = resolve_project_publish_license(
+                    license.as_deref(),
+                    license_spdx.as_deref(),
+                    &proj_root,
+                    &package_root,
+                );
+
+                // C02: Select explicit target app (`app_id` or `app_name`), supporting multi-app projects without overwriting first app.
+                let req_app_id_clean = req_app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let req_app_name_clean = app_name.trim();
+
+                let existing_app_idx = if let Some(aid) = req_app_id_clean {
+                    let idx = part
+                        .applications
+                        .iter()
+                        .position(|a| a.app_id == aid)
+                        .ok_or_else(|| {
+                            fade_err(
+                                ErrorCode::InvalidParams,
+                                format!("指定的应用 `{aid}` 不存在于当前工作空间"),
+                                "请选择已有应用 ID，或留空 app_id 并提供 app_name 以新建应用。",
+                            )
+                        })?;
+                    if let Some(spid) = part.applications[idx].source_project_id.as_deref()
+                        && spid != project_id.trim()
+                    {
+                        return Err(fade_err(
+                            ErrorCode::AuthScopeViolation,
+                            format!("应用 `{aid}` 已绑定至其他项目 `{spid}`，禁止跨项目覆盖发布"),
+                            "",
+                        ));
+                    }
+                    Some(idx)
+                } else if !req_app_name_clean.is_empty() {
+                    part.applications.iter().position(|a| {
+                        a.source_project_id.as_deref() == Some(project_id.trim())
+                            && a.name.eq_ignore_ascii_case(req_app_name_clean)
+                    })
+                } else {
+                    let linked: Vec<usize> = part
+                        .applications
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| a.source_project_id.as_deref() == Some(project_id.trim()))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if linked.len() > 1 {
+                        return Err(fade_err(
+                            ErrorCode::InvalidParams,
+                            "该项目已产出多个应用，请显式传入 app_id 或 app_name 指定发布目标",
+                            "",
+                        ));
+                    }
+                    linked.first().copied()
+                };
+
+                let effective_app_name = if !req_app_name_clean.is_empty() {
+                    req_app_name_clean.to_string()
+                } else if let Some(idx) = existing_app_idx {
+                    part.applications[idx].name.clone()
+                } else {
+                    proj_rec.envelope.display_name.clone()
+                };
+
+                // Reject duplicate `(app_id, version)` BEFORE creating/writing artifact!
+                if let Some(idx) = existing_app_idx {
+                    let aid = &part.applications[idx].app_id;
+                    if part
+                        .releases
+                        .iter()
+                        .any(|r| r.app_id == *aid && r.version.trim() == clean_ver)
+                    {
+                        return Err(fade_err(
+                            ErrorCode::VersionConflict,
+                            format!(
+                                "VERSION_EXISTS: 应用 `{aid}` 已存在版本 `{clean_ver}`，不可变发布制品禁止覆盖"
+                            ),
+                            "请使用新的版本号重新发布。",
+                        ));
+                    }
+                }
+
+                // Package real project files into deterministic immutable `.tar.gz` and compute byte SHA-256!
+                let (tar_gz_bytes, content_tree_sha) =
+                    build_deterministic_release_tar_gz(&package_root)?;
+                let artifact_sha256 = sha256_bytes(&tar_gz_bytes);
+                let artifact_size_bytes = tar_gz_bytes.len() as u64;
+                let source_commit_sha =
+                    wpmmcc_pm_engine::github_scan::resolve_git_head_sha(&proj_root)
+                        .unwrap_or_else(|| format!("tree:{content_tree_sha}"));
+
                 let now = Utc::now().to_rfc3339();
-                let lic = license_spdx.unwrap_or_else(|| "Apache-2.0".into());
                 let owner_id = ws
                     .organization_id
                     .clone()
@@ -2923,40 +3415,51 @@ impl CommandBus {
                     .unwrap_or_else(|| "local_personal".into());
                 let export_ok = proj_rec.envelope.export_allowed;
 
-                // Reuse existing linked application or create one (`Release != Deployed`, `README.md` §3)
-                let app_idx = part
-                    .applications
-                    .iter()
-                    .position(|a| a.source_project_id.as_deref() == Some(project_id.trim()));
-                let app_id = if let Some(idx) = app_idx {
+                let app_id = if let Some(idx) = existing_app_idx {
                     part.applications[idx].app_id.clone()
                 } else {
-                    let aid = format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]);
-                    let src_bundle = self
-                        .fade_workspace_dir(&ws.workspace_id)
-                        .join("apps")
-                        .join(&aid)
-                        .join("project_source_ref.json");
-                    if let Some(p) = src_bundle.parent() {
-                        let _ = fs::create_dir_all(p);
-                    }
-                    atomic_write_json(
-                        &src_bundle,
-                        &json!({
-                            "project_id": project_id.trim(),
-                            "project_dir": proj_rec.project_dir,
-                            "version": version.trim(),
-                        }),
+                    format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10])
+                };
+
+                // Write immutable artifact atomically under `<workspace_data>/release-artifacts/<app_id>/<version>/<sha256>.tar.gz`
+                let artifact_dir = self
+                    .fade_workspace_dir(&ws.workspace_id)
+                    .join("release-artifacts")
+                    .join(&app_id)
+                    .join(clean_ver);
+                fs::create_dir_all(&artifact_dir).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("创建发布制品目录失败: {e}"),
+                        "",
                     )
-                    .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                })?;
+                let artifact_path = artifact_dir.join(format!("{artifact_sha256}.tar.gz"));
+                atomic_write_bytes(&artifact_path, &tar_gz_bytes).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("写入不可变发布制品失败: {e}"),
+                        "",
+                    )
+                })?;
+                let artifact_path_str = artifact_path.to_string_lossy().to_string();
+
+                if let Some(idx) = existing_app_idx {
+                    part.applications[idx].source_archive_path = Some(artifact_path_str.clone());
+                    part.applications[idx].has_source_code = true;
+                    part.applications[idx].license_spdx = lic.clone();
+                    part.applications[idx].license_allows_modification =
+                        license_allows_modification(&lic);
+                    part.applications[idx].envelope.updated_at = now.clone();
+                } else {
                     part.applications.push(FadeApplication {
                         envelope: FadeAssetEnvelope {
                             workspace_id: ws.workspace_id.clone(),
                             workspace_type: ws.workspace_type,
                             organization_id: ws.organization_id.clone(),
                             asset_type: FadeAssetType::Application,
-                            asset_id: aid.clone(),
-                            display_name: app_name.trim().to_string(),
+                            asset_id: app_id.clone(),
+                            display_name: effective_app_name.clone(),
                             owner_id: owner_id.clone(),
                             created_by: created_by.clone(),
                             policy_version: ws.policy_version,
@@ -2966,24 +3469,23 @@ impl CommandBus {
                             created_at: now.clone(),
                             updated_at: now.clone(),
                         },
-                        app_id: aid.clone(),
-                        name: app_name.trim().to_string(),
+                        app_id: app_id.clone(),
+                        name: effective_app_name.clone(),
                         app_type: wpmmcc_protocol::FadeAppType::ProjectOutput,
                         origin_kind: "project_release".into(),
                         source_template_id: None,
                         source_project_id: Some(project_id.trim().to_string()),
-                        source_archive_path: Some(src_bundle.to_string_lossy().to_string()),
+                        source_archive_path: Some(artifact_path_str.clone()),
                         has_source_code: true,
                         license_spdx: lic.clone(),
-                        license_allows_modification: !lic.contains("No-Modify"),
+                        license_allows_modification: license_allows_modification(&lic),
                         active_release_id: None,
                         shortcut_spec: None,
                         data_connection_spec: None,
                         workflow_node_capable: true,
                         workflow_node_descriptor: None,
                     });
-                    aid
-                };
+                }
 
                 let rel_id = format!("frel_{}", &Uuid::new_v4().simple().to_string()[..10]);
                 let rel = FadeRelease {
@@ -2993,7 +3495,7 @@ impl CommandBus {
                         organization_id: ws.organization_id.clone(),
                         asset_type: FadeAssetType::Release,
                         asset_id: rel_id.clone(),
-                        display_name: format!("{} v{}", app_name.trim(), version.trim()),
+                        display_name: format!("{} v{}", effective_app_name, clean_ver),
                         owner_id,
                         created_by,
                         policy_version: ws.policy_version,
@@ -3005,13 +3507,11 @@ impl CommandBus {
                     },
                     release_id: rel_id.clone(),
                     app_id: app_id.clone(),
-                    version: version.trim().to_string(),
-                    artifact_sha256: sha256_bytes(
-                        format!("{project_id}:{version}:{}", proj_rec.project_dir).as_bytes(),
-                    ),
+                    version: clean_ver.to_string(),
+                    artifact_sha256: artifact_sha256.clone(),
                     source_project_id: Some(project_id.trim().to_string()),
-                    source_checkpoint_id: Some(format!("chk_{rel_id}")),
-                    entrypoint_spec: "project_source".into(),
+                    source_checkpoint_id: Some(source_commit_sha.clone()),
+                    entrypoint_spec: clean_target.unwrap_or_else(|| "project_source".into()),
                     default_port,
                     notes: notes.unwrap_or_else(|| "Release built from project".into()),
                 };
@@ -3021,6 +3521,12 @@ impl CommandBus {
                 Ok(json!({
                     "application_id": app_id,
                     "release": rel,
+                    "license": lic,
+                    "artifact_path": artifact_path_str,
+                    "artifact_sha256": artifact_sha256,
+                    "artifact_size_bytes": artifact_size_bytes,
+                    "source_commit_sha": source_commit_sha,
+                    "artifact_verified": true,
                     "deployed": false,
                 }))
             }
@@ -3145,6 +3651,19 @@ impl CommandBus {
                     .await;
                 }
                 let app = app_opt.ok_or_else(|| fade_err(ErrorCode::InvalidParams, "应用不存在", ""))?;
+                if action_trimmed == "backup"
+                    && matches!(
+                        app.app_type,
+                        wpmmcc_protocol::FadeAppType::Shortcut
+                            | wpmmcc_protocol::FadeAppType::DataConnection
+                    )
+                {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        "快捷方式或数据连接应用不含受管容器/数据卷，不支持容器备份",
+                        "",
+                    ));
+                }
                 if !fixture && matches!(action_trimmed, "backup" | "start" | "stop" | "uninstall" | "probe_health") {
                     for dep in part.deployments.iter().filter(|dep| dep.app_id == app.app_id && dep.target_host_id != "local") {
                         if action_trimmed != "probe_health" && target_host_id.as_deref() != Some(dep.target_host_id.as_str()) {
@@ -3471,6 +3990,23 @@ impl CommandBus {
                     }
 
                     "backup" => {
+                        let matching_deps = part
+                            .deployments
+                            .iter()
+                            .filter(|d| {
+                                d.app_id == app.app_id
+                                    && deployment_id
+                                        .as_deref()
+                                        .is_none_or(|id| id == d.deployment_id)
+                            })
+                            .count();
+                        if matching_deps > 1 {
+                            return Err(fade_err(
+                                ErrorCode::InvalidParams,
+                                "多实例应用备份必须显式指定唯一的 deployment_id",
+                                "",
+                            ));
+                        }
                         // `Q05`: Backup stays strictly inside the managed workspace directory (never an unguarded export bypass!)
                         let bid = format!("fbak_{}", &Uuid::new_v4().simple().to_string()[..10]);
                         let rel_id = app.active_release_id.clone().unwrap_or_default();
@@ -3803,54 +4339,105 @@ impl CommandBus {
 
                 // Load org private templates ONLY if `ws` is an Organization workspace and caller has permission (`Q07`, `F05-01`)
                 let mut org_templates_raw: Vec<Value> = Vec::new();
-                if ws.workspace_type == FadeWorkspaceType::Organization
-                    && let (Some(url), Some(tok)) = (
+                let mut org_catalog_unavailable = false;
+                let mut org_catalog_error: Option<String> = None;
+                if ws.workspace_type == FadeWorkspaceType::Organization {
+                    match (
                         ws.org_server_url.as_ref(),
                         reg.org_tokens.get(&ws.workspace_id),
-                    )
-                    && let Ok(resp) = reqwest::Client::new()
-                        .get(format!("{}/v1/org/templates", url.trim_end_matches('/')))
-                        .bearer_auth(tok)
-                        .send()
-                        .await
-                    && resp.status().is_success()
-                    && let Ok(val) = resp.json::<Value>().await
-                    && let Some(arr) = val["templates"].as_array()
-                {
-                    for item in arr {
-                        let mut tagged = item.clone();
-                        if let Some(obj) = tagged.as_object_mut() {
-                            obj.insert(
-                                "source_scope".into(),
-                                serde_json::to_value(FadeTemplateSourceScope::ThisOrg)
-                                    .unwrap_or_else(|_| json!("this_org")),
-                            );
+                    ) {
+                        (Some(url), Some(tok)) => {
+                            let req_url = format!("{}/v1/org/templates", url.trim_end_matches('/'));
+                            match reqwest::Client::builder()
+                                .timeout(Duration::from_secs(8))
+                                .build()
+                                .unwrap_or_else(|_| reqwest::Client::new())
+                                .get(&req_url)
+                                .bearer_auth(tok)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    match resp.json::<Value>().await {
+                                        Ok(val) => {
+                                            if let Some(arr) = val["templates"].as_array() {
+                                                for item in arr {
+                                                    let mut tagged = item.clone();
+                                                    if let Some(obj) = tagged.as_object_mut() {
+                                                        obj.insert(
+                                                            "source_scope".into(),
+                                                            serde_json::to_value(
+                                                                FadeTemplateSourceScope::ThisOrg,
+                                                            )
+                                                            .unwrap_or_else(|_| json!("this_org")),
+                                                        );
+                                                        obj.insert(
+                                                            "source_origin".into(),
+                                                            json!("this_org"),
+                                                        );
+                                                    }
+                                                    org_templates_raw.push(tagged);
+                                                    entries.push(FadeTemplateCatalogEntry {
+                                                        template_id: item["template_id"]
+                                                            .as_str()
+                                                            .unwrap_or("")
+                                                            .to_string(),
+                                                        catalog_scope: "org_private".into(),
+                                                        organization_id: ws.organization_id.clone(),
+                                                        resource_kind: item["resource_kind"]
+                                                            .as_str()
+                                                            .unwrap_or("app_template")
+                                                            .to_string(),
+                                                        name: item["name"]
+                                                            .as_str()
+                                                            .unwrap_or("")
+                                                            .to_string(),
+                                                        version: item["latest_version"]
+                                                            .as_str()
+                                                            .unwrap_or_default()
+                                                            .to_string(),
+                                                        license_spdx: String::new(),
+                                                        has_stack_detected: false,
+                                                        has_generated_deploy_config: false,
+                                                        official_maintained: false,
+                                                        verifications: vec![],
+                                                        summary: item["summary"]
+                                                            .as_str()
+                                                            .filter(|s| !s.trim().is_empty())
+                                                            .unwrap_or("组织私有受控模板")
+                                                            .to_string(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            org_catalog_unavailable = true;
+                                            org_catalog_error = Some(format!(
+                                                "解析组织私有模板库响应失败: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(resp) => {
+                                    org_catalog_unavailable = true;
+                                    org_catalog_error = Some(format!(
+                                        "组织私有模板库返回异常状态码 HTTP {}",
+                                        resp.status().as_u16()
+                                    ));
+                                }
+                                Err(err) => {
+                                    org_catalog_unavailable = true;
+                                    org_catalog_error = Some(format!(
+                                        "无法连接组织私有模板库: {err}"
+                                    ));
+                                }
+                            }
                         }
-                        org_templates_raw.push(tagged);
-                        entries.push(FadeTemplateCatalogEntry {
-                            template_id: item["template_id"].as_str().unwrap_or("").to_string(),
-                            catalog_scope: "org_private".into(),
-                            organization_id: ws.organization_id.clone(),
-                            resource_kind: item["resource_kind"]
-                                .as_str()
-                                .unwrap_or("app_template")
-                                .to_string(),
-                            name: item["name"].as_str().unwrap_or("").to_string(),
-                            version: item["latest_version"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_string(),
-                            license_spdx: String::new(),
-                            has_stack_detected: false,
-                            has_generated_deploy_config: false,
-                            official_maintained: false,
-                            verifications: vec![],
-                            summary: item["summary"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("组织私有受控模板")
-                                .to_string(),
-                        });
+                        _ => {
+                            org_catalog_unavailable = true;
+                            org_catalog_error =
+                                Some("组织工作空间缺少服务地址或有效登录令牌，私库暂不可用".into());
+                        }
                     }
                 }
 
@@ -3872,11 +4459,20 @@ impl CommandBus {
                     } else {
                         FadeTemplateSourceScope::Official
                     };
+                    let source_origin = compute_template_source_origin(entry);
+                    let (installable, executor_kind, unavailable_reason) =
+                        self.compute_template_installability(entry, eff);
                     return Ok(json!({
                         "template": entry,
                         "source_scope": source_scope,
+                        "source_origin": source_origin,
                         "effective_maturity": eff,
                         "allows_verified_one_click": entry.allows_verified_one_click_install(&entry.version, &plat),
+                        "installable": installable,
+                        "executor_kind": executor_kind,
+                        "unavailable_reason": unavailable_reason,
+                        "org_catalog_unavailable": org_catalog_unavailable,
+                        "org_catalog_error": org_catalog_error,
                     }));
                 }
 
@@ -3896,12 +4492,19 @@ impl CommandBus {
                         } else {
                             FadeTemplateSourceScope::Official
                         };
+                        let source_origin = compute_template_source_origin(&e);
+                        let (installable, executor_kind, unavailable_reason) =
+                            self.compute_template_installability(&e, tier);
                         json!({
                             "entry": e,
                             "source_scope": source_scope,
+                            "source_origin": source_origin,
                             "target_platform": plat,
                             "effective_maturity": tier,
                             "allows_verified_one_click": one_click,
+                            "installable": installable,
+                            "executor_kind": executor_kind,
+                            "unavailable_reason": unavailable_reason,
                         })
                     })
                     .collect();
@@ -3910,6 +4513,8 @@ impl CommandBus {
                     "workspace_id": ws.workspace_id,
                     "templates": enriched,
                     "org_templates": org_templates_raw,
+                    "org_catalog_unavailable": org_catalog_unavailable,
+                    "org_catalog_error": org_catalog_error,
                 }))
             }
 
@@ -5223,10 +5828,13 @@ mod tests {
                 CommandRequest::FadeProjectPublishRelease {
                     workspace_id: "personal".into(),
                     project_id: converted_pid.clone(),
+                    app_id: None,
                     app_name: "My WordPress".into(),
                     version: "2.0.0".into(),
                     default_port: wp_port,
                     license_spdx: Some("GPL-2.0-or-later".into()),
+                    license: None,
+                    build_target: None,
                     notes: Some("Broken v2".into()),
                 },
             )

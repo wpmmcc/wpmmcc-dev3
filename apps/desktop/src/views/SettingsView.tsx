@@ -55,7 +55,15 @@ import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import CliView from "./CliView";
 import MachineView, { type MachineSubTab } from "./MachineView";
 
-export type SettingsTab = "localEnv" | "storageBackup" | "tunnel" | "gitAuth" | "system" | "advancedCli";
+export type SettingsTier = "preferences" | "localBackup" | "advancedDiag";
+export type SettingsTab =
+  | SettingsTier
+  | "localEnv"
+  | "storageBackup"
+  | "tunnel"
+  | "gitAuth"
+  | "system"
+  | "advancedCli";
 
 interface BackupRecordDto {
   backup_id: string;
@@ -243,13 +251,33 @@ export default function SettingsView({
   activeWorkspace: externalWorkspace,
 }: Props) {
   const { locale, setLocale, t } = useI18n();
-  const [internalTab, setInternalTab] = useState<SettingsTab>("localEnv");
+  const [internalTab, setInternalTab] = useState<SettingsTab>("preferences");
   const [internalMachineTab, setInternalMachineTab] = useState<MachineSubTab>("hardware");
   const tab = activeSettingsTab ?? internalTab;
   const setTab = (next: SettingsTab) => {
     setInternalTab(next);
     onSettingsTabChange?.(next);
   };
+  const activeTier: SettingsTier =
+    tab === "preferences" || tab === "system"
+      ? "preferences"
+      : tab === "localBackup" || tab === "localEnv" || tab === "storageBackup"
+        ? "localBackup"
+        : "advancedDiag";
+  const [localBackupSub, setLocalBackupSub] = useState<"vaultBackup" | "localEnv">("vaultBackup");
+  const [advancedSub, setAdvancedSub] = useState<"diag" | "tunnel" | "gitAuth" | "advancedCli">(
+    "diag"
+  );
+  const effectiveLocalBackupSub: "vaultBackup" | "localEnv" =
+    tab === "localEnv" ? "localEnv" : tab === "storageBackup" ? "vaultBackup" : localBackupSub;
+  const effectiveAdvancedSub: "diag" | "tunnel" | "gitAuth" | "advancedCli" =
+    tab === "tunnel"
+      ? "tunnel"
+      : tab === "gitAuth"
+        ? "gitAuth"
+        : tab === "advancedCli"
+          ? "advancedCli"
+          : advancedSub;
   const currentMachineTab = onMachineTabChange ? machineTab : internalMachineTab;
   const handleMachineTab = (next: MachineSubTab) => {
     setInternalMachineTab(next);
@@ -301,6 +329,10 @@ export default function SettingsView({
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
   const [vaultErrorCode, setVaultErrorCode] = useState<string | null>(null);
+  const [pendingVaultOp, setPendingVaultOp] = useState<{
+    label: string;
+    action: () => void | Promise<void>;
+  } | null>(null);
 
   // Phase 2D: Workspace & Remote Hosts context
   const [detectedWorkspace, setDetectedWorkspace] = useState<FadeWorkspaceDto | null>(null);
@@ -360,13 +392,27 @@ export default function SettingsView({
   const onVaultStatusChangedRef = useRef(onVaultStatusChanged);
   onVaultStatusChangedRef.current = onVaultStatusChanged;
 
-  const maybeOpenVaultModal = (code?: string | null) => {
+  const maybeOpenVaultModal = (
+    code?: string | null,
+    resumeContext?: { label: string; action: () => void | Promise<void> }
+  ) => {
     if (code === "VAULT_LOCKED" || code === "KEYRING_UNAVAILABLE") {
       setVaultErrorCode(code);
       setVaultModalMode(code === "KEYRING_UNAVAILABLE" ? "set_password" : "unlock");
+      if (resumeContext) {
+        setPendingVaultOp(resumeContext);
+      }
       setVaultModalOpen(true);
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("wpmmcc:vault-action-required", { detail: { code } }));
+        window.dispatchEvent(
+          new CustomEvent("wpmmcc:vault-action-required", {
+            detail: {
+              code,
+              resumeLabel: resumeContext?.label,
+              resumeAction: resumeContext?.action,
+            },
+          })
+        );
       }
       return true;
     }
@@ -623,7 +669,10 @@ export default function SettingsView({
         },
       });
       if (!res.ok) {
-        maybeOpenVaultModal(res.error?.code);
+        maybeOpenVaultModal(res.error?.code, {
+          label: t("v2OssR2PanelTitle"),
+          action: () => void handleSaveStorageAuth(),
+        });
       }
       setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
       setOssSk("");
@@ -748,7 +797,10 @@ export default function SettingsView({
         },
       });
       if (!res.ok) {
-        maybeOpenVaultModal(res.error?.code);
+        maybeOpenVaultModal(res.error?.code, {
+          label: t("v2GitAuthPanelTitle"),
+          action: () => void handleSaveGitAuth(),
+        });
       }
       setGitToken("");
       setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
@@ -1160,61 +1212,407 @@ export default function SettingsView({
     </Panel>
   );
 
+  const handleResetTips = () => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        const keys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith("wpmmcc.tip.")) {
+            keys.push(k);
+          }
+        }
+        for (const k of keys) {
+          window.localStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setNotice(t("settingsTipsRestoredMsg"));
+  };
+
+  const renderLanguagePanel = () => (
+    <Panel data-testid="settings-preferences-lang-panel">
+      <PanelHeader title={t("shellSettingsLangTitle")} desc={t("shellSettingsLangDesc")} />
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-4">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            variant={locale === "zh" ? "primary" : "secondary"}
+            onClick={() => setLocale("zh")}
+          >
+            {t("shellLangZh")}
+          </Button>
+          <Button
+            size="sm"
+            variant={locale === "en" ? "primary" : "secondary"}
+            onClick={() => setLocale("en")}
+          >
+            {t("shellLangEn")}
+          </Button>
+        </div>
+        <Button size="sm" variant="secondary" onClick={handleResetTips}>
+          <RotateCcw className="h-3.5 w-3.5" />
+          <span>{t("settingsResetTipsBtn")}</span>
+        </Button>
+      </div>
+    </Panel>
+  );
+
+  const renderAutoHandoffPanel = () => (
+    <Panel data-testid="settings-auto-handoff-panel">
+      <PanelHeader
+        title={t("settingsAutoHandoffLabel")}
+        desc={t("settingsAutoHandoffDesc")}
+        action={
+          <Button
+            size="sm"
+            data-testid="settings-auto-handoff-save-btn"
+            disabled={busy}
+            onClick={() => void handleSaveAutoHandoff()}
+          >
+            <Save className="h-3.5 w-3.5" />
+            <span>{t("v2SaveConfigBtn")}</span>
+          </Button>
+        }
+      />
+      <div className="grid gap-3 px-4 py-4 md:grid-cols-2 text-xs">
+        <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2.5">
+          <input
+            data-testid="settings-auto-handoff-checkbox"
+            type="checkbox"
+            checked={autoHandoffDeployFailure}
+            onChange={(e) => setAutoHandoffDeployFailure(e.target.checked)}
+          />
+          <span className="font-medium text-ink-900">{t("settingsAutoHandoffLabel")}</span>
+        </label>
+        <Field label={t("settingsDefaultHandoffAgentLabel")}>
+          <div className="flex items-center gap-2">
+            <Bot className="h-4 w-4 shrink-0 text-ink-500" />
+            <select
+              data-testid="settings-default-handoff-agent-select"
+              value={defaultHandoffAgentId}
+              onChange={(e) => setDefaultHandoffAgentId(e.target.value)}
+              className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+            >
+              {(agentAdapters.length > 0
+                ? agentAdapters
+                : [
+                    { id: "claude", name: "Claude Code" },
+                    { id: "codex", name: "Codex CLI" },
+                    { id: "gemini", name: "Gemini CLI" },
+                    { id: "opencode", name: "OpenCode" },
+                    { id: "factory-droid", name: "Factory Droid" },
+                    { id: "antigravity", name: "Antigravity" },
+                  ]
+              ).map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({a.id})
+                </option>
+              ))}
+            </select>
+          </div>
+        </Field>
+      </div>
+    </Panel>
+  );
+
+  const renderVaultPanel = () => (
+    <Panel data-testid="settings-vault-panel">
+      <PanelHeader
+        title={t("vaultStatusLabel")}
+        desc={t("vaultSetPasswordDesc")}
+        action={
+          <div className="flex flex-wrap gap-2">
+            {effectiveVaultStatus && !effectiveVaultStatus.unlocked && (
+              <Button
+                size="sm"
+                data-testid="settings-vault-unlock-btn"
+                disabled={busy}
+                onClick={() => {
+                  setVaultErrorCode(null);
+                  setPendingVaultOp(null);
+                  setVaultModalMode("unlock");
+                  setVaultModalOpen(true);
+                }}
+              >
+                <Unlock className="h-3.5 w-3.5" />
+                <span>{t("vaultUnlockBtn")}</span>
+              </Button>
+            )}
+            {effectiveVaultStatus?.unlocked &&
+              effectiveVaultStatus.backend === "profile_file_vault" && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="settings-vault-lock-btn"
+                  disabled={busy}
+                  onClick={() => void handleVaultLock()}
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  <span>{t("vaultLockBtn")}</span>
+                </Button>
+              )}
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="settings-vault-set-password-btn"
+              disabled={busy}
+              onClick={() => {
+                setVaultErrorCode(null);
+                setPendingVaultOp(null);
+                setVaultModalMode("set_password");
+                setVaultModalOpen(true);
+              }}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{t("vaultSetPasswordBtn")}</span>
+            </Button>
+          </div>
+        }
+      />
+      <div className="flex flex-wrap items-center gap-3 px-4 py-4 text-xs text-ink-700">
+        <Badge tone={effectiveVaultStatus?.unlocked ? "good" : "warn"}>
+          {effectiveVaultStatus?.unlocked
+            ? t("vaultStatusUnlocked")
+            : t("vaultStatusLocked")}
+        </Badge>
+        <span className="font-mono text-[11px] text-ink-600">
+          {`backend=${effectiveVaultStatus?.backend ?? "os_keyring"} · schema=v${effectiveVaultStatus?.schema_version ?? 1} · idle_lock=${effectiveVaultStatus?.idle_lock_secs ?? 900}s`}
+        </span>
+      </div>
+    </Panel>
+  );
+
+  const renderDiagnosticsAndOwnerPanels = () => (
+    <>
+      <Panel data-testid="settings-diagnostics-panel">
+        <PanelHeader
+          title={t("shellSettingsDataTitle")}
+          desc={t("shellSettingsDataDesc")}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={diagBusy}
+              onClick={onExportDiagnostics}
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{diagBusy ? t("exportingDiagnostics") : t("exportDiagnostics")}</span>
+            </Button>
+          }
+        />
+        <div className="space-y-3 px-4 py-4">
+          <Field label={t("shellSettingsDataDirLabel")}>
+            <div className="rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 font-mono text-xs text-ink-700">
+              {profileInfo?.data_dir ?? "-"}
+            </div>
+          </Field>
+          <Field label={t("shellSettingsRuntimesDirLabel")}>
+            <div className="rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 font-mono text-xs text-ink-700">
+              {profileInfo?.runtimes_dir ?? "-"}
+            </div>
+          </Field>
+          {diagReport && renderDiagSummary && renderDiagSummary(diagReport)}
+        </div>
+      </Panel>
+
+      <Panel data-testid="settings-owner-panel">
+        <PanelHeader
+          title={t("shellSettingsOwnerTitle")}
+          desc={t("shellSettingsOwnerDesc")}
+          action={
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={ownerActionBusy}
+                onClick={() => onRestartOwner(false)}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t("shellSettingsRestartOwnerBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={ownerActionBusy}
+                onClick={() => onRestartOwner(true)}
+              >
+                <span>{t("ownerRestartSafeBtn")}</span>
+              </Button>
+            </div>
+          }
+        />
+        <div className="flex flex-wrap items-center gap-3 px-4 py-4 text-xs text-ink-700">
+          <Badge tone={ownerStatus?.state === "ready" ? "good" : "warn"}>
+            {ownerStatus?.state ?? "unknown"}
+          </Badge>
+          {ownerStatus && (
+            <>
+              <span>
+                {t("ownerSupervisorRestartsMeta", {
+                  count: ownerStatus.recent_restarts,
+                  max: ownerStatus.max_restarts_per_window,
+                })}
+              </span>
+              {ownerStatus.safe_mode && <Badge tone="warn">Safe Mode</Badge>}
+              {ownerStatus.last_error && (
+                <span className="font-mono text-rose-700">{ownerStatus.last_error}</span>
+              )}
+            </>
+          )}
+        </div>
+      </Panel>
+    </>
+  );
+
+  const showLocalEnvContent =
+    (activeTier === "localBackup" && effectiveLocalBackupSub === "localEnv");
+  const showBackupContent =
+    (activeTier === "localBackup" && effectiveLocalBackupSub === "vaultBackup");
+  const showTunnelContent =
+    (activeTier === "advancedDiag" && effectiveAdvancedSub === "tunnel");
+  const showGitContent =
+    (activeTier === "advancedDiag" && effectiveAdvancedSub === "gitAuth");
+  const showAdvancedDiagMain =
+    (activeTier === "advancedDiag" && effectiveAdvancedSub === "diag");
+  const showAdvancedCliContent =
+    (activeTier === "advancedDiag" && effectiveAdvancedSub === "advancedCli");
+
   return (
     <div data-testid="settings-view" className="mx-auto max-w-6xl space-y-4">
       <TipBanner id="settings">{t("tipSettings")}</TipBanner>
 
-      <div className="flex flex-wrap gap-1.5">
+      {/* U13: 3-Tier Top Settings Layering */}
+      <div
+        data-testid="settings-tier-tabs"
+        className="flex flex-wrap items-center gap-2 rounded-xl border border-ink-200 bg-white p-2"
+      >
         <Button
           size="sm"
-          variant={tab === "localEnv" ? "primary" : "secondary"}
-          onClick={() => setTab("localEnv")}
-        >
-          <Cpu className="h-3.5 w-3.5" />
-          <span>{t("v2SettingsTabLocalEnv")}</span>
-        </Button>
-        <Button
-          size="sm"
-          variant={tab === "storageBackup" ? "primary" : "secondary"}
-          onClick={() => setTab("storageBackup")}
-        >
-          <Cloud className="h-3.5 w-3.5" />
-          <span>{t("v2SettingsTabOssR2")}</span>
-        </Button>
-        <Button
-          size="sm"
-          variant={tab === "tunnel" ? "primary" : "secondary"}
-          onClick={() => setTab("tunnel")}
-        >
-          <Globe className="h-3.5 w-3.5" />
-          <span>{t("v2SettingsTabTunnel")}</span>
-        </Button>
-        <Button
-          size="sm"
-          variant={tab === "gitAuth" ? "primary" : "secondary"}
-          onClick={() => setTab("gitAuth")}
-        >
-          <GitBranch className="h-3.5 w-3.5" />
-          <span>{t("v2SettingsTabGit")}</span>
-        </Button>
-        <Button
-          size="sm"
-          variant={tab === "system" ? "primary" : "secondary"}
-          onClick={() => setTab("system")}
+          data-testid="settings-tier-preferences"
+          variant={activeTier === "preferences" ? "primary" : "secondary"}
+          onClick={() => setTab("preferences")}
         >
           <Settings className="h-3.5 w-3.5" />
-          <span>{t("v2SettingsTabSystem")}</span>
+          <span>{t("settingsTierPreferences")}</span>
         </Button>
         <Button
           size="sm"
-          data-testid="settings-tab-advanced-cli"
-          variant={tab === "advancedCli" ? "primary" : "secondary"}
-          onClick={() => setTab("advancedCli")}
+          data-testid="settings-tier-local-backup"
+          variant={activeTier === "localBackup" ? "primary" : "secondary"}
+          onClick={() => {
+            setLocalBackupSub("vaultBackup");
+            setTab("localBackup");
+          }}
         >
-          <Terminal className="h-3.5 w-3.5" />
-          <span>{t("fadeSettingsAdvancedToolsTab")}</span>
+          <HardDrive className="h-3.5 w-3.5" />
+          <span>{t("settingsTierLocalBackup")}</span>
+        </Button>
+        <Button
+          size="sm"
+          data-testid="settings-tier-advanced-diag"
+          variant={activeTier === "advancedDiag" ? "primary" : "secondary"}
+          onClick={() => {
+            setAdvancedSub("diag");
+            setTab("advancedDiag");
+          }}
+        >
+          <Activity className="h-3.5 w-3.5" />
+          <span>{t("settingsTierAdvancedDiag")}</span>
         </Button>
       </div>
+
+      {/* Tier 2 Sub-Navigation */}
+      {activeTier === "localBackup" && (
+        <div
+          data-testid="settings-tier-local-subtabs"
+          className="flex flex-wrap gap-1.5"
+        >
+          <Button
+            size="sm"
+            data-testid="settings-subtab-vault-backup"
+            variant={effectiveLocalBackupSub === "vaultBackup" ? "primary" : "secondary"}
+            onClick={() => {
+              setLocalBackupSub("vaultBackup");
+              setTab("localBackup");
+            }}
+          >
+            <Cloud className="h-3.5 w-3.5" />
+            <span>{t("settingsTierSubVaultBackup")}</span>
+          </Button>
+          <Button
+            size="sm"
+            data-testid="settings-subtab-local-env"
+            variant={effectiveLocalBackupSub === "localEnv" ? "primary" : "secondary"}
+            onClick={() => {
+              setLocalBackupSub("localEnv");
+              setTab("localEnv");
+            }}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            <span>{t("settingsTierSubLocalEnv")}</span>
+          </Button>
+        </div>
+      )}
+
+      {/* Tier 3 Sub-Navigation */}
+      {activeTier === "advancedDiag" && (
+        <div
+          data-testid="settings-tier-advanced-subtabs"
+          className="flex flex-wrap gap-1.5"
+        >
+          <Button
+            size="sm"
+            data-testid="settings-subtab-diagnostics"
+            variant={effectiveAdvancedSub === "diag" ? "primary" : "secondary"}
+            onClick={() => {
+              setAdvancedSub("diag");
+              setTab("advancedDiag");
+            }}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>{t("settingsTierSubDiagnostics")}</span>
+          </Button>
+          <Button
+            size="sm"
+            data-testid="settings-subtab-tunnel"
+            variant={effectiveAdvancedSub === "tunnel" ? "primary" : "secondary"}
+            onClick={() => {
+              setAdvancedSub("tunnel");
+              setTab("tunnel");
+            }}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            <span>{t("settingsTierSubTunnel")}</span>
+          </Button>
+          <Button
+            size="sm"
+            data-testid="settings-subtab-git"
+            variant={effectiveAdvancedSub === "gitAuth" ? "primary" : "secondary"}
+            onClick={() => {
+              setAdvancedSub("gitAuth");
+              setTab("gitAuth");
+            }}
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            <span>{t("settingsTierSubGit")}</span>
+          </Button>
+          <Button
+            size="sm"
+            data-testid="settings-tab-advanced-cli"
+            variant={effectiveAdvancedSub === "advancedCli" ? "primary" : "secondary"}
+            onClick={() => {
+              setAdvancedSub("advancedCli");
+              setTab("advancedCli");
+            }}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            <span>{t("fadeSettingsAdvancedToolsTab")}</span>
+          </Button>
+        </div>
+      )}
 
       {notice && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
@@ -1222,8 +1620,34 @@ export default function SettingsView({
         </div>
       )}
 
-      {/* Tab 1: Local Host Environment & Runtimes (Moved into Settings!) */}
-      {tab === "localEnv" && (
+      {/* Tier 1: Preferences (Language, Tips, Auto-Handoff; ZERO Simulation Mode) */}
+      {tab === "preferences" && (
+        <>
+          {renderLanguagePanel()}
+          {renderAutoHandoffPanel()}
+        </>
+      )}
+
+      {/* Legacy `system` view (Preserves Phase 2A tests; ZERO Simulation Mode) */}
+      {tab === "system" && (
+        <>
+          {renderLanguagePanel()}
+          <WorkspaceSafetyTab
+            sections={["updater"]}
+            projectDir=""
+            refreshToken={refreshToken}
+            profileInfo={profileInfo}
+            onSelectProjectDir={onSelectProjectDir}
+            onProjectsChanged={onProjectsChanged}
+          />
+          {renderVaultPanel()}
+          {renderAutoHandoffPanel()}
+          {renderDiagnosticsAndOwnerPanels()}
+        </>
+      )}
+
+      {/* Tier 2 Sub: Local Host Environment & Runtimes */}
+      {showLocalEnvContent && (
         <div className="space-y-3">
           <div className="flex flex-wrap gap-1.5 rounded-xl border border-ink-200 bg-white p-2">
             {(
@@ -1270,10 +1694,19 @@ export default function SettingsView({
         </div>
       )}
 
-      {/* Tab 2: Major OSS & Cloudflare R2 Auth + Project & Application Backup */}
-      {tab === "storageBackup" && (
+      {/* Tier 2 Sub: Vault, Encrypted Backup Plans, OSS/R2, & Updater (NO repeated Simulation Mode!) */}
+      {showBackupContent && (
         <>
-          {renderMockSuiteBar()}
+          {renderVaultPanel()}
+
+          <WorkspaceSafetyTab
+            sections={["updater"]}
+            projectDir=""
+            refreshToken={refreshToken}
+            profileInfo={profileInfo}
+            onSelectProjectDir={onSelectProjectDir}
+            onProjectsChanged={onProjectsChanged}
+          />
 
           <Panel data-testid="settings-backup-plans-panel">
             <PanelHeader
@@ -1385,7 +1818,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Scope">
+              <Field label={t("settingsBackupScopeLabel")}>
                 <select
                   data-testid="backup-plan-scope-select"
                   value={planScope}
@@ -1399,7 +1832,7 @@ export default function SettingsView({
                   <option value="workspace">workspace</option>
                 </select>
               </Field>
-              <Field label="Access Key ID / Username">
+              <Field label={t("settingsBackupAkLabel")}>
                 <input
                   type="text"
                   data-testid="backup-plan-ak-input"
@@ -1408,7 +1841,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Secret Access Key / Password">
+              <Field label={t("settingsBackupSkLabel")}>
                 <input
                   type="password"
                   data-testid="backup-plan-sk-input"
@@ -1669,13 +2102,24 @@ export default function SettingsView({
               ))}
             </div>
           </Panel>
+
+          {tab === "storageBackup" && (
+            <details
+              data-testid="settings-sim-mode-legacy-bridge"
+              className="rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-xs text-ink-600"
+            >
+              <summary className="cursor-pointer font-medium select-none">
+                {t("settingsSimModeLegacyCollapseLabel")}
+              </summary>
+              <div className="mt-3">{renderMockSuiteBar()}</div>
+            </details>
+          )}
         </>
       )}
 
-      {/* Tab 3: Cloudflare Tunnel External Domain Proxy for Project Environments */}
-      {tab === "tunnel" && (
+      {/* Tier 3 Sub: Tunnel & Loopback Caddy (NO repeated Simulation Mode!) */}
+      {showTunnelContent && (
         <>
-          {renderMockSuiteBar()}
           <Panel data-testid="settings-tunnel-2d-panel">
             <PanelHeader
               title={t("tunnelTitle")}
@@ -1898,10 +2342,9 @@ export default function SettingsView({
         </>
       )}
 
-      {/* Tab 4: Git Hosting Platform Authorization */}
-      {tab === "gitAuth" && (
+      {/* Tier 3 Sub: Git Hosting Auth & Self-Hosted Org Gitea (NO repeated Simulation Mode!) */}
+      {showGitContent && (
         <>
-          {renderMockSuiteBar()}
           <Panel>
             <PanelHeader
               title={t("gitPersonalBindTitle")}
@@ -1933,7 +2376,7 @@ export default function SettingsView({
                   <option value="gitea">{t("gitPlatformGitea")}</option>
                 </select>
               </Field>
-              <Field label="API / Server URL">
+              <Field label={t("settingsGitApiUrlLabel")}>
                 <input
                   type="text"
                   value={gitBaseUrl}
@@ -1941,7 +2384,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Username">
+              <Field label={t("settingsGitUsernameLabel")}>
                 <input
                   type="text"
                   value={gitUsername}
@@ -1949,7 +2392,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
                 />
               </Field>
-              <Field label="Personal Access Token">
+              <Field label={t("settingsGitTokenLabel")}>
                 <input
                   type="password"
                   value={gitToken}
@@ -1959,6 +2402,14 @@ export default function SettingsView({
               </Field>
             </div>
           </Panel>
+
+          <div
+            data-testid="settings-git-project-code-notice"
+            className="rounded-xl border border-sky-200 bg-sky-50/80 px-4 py-3 text-xs text-sky-950"
+          >
+            <div className="font-semibold">{t("settingsGitMoveNoticeTitle")}</div>
+            <p className="mt-1 text-[11px] text-sky-900">{t("settingsGitMoveNoticeDesc")}</p>
+          </div>
 
           <Panel data-testid="settings-git-ops-panel">
             <PanelHeader
@@ -2029,7 +2480,7 @@ export default function SettingsView({
                   <option value="org_gitea">{t("gitPlatformOrgGitea")}</option>
                 </select>
               </Field>
-              <Field label="Repo ID / Slug">
+              <Field label={t("settingsGitRepoIdLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-repo-id-input"
@@ -2039,7 +2490,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Repo URL">
+              <Field label={t("settingsGitRepoUrlLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-repo-url-input"
@@ -2049,7 +2500,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Local Directory">
+              <Field label={t("settingsGitLocalDirLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-local-dir-input"
@@ -2058,7 +2509,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Source Branch">
+              <Field label={t("settingsGitSourceBranchLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-branch-input"
@@ -2067,7 +2518,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Target Branch">
+              <Field label={t("settingsGitTargetBranchLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-target-branch-input"
@@ -2076,7 +2527,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="PR / MR ID">
+              <Field label={t("settingsGitPrIdLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-pr-id-input"
@@ -2086,7 +2537,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="PR / MR Title">
+              <Field label={t("settingsGitPrTitleLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-pr-title-input"
@@ -2095,7 +2546,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
                 />
               </Field>
-              <Field label="PR / MR Description">
+              <Field label={t("settingsGitPrDescLabel")}>
                 <input
                   type="text"
                   data-testid="git-op-pr-desc-input"
@@ -2147,7 +2598,7 @@ export default function SettingsView({
                   ))}
                 </select>
               </Field>
-              <Field label="Container Name">
+              <Field label={t("settingsGiteaContainerNameLabel")}>
                 <input
                   type="text"
                   data-testid="gitea-container-name-input"
@@ -2156,7 +2607,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Image (Pinned MIT)">
+              <Field label={t("settingsGiteaImageLabel")}>
                 <input
                   type="text"
                   readOnly
@@ -2164,7 +2615,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 bg-ink-50 px-3 py-1.5 font-mono text-xs text-ink-600"
                 />
               </Field>
-              <Field label="HTTP Port">
+              <Field label={t("settingsGiteaHttpPortLabel")}>
                 <input
                   type="number"
                   value={giteaHttpPort}
@@ -2172,7 +2623,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="SSH Port">
+              <Field label={t("settingsGiteaSshPortLabel")}>
                 <input
                   type="number"
                   value={giteaSshPort}
@@ -2180,7 +2631,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Root URL">
+              <Field label={t("settingsGiteaRootUrlLabel")}>
                 <input
                   type="text"
                   value={giteaRootUrl}
@@ -2188,7 +2639,7 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-              <Field label="Admin Username">
+              <Field label={t("settingsGiteaAdminUserLabel")}>
                 <input
                   type="text"
                   value={giteaAdminUser}
@@ -2201,246 +2652,35 @@ export default function SettingsView({
         </>
       )}
 
-      {/* Tab 5: System Language, Updater & Owner Kernel */}
-      {tab === "system" && (
+      {/* Tier 3 Sub: Advanced Diagnostics, Owner Kernel, & Simulation Mode (ONLY home of Simulation Mode!) */}
+      {showAdvancedDiagMain && (
         <>
+          {renderDiagnosticsAndOwnerPanels()}
           {renderMockSuiteBar()}
-
-          <Panel>
-            <PanelHeader title={t("shellSettingsLangTitle")} desc={t("shellSettingsLangDesc")} />
-            <div className="flex flex-wrap gap-2 px-4 py-4">
-              <Button
-                size="sm"
-                variant={locale === "zh" ? "primary" : "secondary"}
-                onClick={() => setLocale("zh")}
-              >
-                {t("shellLangZh")}
-              </Button>
-              <Button
-                size="sm"
-                variant={locale === "en" ? "primary" : "secondary"}
-                onClick={() => setLocale("en")}
-              >
-                {t("shellLangEn")}
-              </Button>
-            </div>
-          </Panel>
-
-          <WorkspaceSafetyTab
-            sections={["updater"]}
-            projectDir=""
-            refreshToken={refreshToken}
-            profileInfo={profileInfo}
-            onSelectProjectDir={onSelectProjectDir}
-            onProjectsChanged={onProjectsChanged}
-          />
-
-          <Panel>
-            <PanelHeader
-              title={t("shellSettingsDataTitle")}
-              desc={t("shellSettingsDataDesc")}
-              action={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={diagBusy}
-                  onClick={onExportDiagnostics}
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{diagBusy ? t("exportingDiagnostics") : t("exportDiagnostics")}</span>
-                </Button>
-              }
-            />
-            <div className="space-y-3 px-4 py-4">
-              <Field label={t("shellSettingsDataDirLabel")}>
-                <div className="rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 font-mono text-xs text-ink-700">
-                  {profileInfo?.data_dir ?? "-"}
-                </div>
-              </Field>
-              <Field label={t("shellSettingsRuntimesDirLabel")}>
-                <div className="rounded-lg border border-ink-200 bg-ink-50 px-3 py-2 font-mono text-xs text-ink-700">
-                  {profileInfo?.runtimes_dir ?? "-"}
-                </div>
-              </Field>
-              {diagReport && renderDiagSummary && renderDiagSummary(diagReport)}
-            </div>
-          </Panel>
-
-          <Panel data-testid="settings-vault-panel">
-            <PanelHeader
-              title={t("vaultStatusLabel")}
-              desc={t("vaultSetPasswordDesc")}
-              action={
-                <div className="flex flex-wrap gap-2">
-                  {effectiveVaultStatus && !effectiveVaultStatus.unlocked && (
-                    <Button
-                      size="sm"
-                      data-testid="settings-vault-unlock-btn"
-                      disabled={busy}
-                      onClick={() => {
-                        setVaultErrorCode(null);
-                        setVaultModalMode("unlock");
-                        setVaultModalOpen(true);
-                      }}
-                    >
-                      <Unlock className="h-3.5 w-3.5" />
-                      <span>{t("vaultUnlockBtn")}</span>
-                    </Button>
-                  )}
-                  {effectiveVaultStatus?.unlocked &&
-                    effectiveVaultStatus.backend === "profile_file_vault" && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        data-testid="settings-vault-lock-btn"
-                        disabled={busy}
-                        onClick={() => void handleVaultLock()}
-                      >
-                        <Lock className="h-3.5 w-3.5" />
-                        <span>{t("vaultLockBtn")}</span>
-                      </Button>
-                    )}
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    data-testid="settings-vault-set-password-btn"
-                    disabled={busy}
-                    onClick={() => {
-                      setVaultErrorCode(null);
-                      setVaultModalMode("set_password");
-                      setVaultModalOpen(true);
-                    }}
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                    <span>{t("vaultSetPasswordBtn")}</span>
-                  </Button>
-                </div>
-              }
-            />
-            <div className="flex flex-wrap items-center gap-3 px-4 py-4 text-xs text-ink-700">
-              <Badge tone={effectiveVaultStatus?.unlocked ? "good" : "warn"}>
-                {effectiveVaultStatus?.unlocked
-                  ? t("vaultStatusUnlocked")
-                  : t("vaultStatusLocked")}
-              </Badge>
-              <span className="font-mono text-[11px] text-ink-600">
-                {`backend=${effectiveVaultStatus?.backend ?? "os_keyring"} · schema=v${effectiveVaultStatus?.schema_version ?? 1} · idle_lock=${effectiveVaultStatus?.idle_lock_secs ?? 900}s`}
-              </span>
-            </div>
-          </Panel>
-
-          <Panel data-testid="settings-auto-handoff-panel">
-            <PanelHeader
-              title={t("settingsAutoHandoffLabel")}
-              desc={t("settingsAutoHandoffDesc")}
-              action={
-                <Button
-                  size="sm"
-                  data-testid="settings-auto-handoff-save-btn"
-                  disabled={busy}
-                  onClick={() => void handleSaveAutoHandoff()}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  <span>{t("v2SaveConfigBtn")}</span>
-                </Button>
-              }
-            />
-            <div className="grid gap-3 px-4 py-4 md:grid-cols-2 text-xs">
-              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2.5">
-                <input
-                  data-testid="settings-auto-handoff-checkbox"
-                  type="checkbox"
-                  checked={autoHandoffDeployFailure}
-                  onChange={(e) => setAutoHandoffDeployFailure(e.target.checked)}
-                />
-                <span className="font-medium text-ink-900">{t("settingsAutoHandoffLabel")}</span>
-              </label>
-              <Field label={t("settingsDefaultHandoffAgentLabel")}>
-                <div className="flex items-center gap-2">
-                  <Bot className="h-4 w-4 shrink-0 text-ink-500" />
-                  <select
-                    data-testid="settings-default-handoff-agent-select"
-                    value={defaultHandoffAgentId}
-                    onChange={(e) => setDefaultHandoffAgentId(e.target.value)}
-                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-                  >
-                    {(agentAdapters.length > 0
-                      ? agentAdapters
-                      : [
-                          { id: "claude", name: "Claude Code" },
-                          { id: "codex", name: "Codex CLI" },
-                          { id: "gemini", name: "Gemini CLI" },
-                          { id: "opencode", name: "OpenCode" },
-                          { id: "factory-droid", name: "Factory Droid" },
-                          { id: "antigravity", name: "Antigravity" },
-                        ]
-                    ).map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} ({a.id})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </Field>
-            </div>
-          </Panel>
-
-          <Panel>
-            <PanelHeader
-              title={t("shellSettingsOwnerTitle")}
-              desc={t("shellSettingsOwnerDesc")}
-              action={
-                <div className="flex gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={ownerActionBusy}
-                    onClick={() => onRestartOwner(false)}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>{t("shellSettingsRestartOwnerBtn")}</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={ownerActionBusy}
-                    onClick={() => onRestartOwner(true)}
-                  >
-                    <span>{t("ownerRestartSafeBtn")}</span>
-                  </Button>
-                </div>
-              }
-            />
-            <div className="flex flex-wrap items-center gap-3 px-4 py-4 text-xs text-ink-700">
-              <Badge tone={ownerStatus?.state === "ready" ? "good" : "warn"}>
-                {ownerStatus?.state ?? "unknown"}
-              </Badge>
-              {ownerStatus && (
-                <>
-                  <span>
-                    {t("ownerSupervisorRestartsMeta", {
-                      count: ownerStatus.recent_restarts,
-                      max: ownerStatus.max_restarts_per_window,
-                    })}
-                  </span>
-                  {ownerStatus.safe_mode && <Badge tone="warn">Safe Mode</Badge>}
-                  {ownerStatus.last_error && (
-                    <span className="font-mono text-rose-700">{ownerStatus.last_error}</span>
-                  )}
-                </>
-              )}
-            </div>
-          </Panel>
         </>
       )}
-      {tab === "advancedCli" && <CliView projectDir={projectDir} />}
+
+      {showAdvancedCliContent && <CliView projectDir={projectDir} />}
 
       <VaultUnlockModal
         open={vaultModalOpen}
         initialMode={vaultModalMode}
         vaultStatus={effectiveVaultStatus}
         errorCode={vaultErrorCode}
-        onClose={() => setVaultModalOpen(false)}
+        pendingOperationLabel={pendingVaultOp?.label ?? null}
+        onResumePendingOperation={
+          pendingVaultOp
+            ? async () => {
+                const op = pendingVaultOp;
+                setPendingVaultOp(null);
+                await op.action();
+              }
+            : undefined
+        }
+        onClose={() => {
+          setPendingVaultOp(null);
+          setVaultModalOpen(false);
+        }}
         onSuccess={(nextStatus) => {
           setInternalVaultStatus(nextStatus);
           onVaultStatusChangedRef.current?.(nextStatus);

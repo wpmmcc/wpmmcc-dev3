@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Lock, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Copy, Lock, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
 import {
@@ -10,6 +10,7 @@ import {
   getOwnerHandshake,
   getOwnerStatus,
   getProfileInfo,
+  hasLocalBridgeRuntime,
   isOfficialCloudApiUrl,
   listPendingL3CliRequests,
   pickDirectory,
@@ -33,6 +34,8 @@ import {
   type SearchHitDto,
   type SetupCheckReportDto,
   type WizardTemplatePrefill,
+  type WorkspaceObjectSearchReportDto,
+  type WorkspaceSearchHitDto,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
@@ -49,11 +52,19 @@ import {
   type ProjectViewId,
   type ShellLocation,
 } from "./shell/navigation";
-import AppChrome from "./shell/AppChrome";
+import AppChrome, { type LocalEngineHealthState } from "./shell/AppChrome";
 import GlobalSidePanel from "./shell/GlobalSidePanel";
 import ProjectMenuRail from "./shell/ProjectMenuRail";
-import TopBar from "./shell/TopBar";
+import TopBar, {
+  type TopBarSearchScope,
+  type TopBarSearchStatus,
+} from "./shell/TopBar";
 import CommandPalette from "./shell/CommandPalette";
+import {
+  formatHumanErrorText,
+  humanizeError,
+  type HumanizedError,
+} from "./utils/errorHumanizer";
 import HomeView from "./views/HomeView";
 import TemplatesView from "./views/TemplatesView";
 import type { MachineSubTab } from "./views/MachineView";
@@ -160,6 +171,9 @@ const PURE_READ_COMMAND_IDS = new Set([
   "workflow.inspect",
   "workflow.run.status",
   "workflow.byo_model.list",
+  "workspace.object_search",
+  "project.doc.read",
+  "project.doc.list",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -288,7 +302,7 @@ export function DiagnosticsExportSummary({
 }
 
 export default function App() {
-  const { toggleLocale, t } = useI18n();
+  const { locale, toggleLocale, t } = useI18n();
   const [location, setLocation] = useState<ShellLocation>({ kind: "global", view: "home" });
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardPrefill, setWizardPrefill] = useState<WizardTemplatePrefill | null>(null);
@@ -304,7 +318,7 @@ export default function App() {
   const [setupCheckLoading, setSetupCheckLoading] = useState(false);
   const [mirrorProbing, setMirrorProbing] = useState(false);
   const [machineTab, setMachineTab] = useState<MachineSubTab>("hardware");
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("localEnv");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("preferences");
   const [installTask, setInstallTask] = useState<{
     repository?: string;
     projectDir?: string;
@@ -313,11 +327,23 @@ export default function App() {
   const [projects, setProjects] = useState<IndexedProjectDto[]>([]);
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<TopBarSearchScope>("workspace");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchStatus, setSearchStatus] = useState<TopBarSearchStatus>("idle");
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [workspaceSearchResult, setWorkspaceSearchResult] =
+    useState<WorkspaceObjectSearchReportDto | null>(null);
   const [searchHits, setSearchHits] = useState<SearchHitDto[] | null>(null);
   const [searchAttempted, setSearchAttempted] = useState(false);
+  const searchRequestSeqRef = useRef(0);
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
   const [ownerError, setOwnerError] = useState<string | null>(null);
   const [ownerStatus, setOwnerStatus] = useState<OwnerStatusDto | null>(null);
+  const [engineHealthState, setEngineHealthState] = useState<LocalEngineHealthState>(() =>
+    hasLocalBridgeRuntime() ? "checking" : "preview"
+  );
+  const [engineHealthDetail, setEngineHealthDetail] = useState<string | null>(null);
+  const [lastHealthCheckedAt, setLastHealthCheckedAt] = useState<string | null>(null);
   const [restartingOwner, setRestartingOwner] = useState(false);
   const [exportingFallbackDiag, setExportingFallbackDiag] = useState(false);
   const [runningServices, setRunningServices] = useState<RunningServiceSummaryDto[]>([]);
@@ -356,11 +382,12 @@ export default function App() {
   const [fadeWorkspaceAlerts, setFadeWorkspaceAlerts] = useState<FadeWorkspaceAlertDto[]>([]);
   const [fadeWorkspaceTaskCount, setFadeWorkspaceTaskCount] = useState<number>(0);
   const [connectOrgModalOpen, setConnectOrgModalOpen] = useState(false);
-  const [connectOrgUrl, setConnectOrgUrl] = useState("http://127.0.0.1:9890");
+  const [connectOrgUrl, setConnectOrgUrl] = useState("");
   const [connectOrgLogin, setConnectOrgLogin] = useState("");
   const [connectOrgPassword, setConnectOrgPassword] = useState("");
   const [connectOrgBusy, setConnectOrgBusy] = useState(false);
-  const [connectOrgError, setConnectOrgError] = useState<string | null>(null);
+  const [connectOrgError, setConnectOrgError] = useState<HumanizedError | null>(null);
+  const [connectOrgCopiedDetail, setConnectOrgCopiedDetail] = useState(false);
   const [appsPrefillTemplateId, setAppsPrefillTemplateId] = useState<string | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
   const handleVaultStatusChanged = useCallback((st: VaultStatusDto) => {
@@ -369,6 +396,14 @@ export default function App() {
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
   const [vaultModalErrorCode, setVaultModalErrorCode] = useState<string | null>(null);
+  const [pendingVaultResume, setPendingVaultResume] = useState<{
+    label: string;
+    action: () => void | Promise<void>;
+  } | null>(null);
+  const [vaultResumePrompt, setVaultResumePrompt] = useState<{
+    label: string;
+    action: () => void | Promise<void>;
+  } | null>(null);
   const vaultDismissedRef = useRef(false);
   const [continuationTicket, setContinuationTicket] =
     useState<DeployContinuationTicket | null>(null);
@@ -581,12 +616,19 @@ export default function App() {
 
   const clearWorkspaceProjects = () => {
     projectRequest.current += 1;
+    searchRequestSeqRef.current += 1;
     setProjects([]);
     setRunningServices([]);
     setFadeAssetEnvelopes([]);
     setSearchQuery("");
+    setSearchOpen(false);
+    setSearchStatus("idle");
+    setSearchError(null);
+    setWorkspaceSearchResult(null);
     setSearchHits(null);
     setSearchAttempted(false);
+    setAppsPrefillTemplateId(null);
+    setInstallTask({});
     setProjectDir("");
     setDeleteTarget(null);
     setDeleteModalOpen(false);
@@ -650,7 +692,15 @@ export default function App() {
 
   const handleConnectOrgSubmit = async () => {
     if (!connectOrgUrl.trim() || !connectOrgLogin.trim() || !connectOrgPassword) {
-      setConnectOrgError("INVALID_PARAMS: org server URL, login handle, and password are required");
+      setConnectOrgError(
+        humanizeError(
+          {
+            code: "INVALID_PARAMS",
+            message: `${t("fadeWsOrgUrlPlaceholder")} / ${t("fadeWsLoginHandlePlaceholder")} / ${t("fadeWsPasswordPlaceholder")}`,
+          },
+          locale
+        )
+      );
       return;
     }
     setConnectOrgBusy(true);
@@ -662,7 +712,12 @@ export default function App() {
         password: connectOrgPassword,
       });
       if (!res.ok) {
-        setConnectOrgError(`${res.error?.code ?? "ORG_AUTH_DENIED"}: ${res.error?.message ?? ""}`);
+        setConnectOrgError(
+          humanizeError(
+            res.error ?? { code: "ORG_AUTH_DENIED", message: "" },
+            locale
+          )
+        );
         return;
       }
       setConnectOrgPassword("");
@@ -750,6 +805,14 @@ export default function App() {
 
   const loadDiagnostics = async () => {
     setLoading(true);
+    const localBridgeAvailable = hasLocalBridgeRuntime();
+    if (!localBridgeAvailable) {
+      setEngineHealthState("preview");
+      setEngineHealthDetail(t("shellStatusEnginePreviewDetail"));
+      setLastHealthCheckedAt(new Date().toISOString());
+    } else {
+      setEngineHealthState("checking");
+    }
     try {
       const [pInfoRes, ownerStatusRes, hwRes, handshakeRes] = await Promise.allSettled([
         getProfileInfo(),
@@ -760,24 +823,58 @@ export default function App() {
         loadFadeWorkspaceState(),
         loadVaultAndHandoffSettings(),
       ]);
+      const checkedAt = new Date().toISOString();
+      setLastHealthCheckedAt(checkedAt);
+
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
       }
-      if (ownerStatusRes.status === "fulfilled") {
-        setOwnerStatus(ownerStatusRes.value);
+      const nextOwnerStatus =
+        ownerStatusRes.status === "fulfilled" ? ownerStatusRes.value : null;
+      if (nextOwnerStatus) {
+        setOwnerStatus(nextOwnerStatus);
       }
       setHwReport(hwRes.status === "fulfilled" ? hwRes.value : null);
-      if (handshakeRes.status === "fulfilled") {
+
+      if (!localBridgeAvailable) {
         setOwnerError(null);
+        setEngineHealthState("preview");
+        setEngineHealthDetail(t("shellStatusEnginePreviewDetail"));
+      } else if (handshakeRes.status === "fulfilled") {
+        setOwnerError(null);
+        if (nextOwnerStatus?.state === "error") {
+          setEngineHealthState("unavailable");
+          setEngineHealthDetail(nextOwnerStatus.last_error ?? nextOwnerStatus.state);
+        } else if (
+          nextOwnerStatus?.state === "recovering" ||
+          nextOwnerStatus?.safe_mode
+        ) {
+          setEngineHealthState("degraded");
+          setEngineHealthDetail(
+            nextOwnerStatus.last_error ??
+              (nextOwnerStatus.safe_mode ? "safe_mode" : nextOwnerStatus.state)
+          );
+        } else {
+          setEngineHealthState("ready");
+          setEngineHealthDetail(
+            `protocol v${handshakeRes.value.protocol_version} · pid ${handshakeRes.value.pid}`
+          );
+        }
       } else {
         const err = handshakeRes.reason;
         const code = extractErrorCode(err);
         const msg = err instanceof Error ? err.message : String(err ?? "");
-        if (code === "OWNER_UNAVAILABLE" || code === "UNSUPPORTED_PROTOCOL_VERSION") {
-          setOwnerError(`${t("ownerErrorBannerPrefix")} (${code}): ${msg}`);
-        } else {
-          setOwnerError(`${t("ownerErrorBannerPrefix")}: ${msg}`);
-        }
+        const human = formatHumanErrorText(
+          { code: code ?? "ENV_UNAVAILABLE", message: msg },
+          locale
+        );
+        setOwnerError(human);
+        setEngineHealthState(
+          code === "OWNER_UNAVAILABLE" || code === "ENV_UNAVAILABLE"
+            ? "unavailable"
+            : "degraded"
+        );
+        setEngineHealthDetail(msg || code || "unavailable");
       }
     } finally {
       setLoading(false);
@@ -821,9 +918,21 @@ export default function App() {
     });
 
     const onVaultActionRequired = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ code?: string }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          code?: string;
+          resumeLabel?: string;
+          resumeAction?: () => void | Promise<void>;
+        }>
+      ).detail;
       const code = detail?.code ?? "VAULT_LOCKED";
       vaultDismissedRef.current = false;
+      if (detail?.resumeLabel && typeof detail.resumeAction === "function") {
+        setPendingVaultResume({
+          label: detail.resumeLabel,
+          action: detail.resumeAction,
+        });
+      }
       setVaultModalErrorCode(code);
       setVaultModalMode(code === "KEYRING_UNAVAILABLE" ? "set_password" : "unlock");
       setVaultModalOpen(true);
@@ -891,10 +1000,29 @@ export default function App() {
 
     void subscribeOwnerStatus((status) => {
       setOwnerStatus(status);
-      if (status.state === "ready") {
+      setLastHealthCheckedAt(new Date().toISOString());
+      if (!hasLocalBridgeRuntime()) {
+        setEngineHealthState("preview");
+        return;
+      }
+      if (status.state === "ready" && !status.safe_mode) {
         setOwnerError(null);
-      } else if (status.state === "error" && status.last_error) {
-        setOwnerError(`${t("ownerErrorBannerPrefix")}: ${status.last_error}`);
+        setEngineHealthState("ready");
+        setEngineHealthDetail(null);
+      } else if (status.state === "error") {
+        setEngineHealthState("unavailable");
+        setEngineHealthDetail(status.last_error ?? status.state);
+        if (status.last_error) {
+          setOwnerError(
+            formatHumanErrorText(
+              { code: "ENV_UNAVAILABLE", message: status.last_error },
+              locale
+            )
+          );
+        }
+      } else if (status.state === "recovering" || status.safe_mode) {
+        setEngineHealthState("degraded");
+        setEngineHealthDetail(status.last_error ?? (status.safe_mode ? "safe_mode" : status.state));
       }
     }).then((fn) => {
       unlistenOwner = fn;
@@ -1200,26 +1328,162 @@ export default function App() {
     }
   };
 
-  const handleSearch = async () => {
+  const handleSearch = async (overrideScope?: TopBarSearchScope) => {
     const q = searchQuery.trim();
+    const effectiveScope = overrideScope ?? searchScope;
     if (!q) {
+      setSearchOpen(false);
+      setSearchStatus("idle");
+      setSearchError(null);
+      setWorkspaceSearchResult(null);
       setSearchHits(null);
       setSearchAttempted(false);
       return;
     }
+    const reqSeq = ++searchRequestSeqRef.current;
     const tok = epochTrackerRef.current.capture();
-    setSearchAttempted(true);
-    const res = await dispatch(projectDir.trim() || null, {
-      command: "project_search",
-      params: { query: q },
-    });
-    if (!epochTrackerRef.current.accepts(tok)) {
+    setSearchOpen(true);
+    setSearchStatus("loading");
+    setSearchError(null);
+
+    if (effectiveScope === "workspace") {
+      try {
+        const res = await dispatch(null, {
+          command: "workspace_object_search",
+          params: {
+            workspace_id: tok.workspaceId,
+            query: q,
+            types: null,
+            limit: 15,
+          },
+        });
+        if (
+          reqSeq !== searchRequestSeqRef.current ||
+          !epochTrackerRef.current.accepts(tok)
+        ) {
+          return;
+        }
+        if (res.ok && res.data && typeof res.data === "object") {
+          const report = res.data as WorkspaceObjectSearchReportDto;
+          setWorkspaceSearchResult({
+            workspace_id: report.workspace_id ?? tok.workspaceId,
+            query: report.query ?? q,
+            total_hits: typeof report.total_hits === "number" ? report.total_hits : 0,
+            groups: Array.isArray(report.groups) ? report.groups : [],
+            degraded_sources: Array.isArray(report.degraded_sources)
+              ? report.degraded_sources
+              : [],
+          });
+          setSearchStatus("ready");
+        } else {
+          setWorkspaceSearchResult(null);
+          setSearchError(formatHumanErrorText(res.error ?? "ENV_UNAVAILABLE", locale));
+          setSearchStatus("error");
+        }
+      } catch (err) {
+        if (
+          reqSeq !== searchRequestSeqRef.current ||
+          !epochTrackerRef.current.accepts(tok)
+        ) {
+          return;
+        }
+        setWorkspaceSearchResult(null);
+        setSearchError(
+          formatHumanErrorText(
+            err instanceof Error ? err.message : String(err ?? ""),
+            locale
+          )
+        );
+        setSearchStatus("error");
+      }
       return;
     }
-    if (res.ok && res.data && typeof res.data === "object" && "hits" in res.data) {
-      setSearchHits((res.data as { hits: SearchHitDto[] }).hits);
-    } else {
+
+    setSearchAttempted(true);
+    try {
+      const res = await dispatch(projectDir.trim() || null, {
+        command: "project_search",
+        params: { query: q },
+      });
+      if (
+        reqSeq !== searchRequestSeqRef.current ||
+        !epochTrackerRef.current.accepts(tok)
+      ) {
+        return;
+      }
+      if (res.ok && res.data && typeof res.data === "object" && "hits" in res.data) {
+        setSearchHits((res.data as { hits: SearchHitDto[] }).hits);
+        setSearchStatus("ready");
+      } else if (!res.ok) {
+        setSearchHits([]);
+        setSearchError(formatHumanErrorText(res.error ?? "ENV_UNAVAILABLE", locale));
+        setSearchStatus("error");
+      } else {
+        setSearchHits([]);
+        setSearchStatus("ready");
+      }
+    } catch (err) {
+      if (
+        reqSeq !== searchRequestSeqRef.current ||
+        !epochTrackerRef.current.accepts(tok)
+      ) {
+        return;
+      }
       setSearchHits([]);
+      setSearchError(
+        formatHumanErrorText(err instanceof Error ? err.message : String(err ?? ""), locale)
+      );
+      setSearchStatus("error");
+    }
+  };
+
+  const handleSelectWorkspaceSearchHit = (hit: WorkspaceSearchHitDto) => {
+    setSearchOpen(false);
+    switch (hit.object_type) {
+      case "project": {
+        const matched = workspaceProjects.find(
+          (p) => p.project_id === hit.stable_id || p.name === hit.display_name
+        );
+        if (matched?.root_path) {
+          openProjectDir(matched.root_path, "overview");
+        } else {
+          setLocation({ kind: "global", view: "projects" });
+        }
+        break;
+      }
+      case "application":
+        setLocation({ kind: "global", view: "apps" });
+        break;
+      case "container":
+        setLocation({ kind: "global", view: "containers" });
+        break;
+      case "template":
+        setLocation({ kind: "global", view: "templates" });
+        break;
+      case "agent":
+        setLocation({ kind: "global", view: "agents" });
+        break;
+      case "server":
+        setLocation({ kind: "global", view: "servers" });
+        break;
+      case "task":
+        setLocation({ kind: "global", view: "tasks" });
+        break;
+      case "workflow":
+        setLocation({ kind: "global", view: "workflows" });
+        break;
+    }
+  };
+
+  const handleSelectProjectSearchHit = (hit: SearchHitDto) => {
+    setSearchOpen(false);
+    if (!projectDir.trim()) return;
+    if (hit.kind === "issue") {
+      setLocation({ kind: "project", view: "issues" });
+    } else if (hit.kind === "board_card" || hit.kind === "card") {
+      setLocation({ kind: "project", view: "board" });
+    } else {
+      setLocation({ kind: "project", view: "overview" });
     }
   };
 
@@ -1267,9 +1531,16 @@ export default function App() {
         runningServicesCount={runningServices.length}
         ownerDegraded={ownerDegraded}
         ownerStatusReason={ownerStatusReason}
+        engineHealthState={engineHealthState}
+        engineHealthDetail={engineHealthDetail}
+        lastHealthCheckedAt={lastHealthCheckedAt}
         profileLabel={profileInfo?.profile_name ?? ""}
         lastBusEvent={lastBusEvent}
         onSelectGlobal={(view: GlobalViewId) => setLocation({ kind: "global", view })}
+        onOpenHealthDiagnostics={() => {
+          setSettingsTab("advancedDiag");
+          setLocation({ kind: "global", view: "settings" });
+        }}
         onOpenL3Queue={() => {
           if (location.kind === "project" && projectDir.trim()) {
             setLocation({ kind: "project", view: "safety" });
@@ -1283,8 +1554,10 @@ export default function App() {
           location.kind === "global" ? (
             <GlobalSidePanel
               activeGlobal={location.view}
+              isOrgWorkspace={isOrgWorkspace}
               projects={workspaceProjects}
               activeProjectDir={projectDir}
+              onSelectGlobal={(view) => setLocation({ kind: "global", view })}
               onSelectProject={(dir) => openProjectDir(dir, "overview")}
               onOpenWizard={() => setWizardOpen(true)}
               onAddExisting={() => void handleBrowseProject()}
@@ -1323,11 +1596,26 @@ export default function App() {
             onSearchQueryChange={(q) => {
               setSearchQuery(q);
               if (!q.trim()) {
+                searchRequestSeqRef.current += 1;
+                setSearchOpen(false);
+                setSearchStatus("idle");
+                setSearchError(null);
+                setWorkspaceSearchResult(null);
                 setSearchHits(null);
                 setSearchAttempted(false);
               }
             }}
-            onSearch={() => void handleSearch()}
+            onSearch={(overrideScope) => void handleSearch(overrideScope)}
+            searchScope={searchScope}
+            onSearchScopeChange={setSearchScope}
+            searchOpen={searchOpen}
+            onSearchOpenChange={setSearchOpen}
+            searchStatus={searchStatus}
+            searchError={searchError}
+            workspaceSearchResult={workspaceSearchResult}
+            projectSearchHits={workspaceSearchHits ?? []}
+            onSelectWorkspaceSearchHit={handleSelectWorkspaceSearchHit}
+            onSelectProjectSearchHit={handleSelectProjectSearchHit}
             onOpenTimeMachine={() => setLocation({ kind: "project", view: "safety" })}
             onNavigateProjectView={(view) => setLocation({ kind: "project", view })}
             onOpenWizard={() => setWizardOpen(true)}
@@ -1349,6 +1637,41 @@ export default function App() {
         }
         topBanners={
           <>
+        {vaultResumePrompt && (
+          <div
+            data-testid="vault-resume-banner"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-300 bg-emerald-50 px-6 py-2 text-xs text-emerald-950"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+              <span>
+                {t("vaultUnlockedResumePrompt", { action: vaultResumePrompt.label })}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="vault-resume-dismiss-btn"
+                onClick={() => setVaultResumePrompt(null)}
+                className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+              >
+                {t("vaultResumeDismissBtn")}
+              </button>
+              <button
+                type="button"
+                data-testid="vault-resume-confirm-btn"
+                onClick={() => {
+                  const op = vaultResumePrompt;
+                  setVaultResumePrompt(null);
+                  void op.action();
+                }}
+                className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+              >
+                {t("vaultResumeConfirmBtn")}
+              </button>
+            </div>
+          </div>
+        )}
         {workspaceStatusBannerKey && (
           <div
             data-testid="fade-workspace-status-banner"
@@ -1515,6 +1838,7 @@ export default function App() {
           <>
             {(location.view === "home" || location.view === "projects") && (
               <HomeView
+                key={`${activeFadeWorkspace.workspace_id}:${location.view}`}
                 mode={location.view === "projects" ? "projects" : "workbench"}
                 activeWorkspace={activeFadeWorkspace}
                 projects={workspaceProjects}
@@ -1532,7 +1856,16 @@ export default function App() {
                   setSearchAttempted(false);
                 }}
                 onOpenProject={(dir) => openProjectDir(dir, "overview")}
+                onOpenProjectDelivery={(dir) => openProjectDir(dir, "delivery")}
                 onOpenWizard={() => setWizardOpen(true)}
+                onOpenGitImport={() => {
+                  setWizardPrefill({ mode: "git" });
+                  setWizardOpen(true);
+                }}
+                onOpenConnectOrgModal={() => {
+                  setConnectOrgError(null);
+                  setConnectOrgModalOpen(true);
+                }}
                 onAddExisting={() => void handleBrowseProject()}
                 onGoGlobal={(view) => setLocation({ kind: "global", view })}
                 onOpenProjectSafety={() => setLocation({ kind: "project", view: "safety" })}
@@ -1578,6 +1911,7 @@ export default function App() {
 
             {location.view === "templates" && (
               <TemplatesView
+                key={activeFadeWorkspace.workspace_id}
                 activeWorkspace={activeFadeWorkspace}
                 onInstallTemplateToApps={(tplId) => {
                   setAppsPrefillTemplateId(tplId);
@@ -1619,6 +1953,7 @@ export default function App() {
 
             {location.view === "containers" && (
               <ContainersView
+                key={activeFadeWorkspace.workspace_id}
                 projects={workspaceProjects}
                 refreshToken={refreshToken}
                 dockerStatus={hwReport?.docker_status ?? null}
@@ -1640,6 +1975,7 @@ export default function App() {
 
             {location.view === "servers" && (
               <ServersView
+                key={activeFadeWorkspace.workspace_id}
                 projectDir={projectDir}
                 refreshToken={refreshToken}
                 onGoContainers={() => setLocation({ kind: "global", view: "containers" })}
@@ -1648,6 +1984,7 @@ export default function App() {
 
             {location.view === "agents" && (
               <AgentsView
+                key={activeFadeWorkspace.workspace_id}
                 projectDir={projectDir}
                 refreshToken={refreshToken}
                 tools={hwReport?.tools ?? []}
@@ -2041,9 +2378,42 @@ export default function App() {
               {connectOrgError && (
                 <div
                   data-testid="connect-org-error"
-                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-mono text-[11px] text-rose-800"
+                  className="space-y-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
                 >
-                  {connectOrgError}
+                  <div className="font-semibold">{connectOrgError.summary}</div>
+                  <div className="text-[11px] text-rose-800">{connectOrgError.unchangedNote}</div>
+                  <div className="text-[11px] text-rose-800">{connectOrgError.nextStep}</div>
+                  <details
+                    data-testid="connect-org-error-details"
+                    className="rounded border border-rose-200/80 bg-white/70 px-2 py-1 text-[10px] text-rose-900"
+                  >
+                    <summary className="cursor-pointer font-medium select-none">
+                      {t("errorTechnicalDetailsLabel")}
+                    </summary>
+                    <div className="mt-1 flex items-center justify-between gap-2">
+                      <code className="break-all font-mono">
+                        {connectOrgError.technicalDetail}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                            void navigator.clipboard
+                              .writeText(connectOrgError.technicalDetail)
+                              .catch(() => {});
+                          }
+                          setConnectOrgCopiedDetail(true);
+                          window.setTimeout(() => setConnectOrgCopiedDetail(false), 1800);
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] font-medium hover:bg-rose-50"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>
+                          {connectOrgCopiedDetail ? t("errorCopiedNotice") : t("errorCopyDetailBtn")}
+                        </span>
+                      </button>
+                    </div>
+                  </details>
                 </div>
               )}
             </div>
@@ -2074,6 +2444,7 @@ export default function App() {
         initialMode={vaultModalMode}
         vaultStatus={vaultStatus}
         errorCode={vaultModalErrorCode}
+        pendingOperationLabel={pendingVaultResume?.label ?? null}
         onClose={() => {
           vaultDismissedRef.current = true;
           setVaultModalOpen(false);
@@ -2082,6 +2453,10 @@ export default function App() {
           vaultDismissedRef.current = false;
           setVaultStatus(nextStatus);
           setVaultModalErrorCode(null);
+          if (pendingVaultResume) {
+            setVaultResumePrompt(pendingVaultResume);
+            setPendingVaultResume(null);
+          }
           setRefreshToken((n) => n + 1);
         }}
       />

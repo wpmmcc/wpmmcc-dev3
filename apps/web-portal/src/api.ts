@@ -87,6 +87,28 @@ export interface PortalTemplateItem {
   security_scan_json?: unknown;
   description: string;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface TemplateListQueryParams {
+  q?: string;
+  tag?: string;
+  primary_category?: string;
+  category?: string;
+  source?: "all" | "official" | "community" | (string & {});
+  visibility?: string;
+  profile?: string;
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface TemplateListPageResp {
+  ok?: boolean;
+  templates: PortalTemplateItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_visible: number;
+  limit?: number;
 }
 
 export interface PortalMe {
@@ -1007,6 +1029,79 @@ function buildTemplateMetadataHeaders(
     headers["X-Template-Upstream-Url"] = encodeHeaderValue(params.upstream_url);
   }
   return headers;
+}
+
+export async function fetchTemplatesPage(
+  apiBase: string,
+  token: string | null,
+  params?: TemplateListQueryParams,
+  signal?: AbortSignal
+): Promise<TemplateListPageResp> {
+  const qs = new URLSearchParams();
+  const q = params?.q?.trim().replace(/\s+/g, " ");
+  if (q) {
+    qs.set("q", q);
+  }
+  const tag = params?.tag?.trim();
+  if (tag) {
+    qs.set("tag", tag);
+  }
+  const primaryCategory = params?.primary_category?.trim();
+  if (primaryCategory && primaryCategory !== "all") {
+    qs.set("primary_category", primaryCategory);
+  }
+  const category = params?.category?.trim();
+  if (category && category !== "all") {
+    qs.set("category", category);
+  }
+  const source = params?.source?.trim();
+  if (source && source !== "all") {
+    qs.set("source", source);
+  }
+  const visibility = params?.visibility?.trim();
+  if (visibility && visibility !== "all") {
+    qs.set("visibility", visibility);
+  }
+  const profile = params?.profile?.trim();
+  if (profile && profile !== "all") {
+    qs.set("profile", profile);
+  }
+  if (typeof params?.limit === "number" && Number.isFinite(params.limit)) {
+    qs.set("limit", String(Math.max(1, Math.min(100, Math.floor(params.limit)))));
+  }
+  const cursor = params?.cursor?.trim();
+  if (cursor) {
+    qs.set("cursor", cursor);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await apiRequest<{
+    ok?: boolean;
+    templates?: PortalTemplateItem[];
+    next_cursor?: string | null;
+    has_more?: boolean;
+    total_visible?: number;
+    limit?: number;
+  }>(apiBase, `/v1/templates${suffix}`, token, {
+    method: "GET",
+    signal,
+  });
+  const templates = Array.isArray(resp.templates) ? resp.templates : [];
+  const nextCursor =
+    typeof resp.next_cursor === "string" && resp.next_cursor.trim().length > 0
+      ? resp.next_cursor.trim()
+      : null;
+  const totalVisible =
+    typeof resp.total_visible === "number" && Number.isFinite(resp.total_visible)
+      ? Math.max(0, Math.floor(resp.total_visible))
+      : templates.length;
+  return {
+    ok: resp.ok ?? true,
+    templates,
+    next_cursor: nextCursor,
+    has_more: Boolean(resp.has_more && nextCursor),
+    total_visible: totalVisible,
+    limit: resp.limit,
+  };
 }
 
 export async function uploadBinaryTemplate(

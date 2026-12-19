@@ -56,6 +56,10 @@ import {
   type OfficialTemplateSummaryDto,
   type ProfileRuntimeInfo,
   type ProjectBriefDto,
+  type ProjectDocConflictPayloadDto,
+  type ProjectDocKind,
+  type ProjectDocReadDto,
+  type ProjectDocSummaryDto,
   type RuntimeCatalogItemDto,
   type RuntimeInstallReportDto,
   type StorageMigrationReportDto,
@@ -254,13 +258,48 @@ interface PendingL3Action {
 }
 
 type WizardStep = 1 | 2 | 3;
-type TemplateMode = "none" | "official" | "cloud" | "local" | "git";
+type TemplateMode = "none" | "official" | "cloud" | "local" | "git" | "existing";
+
+function extractMarkdownBody(rawContent: string, title?: string | null): string {
+  const cleanTitle = (title ?? "").trim();
+  if (cleanTitle && rawContent.startsWith(`# ${cleanTitle}\n\n`)) {
+    const stripped = rawContent.slice(`# ${cleanTitle}\n\n`.length);
+    return stripped.endsWith("\n") ? stripped.slice(0, -1) : stripped;
+  }
+  return rawContent;
+}
 
 function GitDetectionDetails({ report }: { report: GitDetectionDto }) {
   const { t } = useI18n();
+  const lockfiles = Array.isArray(report.lockfiles) ? report.lockfiles : [];
   return (
-    <div className="space-y-1 break-words rounded-lg border border-slate-200 bg-white p-3 text-xs" data-testid="git-detection">
+    <div className="space-y-1.5 break-words rounded-lg border border-slate-200 bg-white p-3 text-xs" data-testid="git-detection">
       <p className="font-semibold">{t(report.clone_ok && report.scan_ok ? "wizardGitScanned" : "wizardGitNeedsAttention")}</p>
+      {report.resolved_commit_sha && (
+        <p data-testid="git-detection-commit-sha" className="font-mono text-[11px] text-emerald-800">
+          {t("wizardGitCommitShaLabel")}: <code>{report.resolved_commit_sha}</code>
+        </p>
+      )}
+      {report.detected_license && (
+        <p data-testid="git-detection-license" className="text-[11px] text-slate-700">
+          {t("wizardGitLicenseLabel")}: <code className="rounded bg-slate-100 px-1 py-0.5">{report.detected_license}</code>
+        </p>
+      )}
+      {lockfiles.length > 0 && (
+        <p data-testid="git-detection-lockfiles" className="text-[11px] text-slate-700">
+          {t("wizardGitLockfilesLabel")}: <code className="font-mono">{lockfiles.join(", ")}</code>
+        </p>
+      )}
+      {report.submodules_present && (
+        <p data-testid="git-detection-submodules-warning" className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+          {t("wizardGitSubmodulesWarn")}
+        </p>
+      )}
+      {report.lfs_detected && (
+        <p data-testid="git-detection-lfs-warning" className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+          {t("wizardGitLfsWarn")}
+        </p>
+      )}
       {report.compose_file && <p>Compose: <code>{report.compose_file}</code></p>}
       {report.dockerfile && <p>Dockerfile: <code>{report.dockerfile}</code></p>}
       {report.suggested_port != null && <p>{t("wizardGitSuggestedPort", { port: report.suggested_port })}</p>}
@@ -372,6 +411,11 @@ export default function OverviewTab({
   const [gitBaseDir, setGitBaseDir] = useState("");
   const [gitPreview, setGitPreview] = useState<GitDetectionDto | null>(null);
   const [gitScanFailed, setGitScanFailed] = useState(false);
+  const [gitCommitDrift, setGitCommitDrift] = useState<{
+    expected: string;
+    actual: string;
+  } | null>(null);
+  const [existingLocalDir, setExistingLocalDir] = useState("");
   const [containerCatalog, setContainerCatalog] = useState<CapabilityCatalogReportDto | null>(null);
   const [selectedArchetype, setSelectedArchetype] = useState<string | null>(null);
   const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
@@ -396,19 +440,26 @@ export default function OverviewTab({
   const [newDecisionQuestion, setNewDecisionQuestion] = useState("");
   const [newDecisionContext, setNewDecisionContext] = useState("");
   const [creatingDecision, setCreatingDecision] = useState(false);
-  const [assetType, setAssetType] = useState<"doc" | "requirement" | "knowledge" | "run_manifest">(
-    "doc"
-  );
+  const [assetType, setAssetType] = useState<ProjectDocKind>("doc");
   const [assetId, setAssetId] = useState("");
   const [assetTitle, setAssetTitle] = useState("");
   const [assetContent, setAssetContent] = useState("");
-  /** R11: last written content SHA for this editor session; omit on first create. */
+  /** R11 + F09: last read/written content SHA for this editor session; never weakened on conflict. */
   const [assetBaselineSha, setAssetBaselineSha] = useState<string | null>(null);
   const [assetFeedback, setAssetFeedback] = useState<string | null>(null);
   const [assetFeedbackTone, setAssetFeedbackTone] = useState<"ok" | "err" | "conflict">(
     "ok"
   );
   const [savingAsset, setSavingAsset] = useState(false);
+  const [projectDocs, setProjectDocs] = useState<ProjectDocSummaryDto[]>([]);
+  const [readingDoc, setReadingDoc] = useState(false);
+  const [assetConflict, setAssetConflict] = useState<{
+    path: string;
+    expectedSha: string | null;
+    currentSha: string;
+    currentContent: string;
+    updatedAt?: string;
+  } | null>(null);
 
   const [deltas, setDeltas] = useState<ChangeDeltaDto[]>([]);
   const [deltaTitle, setDeltaTitle] = useState("");
@@ -684,9 +735,11 @@ export default function OverviewTab({
       setDeltas([]);
       setDecisions([]);
       setBoardCards([]);
+      setProjectDocs([]);
+      setAssetConflict(null);
       return;
     }
-    const [briefRes, deltaRes, decRes, cardsRes] = await Promise.all([
+    const [briefRes, deltaRes, decRes, cardsRes, docListRes] = await Promise.all([
       dispatch(targetDir, {
         command: "brief_get",
         params: { include_standards: true, include_open_issues: true },
@@ -694,6 +747,9 @@ export default function OverviewTab({
       dispatch(targetDir, { command: "change_delta_list" }),
       dispatch(targetDir, { command: "decision_list" }),
       dispatch(targetDir, { command: "board_list" }),
+      dispatch(targetDir, { command: "project_doc_list", params: { doc_kind: null } }).catch(
+        () => null
+      ),
     ]);
 
     if (seq !== briefSeqRef.current || activeProjectRef.current !== targetDir) {
@@ -750,6 +806,15 @@ export default function OverviewTab({
     ) {
       setBoardCards((cardsRes.data as { cards: BoardCardDto[] }).cards);
     }
+    if (
+      docListRes?.ok &&
+      docListRes.data &&
+      typeof docListRes.data === "object" &&
+      "docs" in docListRes.data
+    ) {
+      const list = (docListRes.data as { docs?: ProjectDocSummaryDto[] }).docs;
+      setProjectDocs(Array.isArray(list) ? list : []);
+    }
   };
 
   // N-09: Synchronously clear all project-scoped brief/spec/delta/decision/board state on project switch
@@ -768,6 +833,10 @@ export default function OverviewTab({
     setDecisions([]);
     setDecisionFeedback(null);
     setBoardCards([]);
+    setProjectDocs([]);
+    setAssetBaselineSha(null);
+    setAssetConflict(null);
+    setAssetFeedback(null);
   }, [projectDir]);
 
   useEffect(() => {
@@ -1101,6 +1170,57 @@ export default function OverviewTab({
     }
   };
 
+  const handleReadProjectDoc = async (
+    kindOverride?: ProjectDocKind,
+    idOverride?: string
+  ) => {
+    const targetDir = projectDir;
+    const kind = kindOverride ?? assetType;
+    const id = (idOverride ?? assetId).trim();
+    if (!targetDir.trim() || (!id && kind !== "run_manifest")) return;
+    setReadingDoc(true);
+    setAssetFeedback(null);
+    setAssetConflict(null);
+    try {
+      const effectiveId = kind === "run_manifest" ? id || "run.json" : id;
+      const res = await dispatch(targetDir, {
+        command: "project_doc_read",
+        params: {
+          doc_kind: kind,
+          doc_id: effectiveId,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok && res.data && typeof res.data === "object") {
+        const doc = res.data as ProjectDocReadDto;
+        setAssetType(doc.doc_kind);
+        setAssetId(doc.doc_id);
+        const resolvedTitle = (doc.title ?? "").trim() || doc.doc_id;
+        setAssetTitle(resolvedTitle);
+        setAssetContent(
+          doc.doc_kind === "run_manifest"
+            ? doc.content
+            : extractMarkdownBody(doc.content, doc.title)
+        );
+        setAssetBaselineSha(doc.content_sha256);
+        setAssetFeedbackTone("ok");
+        setAssetFeedback(
+          t("overviewDocLoadedOk", {
+            path: doc.path,
+            sha: doc.content_sha256.slice(0, 12),
+          })
+        );
+      } else {
+        setAssetFeedbackTone("err");
+        setAssetFeedback(
+          t("overviewDocReadFail", { message: res.error?.message ?? "" })
+        );
+      }
+    } finally {
+      setReadingDoc(false);
+    }
+  };
+
   const handleSaveAsset = async () => {
     const targetDir = projectDir;
     const id = assetId.trim();
@@ -1131,6 +1251,7 @@ export default function OverviewTab({
             ? data.content_sha256.trim()
             : null;
         setAssetBaselineSha(nextSha);
+        setAssetConflict(null);
         setAssetFeedbackTone("ok");
         setAssetFeedback(t("overviewAssetSaveOk", { path }));
         await handleLoadBrief(targetDir, false);
@@ -1138,9 +1259,46 @@ export default function OverviewTab({
         const code = res.error?.code;
         const message = res.error?.message ?? "";
         if (code === "VERSION_CONFLICT") {
-          // Keep session baseline so the user can re-read/merge without losing the prior SHA hint.
+          // F09: Preserve user draft & never weaken expected_sha256; surface side-by-side 3-way conflict.
           setAssetFeedbackTone("conflict");
           setAssetFeedback(t("overviewAssetVersionConflict", { message }));
+          const rawConflict =
+            res.data && typeof res.data === "object"
+              ? (res.data as Partial<ProjectDocConflictPayloadDto>)
+              : null;
+          if (
+            rawConflict &&
+            typeof rawConflict.current_sha256 === "string" &&
+            typeof rawConflict.current_content === "string"
+          ) {
+            setAssetConflict({
+              path: rawConflict.path ?? id,
+              expectedSha: rawConflict.expected_sha256 ?? assetBaselineSha,
+              currentSha: rawConflict.current_sha256,
+              currentContent: rawConflict.current_content,
+              updatedAt: rawConflict.updated_at,
+            });
+          } else {
+            const latestRes = await dispatch(targetDir, {
+              command: "project_doc_read",
+              params: { doc_kind: assetType, doc_id: id },
+            }).catch(() => null);
+            if (
+              activeProjectRef.current === targetDir &&
+              latestRes?.ok &&
+              latestRes.data &&
+              typeof latestRes.data === "object"
+            ) {
+              const latest = latestRes.data as ProjectDocReadDto;
+              setAssetConflict({
+                path: latest.path,
+                expectedSha: assetBaselineSha,
+                currentSha: latest.content_sha256,
+                currentContent: latest.content,
+                updatedAt: latest.updated_at,
+              });
+            }
+          }
         } else {
           setAssetFeedbackTone("err");
           setAssetFeedback(t("overviewAssetSaveFail", { message }));
@@ -1250,9 +1408,13 @@ export default function OverviewTab({
     const name = initName.trim();
     if (!repoUrl || (createProject && (!dest || !name || !gitPreview))) return;
     setGitScanFailed(false);
+    setGitCommitDrift(null);
     setWizardBusy(true);
     setStatusMsg(null);
     try {
+      const expectedCommitSha = createProject
+        ? gitPreview?.resolved_commit_sha ?? null
+        : null;
       const res = await dispatch(null, {
         command: "github_soft_scan",
         params: {
@@ -1263,17 +1425,38 @@ export default function OverviewTab({
           ensure_governance: createProject,
           project_name: createProject ? name : null,
           project_profile: createProject ? initProfile : null,
+          expected_commit_sha: expectedCommitSha,
         },
       });
-      const data = res.data as { detection?: GitDetectionDto; project_dir?: string } | null;
-      if (!res.ok || !data?.detection || (createProject && !data.project_dir)) {
+      const rawData =
+        res.data && typeof res.data === "object"
+          ? (res.data as {
+              code?: string;
+              expected_commit_sha?: string;
+              actual_commit_sha?: string;
+              detection?: GitDetectionDto;
+              project_dir?: string;
+            })
+          : null;
+      const isDrift =
+        rawData?.code === "GIT_PREVIEW_COMMIT_DRIFT" ||
+        Boolean(res.error?.message?.includes("GIT_PREVIEW_COMMIT_DRIFT"));
+      if (!res.ok && isDrift) {
+        const expected =
+          rawData?.expected_commit_sha ?? expectedCommitSha ?? "-";
+        const actual = rawData?.actual_commit_sha ?? "HEAD";
+        setGitCommitDrift({ expected, actual });
+        setStatusMsg(t("wizardGitCommitDriftTitle"));
+        return;
+      }
+      if (!res.ok || !rawData?.detection || (createProject && !rawData.project_dir)) {
         setGitScanFailed(true);
         setStatusMsg(t("wizardGitFailed", { message: res.error?.message ?? t("issuesUnknownError") }));
         return;
       }
-      setGitPreview(data.detection);
-      if (createProject && data.project_dir) {
-        onSelectProjectDir(data.project_dir);
+      setGitPreview(rawData.detection);
+      if (createProject && rawData.project_dir) {
+        onSelectProjectDir(rawData.project_dir);
         onProjectsChanged();
       }
     } catch (error) {
@@ -2545,13 +2728,13 @@ export default function OverviewTab({
             </span>
           </div>
 
-          {/* Stepper Bar */}
+          {/* Stepper Bar (U02 Source-First) */}
           <div className="grid grid-cols-3 gap-2 text-xs">
             {(
               [
-                { step: 1 as WizardStep, label: t("wizardStep1Label") },
-                { step: 2 as WizardStep, label: t("wizardStep2Label") },
-                { step: 3 as WizardStep, label: t("wizardStep3Label") },
+                { step: 1 as WizardStep, label: t("wizardSourceStep1Label") },
+                { step: 2 as WizardStep, label: t("wizardSourceStep2Label") },
+                { step: 3 as WizardStep, label: t("wizardSourceStep3Label") },
               ] as const
             ).map((item) => {
               const active = wizardStep === item.step;
@@ -2560,6 +2743,7 @@ export default function OverviewTab({
                 <button
                   key={item.step}
                   type="button"
+                  data-testid={`wizard-step-tab-${item.step}`}
                   onClick={() => setWizardStep(item.step)}
                   className={`rounded-xl border px-2.5 py-2 text-left font-medium transition ${
                     active
@@ -2575,19 +2759,55 @@ export default function OverviewTab({
             })}
           </div>
 
-          {/* Step 1: Select Project Profile */}
+          {/* Step 1 (U02): Source-First Selection */}
           {wizardStep === 1 && (
-            <div className="space-y-3 text-xs">
-              <p className="text-slate-600">{t("wizardStep1Hint")}</p>
+            <div data-testid="wizard-step1-source" className="space-y-3 text-xs">
+              <p className="text-slate-600">{t("wizardSourceStep1Hint")}</p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {PROFILE_OPTIONS.map((opt) => {
-                  const Icon = opt.icon;
-                  const selected = initProfile === opt.id;
+                {(
+                  [
+                    {
+                      id: "none" as TemplateMode,
+                      titleKey: "wizardSourceBlankTitle" as MessageKey,
+                      descKey: "wizardSourceBlankDesc" as MessageKey,
+                      icon: FolderPlus,
+                    },
+                    {
+                      id: "official" as TemplateMode,
+                      titleKey: "wizardSourceOfficialTitle" as MessageKey,
+                      descKey: "wizardSourceOfficialDesc" as MessageKey,
+                      icon: Sparkles,
+                    },
+                    {
+                      id: "local" as TemplateMode,
+                      titleKey: "wizardSourceLocalTitle" as MessageKey,
+                      descKey: "wizardSourceLocalDesc" as MessageKey,
+                      icon: Archive,
+                    },
+                    {
+                      id: "git" as TemplateMode,
+                      titleKey: "wizardSourceGitTitle" as MessageKey,
+                      descKey: "wizardSourceGitDesc" as MessageKey,
+                      icon: FolderGit2,
+                    },
+                    {
+                      id: "existing" as TemplateMode,
+                      titleKey: "wizardSourceExistingTitle" as MessageKey,
+                      descKey: "wizardSourceExistingDesc" as MessageKey,
+                      icon: FolderOpen,
+                    },
+                  ] as const
+                ).map((src) => {
+                  const Icon = src.icon;
+                  const selected =
+                    templateMode === src.id ||
+                    (src.id === "official" && templateMode === "cloud");
                   return (
                     <button
-                      key={opt.id}
+                      key={src.id}
                       type="button"
-                      onClick={() => setInitProfile(opt.id)}
+                      data-testid={`wizard-source-${src.id}`}
+                      onClick={() => setTemplateMode(src.id)}
                       className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition ${
                         selected
                           ? "border-emerald-500 bg-emerald-50/80 ring-1 ring-emerald-500"
@@ -2600,70 +2820,29 @@ export default function OverviewTab({
                         }`}
                       />
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-900">
-                          <span>{t(opt.titleKey)}</span>
-                          <code className="rounded bg-white px-1 py-0.5 text-[10px] text-slate-500">
-                            {opt.id}
-                          </code>
-                        </div>
+                        <div className="font-semibold text-slate-900">{t(src.titleKey)}</div>
                         <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
-                          {t(opt.descKey)}
+                          {t(src.descKey)}
                         </p>
                       </div>
                     </button>
                   );
                 })}
               </div>
-              {matchingArchetypes.length > 0 && (
-                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                  <div className="font-semibold text-slate-800">
-                    {t("wizardArchetypeLabel")}
-                  </div>
-                  <p className="text-[11px] text-slate-500">{t("wizardArchetypeBlankOnlyHint")}</p>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleSelectArchetype(null)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                        selectedArchetype === null
-                          ? "border-emerald-500 bg-emerald-50 text-emerald-900"
-                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
-                      }`}
-                    >
-                      {t("wizardArchetypeAuto")}
-                    </button>
-                    {matchingArchetypes.map((arch) => {
-                      const active = selectedArchetype === arch.archetype_id;
-                      return (
-                        <button
-                          key={arch.archetype_id}
-                          type="button"
-                          title={arch.description}
-                          onClick={() => handleSelectArchetype(arch)}
-                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                            active
-                              ? "border-emerald-500 bg-emerald-50 text-emerald-900"
-                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
-                          }`}
-                        >
-                          {arch.display_name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {selectedArchetypeMeta && (
-                    <p className="text-[11px] text-slate-600">
-                      {selectedArchetypeMeta.description}
-                      {selectedArchetypeMeta.host_native_note
-                        ? ` (${selectedArchetypeMeta.host_native_note})`
-                        : ""}
-                    </p>
-                  )}
+
+              {templateMode === "git" && (
+                <div
+                  data-testid="wizard-git-private-hint"
+                  className="rounded-xl border border-sky-200 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-900"
+                >
+                  {t("wizardGitPrivateAlternativeHint")}
                 </div>
               )}
+
               <div className="flex justify-end">
                 <button
                   type="button"
+                  data-testid="wizard-step1-next-btn"
                   onClick={() => setWizardStep(2)}
                   className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-medium text-white hover:bg-slate-800"
                 >
@@ -2674,88 +2853,301 @@ export default function OverviewTab({
             </div>
           )}
 
-          {/* Step 2: Project Name & Target Local Directory */}
+          {/* Step 2 (U02): Source-Specific Configuration (NO invalid profile fields for Git/.tplpkg/Existing!) */}
           {wizardStep === 2 && (
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="mb-1 block font-medium text-slate-700">
-                  {t("wizardProjectNameLabel")}
-                </label>
-                <input
-                  value={initName}
-                  onChange={(e) => {
-                    setNameManuallyEdited(true);
-                    setInitName(e.target.value);
-                  }}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex items-center justify-between">
-                  <label className="font-medium text-slate-700">{t("wizardProjectDirLabel")}</label>
-                  {dirManuallyEdited && (
+            <div data-testid="wizard-step2-config" className="space-y-3 text-xs">
+              {templateMode === "existing" ? (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <p className="text-slate-600">{t("wizardSourceExistingDesc")}</p>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-700">
+                      {t("wizardProjectDirLabel")}
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        data-testid="wizard-existing-dir-input"
+                        value={existingLocalDir}
+                        onChange={(e) => setExistingLocalDir(e.target.value)}
+                        placeholder={t("projectDirPlaceholder")}
+                        className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void pickDirectory().then((p) => {
+                            if (p) setExistingLocalDir(p);
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium hover:bg-slate-100"
+                      >
+                        <FolderOpen className="h-4 w-4" />
+                        <span>{t("wizardOpenExistingBtn")}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between pt-1">
                     <button
                       type="button"
-                      onClick={() => {
-                        setDirManuallyEdited(false);
-                        setInitDir(defaultBaseDir(profileInfo, computedSlug));
-                      }}
-                      className="text-[11px] text-emerald-700 underline hover:text-emerald-900"
+                      onClick={() => setWizardStep(1)}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-50"
                     >
-                      {t("wizardResetAutoPath")}
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>{t("wizardPrevStep")}</span>
                     </button>
-                  )}
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    value={initDir}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setInitDir(next);
-                      setDirManuallyEdited(next.trim().length > 0);
-                    }}
-                    className="flex-1 rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void pickDirectory().then((p) => {
-                        if (p) {
-                          setDirManuallyEdited(true);
-                          setInitDir(p);
+                    <button
+                      type="button"
+                      data-testid="wizard-open-existing-btn"
+                      disabled={!existingLocalDir.trim()}
+                      onClick={() => {
+                        const target = existingLocalDir.trim();
+                        if (target) {
+                          onSelectProjectDir(target);
                         }
-                      })
-                    }
-                    className="rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"
-                  >
-                    <FolderOpen className="h-4 w-4" />
-                  </button>
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>{t("wizardOpenExistingConfirmBtn")}</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center justify-between pt-1">
-                <button
-                  type="button"
-                  onClick={() => setWizardStep(1)}
-                  className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>{t("wizardPrevStep")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWizardStep(3)}
-                  className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-medium text-white hover:bg-slate-800"
-                >
-                  <span>{t("wizardNextStep")}</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
+              ) : (
+                <>
+                  {/* Domain profile ONLY when source is blank or official/cloud template */}
+                  {(templateMode === "none" ||
+                    templateMode === "official" ||
+                    templateMode === "cloud") && (
+                    <div data-testid="wizard-profile-selector" className="space-y-2.5">
+                      <p className="text-slate-600">{t("wizardStep1Hint")}</p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {PROFILE_OPTIONS.map((opt) => {
+                          const Icon = opt.icon;
+                          const selected = initProfile === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setInitProfile(opt.id)}
+                              className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition ${
+                                selected
+                                  ? "border-emerald-500 bg-emerald-50/80 ring-1 ring-emerald-500"
+                                  : "border-slate-200 bg-slate-50 hover:bg-slate-100"
+                              }`}
+                            >
+                              <Icon
+                                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                                  selected ? "text-emerald-600" : "text-slate-500"
+                                }`}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                                  <span>{t(opt.titleKey)}</span>
+                                  <code className="rounded bg-white px-1 py-0.5 text-[10px] text-slate-500">
+                                    {opt.id}
+                                  </code>
+                                </div>
+                                <p className="mt-0.5 text-[11px] leading-relaxed text-slate-600">
+                                  {t(opt.descKey)}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {templateMode === "none" && matchingArchetypes.length > 0 && (
+                        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="font-semibold text-slate-800">
+                            {t("wizardArchetypeLabel")}
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectArchetype(null)}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                                selectedArchetype === null
+                                  ? "border-emerald-500 bg-emerald-50 text-emerald-900"
+                                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                              }`}
+                            >
+                              {t("wizardArchetypeAuto")}
+                            </button>
+                            {matchingArchetypes.map((arch) => {
+                              const active = selectedArchetype === arch.archetype_id;
+                              return (
+                                <button
+                                  key={arch.archetype_id}
+                                  type="button"
+                                  title={arch.description}
+                                  onClick={() => handleSelectArchetype(arch)}
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                                    active
+                                      ? "border-emerald-500 bg-emerald-50 text-emerald-900"
+                                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                                  }`}
+                                >
+                                  {arch.display_name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {selectedArchetypeMeta && (
+                            <p className="text-[11px] text-slate-600">
+                              {selectedArchetypeMeta.description}
+                              {selectedArchetypeMeta.host_native_note
+                                ? ` (${selectedArchetypeMeta.host_native_note})`
+                                : ""}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Source-specific input for Git */}
+                  {templateMode === "git" && (
+                    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <p className="text-[11px] text-sky-900">{t("wizardGitPrivateAlternativeHint")}</p>
+                      {([
+                        ["wizardGitUrl", gitUrl, setGitUrl],
+                        ["wizardGitBranch", gitBranch, setGitBranch],
+                        ["wizardGitBase", gitBaseDir, setGitBaseDir],
+                      ] as const).map(([label, value, setValue]) => (
+                        <label key={label} className="block space-y-1">
+                          <span className="font-medium text-slate-700">{t(label)}</span>
+                          <input
+                            type={label === "wizardGitUrl" ? "url" : "text"}
+                            value={value}
+                            disabled={wizardBusy}
+                            onChange={(event) => {
+                              setValue(event.target.value);
+                              setGitPreview(null);
+                              setGitScanFailed(false);
+                              setGitCommitDrift(null);
+                            }}
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Source-specific input for Local .tplpkg */}
+                  {templateMode === "local" && (
+                    <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      <label className="block font-medium text-slate-700">
+                        {t("wizardLocalPathLabel")}
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          value={localTplPath}
+                          onChange={(e) => {
+                            setLocalTplPath(e.target.value);
+                            setLocalTplPreview(null);
+                            setLocalWizardAnswers({});
+                          }}
+                          className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const picked = await pickFile();
+                            if (picked) {
+                              setLocalTplPath(picked);
+                              setLocalTplPreview(null);
+                              setLocalWizardAnswers({});
+                            }
+                          }}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-100"
+                        >
+                          {t("wizardBrowseFileBtn")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-700">
+                      {t("wizardProjectNameLabel")}
+                    </label>
+                    <input
+                      value={initName}
+                      onChange={(e) => {
+                        setNameManuallyEdited(true);
+                        setInitName(e.target.value);
+                      }}
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="font-medium text-slate-700">{t("wizardProjectDirLabel")}</label>
+                      {dirManuallyEdited && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDirManuallyEdited(false);
+                            setInitDir(defaultBaseDir(profileInfo, computedSlug));
+                          }}
+                          className="text-[11px] text-emerald-700 underline hover:text-emerald-900"
+                        >
+                          {t("wizardResetAutoPath")}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        value={initDir}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setInitDir(next);
+                          setDirManuallyEdited(next.trim().length > 0);
+                        }}
+                        className="flex-1 rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void pickDirectory().then((p) => {
+                            if (p) {
+                              setDirManuallyEdited(true);
+                              setInitDir(p);
+                            }
+                          })
+                        }
+                        className="rounded-lg border border-slate-200 px-2.5 py-2 hover:bg-slate-50"
+                      >
+                        <FolderOpen className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setWizardStep(1)}
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>{t("wizardPrevStep")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="wizard-step2-next-btn"
+                      onClick={() => setWizardStep(3)}
+                      className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-medium text-white hover:bg-slate-800"
+                    >
+                      <span>{t("wizardNextStep")}</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
-          {/* Step 3: Select Template Mode */}
+          {/* Step 3: Preview, Confirm & Create */}
           {wizardStep === 3 && (
-            <div className="space-y-3 text-xs">
+            <div data-testid="wizard-step3-confirm" className="space-y-3 text-xs">
               <div
                 data-testid="wizard-step3-project-target"
                 className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-700"
@@ -3064,26 +3456,32 @@ export default function OverviewTab({
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    disabled={wizardBusy}
-                    onClick={() => void handleInitBlank()}
-                    className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-                  >
-                    {wizardBusy
-                      ? "..."
-                      : hasSmartRules
-                        ? t("wizardCreateSmartBtn")
-                        : t("wizardCreateBlankBtn")}
-                  </button>
+                  <div className="space-y-1">
+                    <button
+                      type="button"
+                      data-testid="wizard-create-blank-btn"
+                      disabled={wizardBusy}
+                      onClick={() => void handleInitBlank()}
+                      className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {wizardBusy
+                        ? "..."
+                        : hasSmartRules
+                          ? t("wizardCreateSmartBtn")
+                          : t("wizardCreateBlankBtn")}
+                    </button>
+                    <p className="text-center text-[11px] text-slate-500">
+                      {t("wizardCreateBlankSubtitle")}
+                    </p>
+                  </div>
                 </div>
               )}
 
               {templateMode === "git" && (
                 <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                   <p className="text-slate-600">{t("wizardGitHint")}</p>
-                  <p className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
-                    {t("wizardSourceOverridesNote")}
+                  <p className="rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-900">
+                    {t("wizardGitPrivateAlternativeHint")}
                   </p>
                   {([
                     ["wizardGitUrl", gitUrl, setGitUrl],
@@ -3100,21 +3498,94 @@ export default function OverviewTab({
                           setValue(event.target.value);
                           setGitPreview(null);
                           setGitScanFailed(false);
+                          setGitCommitDrift(null);
                         }}
                         className="w-full rounded-lg border border-slate-200 bg-white p-2"
                       />
                     </label>
                   ))}
-                  {gitPreview && <GitDetectionDetails report={gitPreview} />}
+                  {gitCommitDrift && (
+                    <div
+                      data-testid="wizard-git-commit-drift-banner"
+                      className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+                    >
+                      <div className="font-semibold">{t("wizardGitCommitDriftTitle")}</div>
+                      <p className="text-[11px]">
+                        {t("wizardGitCommitDriftDesc", {
+                          expected: gitCommitDrift.expected,
+                          actual: gitCommitDrift.actual,
+                        })}
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="wizard-git-repreview-btn"
+                        disabled={wizardBusy}
+                        onClick={() => void handleGitScan(false)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>{t("wizardGitRepreviewBtn")}</span>
+                      </button>
+                    </div>
+                  )}
+                  {gitPreview && (
+                    <>
+                      <div
+                        data-testid="wizard-git-flow-summary"
+                        className="space-y-1.5 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 text-[11px] text-emerald-950"
+                      >
+                        <div className="font-semibold text-emerald-900">
+                          {t("wizardGitFlowTitle")}
+                        </div>
+                        <dl className="grid gap-1 sm:grid-cols-2">
+                          <div>
+                            <dt className="text-[10px] text-emerald-700">{t("wizardGitFlowSource")}</dt>
+                            <dd className="break-all font-mono">
+                              {gitUrl.trim()}
+                              {gitBranch.trim() ? ` (${gitBranch.trim()})` : ""}
+                              {gitPreview.resolved_commit_sha ? (
+                                <span data-testid="git-resolved-commit-sha" className="ml-1 rounded bg-white px-1 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  @{gitPreview.resolved_commit_sha.slice(0, 12)}
+                                </span>
+                              ) : null}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[10px] text-emerald-700">{t("wizardGitFlowAction")}</dt>
+                            <dd>{t("wizardGitFlowActionDesc")}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-[10px] text-emerald-700">{t("wizardGitFlowArtifact")}</dt>
+                            <dd className="break-all">
+                              {t("wizardGitFlowArtifactDesc")} · <code className="font-mono">{initDir}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[10px] text-emerald-700">{t("wizardGitFlowNext")}</dt>
+                            <dd>{t("wizardGitFlowNextDesc")}</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      <GitDetectionDetails report={gitPreview} />
+                    </>
+                  )}
                   <div className="flex flex-wrap gap-2">
-                    <button type="button" disabled={wizardBusy || !gitUrl.trim()}
+                    <button
+                      type="button"
+                      data-testid="wizard-git-scan-btn"
+                      disabled={wizardBusy || !gitUrl.trim()}
                       onClick={() => void handleGitScan(false)}
-                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-medium disabled:opacity-50">
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-medium disabled:opacity-50"
+                    >
                       {t("wizardGitScan")}
                     </button>
-                    <button type="button" disabled={wizardBusy || !gitPreview}
+                    <button
+                      type="button"
+                      data-testid="wizard-git-import-btn"
+                      disabled={wizardBusy || !gitPreview}
                       onClick={() => void handleGitScan(true)}
-                      className="rounded-lg bg-slate-900 px-3 py-2 font-medium text-white disabled:opacity-50">
+                      className="rounded-lg bg-slate-900 px-3 py-2 font-medium text-white disabled:opacity-50"
+                    >
                       {t(gitPreview && (!gitPreview.clone_ok || !gitPreview.scan_ok) ? "wizardGitRecover" : "wizardGitImport")}
                     </button>
                     {onRequestInstallTask && (gitScanFailed || (gitPreview && (!gitPreview.clone_ok || !gitPreview.scan_ok))) && (
@@ -3858,7 +4329,7 @@ export default function OverviewTab({
             )}
           </div>
 
-          {/* Project docs / assets */}
+          {/* Project docs / assets (F09: Read-Back + 3-Way Conflict Resolution) */}
           <div
             data-testid="overview-assets-panel"
             className="mt-4 space-y-2 border-t border-slate-100 pt-3"
@@ -3870,6 +4341,7 @@ export default function OverviewTab({
               </span>
               {assetFeedback && (
                 <span
+                  data-testid="overview-asset-feedback"
                   className={`font-normal ${
                     assetFeedbackTone === "ok"
                       ? "text-emerald-700"
@@ -3882,7 +4354,43 @@ export default function OverviewTab({
                 </span>
               )}
             </div>
-            {(briefData?.project_asset_files?.length ?? 0) === 0 ? (
+            {projectDocs.length > 0 ? (
+              <div
+                data-testid="overview-doc-list"
+                className="space-y-1 rounded-lg border border-slate-200 bg-slate-50 p-2"
+              >
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  {t("overviewDocListTitle")} ({projectDocs.length})
+                </div>
+                <div className="max-h-32 space-y-1 overflow-y-auto">
+                  {projectDocs.map((doc) => (
+                    <div
+                      key={`${doc.doc_kind}:${doc.doc_id}`}
+                      className="flex items-center justify-between gap-2 rounded border border-slate-200/80 bg-white px-2 py-1 text-[11px]"
+                    >
+                      <div className="min-w-0 flex-1 truncate font-mono text-[10px] text-slate-700">
+                        <span className="mr-1.5 rounded bg-sky-50 px-1 py-0.5 text-sky-800">
+                          {doc.doc_kind}
+                        </span>
+                        <span>{doc.path}</span>
+                        <span className="ml-1.5 text-slate-400">
+                          ({doc.content_sha256.slice(0, 8)})
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`overview-doc-read-${doc.doc_kind}-${doc.doc_id}`}
+                        disabled={readingDoc}
+                        onClick={() => void handleReadProjectDoc(doc.doc_kind, doc.doc_id)}
+                        className="shrink-0 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+                      >
+                        {readingDoc ? t("overviewDocReading") : t("overviewDocReadBtn")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (briefData?.project_asset_files?.length ?? 0) === 0 ? (
               <p className="text-[11px] text-slate-400">{t("overviewAssetsEmpty")}</p>
             ) : (
               <ul className="max-h-28 space-y-0.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2 font-mono text-[10px] text-slate-700">
@@ -3891,16 +4399,16 @@ export default function OverviewTab({
                 ))}
               </ul>
             )}
-            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-4">
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-5">
               <label className="text-[10px] text-slate-500 sm:col-span-1">
                 {t("overviewAssetTypeLabel")}
                 <select
+                  data-testid="overview-asset-type-select"
                   value={assetType}
                   onChange={(e) => {
-                    setAssetType(
-                      e.target.value as "doc" | "requirement" | "knowledge" | "run_manifest"
-                    );
+                    setAssetType(e.target.value as ProjectDocKind);
                     setAssetBaselineSha(null);
+                    setAssetConflict(null);
                   }}
                   className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px]"
                 >
@@ -3911,28 +4419,124 @@ export default function OverviewTab({
                 </select>
               </label>
               <input
+                data-testid="overview-asset-id-input"
                 value={assetId}
                 onChange={(e) => {
                   setAssetId(e.target.value);
                   setAssetBaselineSha(null);
+                  setAssetConflict(null);
                 }}
                 placeholder={t("overviewAssetIdPlaceholder")}
                 className="rounded border border-slate-200 px-2 py-1 font-mono text-[11px] sm:col-span-1"
               />
               <input
+                data-testid="overview-asset-title-input"
                 value={assetTitle}
                 onChange={(e) => setAssetTitle(e.target.value)}
                 placeholder={t("overviewAssetTitlePlaceholder")}
                 className="rounded border border-slate-200 px-2 py-1 text-[11px] sm:col-span-2"
               />
+              <button
+                type="button"
+                data-testid="overview-asset-read-btn"
+                disabled={readingDoc || (!assetId.trim() && assetType !== "run_manifest")}
+                onClick={() => void handleReadProjectDoc()}
+                className="rounded border border-sky-300 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 sm:col-span-1"
+              >
+                {readingDoc ? t("overviewDocReading") : t("overviewDocReadBtn")}
+              </button>
             </div>
             <textarea
+              data-testid="overview-asset-content-textarea"
               value={assetContent}
               onChange={(e) => setAssetContent(e.target.value)}
               placeholder={t("overviewAssetContentPlaceholder")}
               rows={3}
               className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
             />
+
+            {assetConflict && (
+              <div
+                data-testid="overview-asset-conflict-panel"
+                className="space-y-2 rounded-xl border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-950"
+              >
+                <div className="font-semibold text-amber-900">
+                  {t("overviewConflictTitle")}
+                </div>
+                <p className="text-[11px] text-amber-900">{t("overviewConflictDesc")}</p>
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                  <div
+                    data-testid="overview-asset-conflict-draft"
+                    className="space-y-1 rounded-lg border border-amber-200 bg-white p-2"
+                  >
+                    <div className="text-[10px] font-semibold text-slate-700">
+                      {t("overviewConflictYourDraft")}
+                    </div>
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-slate-800">
+                      {assetContent}
+                    </pre>
+                  </div>
+                  <div
+                    data-testid="overview-asset-conflict-latest"
+                    className="space-y-1 rounded-lg border border-amber-200 bg-white p-2"
+                  >
+                    <div className="text-[10px] font-semibold text-amber-900">
+                      {t("overviewConflictLatestDisk", {
+                        sha: assetConflict.currentSha.slice(0, 12),
+                      })}
+                    </div>
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-slate-800">
+                      {assetConflict.currentContent}
+                    </pre>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="overview-asset-refresh-baseline-btn"
+                    onClick={() => {
+                      const nextSha = assetConflict.currentSha;
+                      setAssetBaselineSha(nextSha);
+                      setAssetConflict(null);
+                      setAssetFeedbackTone("ok");
+                      setAssetFeedback(
+                        t("overviewConflictBaselineRefreshed", {
+                          sha: nextSha.slice(0, 12),
+                        })
+                      );
+                    }}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                  >
+                    {t("overviewConflictRefreshBaselineBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="overview-asset-load-latest-btn"
+                    onClick={() => {
+                      const nextSha = assetConflict.currentSha;
+                      setAssetContent(
+                        assetType === "run_manifest"
+                          ? assetConflict.currentContent
+                          : extractMarkdownBody(assetConflict.currentContent, assetTitle)
+                      );
+                      setAssetBaselineSha(nextSha);
+                      setAssetConflict(null);
+                      setAssetFeedbackTone("ok");
+                      setAssetFeedback(
+                        t("overviewDocLoadedOk", {
+                          path: assetConflict.path,
+                          sha: nextSha.slice(0, 12),
+                        })
+                      );
+                    }}
+                    className="rounded-lg border border-amber-400 bg-white px-3 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    {t("overviewConflictLoadLatestBtn")}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <p
               data-testid="overview-asset-baseline-hint"
               className="text-[10px] leading-relaxed text-slate-500"
@@ -3944,6 +4548,7 @@ export default function OverviewTab({
             </p>
             <button
               type="button"
+              data-testid="overview-asset-save-btn"
               disabled={savingAsset || !assetId.trim()}
               onClick={() => void handleSaveAsset()}
               className="rounded bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"

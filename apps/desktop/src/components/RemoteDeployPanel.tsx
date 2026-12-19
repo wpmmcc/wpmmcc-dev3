@@ -44,7 +44,9 @@ import {
   resolveStagingLeaseUi,
 } from "../utils/stagingLeaseUi";
 import ConfirmL3Modal from "./ConfirmL3Modal";
+import { RiskConfirmModal } from "./RiskConfirmModal";
 import StagingLeaseBar from "./StagingLeaseBar";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 
 interface Props {
   projectDir: string;
@@ -182,7 +184,7 @@ function emptyTargetForm() {
 }
 
 export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [targets, setTargets] = useState<RemoteTargetSummaryDto[]>([]);
   const [planReport, setPlanReport] = useState<RemotePlanReportDto | null>(null);
   const [selectedProfileName, setSelectedProfileName] = useState<string>("staging");
@@ -205,6 +207,8 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
 
   const [pendingL3, setPendingL3] = useState<PendingRemoteL3 | null>(null);
   const [l3Busy, setL3Busy] = useState(false);
+  const [proposeModalOpen, setProposeModalOpen] = useState(false);
+  const [proposeBusy, setProposeBusy] = useState(false);
 
   const syncProfileDraftFromReport = (rep: RemotePlanReportDto | null, preferred?: string) => {
     if (!rep) return;
@@ -596,6 +600,68 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
     Boolean(selectedProfileName.trim()) &&
     Boolean(planReport?.profiles.some((p) => p.profile_name === selectedProfileName));
 
+  const hasProject = Boolean(projectDir.trim());
+  const hasTargets = targets.length > 0;
+  const hasProfileName = Boolean(draftProfile.profile_name.trim());
+  const pendingProposalCount = planReport?.pending_proposals?.length ?? 0;
+
+  const missingPlanPrereqs: string[] = [];
+  if (!hasProject) {
+    missingPlanPrereqs.push(t("remotePrereqSelectProject"));
+  }
+  if (!hasProfileName) {
+    missingPlanPrereqs.push(t("remotePrereqProfileName"));
+  }
+  if (!hasTargets) {
+    missingPlanPrereqs.push(t("remotePrereqRegisterHost"));
+  }
+
+  const missingDeployPrereqs: string[] = [];
+  if (!hasProject) {
+    missingDeployPrereqs.push(t("remotePrereqSelectProject"));
+  }
+  if (!hasTargets) {
+    missingDeployPrereqs.push(t("remotePrereqAddHost"));
+  }
+  if (pendingProposalCount > 0) {
+    missingDeployPrereqs.push(
+      t("remotePrereqApproveProposals", { count: pendingProposalCount })
+    );
+  }
+
+  const handleSubmitPlanProposal = async (reason: string) => {
+    setProposeBusy(true);
+    setStatusError(null);
+    setStatusNote(null);
+    try {
+      const built = buildFinalProfileForSave();
+      const summary = reason.trim() || `UI propose ${built.profile_name}`;
+      const res = await dispatch(projectDir, {
+        command: "remote_plan_propose",
+        params: {
+          expected_revision: planReport?.revision ?? null,
+          summary_plain: summary,
+          plan_profile: built,
+        },
+      });
+      if (res.ok) {
+        setProposeModalOpen(false);
+        setStatusError(null);
+        setStatusNote(t("remotePlanProposeOk"));
+        await refreshAll();
+      } else {
+        setStatusError(
+          formatHumanErrorText(res.error, lang) ||
+            t("remotePlanProposeFail", {
+              message: res.error?.message ?? "",
+            })
+        );
+      }
+    } finally {
+      setProposeBusy(false);
+    }
+  };
+
   return (
     <section
       data-testid="remote-deploy-panel"
@@ -609,7 +675,15 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
             <p className="text-xs text-slate-500">{t("remotePanelDesc")}</p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {!hasProject && (
+            <span
+              data-testid="remote-l3-prereq-hint"
+              className="rounded-md bg-amber-50 px-2 py-1 text-[11px] text-amber-800"
+            >
+              {t("remotePrereqSelectProjectToProbe")}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void refreshAll(selectedProfileName)}
@@ -621,7 +695,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
           <button
             type="button"
             onClick={() => void handleRunProbe()}
-            disabled={probeBusy || !projectDir.trim()}
+            disabled={probeBusy || !hasProject}
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
           >
             <Activity className="h-3.5 w-3.5" />
@@ -1251,10 +1325,10 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!projectDir.trim() || !draftProfile.profile_name.trim()}
+              disabled={!hasProject || !hasProfileName}
               onClick={() => {
                 const built = buildFinalProfileForSave();
                 setPendingL3({
@@ -1272,38 +1346,20 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
             <button
               type="button"
               data-testid="remote-plan-propose-btn"
-              disabled={!projectDir.trim() || !draftProfile.profile_name.trim()}
-              onClick={() => {
-                void (async () => {
-                  const built = buildFinalProfileForSave();
-                  const summary =
-                    window.prompt(t("remotePlanProposeSummaryPlaceholder"))?.trim() ||
-                    `UI propose ${built.profile_name}`;
-                  const res = await dispatch(projectDir, {
-                    command: "remote_plan_propose",
-                    params: {
-                      expected_revision: planReport?.revision ?? null,
-                      summary_plain: summary,
-                      plan_profile: built,
-                    },
-                  });
-                  if (res.ok) {
-                    setStatusError(null);
-                    setStatusNote(t("remotePlanProposeOk"));
-                    await refreshAll();
-                  } else {
-                    setStatusError(
-                      t("remotePlanProposeFail", {
-                        message: res.error?.message ?? "",
-                      })
-                    );
-                  }
-                })();
-              }}
+              disabled={!hasProject || !hasProfileName}
+              onClick={() => setProposeModalOpen(true)}
               className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
             >
               {t("remotePlanProposeBtn")}
             </button>
+            {(!hasProject || !hasProfileName) && (
+              <span
+                data-testid="remote-plan-prereq-hint"
+                className="text-[11px] text-amber-800"
+              >
+                {missingPlanPrereqs.join(" / ")}
+              </span>
+            )}
           </div>
 
           {/* Staging Lease & Production Strict Lock Bar (T12/A04 Owner UI) */}
@@ -1472,7 +1528,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
             </button>
             <button
               type="button"
-              disabled={deployBusy || !projectDir.trim()}
+              disabled={deployBusy || !hasProject}
               onClick={() =>
                 setPendingL3({
                   kind: "rollback",
@@ -1483,12 +1539,21 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                   profileName: selectedProfileName,
                 })
               }
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               {t("remoteRollbackBtn")}
             </button>
           </div>
+          {missingDeployPrereqs.length > 0 && (
+            <div
+              data-testid="remote-deploy-prereq-hint"
+              className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900"
+            >
+              {t("remotePrereqMissingPrefix")}
+              {missingDeployPrereqs.join(" / ")}
+            </div>
+          )}
           {deployReport && (
             <div className="space-y-1 rounded-lg bg-slate-900 p-2.5 font-mono text-[10px] text-slate-100">
               <div>{deployReport.summary}</div>
@@ -1555,6 +1620,31 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
           </pre>
         ) : null}
       </ConfirmL3Modal>
+
+      <RiskConfirmModal
+        open={proposeModalOpen}
+        risk={isProdProfile ? "high" : "medium"}
+        title={t("remotePlanProposeBtn")}
+        summary={t("remoteProposeModalSummary", { profile: draftProfile.profile_name })}
+        impacts={[
+          { label: t("remoteProposeModalImpactProfile"), value: draftProfile.profile_name || "-" },
+          { label: t("remoteProposeModalImpactEnvTier"), value: draftProfile.env_tier },
+          { label: t("remoteProposeModalImpactStrategy"), value: draftProfile.strategy },
+          {
+            label: t("remoteProposeModalImpactBindings"),
+            value: `${draftProfile.bindings.length}`,
+          },
+        ]}
+        rollbackNote={t("remoteProposeModalRollbackNote")}
+        requireReasonInput={true}
+        reasonLabel={t("remoteProposeModalReasonLabel")}
+        reasonPlaceholder={t("remotePlanProposeSummaryPlaceholder")}
+        confirmLabel={t("remotePlanProposeBtn")}
+        cancelLabel={t("cancelBtn")}
+        busy={proposeBusy}
+        onCancel={() => setProposeModalOpen(false)}
+        onConfirm={(reason) => void handleSubmitPlanProposal(reason)}
+      />
     </section>
   );
 }

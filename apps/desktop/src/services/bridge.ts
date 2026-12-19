@@ -698,7 +698,7 @@ export function extractErrorCode(err: unknown): ErrorCode | string | null {
   }
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
   const match = msg.match(
-    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED|INTERNAL_ERROR|INVALID_PARAMS|GUARDRAIL_PATH_OUT_OF_SANDBOX|GUARDRAIL_READ_ONLY_ASSET|GUARDRAIL_SECRET_DETECTED|PROJECT_NOT_FOUND|ENV_UNAVAILABLE)\b/
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|VAULT_LOCKED|GIT_PREVIEW_COMMIT_DRIFT|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED|INTERNAL_ERROR|INVALID_PARAMS|GUARDRAIL_PATH_OUT_OF_SANDBOX|GUARDRAIL_READ_ONLY_ASSET|GUARDRAIL_SECRET_DETECTED|PROJECT_NOT_FOUND|ENV_UNAVAILABLE)\b/
   );
   return match ? match[1] : null;
 }
@@ -989,6 +989,9 @@ export interface SpecDocumentDto {
 }
 
 export interface GitDetectionDto {
+  repo_url?: string | null;
+  branch?: string | null;
+  base_dir?: string;
   clone_ok: boolean;
   scan_ok: boolean;
   compose_file?: string | null;
@@ -998,6 +1001,109 @@ export interface GitDetectionDto {
   suggested_port?: number | null;
   warnings: string[];
   errors: string[];
+  /** F01: Resolved Git HEAD commit SHA captured during preview/scan. */
+  resolved_commit_sha?: string | null;
+  /** F01: Whether `.gitmodules` is present (shallow clone does not auto-fetch submodules). */
+  submodules_present?: boolean;
+  /** F01: Whether Git LFS configuration/pointers were detected. */
+  lfs_detected?: boolean;
+  /** F01: Detected repository license identifier. */
+  detected_license?: string | null;
+  /** F01: Detected dependency lockfiles in repository/base directory. */
+  lockfiles?: string[];
+}
+
+export type WorkspaceObjectType =
+  | "project"
+  | "application"
+  | "container"
+  | "template"
+  | "agent"
+  | "server"
+  | "task"
+  | "workflow";
+
+export interface WorkspaceSearchHitDto {
+  object_type: WorkspaceObjectType;
+  stable_id: string;
+  display_name: string;
+  workspace_id: string;
+  disambiguation: string;
+  source?: string | null;
+  version?: string | number | null;
+  matched_field?: string | null;
+  target_route?: string | null;
+  available_actions?: string[];
+  score?: number;
+}
+
+export interface WorkspaceSearchGroupDto {
+  object_type: WorkspaceObjectType;
+  hits: WorkspaceSearchHitDto[];
+}
+
+export interface WorkspaceSearchDegradedSourceDto {
+  source: string;
+  reason: string;
+}
+
+export interface WorkspaceObjectSearchReportDto {
+  workspace_id: string;
+  query: string;
+  total_hits: number;
+  groups: WorkspaceSearchGroupDto[];
+  degraded_sources: WorkspaceSearchDegradedSourceDto[];
+}
+
+export type ProjectDocKind = "doc" | "requirement" | "knowledge" | "run_manifest";
+
+export interface ProjectDocSummaryDto {
+  doc_id: string;
+  doc_kind: ProjectDocKind;
+  path: string;
+  title?: string | null;
+  content_sha256: string;
+  updated_at: string;
+  size_bytes?: number;
+}
+
+export interface ProjectDocReadDto {
+  doc_id: string;
+  doc_kind: ProjectDocKind;
+  path: string;
+  title?: string | null;
+  content: string;
+  content_sha256: string;
+  updated_at: string;
+}
+
+export interface ProjectDocConflictPayloadDto {
+  conflict: boolean;
+  path: string;
+  doc_kind: ProjectDocKind;
+  doc_id: string;
+  expected_sha256?: string | null;
+  current_sha256: string;
+  current_content: string;
+  updated_at?: string;
+}
+
+export interface FadeProjectPublishReleaseReportDto {
+  application_id: string;
+  release?: {
+    release_id: string;
+    app_id: string;
+    version: string;
+    artifact_sha256: string;
+    default_port: number;
+  };
+  license?: string;
+  artifact_path?: string;
+  artifact_sha256?: string;
+  artifact_size_bytes?: number;
+  source_commit_sha?: string;
+  artifact_verified?: boolean;
+  deployed?: boolean;
 }
 
 export interface ProjectBriefDto {
@@ -1136,6 +1242,11 @@ function getUiBridgeToken(): string | null {
 
 export function hasUiBridge(): boolean {
   return !isTauriRuntime() && getUiBridgeToken() !== null;
+}
+
+/** True when connected to a real local Tauri engine or loopback UI bridge (false in static browser preview). */
+export function hasLocalBridgeRuntime(): boolean {
+  return isTauriRuntime() || hasUiBridge();
 }
 
 async function uiBridgeFetch<T>(
@@ -1464,6 +1575,9 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "workflow_inspect",
   "workflow_run_status",
   "byo_model_config_list",
+  "workspace_object_search",
+  "project_doc_read",
+  "project_doc_list",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

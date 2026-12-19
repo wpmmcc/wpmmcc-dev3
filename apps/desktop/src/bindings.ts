@@ -741,6 +741,11 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	project_name?: string | null,
 	/**  Project profile for new metadata. Defaults to Web for older callers. */
 	project_profile?: ProjectProfile | null,
+	/**
+	 *  F01: Optional commit SHA captured during preview; import aborts with `VersionConflict`
+	 *  (`GIT_PREVIEW_COMMIT_DRIFT`) if the cloned branch moved.
+	 */
+	expected_commit_sha?: string | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url?: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -876,6 +881,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	primary_category?: string | null,
 	category?: string | null,
 	source?: string | null,
+	/**  T05: Forward keyword search query (`q`) to `cloud-api` `/v1/templates`. */
+	query?: string | null,
+	/**  T05: Forward tag filter (`tag`) to `cloud-api` `/v1/templates`. */
+	tag?: string | null,
 	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
 	limit?: number | null,
 	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
@@ -1098,6 +1107,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	credential_ref?: string | null,
 	runtime_kind?: string,
 	workspace_dir?: string | null,
+	/**  U07: Optional pinned SSH host key SHA-256 fingerprint to atomically link a unified `StoredRemoteTarget`. */
+	host_key_sha256?: string | null,
+	/**  U07: Optional SSH password stored directly into Vault (never persisted in plaintext JSON). */
+	ssh_password?: string | null,
+	/**  U07: Optional SSH private key PEM stored directly into Vault (never persisted in plaintext JSON). */
+	ssh_privkey?: string | null,
 } } | { command: "server_probe"; params: {
 	server_id: string,
 } } | { command: "server_remove"; params: {
@@ -1106,6 +1121,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "container_presets_list" } | { command: "container_list"; params: {
 	server_id?: string | null,
 	project_id?: string | null,
+	/**  C04: Case-insensitive filter over display name, engine container name/ID, and compose service. */
+	query?: string | null,
+	/**  C04: Optional runtime status filter (`running` | `stopped` | `degraded` | `engine_unavailable` | `unreachable`). */
+	status?: string | null,
+	/**  C04: Optional linked FADE application ID filter. */
+	app_id?: string | null,
 } } | { command: "container_create"; params: {
 	name: string,
 	target_kind: string,
@@ -1292,10 +1313,16 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "fade_project_publish_release"; params: {
 	workspace_id: string,
 	project_id: string,
-	app_name: string,
+	/**  C02: Optional explicit target application ID when a project produces multiple apps. */
+	app_id?: string | null,
+	app_name?: string,
 	version: string,
 	default_port: number,
 	license_spdx?: string | null,
+	/**  C02: Optional explicit SPDX license identifier (overrides auto-detected manifest license). */
+	license?: string | null,
+	/**  C02: Optional relative subdirectory/target inside the project root to package. */
+	build_target?: string | null,
 	notes?: string | null,
 } } | { command: "fade_app_deploy_manage"; params: {
 	workspace_id: string,
@@ -1477,6 +1504,25 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Deserialize,
+} } | 
+/**
+ *  C01/C08: Unified workspace-scoped object search across projects, apps, containers, templates,
+ *  agents, servers, tasks, and workflows (UI/CLI only; strictly never exposed on MCP).
+ */
+{ command: "workspace_object_search"; params: {
+	workspace_id?: string | null,
+	query: string,
+	types?: string[] | null,
+	limit?: number | null,
+} } | 
+/**  F09: Read a project document (`doc` | `requirement` | `knowledge` | `run_manifest`) with its SHA-256 baseline. */
+{ command: "project_doc_read"; params: {
+	doc_kind: string,
+	doc_id: string,
+} } | 
+/**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
+{ command: "project_doc_list"; params: {
+	doc_kind?: string | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -1680,6 +1726,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	project_name: string | null,
 	/**  Project profile for new metadata. Defaults to Web for older callers. */
 	project_profile: ProjectProfile | null,
+	/**
+	 *  F01: Optional commit SHA captured during preview; import aborts with `VersionConflict`
+	 *  (`GIT_PREVIEW_COMMIT_DRIFT`) if the cloned branch moved.
+	 */
+	expected_commit_sha: string | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -1815,6 +1866,10 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	primary_category: string | null,
 	category: string | null,
 	source: string | null,
+	/**  T05: Forward keyword search query (`q`) to `cloud-api` `/v1/templates`. */
+	query: string | null,
+	/**  T05: Forward tag filter (`tag`) to `cloud-api` `/v1/templates`. */
+	tag: string | null,
 	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
 	limit: number | null,
 	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
@@ -2037,6 +2092,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	credential_ref: string | null,
 	runtime_kind: string,
 	workspace_dir: string | null,
+	/**  U07: Optional pinned SSH host key SHA-256 fingerprint to atomically link a unified `StoredRemoteTarget`. */
+	host_key_sha256: string | null,
+	/**  U07: Optional SSH password stored directly into Vault (never persisted in plaintext JSON). */
+	ssh_password: string | null,
+	/**  U07: Optional SSH private key PEM stored directly into Vault (never persisted in plaintext JSON). */
+	ssh_privkey: string | null,
 } } | { command: "server_probe"; params: {
 	server_id: string,
 } } | { command: "server_remove"; params: {
@@ -2045,6 +2106,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "container_presets_list" } | { command: "container_list"; params: {
 	server_id: string | null,
 	project_id: string | null,
+	/**  C04: Case-insensitive filter over display name, engine container name/ID, and compose service. */
+	query: string | null,
+	/**  C04: Optional runtime status filter (`running` | `stopped` | `degraded` | `engine_unavailable` | `unreachable`). */
+	status: string | null,
+	/**  C04: Optional linked FADE application ID filter. */
+	app_id: string | null,
 } } | { command: "container_create"; params: {
 	name: string,
 	target_kind: string,
@@ -2231,10 +2298,16 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "fade_project_publish_release"; params: {
 	workspace_id: string,
 	project_id: string,
+	/**  C02: Optional explicit target application ID when a project produces multiple apps. */
+	app_id: string | null,
 	app_name: string,
 	version: string,
 	default_port: number,
 	license_spdx: string | null,
+	/**  C02: Optional explicit SPDX license identifier (overrides auto-detected manifest license). */
+	license: string | null,
+	/**  C02: Optional relative subdirectory/target inside the project root to package. */
+	build_target: string | null,
 	notes: string | null,
 } } | { command: "fade_app_deploy_manage"; params: {
 	workspace_id: string,
@@ -2416,6 +2489,25 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "org_template_policy_update"; params: {
 	workspace_id: string,
 	policy: OrgTemplatePolicyDto_Serialize,
+} } | 
+/**
+ *  C01/C08: Unified workspace-scoped object search across projects, apps, containers, templates,
+ *  agents, servers, tasks, and workflows (UI/CLI only; strictly never exposed on MCP).
+ */
+{ command: "workspace_object_search"; params: {
+	workspace_id: string | null,
+	query: string,
+	types: string[] | null,
+	limit: number | null,
+} } | 
+/**  F09: Read a project document (`doc` | `requirement` | `knowledge` | `run_manifest`) with its SHA-256 baseline. */
+{ command: "project_doc_read"; params: {
+	doc_kind: string,
+	doc_id: string,
+} } | 
+/**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
+{ command: "project_doc_list"; params: {
+	doc_kind: string | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */

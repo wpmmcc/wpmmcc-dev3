@@ -71,12 +71,22 @@ export type ShellLocation =
   | { kind: "global"; view: GlobalViewId }
   | { kind: "project"; view: ProjectViewId };
 
+export type GlobalNavGroupId = "core" | "secondary" | "org";
+
 export interface GlobalViewDef {
   id: GlobalViewId;
   labelKey: MessageKey;
   descKey: MessageKey;
   icon: LucideIcon;
+  navGroup: GlobalNavGroupId;
   orgOnly?: boolean;
+}
+
+export interface GlobalNavGroupDef {
+  id: GlobalNavGroupId;
+  shortLabelKey: MessageKey;
+  labelKey: MessageKey;
+  items: readonly GlobalViewDef[];
 }
 
 export interface ProjectViewDef {
@@ -86,24 +96,46 @@ export interface ProjectViewDef {
 }
 
 export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
-  { id: "home", labelKey: "shellGlobalWorkbench", descKey: "shellGlobalWorkbenchDesc", icon: Boxes },
-  { id: "projects", labelKey: "shellGlobalProjects", descKey: "shellGlobalProjectsDesc", icon: Code2 },
-  { id: "apps", labelKey: "shellGlobalApps", descKey: "shellGlobalAppsDesc", icon: LayoutGrid },
-  { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate },
-  { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow },
-  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
-  { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container },
-  { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server },
+  { id: "home", labelKey: "shellGlobalWorkbench", descKey: "shellGlobalWorkbenchDesc", icon: Boxes, navGroup: "secondary" },
+  { id: "projects", labelKey: "shellGlobalProjects", descKey: "shellGlobalProjectsDesc", icon: Code2, navGroup: "core" },
+  { id: "apps", labelKey: "shellGlobalApps", descKey: "shellGlobalAppsDesc", icon: LayoutGrid, navGroup: "core" },
+  { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate, navGroup: "core" },
+  { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow, navGroup: "secondary" },
+  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot, navGroup: "core" },
+  { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container, navGroup: "core" },
+  { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server, navGroup: "secondary" },
   {
     id: "org_admin",
     labelKey: "shellGlobalOrgAdmin",
     descKey: "shellGlobalOrgAdminDesc",
     icon: Building2,
+    navGroup: "org",
     orgOnly: true,
   },
-  { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks },
-  { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings },
+  { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks, navGroup: "secondary" },
+  { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings, navGroup: "secondary" },
 ];
+
+/** Canonical 5-item core workbench order (D4 / 01-client.md). */
+export const CORE_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
+  "projects",
+  "apps",
+  "containers",
+  "templates",
+  "agents",
+];
+
+/** Canonical secondary navigation order. */
+export const SECONDARY_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
+  "home",
+  "workflows",
+  "tasks",
+  "servers",
+  "settings",
+];
+
+/** Organization-only navigation entries (shown strictly in org workspaces). */
+export const ORG_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = ["org_admin"];
 
 export const TOPBAR_EXTRA_VIEW_DEFS: Record<"account" | "cli", GlobalViewDef> = {
   account: {
@@ -111,12 +143,14 @@ export const TOPBAR_EXTRA_VIEW_DEFS: Record<"account" | "cli", GlobalViewDef> = 
     labelKey: "shellGlobalAccount",
     descKey: "shellGlobalAccountDesc",
     icon: UserRound,
+    navGroup: "secondary",
   },
   cli: {
     id: "cli",
     labelKey: "shellGlobalCli",
     descKey: "shellGlobalCliDesc",
     icon: Terminal,
+    navGroup: "secondary",
   },
 };
 
@@ -131,6 +165,46 @@ export function visibleGlobalViewsForWorkspace(isOrgWorkspace: boolean): readonl
   return isOrgWorkspace ? GLOBAL_VIEWS : GLOBAL_VIEWS.filter((v) => !v.orgOnly);
 }
 
+/**
+ * Grouped global sidebar navigation (`D4 / 01-client.md`):
+ * - Core workbench (5 items): projects, apps, containers, templates, agents
+ * - Secondary (5 items): home, workflows, tasks, servers, settings
+ * - Organization (1 item, org workspaces only): org_admin
+ */
+export function groupedGlobalViewsForWorkspace(
+  isOrgWorkspace: boolean
+): readonly GlobalNavGroupDef[] {
+  const byId = new Map<GlobalViewId, GlobalViewDef>(GLOBAL_VIEWS.map((v) => [v.id, v]));
+  const pick = (ids: readonly GlobalViewId[]) =>
+    ids.map((id) => byId.get(id)).filter((v): v is GlobalViewDef => Boolean(v));
+
+  const groups: GlobalNavGroupDef[] = [
+    {
+      id: "core",
+      shortLabelKey: "shellNavGroupCore",
+      labelKey: "shellNavGroupCoreFull",
+      items: pick(CORE_GLOBAL_VIEW_IDS),
+    },
+    {
+      id: "secondary",
+      shortLabelKey: "shellNavGroupSecondary",
+      labelKey: "shellNavGroupSecondaryFull",
+      items: pick(SECONDARY_GLOBAL_VIEW_IDS),
+    },
+  ];
+
+  if (isOrgWorkspace) {
+    groups.push({
+      id: "org",
+      shortLabelKey: "shellNavGroupOrg",
+      labelKey: "shellNavGroupOrgFull",
+      items: pick(ORG_GLOBAL_VIEW_IDS),
+    });
+  }
+
+  return groups;
+}
+
 export const PROJECT_VIEWS: readonly ProjectViewDef[] = [
   { id: "overview", labelKey: "navCharter", icon: FileText },
   { id: "environment", labelKey: "navEnvironment", icon: Container },
@@ -142,6 +216,9 @@ export const PROJECT_VIEWS: readonly ProjectViewDef[] = [
   { id: "collab", labelKey: "navCollab", icon: Cloud },
   { id: "delivery", labelKey: "navDelivery", icon: PackageCheck },
 ];
+
+/** Single source of truth for dynamic project menu count interpolation (`U01`). */
+export const PROJECT_NAV_ITEMS: readonly ProjectViewDef[] = PROJECT_VIEWS;
 
 export function projectProfileLabelKey(profile: string | null | undefined): MessageKey {
   switch (profile) {

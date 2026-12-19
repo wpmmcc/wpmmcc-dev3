@@ -22,7 +22,7 @@ pub struct RemoteServerRecord {
     /// `docker` | `podman_rootless` | `auto`
     pub runtime_kind: String,
     pub workspace_dir: String,
-    /// `ready` | `unprobed` | `unreachable`
+    /// `registered` | `tcp_reachable` | `ssh_authenticated` | `engine_ready` | `deployable` | `ready` | `unprobed` | `unreachable`
     pub status: String,
     #[serde(default)]
     pub os_arch: Option<String>,
@@ -34,6 +34,15 @@ pub struct RemoteServerRecord {
     pub last_probed_at: Option<String>,
     #[serde(default)]
     pub probe_note: Option<String>,
+    /// U06: 5-stage readiness progression (`"registered" | "tcp_reachable" | "ssh_authenticated" | "engine_ready" | "deployable"`).
+    #[serde(default)]
+    pub probe_stage: Option<String>,
+    /// U06: Structured per-stage probe evidence (TCP, SSH auth, engine version, disk free MiB, errors).
+    #[serde(default)]
+    pub probe_stages: Option<serde_json::Value>,
+    /// U07: Linked unified `StoredRemoteTarget.target_id` in `remote-targets.json`.
+    #[serde(default)]
+    pub linked_target_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]

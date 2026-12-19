@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { KeyRound, Lock, ShieldAlert, Unlock, X } from "lucide-react";
+import { CheckCircle2, Copy, KeyRound, Lock, ShieldAlert, Unlock, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { dispatch } from "../services/bridge";
+import { humanizeError, type HumanizedError } from "../utils/errorHumanizer";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 export interface VaultStatusDto {
@@ -20,6 +21,10 @@ export interface VaultUnlockModalProps {
   initialMode?: VaultModalMode;
   vaultStatus: VaultStatusDto | null;
   errorCode?: string | null;
+  /** U18: Label describing the interrupted operation awaiting vault unlock. */
+  pendingOperationLabel?: string | null;
+  /** U18: Single-shot resume callback executed only after user explicitly confirms post-unlock. */
+  onResumePendingOperation?: () => void | Promise<void>;
   onClose: () => void;
   onSuccess: (nextStatus: VaultStatusDto) => void;
 }
@@ -29,10 +34,12 @@ export default function VaultUnlockModal({
   initialMode = "unlock",
   vaultStatus,
   errorCode = null,
+  pendingOperationLabel = null,
+  onResumePendingOperation,
   onClose,
   onSuccess,
 }: VaultUnlockModalProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [mode, setMode] = useState<VaultModalMode>(initialMode);
   const [passphrase, setPassphrase] = useState("");
   const [currentPassphrase, setCurrentPassphrase] = useState("");
@@ -40,8 +47,11 @@ export default function VaultUnlockModal({
   const [confirmPassphrase, setConfirmPassphrase] = useState("");
   const [idleLockSecs, setIdleLockSecs] = useState("900");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<HumanizedError | null>(null);
+  const [copiedDetail, setCopiedDetail] = useState(false);
   const [confirmL3Open, setConfirmL3Open] = useState(false);
+  const [readyToResume, setReadyToResume] = useState(false);
+  const [resumeConsumed, setResumeConsumed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -52,7 +62,10 @@ export default function VaultUnlockModal({
     setConfirmPassphrase("");
     setIdleLockSecs(String(vaultStatus?.idle_lock_secs ?? 900));
     setError(null);
+    setCopiedDetail(false);
     setConfirmL3Open(false);
+    setReadyToResume(false);
+    setResumeConsumed(false);
   }, [open, initialMode, vaultStatus?.idle_lock_secs]);
 
   if (!open) return null;
@@ -64,6 +77,37 @@ export default function VaultUnlockModal({
     return Number.isFinite(n) && n >= 0 ? n : 900;
   })();
 
+  const finishUnlockSuccess = (nextStatus: VaultStatusDto) => {
+    onSuccess(nextStatus);
+    if (pendingOperationLabel && onResumePendingOperation) {
+      setReadyToResume(true);
+      setResumeConsumed(false);
+      return;
+    }
+    onClose();
+  };
+
+  const handleConfirmResume = async () => {
+    if (!onResumePendingOperation || resumeConsumed) return;
+    setResumeConsumed(true);
+    setBusy(true);
+    try {
+      await onResumePendingOperation();
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyTechnicalDetail = () => {
+    if (!error) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(error.technicalDetail).catch(() => {});
+    }
+    setCopiedDetail(true);
+    window.setTimeout(() => setCopiedDetail(false), 1800);
+  };
+
   const handleRetryKeyring = async () => {
     setBusy(true);
     setError(null);
@@ -72,15 +116,18 @@ export default function VaultUnlockModal({
       if (res.ok && res.data && typeof res.data === "object") {
         const st = res.data as VaultStatusDto;
         if (st.unlocked) {
-          onSuccess(st);
-          onClose();
+          finishUnlockSuccess(st);
           return;
         }
       }
       setError(
-        res.error
-          ? `${res.error.code}: ${res.error.message}`
-          : t("vaultKeyringUnavailableHint")
+        humanizeError(
+          res.error ?? {
+            code: "KEYRING_UNAVAILABLE",
+            message: t("vaultKeyringUnavailableHint"),
+          },
+          locale
+        )
       );
     } finally {
       setBusy(false);
@@ -89,7 +136,12 @@ export default function VaultUnlockModal({
 
   const handleUnlockSubmit = async () => {
     if (!passphrase) {
-      setError("INVALID_PARAMS: passphrase required");
+      setError(
+        humanizeError(
+          { code: "INVALID_PARAMS", message: t("vaultPassphraseLabel") },
+          locale
+        )
+      );
       return;
     }
     setBusy(true);
@@ -103,12 +155,16 @@ export default function VaultUnlockModal({
         },
       });
       if (!res.ok || !res.data) {
-        setError(`${res.error?.code ?? "VAULT_LOCKED"}: ${res.error?.message ?? ""}`);
+        setError(
+          humanizeError(
+            res.error ?? { code: "VAULT_LOCKED", message: "" },
+            locale
+          )
+        );
         return;
       }
       setPassphrase("");
-      onSuccess(res.data as VaultStatusDto);
-      onClose();
+      finishUnlockSuccess(res.data as VaultStatusDto);
     } finally {
       setBusy(false);
     }
@@ -116,11 +172,21 @@ export default function VaultUnlockModal({
 
   const handlePrepareSetPassword = () => {
     if (!newPassphrase.trim()) {
-      setError("INVALID_PARAMS: new passphrase required");
+      setError(
+        humanizeError(
+          { code: "INVALID_PARAMS", message: t("vaultNewPassphraseLabel") },
+          locale
+        )
+      );
       return;
     }
     if (newPassphrase !== confirmPassphrase) {
-      setError(t("vaultPassphraseMismatchErr"));
+      setError(
+        humanizeError(
+          { code: "INVALID_PARAMS", message: t("vaultPassphraseMismatchErr"), hint: t("vaultPassphraseMismatchErr") },
+          locale
+        )
+      );
       return;
     }
     setError(null);
@@ -141,19 +207,54 @@ export default function VaultUnlockModal({
       });
       if (!res.ok || !res.data) {
         setConfirmL3Open(false);
-        setError(`${res.error?.code ?? "VAULT_SET_FAILED"}: ${res.error?.message ?? ""}`);
+        setError(
+          humanizeError(
+            res.error ?? { code: "VAULT_LOCKED", message: "" },
+            locale
+          )
+        );
         return;
       }
       setConfirmL3Open(false);
       setCurrentPassphrase("");
       setNewPassphrase("");
       setConfirmPassphrase("");
-      onSuccess(res.data as VaultStatusDto);
-      onClose();
+      finishUnlockSuccess(res.data as VaultStatusDto);
     } finally {
       setBusy(false);
     }
   };
+
+  const renderErrorBox = () =>
+    error ? (
+      <div
+        data-testid="vault-modal-error"
+        className="space-y-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
+      >
+        <div className="font-semibold">{error.summary}</div>
+        <div className="text-[11px] text-rose-800">{error.unchangedNote}</div>
+        <div className="text-[11px] text-rose-800">{error.nextStep}</div>
+        <details
+          data-testid="vault-error-technical-details"
+          className="rounded border border-rose-200/80 bg-white/70 px-2 py-1 text-[10px] text-rose-900"
+        >
+          <summary className="cursor-pointer font-medium select-none">
+            {t("errorTechnicalDetailsLabel")}
+          </summary>
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <code className="break-all font-mono">{error.technicalDetail}</code>
+            <button
+              type="button"
+              onClick={handleCopyTechnicalDetail}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-200 bg-white px-1.5 py-0.5 text-[10px] font-medium hover:bg-rose-50"
+            >
+              <Copy className="h-3 w-3" />
+              <span>{copiedDetail ? t("errorCopiedNotice") : t("errorCopyDetailBtn")}</span>
+            </button>
+          </div>
+        </details>
+      </div>
+    ) : null;
 
   return (
     <>
@@ -194,6 +295,47 @@ export default function VaultUnlockModal({
             </button>
           </div>
 
+          {pendingOperationLabel && !readyToResume && (
+            <div
+              data-testid="vault-pending-operation-banner"
+              className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900"
+            >
+              {t("vaultPendingOperationBanner", { action: pendingOperationLabel })}
+            </div>
+          )}
+
+          {readyToResume && pendingOperationLabel ? (
+            <div
+              data-testid="vault-modal-resume-confirm"
+              className="mt-4 space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-950"
+            >
+              <div className="flex items-start gap-2 font-semibold">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                <span>{t("vaultUnlockedResumePrompt", { action: pendingOperationLabel })}</span>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  data-testid="vault-modal-resume-dismiss-btn"
+                  disabled={busy}
+                  onClick={onClose}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {t("vaultResumeDismissBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="vault-modal-resume-btn"
+                  disabled={busy || resumeConsumed}
+                  onClick={() => void handleConfirmResume()}
+                  className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {busy ? t("executingEllipsis") : t("vaultResumeConfirmBtn")}
+                </button>
+              </div>
+            </div>
+          ) : (
+          <>
           {(isKeyringUnavailable || (isOsKeyringBackend && mode === "unlock")) && (
             <div
               data-testid="vault-keyring-unavailable-banner"
@@ -268,14 +410,7 @@ export default function VaultUnlockModal({
                 />
               </div>
 
-              {error && (
-                <div
-                  data-testid="vault-modal-error"
-                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-mono text-[11px] text-rose-800"
-                >
-                  {error}
-                </div>
-              )}
+              {renderErrorBox()}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 <button
@@ -372,14 +507,7 @@ export default function VaultUnlockModal({
                 />
               </div>
 
-              {error && (
-                <div
-                  data-testid="vault-modal-error"
-                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-mono text-[11px] text-rose-800"
-                >
-                  {error}
-                </div>
-              )}
+              {renderErrorBox()}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 {vaultStatus?.master_password_configured && (
@@ -417,6 +545,8 @@ export default function VaultUnlockModal({
                 </div>
               </div>
             </form>
+          )}
+          </>
           )}
         </div>
       </div>

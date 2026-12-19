@@ -958,6 +958,9 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
                 credential_ref: None,
                 runtime_kind: "docker".into(),
                 workspace_dir: None,
+                host_key_sha256: None,
+                ssh_password: None,
+                ssh_privkey: None,
             },
         )
         .await;

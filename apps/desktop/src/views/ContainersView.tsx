@@ -1,16 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  Bot,
   Container,
   Globe,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Search,
   Server,
   ShieldCheck,
   Square,
   Trash2,
 } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
+import { RiskConfirmModal, type RiskConfirmImpactItem, type RiskLevel } from "../components/RiskConfirmModal";
 import { useI18n } from "../i18n";
 import {
   dispatch,
@@ -19,6 +24,7 @@ import {
 } from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, EmptyHint, Field, Panel, PanelHeader } from "../shell/primitives";
+import { formatHumanErrorText, humanizeError } from "../utils/errorHumanizer";
 import { ComposeAddresses, ComposeStatus } from "./ComposeRuntime";
 
 export interface BasePresetDto {
@@ -38,6 +44,14 @@ export interface RemoteServerDto {
   ssh_user: string;
   runtime_kind: string;
   status: string;
+}
+
+export interface ContainerDeleteImpactDto {
+  can_delete_directly?: boolean;
+  associated_app_id?: string | null;
+  associated_project_id?: string | null;
+  retained_volumes?: string[];
+  reason?: string | null;
 }
 
 export interface ManagedContainerDto {
@@ -61,6 +75,32 @@ export interface ManagedContainerDto {
   runtime_driver: string;
   tunnel_domain?: string | null;
   created_at: string;
+  engine_container_id?: string | null;
+  delete_impact?: ContainerDeleteImpactDto | null;
+}
+
+interface DetectedAgentChoice {
+  id: string;
+  label: string;
+}
+
+interface ContainerActionErrorState {
+  containerId: string;
+  action: string;
+  summary: string;
+  unchangedNote: string;
+  nextStep: string;
+  technicalDetail: string;
+}
+
+interface PendingContainerRisk {
+  risk: RiskLevel;
+  title: string;
+  summary: string;
+  impacts: RiskConfirmImpactItem[];
+  rollbackNote?: string;
+  confirmLabel: string;
+  run: () => Promise<void> | void;
 }
 
 interface Props {
@@ -94,7 +134,7 @@ export default function ContainersView({
   onStopAllServices = () => {},
   onSelectProjectDir = () => {},
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const openServers = onOpenServers ?? onGoServers;
   const availableProjects = projects.filter((project) => project.exists_on_disk);
   const engineStatus = !dockerStatus
@@ -109,7 +149,24 @@ export default function ContainersView({
   const [containers, setContainers] = useState<ManagedContainerDto[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [actionInFlight, setActionInFlight] = useState<Record<string, string | null>>({});
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<ContainerActionErrorState | null>(null);
+  const [pendingRisk, setPendingRisk] = useState<PendingContainerRisk | null>(null);
+
+  // C04: Real search + host / status / app filters
+  const [searchQuery, setSearchQuery] = useState("");
+  const [hostFilter, setHostFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [appFilter, setAppFilter] = useState("all");
+  const [knownAppIds, setKnownAppIds] = useState<string[]>([]);
+  const listSeqRef = useRef(0);
+
+  // U08: Real detected Agent selector (zero hardcoded agent ID)
+  const [detectedAgents, setDetectedAgents] = useState<DetectedAgentChoice[]>([]);
+  const [opsAgentId, setOpsAgentId] = useState("");
+  const [opsTodoOnly, setOpsTodoOnly] = useState(false);
 
   const [name, setName] = useState("app-dev-ctr");
   const [targetKind, setTargetKind] = useState<"local" | "remote">("local");
@@ -120,35 +177,107 @@ export default function ContainersView({
   const [envStage, setEnvStage] = useState<"dev" | "test" | "prod">("dev");
   const [gitUrl, setGitUrl] = useState("https://github.com/vercel/next.js");
 
-  const loadAll = useCallback(async () => {
+  const loadMetadata = useCallback(async () => {
+    const [pRes, sRes, agRes] = await Promise.all([
+      dispatch(null, { command: "container_presets_list" }).catch(() => null),
+      dispatch(null, { command: "server_list" }).catch(() => null),
+      dispatch(null, { command: "agent_scan" }).catch(() => null),
+    ]);
+    if (pRes?.ok && pRes.data && Array.isArray((pRes.data as Record<string, unknown>).presets)) {
+      setPresets((pRes.data as { presets: BasePresetDto[] }).presets);
+    }
+    if (sRes?.ok && sRes.data && Array.isArray((sRes.data as Record<string, unknown>).servers)) {
+      const list = (sRes.data as { servers: RemoteServerDto[] }).servers;
+      setServers(list);
+      setServerId((prev) => prev || list[0]?.server_id || "");
+    }
+    if (agRes?.ok && agRes.data) {
+      const raw = Array.isArray((agRes.data as { adapters?: unknown[] }).adapters)
+        ? ((agRes.data as { adapters: Array<Record<string, unknown>> }).adapters)
+        : Array.isArray(agRes.data)
+          ? (agRes.data as Array<Record<string, unknown>>)
+          : [];
+      const found: DetectedAgentChoice[] = [];
+      const seen = new Set<string>();
+      for (const ag of raw) {
+        const id = String(ag.agent_id ?? ag.id ?? "").trim();
+        if (!id || id === "wpmmcc-mock-agent" || seen.has(id)) continue;
+        const isReady =
+          ag.detected === true ||
+          ag.status === "connected_healthy" ||
+          ag.status === "detected_not_configured";
+        if (!isReady) continue;
+        seen.add(id);
+        found.push({ id, label: String(ag.display_name ?? ag.name ?? id) });
+      }
+      setDetectedAgents(found);
+      setOpsAgentId((prev) => (prev && found.some((a) => a.id === prev) ? prev : found[0]?.id ?? ""));
+    }
+  }, []);
+
+  const loadContainers = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     try {
-      const [pRes, sRes, cRes] = await Promise.all([
-        dispatch(null, { command: "container_presets_list" }),
-        dispatch(null, { command: "server_list" }),
-        dispatch(null, { command: "container_list", params: {} }),
-      ]);
-      if (pRes.ok && pRes.data && Array.isArray((pRes.data as Record<string, unknown>).presets)) {
-        setPresets((pRes.data as { presets: BasePresetDto[] }).presets);
-      }
-      if (sRes.ok && sRes.data && Array.isArray((sRes.data as Record<string, unknown>).servers)) {
-        const list = (sRes.data as { servers: RemoteServerDto[] }).servers;
-        setServers(list);
-        if (!serverId && list[0]) {
-          setServerId(list[0].server_id);
-        }
-      }
+      const serverParam =
+        hostFilter === "all" || hostFilter === "local" ? null : hostFilter;
+      const cRes = await dispatch(null, {
+        command: "container_list",
+        params: {
+          server_id: serverParam,
+          project_id: null,
+          query: searchQuery.trim() || null,
+          status: statusFilter === "all" ? null : statusFilter,
+          app_id: appFilter === "all" ? null : appFilter,
+        },
+      });
+      if (seq !== listSeqRef.current) return;
       if (cRes.ok && cRes.data && Array.isArray((cRes.data as Record<string, unknown>).containers)) {
-        setContainers((cRes.data as { containers: ManagedContainerDto[] }).containers);
+        let rows = (cRes.data as { containers: ManagedContainerDto[] }).containers;
+        if (hostFilter === "local") {
+          rows = rows.filter((r) => r.target_kind === "local");
+        }
+        setContainers(rows);
+        setLastCheckedAt(new Date().toISOString());
+        const discoveredApps = Array.from(
+          new Set(rows.map((r) => r.app_id).filter((id): id is string => Boolean(id)))
+        );
+        if (discoveredApps.length > 0) {
+          setKnownAppIds((prev) => Array.from(new Set([...prev, ...discoveredApps])));
+        }
+      } else if (!cRes.ok) {
+        const h = humanizeError(cRes.error, lang);
+        setActionError({
+          containerId: "",
+          action: "list",
+          summary: h.summary,
+          unchangedNote: h.unchangedNote,
+          nextStep: h.nextStep,
+          technicalDetail: h.technicalDetail,
+        });
       }
     } finally {
-      setLoading(false);
+      if (seq === listSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [serverId]);
+  }, [appFilter, hostFilter, lang, searchQuery, statusFilter]);
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([loadMetadata(), loadContainers()]);
+  }, [loadContainers, loadMetadata]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll, refreshToken]);
+    void loadMetadata();
+  }, [loadMetadata, refreshToken]);
+
+  useEffect(() => {
+    const delayMs = searchQuery.trim() ? 280 : 0;
+    const timer = window.setTimeout(() => {
+      void loadContainers();
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [loadContainers, refreshToken, searchQuery]);
 
   useEffect(() => {
     if (!selectedProjectId && projects[0]) {
@@ -160,6 +289,7 @@ export default function ContainersView({
     if (!name.trim()) return;
     setBusy(true);
     setFeedback(null);
+    setActionError(null);
     try {
       const proj = projects.find((p) => p.project_id === selectedProjectId);
       const res = await dispatch(null, {
@@ -183,32 +313,96 @@ export default function ContainersView({
         },
       });
       if (!res.ok) {
-        setFeedback(res.error?.message ?? t("v2OpFailed"));
+        setFeedback(formatHumanErrorText(res.error, lang));
       } else {
         setFeedback(t("v2ContainerCreatedMsg"));
-        await loadAll();
+        await loadContainers();
       }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleAction = async (containerId: string, action: string) => {
-    setBusy(true);
+  const executeContainerAction = async (containerId: string, action: string) => {
+    setActionInFlight((prev) => ({ ...prev, [containerId]: action }));
+    setFeedback(null);
+    setActionError(null);
     try {
-      await dispatch(null, {
+      const res = await dispatch(null, {
         command: "container_action",
         params: { container_id: containerId, action },
       });
-      await loadAll();
+      if (!res.ok) {
+        const h = humanizeError(res.error, lang);
+        setActionError({
+          containerId,
+          action,
+          summary: h.summary,
+          unchangedNote: h.unchangedNote,
+          nextStep: h.nextStep,
+          technicalDetail: h.technicalDetail,
+        });
+        return;
+      }
+      setFeedback(t("ctrOpsActionSucceeded", { id: containerId, action }));
+      await loadContainers();
     } finally {
-      setBusy(false);
+      setActionInFlight((prev) => ({ ...prev, [containerId]: null }));
     }
   };
 
+  const handleAction = async (c: ManagedContainerDto, action: string) => {
+    if (action === "remove") {
+      const impact = c.delete_impact;
+      const retainedVols = impact?.retained_volumes ?? [];
+      setPendingRisk({
+        risk: "high",
+        title: t("ctrOpsDeleteConfirmTitle"),
+        summary:
+          impact?.can_delete_directly === false
+            ? t("ctrOpsDeleteLinkedSummary", {
+                name: c.name,
+                appId: impact.associated_app_id ?? c.app_id ?? "-",
+              })
+            : t("ctrOpsDeleteSingleSummary", { name: c.name }),
+        impacts: [
+          { label: t("ctrOpsImpactContainerId"), value: c.container_id },
+          { label: t("ctrOpsImpactCount"), value: "1" },
+          {
+            label: t("ctrOpsImpactLinkedAppProject"),
+            value: `${impact?.associated_app_id ?? c.app_id ?? "-"} / ${impact?.associated_project_id ?? c.project_id ?? "-"}`,
+          },
+          {
+            label: t("ctrOpsImpactRetainedVolumes"),
+            value:
+              retainedVols.length > 0
+                ? retainedVols.join(", ")
+                : t("ctrOpsImpactRetainedVolumesDefault"),
+          },
+          ...(impact?.reason
+            ? [{ label: t("ctrOpsImpactNote"), value: impact.reason }]
+            : []),
+        ],
+        rollbackNote: t("ctrOpsDeleteRollbackNote"),
+        confirmLabel: t("ctrOpsDeleteConfirmBtn"),
+        run: () => executeContainerAction(c.container_id, "remove"),
+      });
+      return;
+    }
+    await executeContainerAction(c.container_id, action);
+  };
+
   const handleContainerAgentOps = async (c: ManagedContainerDto) => {
-    setBusy(true);
+    const useTodoOnly = opsTodoOnly || detectedAgents.length === 0;
+    const chosenAgent = useTodoOnly ? "unassigned" : opsAgentId || detectedAgents[0]?.id || "";
+    if (!useTodoOnly && !chosenAgent) {
+      setFeedback(t("ctrOpsNoAgentDetectedMsg"));
+      return;
+    }
+
+    setActionInFlight((prev) => ({ ...prev, [c.container_id]: "agent_ops" }));
     setFeedback(null);
+    setActionError(null);
     try {
       const assignRes = await dispatch(null, {
         command: "ade_task_assign",
@@ -220,18 +414,17 @@ export default function ContainersView({
           lifecycle_mode: "stateless_followup",
           item_kind: "container_ops",
           item_id: `CTR-OPS-${c.container_id}`,
-          title: `${c.name} Runtime Inspection`,
-          assigned_agent_id: "claude-code",
+          title: t("ctrOpsInspectTaskTitle", { name: c.name }),
+          assigned_agent_id: chosenAgent,
           container_id: c.container_id,
           env_stage: c.env_stage ?? "prod",
-          execution_rules:
-            "Inspect container port health, runtime driver status, and non-privileged security posture.",
+          execution_rules: t("ctrOpsInspectTaskRules"),
           status: null,
           follow_up_message: null,
         },
       });
       if (!assignRes.ok || !assignRes.data) {
-        setFeedback(assignRes.error?.message ?? "ADE assign failed");
+        setFeedback(formatHumanErrorText(assignRes.error, lang));
         return;
       }
       const aid =
@@ -241,6 +434,12 @@ export default function ContainersView({
           }
         ).assignment?.assignment_id ?? "";
       if (!aid) return;
+
+      if (useTodoOnly) {
+        setFeedback(t("ctrOpsTodoCreatedMsg", { name: c.name }));
+        return;
+      }
+
       const execRes = await dispatch(null, {
         command: "ade_task_execute",
         params: {
@@ -253,16 +452,42 @@ export default function ContainersView({
         const round = ((execRes.data ?? {}) as { round?: number }).round ?? 1;
         setFeedback(t("v2ContainerAgentOpsDone", { round }));
       } else {
-        setFeedback(execRes.error?.message ?? "ADE execute failed");
+        setFeedback(formatHumanErrorText(execRes.error, lang));
       }
     } finally {
-      setBusy(false);
+      setActionInFlight((prev) => ({ ...prev, [c.container_id]: null }));
     }
   };
 
   const handleStopAll = () => {
-    if (!window.confirm(t("containersStopAllConfirm"))) return;
-    onStopAllServices();
+    const svcSummary = runningServices
+      .slice(0, 6)
+      .map((s) => `${s.project_name}/${s.service_id}`)
+      .join(", ");
+    setPendingRisk({
+      risk: "high",
+      title: t("ctrOpsStopAllTitle"),
+      summary: t("containersStopAllConfirm"),
+      impacts: [
+        { label: t("ctrOpsStopAllCountLabel"), value: String(runningServices.length) },
+        {
+          label: t("ctrOpsStopAllTargetsLabel"),
+          value:
+            runningServices.length > 6
+              ? `${svcSummary} ... (+${runningServices.length - 6})`
+              : svcSummary || "-",
+        },
+        {
+          label: t("ctrOpsStopAllDataImpactLabel"),
+          value: t("ctrOpsStopAllDataImpactVal"),
+        },
+      ],
+      rollbackNote: t("ctrOpsStopAllRollbackNote"),
+      confirmLabel: t("ctrOpsStopAllConfirmBtn"),
+      run: () => {
+        onStopAllServices();
+      },
+    });
   };
 
   return (
@@ -498,17 +723,180 @@ export default function ContainersView({
       <Panel>
         <PanelHeader
           title={t("v2ContainerListTitle")}
-          desc={t("v2ContainerListDesc", { count: containers.length })}
+          desc={
+            <span>
+              {t("v2ContainerListDesc", { count: containers.length })}
+              {lastCheckedAt ? ` · ${t("ctrOpsLastCheckedLabel")}: ${lastCheckedAt.slice(11, 19)}` : ""}
+            </span>
+          }
+          action={
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Bot className="h-3.5 w-3.5 text-accent" />
+              {detectedAgents.length > 0 ? (
+                <select
+                  data-testid="containers-ops-agent-select"
+                  value={opsTodoOnly ? "__todo_only__" : opsAgentId}
+                  onChange={(e) => {
+                    if (e.target.value === "__todo_only__") {
+                      setOpsTodoOnly(true);
+                    } else {
+                      setOpsTodoOnly(false);
+                      setOpsAgentId(e.target.value);
+                    }
+                  }}
+                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                >
+                  {detectedAgents.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.label}
+                    </option>
+                  ))}
+                  <option value="__todo_only__">
+                    {t("ctrOpsCreateTodoOnlyOpt")}
+                  </option>
+                </select>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="containers-ops-todo-only-btn"
+                    onClick={() => setOpsTodoOnly(true)}
+                  >
+                    <span>{t("ctrOpsTodoOnlyShortBtn")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid="containers-connect-agent-btn"
+                    onClick={() => {
+                      if (typeof window !== "undefined") {
+                        window.dispatchEvent(
+                          new CustomEvent("wpmmcc:navigate-global", { detail: { view: "agents" } })
+                        );
+                      }
+                    }}
+                  >
+                    <span>{t("ctrOpsConnectAgentBtn")}</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+          }
         />
+
+        {/* C04: Container Search & Filter Bar */}
+        <div
+          data-testid="containers-filter-bar"
+          className="flex flex-wrap items-center gap-2 border-b border-ink-100 bg-ink-50/40 px-4 py-2.5 text-xs"
+        >
+          <div className="relative min-w-[200px] flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
+            <input
+              type="text"
+              data-testid="containers-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t("ctrOpsSearchPlaceholder")}
+              className="w-full rounded-lg border border-ink-200 bg-white py-1.5 pl-8 pr-3 text-xs"
+            />
+          </div>
+          <select
+            data-testid="containers-host-filter"
+            value={hostFilter}
+            onChange={(e) => setHostFilter(e.target.value)}
+            className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="all">{t("ctrOpsAllHostsOpt")}</option>
+            <option value="local">{t("v2ContainerLocalBadge")}</option>
+            {servers.map((s) => (
+              <option key={s.server_id} value={s.server_id}>
+                {s.name} ({s.host})
+              </option>
+            ))}
+          </select>
+          <select
+            data-testid="containers-status-filter"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="all">{t("ctrOpsAllStatusesOpt")}</option>
+            <option value="running">{t("ctrOpsStatusRunningOpt")}</option>
+            <option value="stopped">{t("ctrOpsStatusStoppedOpt")}</option>
+            <option value="degraded">{t("ctrOpsStatusDegradedOpt")}</option>
+            <option value="engine_unavailable">{t("ctrOpsStatusEngineUnavailableOpt")}</option>
+            <option value="unreachable">{t("ctrOpsStatusUnreachableOpt")}</option>
+          </select>
+          <select
+            data-testid="containers-app-filter"
+            value={appFilter}
+            onChange={(e) => setAppFilter(e.target.value)}
+            className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+          >
+            <option value="all">{t("ctrOpsAllAppsOpt")}</option>
+            {knownAppIds.map((aid) => (
+              <option key={aid} value={aid}>
+                {aid}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {actionError && (
+          <div
+            data-testid="containers-action-error"
+            role="alert"
+            className="mx-4 mt-3 flex flex-wrap items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                <span>{actionError.summary}</span>
+              </div>
+              <p className="text-[11px] text-rose-800">
+                {`${actionError.unchangedNote} ${actionError.nextStep}`}
+              </p>
+              <details className="text-[11px] text-rose-700">
+                <summary className="cursor-pointer select-none">
+                  {t("ctrOpsTechDetailSummary")}
+                </summary>
+                <div className="mt-1 break-all font-mono text-[10px]">
+                  {actionError.technicalDetail}
+                </div>
+              </details>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="containers-action-retry-btn"
+              onClick={() => {
+                if (actionError.containerId && actionError.action !== "list") {
+                  void executeContainerAction(actionError.containerId, actionError.action);
+                } else {
+                  void loadContainers();
+                }
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>{t("ctrOpsRetryBtn")}</span>
+            </Button>
+          </div>
+        )}
+
         <div className="divide-y divide-ink-100">
           {containers.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-ink-500">
               {t("v2ContainerEmptyHint")}
             </div>
           ) : (
-            containers.map((c) => (
+            containers.map((c) => {
+              const rowAction = actionInFlight[c.container_id] ?? null;
+              const rowBusy = busy || rowAction !== null;
+              return (
               <div
                 key={c.container_id}
+                data-testid={`container-row-${c.container_id}`}
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
               >
                 <div className="min-w-0 flex-1 space-y-1">
@@ -516,7 +904,7 @@ export default function ContainersView({
                     <Container className="h-4 w-4 text-accent" />
                     <span className="font-semibold text-ink-900">{c.name}</span>
                     <Badge tone={c.status === "running" ? "good" : "neutral"}>
-                      {c.status}
+                      {rowAction ? `${rowAction}...` : c.status}
                     </Badge>
                     <Badge tone={c.target_kind === "remote" ? "warn" : "neutral"}>
                       {c.target_kind === "remote"
@@ -549,7 +937,7 @@ export default function ContainersView({
                     size="sm"
                     variant="secondary"
                     data-testid={`container-agent-ops-btn-${c.container_id}`}
-                    disabled={busy}
+                    disabled={rowBusy}
                     onClick={() => void handleContainerAgentOps(c)}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
@@ -559,8 +947,8 @@ export default function ContainersView({
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={busy}
-                      onClick={() => void handleAction(c.container_id, "start")}
+                      disabled={rowBusy}
+                      onClick={() => void handleAction(c, "start")}
                     >
                       <Play className="h-3.5 w-3.5" />
                       <span>{t("v2StartBtn")}</span>
@@ -569,8 +957,8 @@ export default function ContainersView({
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={busy}
-                      onClick={() => void handleAction(c.container_id, "stop")}
+                      disabled={rowBusy}
+                      onClick={() => void handleAction(c, "stop")}
                     >
                       <Square className="h-3.5 w-3.5" />
                       <span>{t("v2StopBtn")}</span>
@@ -579,14 +967,16 @@ export default function ContainersView({
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={busy}
-                    onClick={() => void handleAction(c.container_id, "remove")}
+                    data-testid={`container-remove-btn-${c.container_id}`}
+                    disabled={rowBusy}
+                    onClick={() => void handleAction(c, "remove")}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </Panel>
@@ -699,6 +1089,24 @@ export default function ContainersView({
           )}
         </div>
       </Panel>
+
+      <RiskConfirmModal
+        open={pendingRisk !== null}
+        risk={pendingRisk?.risk ?? "high"}
+        title={pendingRisk?.title ?? ""}
+        summary={pendingRisk?.summary ?? ""}
+        impacts={pendingRisk?.impacts ?? []}
+        rollbackNote={pendingRisk?.rollbackNote}
+        confirmLabel={pendingRisk?.confirmLabel ?? t("ctrOpsDefaultConfirmBtn")}
+        cancelLabel={t("cancelBtn")}
+        busy={busy}
+        onCancel={() => setPendingRisk(null)}
+        onConfirm={async () => {
+          const act = pendingRisk;
+          setPendingRisk(null);
+          if (act) await act.run();
+        }}
+      />
     </div>
   );
 }

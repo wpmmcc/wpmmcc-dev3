@@ -1,5 +1,13 @@
-import { type ChangeEvent, useMemo, useState } from "react";
 import {
+  type ChangeEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertCircle,
   ArrowUpCircle,
   CheckCircle2,
   Copy,
@@ -7,15 +15,20 @@ import {
   ExternalLink,
   FileArchive,
   Gift,
+  Loader2,
   Lock,
+  RefreshCw,
   Search,
   Sparkles,
+  Tag,
   Ticket,
   UploadCloud,
   Users,
+  X,
 } from "lucide-react";
 import {
   apiRequest,
+  fetchTemplatesPage,
   formatBytes,
   normalizeTemplateTags,
   publishTemplateVersion,
@@ -32,16 +45,19 @@ import {
 import {
   formatCategoryDisplay,
   getPrimaryGroup,
-  inferPrimaryCategory,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../templateTaxonomy";
 import { TemplateValidationFile } from "./TemplateValidationFile";
+
+const TEMPLATE_PAGE_LIMIT = 24;
+const SEARCH_DEBOUNCE_MS = 250;
 
 interface Props {
   apiBase: string;
   token: string | null;
   currentUserId?: string;
   templates: PortalTemplateItem[];
+  refreshNonce?: number;
   onRefreshTemplates: () => Promise<void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
@@ -98,11 +114,15 @@ export default function TemplateMarketPanel({
   token,
   currentUserId,
   templates,
+  refreshNonce = 0,
   onRefreshTemplates,
   onNotify,
 }: Props) {
-  // Catalog filter & redeem
+  // Server-side catalog search, filter, and cursor pagination (T05)
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [debouncedTagFilter, setDebouncedTagFilter] = useState("");
   const [sourceFilter, setSourceFilter] = useState<"all" | "official" | "community">(
     "all"
   );
@@ -110,6 +130,17 @@ export default function TemplateMarketPanel({
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [visibilityFilter, setVisibilityFilter] = useState<string>("all");
   const [profileFilter, setProfileFilter] = useState<string>("all");
+  const [catalogItems, setCatalogItems] = useState<PortalTemplateItem[]>(templates);
+  const [totalVisible, setTotalVisible] = useState<number>(templates.length);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState<boolean>(false);
+  const [loadingCatalog, setLoadingCatalog] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const requestEpochRef = useRef<number>(0);
+  const catalogAbortRef = useRef<AbortController | null>(null);
+
   const [redeemInput, setRedeemInput] = useState("");
   const [busyRedeem, setBusyRedeem] = useState(false);
 
@@ -163,71 +194,176 @@ export default function TemplateMarketPanel({
     skipped_unpaid: number;
   } | null>(null);
 
+  // Debounce text inputs (~250ms) so typing triggers clean server-side queries.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(query.trim().replace(/\s+/g, " "));
+      setDebouncedTagFilter(tagFilter.trim());
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query, tagFilter]);
+
+  // Abort any in-flight catalog request on unmount.
+  useEffect(() => {
+    return () => {
+      catalogAbortRef.current?.abort();
+    };
+  }, []);
+
+  const fetchCatalog = useCallback(
+    async (options: { cursor?: string | null; append: boolean }) => {
+      const epoch = ++requestEpochRef.current;
+      catalogAbortRef.current?.abort();
+      const controller = new AbortController();
+      catalogAbortRef.current = controller;
+
+      if (options.append) {
+        setLoadingMore(true);
+      } else {
+        setLoadingCatalog(true);
+        setNextCursor(null);
+        setHasMore(false);
+      }
+      setCatalogError(null);
+
+      try {
+        const resp = await fetchTemplatesPage(
+          apiBase,
+          token,
+          {
+            q: debouncedQuery || undefined,
+            tag: debouncedTagFilter || undefined,
+            source: sourceFilter,
+            primary_category: primaryCategoryFilter,
+            category: categoryFilter,
+            visibility: visibilityFilter,
+            profile: profileFilter,
+            limit: TEMPLATE_PAGE_LIMIT,
+            cursor: options.append ? options.cursor ?? undefined : undefined,
+          },
+          controller.signal
+        );
+        if (controller.signal.aborted || epoch !== requestEpochRef.current) {
+          return;
+        }
+        setCatalogItems((prev) => {
+          if (!options.append) {
+            return resp.templates;
+          }
+          const seen = new Set(prev.map((item) => item.id));
+          const merged = [...prev];
+          for (const item of resp.templates) {
+            if (!seen.has(item.id)) {
+              seen.add(item.id);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+        setTotalVisible(resp.total_visible);
+        setNextCursor(resp.next_cursor);
+        setHasMore(resp.has_more);
+      } catch (err) {
+        if (controller.signal.aborted || epoch !== requestEpochRef.current) {
+          return;
+        }
+        setCatalogError(
+          err instanceof Error ? err.message : "加载云端模板目录失败"
+        );
+        if (!options.append) {
+          setCatalogItems([]);
+          setTotalVisible(0);
+          setNextCursor(null);
+          setHasMore(false);
+        }
+      } finally {
+        if (epoch === requestEpochRef.current) {
+          setLoadingCatalog(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [
+      apiBase,
+      token,
+      debouncedQuery,
+      debouncedTagFilter,
+      sourceFilter,
+      primaryCategoryFilter,
+      categoryFilter,
+      visibilityFilter,
+      profileFilter,
+    ]
+  );
+
+  // Trigger fresh first-page server query whenever search/filters/session/refresh change;
+  // discards stale cursors and ignores out-of-order responses via requestEpochRef.
+  useEffect(() => {
+    void fetchCatalog({ append: false });
+  }, [fetchCatalog, refreshNonce, retryNonce]);
+
+  const handleLoadMore = async () => {
+    if (!hasMore || !nextCursor || loadingCatalog || loadingMore) {
+      return;
+    }
+    await fetchCatalog({ cursor: nextCursor, append: true });
+  };
+
+  const handleResetFilters = () => {
+    setQuery("");
+    setDebouncedQuery("");
+    setTagFilter("");
+    setDebouncedTagFilter("");
+    setSourceFilter("all");
+    setPrimaryCategoryFilter("all");
+    setCategoryFilter("all");
+    setVisibilityFilter("all");
+    setProfileFilter("all");
+  };
+
+  const hasActiveFilters =
+    Boolean(query.trim()) ||
+    Boolean(tagFilter.trim()) ||
+    sourceFilter !== "all" ||
+    primaryCategoryFilter !== "all" ||
+    categoryFilter !== "all" ||
+    visibilityFilter !== "all" ||
+    profileFilter !== "all";
+
+  // Merge initial templates prop + currently loaded server page so creator dropdowns
+  // stay populated even while searching the left catalog panel.
+  const knownTemplates = useMemo(() => {
+    const map = new Map<string, PortalTemplateItem>();
+    for (const item of templates) {
+      map.set(item.id, item);
+    }
+    for (const item of catalogItems) {
+      map.set(item.id, item);
+    }
+    return Array.from(map.values());
+  }, [templates, catalogItems]);
+
   const strictlyOwnedTemplates = useMemo(() => {
     if (!currentUserId) return [];
-    return templates.filter(
+    return knownTemplates.filter(
       (t) => t.owner_user_id === currentUserId && !t.is_official
     );
-  }, [templates, currentUserId]);
+  }, [knownTemplates, currentUserId]);
 
   const ownedTemplates = useMemo(() => {
-    if (!currentUserId) return templates;
-    const mine = templates.filter((t) => t.owner_user_id === currentUserId);
-    return mine.length > 0 ? mine : templates;
-  }, [templates, currentUserId]);
+    if (!currentUserId) return knownTemplates;
+    const mine = knownTemplates.filter((t) => t.owner_user_id === currentUserId);
+    return mine.length > 0 ? mine : knownTemplates;
+  }, [knownTemplates, currentUserId]);
 
   const effectiveAclTemplateId =
-    aclTemplateId.trim() || ownedTemplates[0]?.id || templates[0]?.id || "";
+    aclTemplateId.trim() || ownedTemplates[0]?.id || knownTemplates[0]?.id || "";
 
   const effectiveUpgradeTemplateId = strictlyOwnedTemplates.some(
     (t) => t.id === upgradeTemplateId.trim()
   )
     ? upgradeTemplateId.trim()
     : strictlyOwnedTemplates[0]?.id || "";
-
-  const filteredTemplates = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return templates.filter((tpl) => {
-      if (sourceFilter === "official" && !tpl.is_official) {
-        return false;
-      }
-      if (sourceFilter === "community" && tpl.is_official) {
-        return false;
-      }
-      const effPrimary = tpl.primary_category || inferPrimaryCategory(tpl.category);
-      if (primaryCategoryFilter !== "all" && effPrimary !== primaryCategoryFilter) {
-        return false;
-      }
-      if (categoryFilter !== "all" && (tpl.category || "") !== categoryFilter) {
-        return false;
-      }
-      if (visibilityFilter !== "all" && tpl.visibility !== visibilityFilter) {
-        return false;
-      }
-      if (profileFilter !== "all" && tpl.profile !== profileFilter) {
-        return false;
-      }
-      if (!q) return true;
-      const tagsText = Array.isArray(tpl.tags) ? tpl.tags.join(" ") : "";
-      return (
-        tpl.name.toLowerCase().includes(q) ||
-        tpl.slug.toLowerCase().includes(q) ||
-        tpl.id.toLowerCase().includes(q) ||
-        tpl.description.toLowerCase().includes(q) ||
-        effPrimary.toLowerCase().includes(q) ||
-        (tpl.category || "").toLowerCase().includes(q) ||
-        tagsText.toLowerCase().includes(q)
-      );
-    });
-  }, [
-    templates,
-    query,
-    sourceFilter,
-    primaryCategoryFilter,
-    categoryFilter,
-    visibilityFilter,
-    profileFilter,
-  ]);
 
   const csvRowCount = useMemo(() => {
     return csvText
@@ -587,18 +723,31 @@ export default function TemplateMarketPanel({
           </div>
         </div>
 
-        {/* Search & Filter */}
+        {/* Search & Filter (Server-Side) */}
         <div className="space-y-2">
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索模板名 / Slug / 标签"
+                aria-label="服务端搜索模板"
+                placeholder="全库搜索模板名 / Slug / 描述 / 标签 / 上游链接"
                 className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-2.5 focus:border-emerald-500 focus:outline-none"
               />
             </div>
+            <div className="relative">
+              <Tag className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+              <input
+                value={tagFilter}
+                onChange={(e) => setTagFilter(e.target.value)}
+                aria-label="精确标签筛选"
+                placeholder="精确标签筛选 (如 go，不误匹配 django)"
+                className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-2.5 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <select
               value={sourceFilter}
               onChange={(e) =>
@@ -673,6 +822,39 @@ export default function TemplateMarketPanel({
               ))}
             </select>
           </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-1.5 text-[11px] text-slate-600">
+            <span data-testid="template-catalog-count">
+              {loadingCatalog
+                ? "正在从服务端检索可见模板..."
+                : catalogError
+                ? "模板目录暂时不可用"
+                : `共 ${totalVisible} 个可见模板 · 当前已展示 ${catalogItems.length} 项`}
+            </span>
+            <div className="flex items-center gap-2">
+              {tagFilter.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTagFilter("");
+                    setDebouncedTagFilter("");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-800 hover:bg-emerald-200"
+                >
+                  #{tagFilter.trim()}
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              )}
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  <X className="h-3 w-3" /> 清空筛选
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Acquired Download Link Banner */}
@@ -713,14 +895,60 @@ export default function TemplateMarketPanel({
           </div>
         )}
 
-        {/* Catalog List */}
+        {/* Catalog List (Server-Side Search & Real Cursor Pagination) */}
         <div className="max-h-[34rem] space-y-2.5 overflow-y-auto pr-1">
-          {filteredTemplates.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-slate-500">
-              暂无符合条件的云端模板。付费会员可在右侧上传 .tplpkg 包一键上架。
+          {catalogError && (
+            <div
+              data-testid="template-catalog-error"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-rose-900"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold">模板目录查询失败</div>
+                  <div className="text-[11px] text-rose-700">{catalogError}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 font-medium text-rose-800 hover:bg-rose-100"
+              >
+                <RefreshCw className="h-3 w-3" /> 重试加载
+              </button>
+            </div>
+          )}
+
+          {loadingCatalog ? (
+            <div
+              data-testid="template-catalog-loading"
+              className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-6 text-slate-600"
+            >
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+              <span>正在从服务端检索云端模板...</span>
+            </div>
+          ) : !catalogError && catalogItems.length === 0 ? (
+            <div
+              data-testid="template-catalog-empty"
+              className="space-y-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-slate-500"
+            >
+              <div>
+                {hasActiveFilters
+                  ? "未找到匹配的云端模板（已检索完整可见目录，0 命中）。"
+                  : "当前目录下暂无可见模板。创作者可在右侧上传 .tplpkg 包一键上架。"}
+              </div>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  <X className="h-3 w-3" /> 清空搜索与筛选条件
+                </button>
+              )}
             </div>
           ) : (
-            filteredTemplates.map((tpl) => {
+            catalogItems.map((tpl) => {
               const isFree = tpl.visibility === "free_public";
               return (
                 <div
@@ -790,14 +1018,29 @@ export default function TemplateMarketPanel({
                     )}
                     {Array.isArray(tpl.tags) && tpl.tags.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">
-                        {tpl.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-700"
-                          >
-                            #{tag}
-                          </span>
-                        ))}
+                        {tpl.tags.map((tag) => {
+                          const isSelectedTag =
+                            tagFilter.trim().toLowerCase() === tag.trim().toLowerCase();
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => {
+                                const nextTag = isSelectedTag ? "" : tag.trim();
+                                setTagFilter(nextTag);
+                                setDebouncedTagFilter(nextTag);
+                              }}
+                              title={`按精确标签 #${tag} 筛选`}
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
+                                isSelectedTag
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-slate-200/70 text-slate-700 hover:bg-slate-300/80"
+                              }`}
+                            >
+                              #{tag}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -815,6 +1058,44 @@ export default function TemplateMarketPanel({
             })
           )}
         </div>
+
+        {/* Pagination Footer */}
+        {!loadingCatalog && catalogItems.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+            <span>
+              已加载 {catalogItems.length} / {totalVisible} 个可见模板
+            </span>
+            {hasMore && nextCursor ? (
+              <button
+                type="button"
+                data-testid="template-catalog-load-more"
+                disabled={loadingMore}
+                onClick={() => void handleLoadMore()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {loadingMore ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                    正在加载下一页...
+                  </>
+                ) : (
+                  <>
+                    加载更多 / 下一页
+                    {totalVisible > catalogItems.length && (
+                      <span className="font-normal text-slate-500">
+                        （剩余 {totalVisible - catalogItems.length}）
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+            ) : (
+              <span className="text-slate-400">
+                已加载全部 {totalVisible} 个可见模板
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Right: Creator Upload (.tplpkg + Base64 Fallback) & 10k+ ACL */}

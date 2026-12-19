@@ -387,6 +387,33 @@ pub struct EnvironmentInstanceRecord {
     pub updated_at_ms: i64,
 }
 
+/// Locked workflow definition revision metadata persisted alongside a `workflow_runs` row (`F05`/`F07`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunRevisionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<String>,
+}
+
+/// Paginated workflow run history page returned by [`LocalIndex::list_workflow_runs_paged`] (`F06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunsPage {
+    pub runs: Vec<WorkflowRunRecord>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+}
+
+/// Paginated workflow run history page including locked revision metadata (`F05`/`F06`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunsWithRevisionPage {
+    pub runs: Vec<(WorkflowRunRecord, WorkflowRunRevisionMeta)>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+}
+
 /// Thread-safe handle to the profile-scoped query index (`index.sqlite`)
 /// and authoritative control-state store (`control.sqlite`).
 #[derive(Clone)]
@@ -2279,6 +2306,16 @@ impl LocalIndex {
 
     /// Persist a new workflow run record in `control.sqlite` (`v6`).
     pub fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), PmError> {
+        self.insert_workflow_run_with_revision(run, None, None)
+    }
+
+    /// Persist a new workflow run record locked to an immutable `definition_sha256` & `revision_id` (`F05`/`F07`).
+    pub fn insert_workflow_run_with_revision(
+        &self,
+        run: &WorkflowRunRecord,
+        definition_sha256: Option<&str>,
+        revision_id: Option<&str>,
+    ) -> Result<(), PmError> {
         let conn = self
             .control_conn
             .lock()
@@ -2293,8 +2330,8 @@ impl LocalIndex {
             "INSERT INTO workflow_runs (
                 run_id, workflow_id, workspace_id, target_host, status,
                 error_code, error_message, node_logs_json, started_at, finished_at,
-                trigger_kind, final_output_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                trigger_kind, final_output_json, definition_sha256, revision_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 run.run_id,
                 run.workflow_id,
@@ -2308,6 +2345,8 @@ impl LocalIndex {
                 run.finished_at,
                 run.trigger_kind,
                 final_output_json,
+                definition_sha256,
+                revision_id,
             ],
         )?;
         Ok(())
@@ -2347,8 +2386,56 @@ impl LocalIndex {
         Ok(())
     }
 
+    /// Atomically update a workflow run ONLY when its persisted status is NOT yet terminal
+    /// (`succeeded`, `failed`, `cancelled`). Returns `Ok(true)` if updated, `Ok(false)` if already
+    /// terminal or absent (`F06` terminal immutability guarantee).
+    pub fn update_workflow_run_if_not_terminal(
+        &self,
+        run: &WorkflowRunRecord,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let node_logs_json = serde_json::to_string(&run.node_logs)?;
+        let final_output_json = run
+            .final_output
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let changed = conn.execute(
+            "UPDATE workflow_runs
+             SET status = ?2,
+                 error_code = ?3,
+                 error_message = ?4,
+                 node_logs_json = ?5,
+                 finished_at = ?6,
+                 final_output_json = ?7
+             WHERE run_id = ?1
+               AND status NOT IN ('succeeded', 'failed', 'cancelled')",
+            params![
+                run.run_id,
+                run.status,
+                run.error_code,
+                run.error_message,
+                node_logs_json,
+                run.finished_at,
+                final_output_json,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Fetch one workflow run by `run_id` (optionally scoped to `workspace_id`).
     pub fn get_workflow_run(&self, run_id: &str) -> Result<Option<WorkflowRunRecord>, PmError> {
+        Ok(self.get_workflow_run_with_revision(run_id)?.map(|(rec, _)| rec))
+    }
+
+    /// Fetch one workflow run by `run_id` together with its locked revision metadata (`F05`/`F07`).
+    pub fn get_workflow_run_with_revision(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<(WorkflowRunRecord, WorkflowRunRevisionMeta)>, PmError> {
         let conn = self
             .control_conn
             .lock()
@@ -2357,11 +2444,11 @@ impl LocalIndex {
             .query_row(
                 "SELECT run_id, workflow_id, workspace_id, target_host, status,
                         error_code, error_message, node_logs_json, started_at, finished_at,
-                        trigger_kind, final_output_json
+                        trigger_kind, final_output_json, definition_sha256, revision_id
                  FROM workflow_runs
                  WHERE run_id = ?1",
                 params![run_id],
-                map_workflow_run_row,
+                map_workflow_run_row_with_meta,
             )
             .optional()?;
         Ok(item)
@@ -2374,30 +2461,82 @@ impl LocalIndex {
         workflow_id: Option<&str>,
         limit: u32,
     ) -> Result<Vec<WorkflowRunRecord>, PmError> {
+        Ok(self
+            .list_workflow_runs_paged(workspace_id, workflow_id, limit, 0)?
+            .runs)
+    }
+
+    /// List paginated workflow runs for a workspace (and optional `workflow_id`) (`F06`).
+    pub fn list_workflow_runs_paged(
+        &self,
+        workspace_id: &str,
+        workflow_id: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<WorkflowRunsPage, PmError> {
+        let page = self.list_workflow_runs_paged_with_revision(
+            workspace_id,
+            workflow_id,
+            limit,
+            offset,
+        )?;
+        Ok(WorkflowRunsPage {
+            runs: page.runs.into_iter().map(|(r, _)| r).collect(),
+            has_more: page.has_more,
+            next_offset: page.next_offset,
+        })
+    }
+
+    /// List paginated workflow runs together with their locked revision metadata (`F05`/`F06`).
+    pub fn list_workflow_runs_paged_with_revision(
+        &self,
+        workspace_id: &str,
+        workflow_id: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<WorkflowRunsWithRevisionPage, PmError> {
         let conn = self
             .control_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
-        let cap = (limit.clamp(1, 200)) as i64;
+        let cap = limit.clamp(1, 200);
+        let fetch_limit = i64::from(cap) + 1;
+        let sql_offset = i64::from(offset);
         let mut stmt = conn.prepare(
             "SELECT run_id, workflow_id, workspace_id, target_host, status,
                     error_code, error_message, node_logs_json, started_at, finished_at,
-                    trigger_kind, final_output_json
+                    trigger_kind, final_output_json, definition_sha256, revision_id
              FROM workflow_runs
              WHERE workspace_id = ?1
                AND (?2 IS NULL OR workflow_id = ?2)
-             ORDER BY started_at DESC
-             LIMIT ?3",
+             ORDER BY started_at DESC, rowid DESC
+             LIMIT ?3 OFFSET ?4",
         )?;
-        let rows = stmt.query_map(params![workspace_id, workflow_id, cap], map_workflow_run_row)?;
+        let rows = stmt.query_map(
+            params![workspace_id, workflow_id, fetch_limit, sql_offset],
+            map_workflow_run_row_with_meta,
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
-        Ok(out)
+        let has_more = out.len() > cap as usize;
+        if has_more {
+            out.truncate(cap as usize);
+        }
+        let next_offset = if has_more {
+            Some(offset.saturating_add(cap))
+        } else {
+            None
+        };
+        Ok(WorkflowRunsWithRevisionPage {
+            runs: out,
+            has_more,
+            next_offset,
+        })
     }
 
-    /// Atomically claim a `(workflow_id, scheduled_slot_rfc3339)` cron lease.
+    /// Atomically claim a legacy `(workflow_id, scheduled_slot_rfc3339)` cron lease.
     /// Returns `Ok(true)` if claimed, `Ok(false)` if that slot was already claimed.
     pub fn claim_workflow_cron_lease(
         &self,
@@ -2419,8 +2558,41 @@ impl LocalIndex {
         Ok(changed == 1)
     }
 
-    /// Startup reconciliation: mark any orphaned `running` rows in `workflow_runs` as
-    /// `failed` with `error_code = 'InterruptedByRestart'`.
+    /// Atomically claim a multi-workspace + trigger scoped cron lease (`F07`).
+    /// Primary key `(workspace_id, workflow_id, trigger_id, scheduled_slot_rfc3339)` ensures
+    /// distinct workspaces with identical `workflow_id` never collide on the same cron slot,
+    /// while duplicate deliveries within the same workspace/workflow/trigger/slot are deduped.
+    pub fn claim_workflow_cron_lease_scoped(
+        &self,
+        workspace_id: &str,
+        workflow_id: &str,
+        trigger_id: &str,
+        scheduled_slot_rfc3339: &str,
+        run_id: &str,
+        claimed_at: &str,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO workflow_cron_leases_scoped (
+                workspace_id, workflow_id, trigger_id, scheduled_slot_rfc3339, run_id, claimed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                workspace_id,
+                workflow_id,
+                trigger_id,
+                scheduled_slot_rfc3339,
+                run_id,
+                claimed_at,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Startup reconciliation: mark any orphaned `running` / `queued` / `cancelling` rows in
+    /// `workflow_runs` as `failed` with `error_code = 'InterruptedByRestart'`.
     pub fn reconcile_stale_workflow_runs(&self, finished_at: &str) -> Result<usize, PmError> {
         let conn = self
             .control_conn
@@ -2432,7 +2604,7 @@ impl LocalIndex {
                  error_code = COALESCE(error_code, 'InterruptedByRestart'),
                  error_message = COALESCE(error_message, 'workflow run interrupted by owner restart'),
                  finished_at = COALESCE(finished_at, ?1)
-             WHERE status = 'running'",
+             WHERE status IN ('running', 'queued', 'cancelling')",
             params![finished_at],
         )?;
         Ok(changed)
@@ -2461,6 +2633,17 @@ fn map_workflow_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRe
         trigger_kind: r.get(10)?,
         final_output,
     })
+}
+
+fn map_workflow_run_row_with_meta(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(WorkflowRunRecord, WorkflowRunRevisionMeta)> {
+    let rec = map_workflow_run_row(r)?;
+    let meta = WorkflowRunRevisionMeta {
+        definition_sha256: r.get(12)?,
+        revision_id: r.get(13)?,
+    };
+    Ok((rec, meta))
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), PmError> {
@@ -3171,6 +3354,40 @@ fn migrate_control_v6(control_conn: &mut Connection) -> Result<(), PmError> {
     Ok(())
 }
 
+/// Phase 3 (`F05`/`F06`/`F07`) idempotent additive schema helper on `control.sqlite`.
+/// Keeps `control_schema_version() == 6` for backward compatibility while ensuring
+/// `workflow_cron_leases_scoped` and `workflow_runs.{definition_sha256,revision_id}` exist.
+fn ensure_workflow_phase3_schema_idempotent(control_conn: &Connection) -> Result<(), PmError> {
+    control_conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS workflow_cron_leases_scoped (
+            workspace_id TEXT NOT NULL,
+            workflow_id TEXT NOT NULL,
+            trigger_id TEXT NOT NULL,
+            scheduled_slot_rfc3339 TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            claimed_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, workflow_id, trigger_id, scheduled_slot_rfc3339)
+        );
+        ",
+    )?;
+    if table_exists(control_conn, "workflow_runs")? {
+        if !column_exists(control_conn, "workflow_runs", "definition_sha256")? {
+            control_conn.execute(
+                "ALTER TABLE workflow_runs ADD COLUMN definition_sha256 TEXT",
+                [],
+            )?;
+        }
+        if !column_exists(control_conn, "workflow_runs", "revision_id")? {
+            control_conn.execute(
+                "ALTER TABLE workflow_runs ADD COLUMN revision_id TEXT",
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
     let ver: i32 = index_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ver >= 5 {
@@ -3282,6 +3499,7 @@ fn init_split_schemas(
     ensure_remote_leases_schema_idempotent(control_conn)?;
     migrate_control_v5(control_conn)?;
     migrate_control_v6(control_conn)?;
+    ensure_workflow_phase3_schema_idempotent(control_conn)?;
     finalize_index_v4(index_conn)?;
     migrate_index_v5(index_conn)?;
     migrate_index_v6(index_conn)?;

@@ -1,14 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardList,
+  Eye,
   FolderOpen,
   FolderPlus,
   GitBranch,
   Layers,
   Package,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   ShieldCheck,
@@ -47,9 +52,11 @@ import {
   resolveCategoryLabelKeys,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../utils/templateTaxonomy";
-import { useI18n, type MessageKey } from "../i18n";
+import { translate, useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
+  hasUiBridge,
+  isTauriRuntime,
   pickFile,
   type AgentAdapterDto,
   type CloudTemplateItemDto,
@@ -58,6 +65,7 @@ import {
   type ProfileRuntimeInfo,
   type WizardTemplatePrefill,
 } from "../services/bridge";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import {
@@ -113,10 +121,112 @@ interface OrgTemplateCatalogEntryDto {
   storage_backend?: string;
   summary?: string;
   source_scope?: string;
+  source_origin?: string;
+  digest?: string | null;
 }
 
-function isThisOrgEvaluatedTemplate(item: FadeEvaluatedTemplateDto & { source_scope?: string }): boolean {
-  return item.source_scope === "this_org" || item.entry.catalog_scope === "org_private";
+export type ExtendedFadeEvaluatedTemplateDto = FadeEvaluatedTemplateDto & {
+  source_scope?: string;
+  source_origin?: string;
+  installable?: boolean;
+  executor_kind?: string | null;
+  unavailable_reason?: string | null;
+  digest?: string | null;
+  package_sha256?: string | null;
+};
+
+export interface ParsedCloudTemplatesPage {
+  templates: CloudTemplateItemDto[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_visible: number | null;
+}
+
+/**
+ * T04: Strictly parse `cloud_templates_list` response from `data.templates`
+ * (never reading broken `data.items`), preserving keyset pagination metadata.
+ */
+export function parseCloudTemplatesResponse(data: unknown): ParsedCloudTemplatesPage | null {
+  if (!data || typeof data !== "object") return null;
+  const rec = data as Record<string, unknown>;
+  if (!Array.isArray(rec.templates)) return null;
+  const next_cursor =
+    typeof rec.next_cursor === "string" && rec.next_cursor.trim()
+      ? rec.next_cursor.trim()
+      : null;
+  const has_more = rec.has_more === true;
+  const total_visible =
+    typeof rec.total_visible === "number" && Number.isFinite(rec.total_visible)
+      ? rec.total_visible
+      : null;
+  return {
+    templates: rec.templates as CloudTemplateItemDto[],
+    next_cursor,
+    has_more,
+    total_visible,
+  };
+}
+
+export type TemplateSourceOrigin =
+  | "official_curated"
+  | "official_indexed"
+  | "community"
+  | "org_private";
+
+export function resolveTemplateSourceOrigin(
+  item: Pick<ExtendedFadeEvaluatedTemplateDto, "source_origin" | "source_scope" | "entry">
+): TemplateSourceOrigin {
+  if (
+    item.source_origin === "official_curated" ||
+    item.source_origin === "official_indexed" ||
+    item.source_origin === "community" ||
+    item.source_origin === "org_private"
+  ) {
+    return item.source_origin;
+  }
+  if (item.source_scope === "this_org" || item.entry.catalog_scope === "org_private") {
+    return "org_private";
+  }
+  if (item.entry.catalog_scope === "public_community") {
+    return "community";
+  }
+  if (item.entry.official_maintained) {
+    return "official_curated";
+  }
+  return "official_indexed";
+}
+
+export function formatSourceOriginBadge(
+  origin: TemplateSourceOrigin,
+  lang: "zh" | "en"
+): { label: string; tone: "good" | "neutral" | "accent" | "warn" } {
+  switch (origin) {
+    case "official_curated":
+      return { label: translate(lang, "tplSrcOfficialCurated"), tone: "good" };
+    case "official_indexed":
+      return { label: translate(lang, "tplSrcOfficialIndexed"), tone: "neutral" };
+    case "community":
+      return { label: translate(lang, "tplSrcCommunity"), tone: "accent" };
+    case "org_private":
+      return { label: translate(lang, "tplSrcThisOrg"), tone: "warn" };
+  }
+}
+
+function bumpPatchVersion(version?: string | null): string {
+  const clean = (version ?? "").trim().replace(/^v/i, "");
+  const parts = clean.split(".").map((s) => Number.parseInt(s, 10));
+  if (parts.length >= 3 && parts.slice(0, 3).every((n) => Number.isFinite(n) && n >= 0)) {
+    return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+  }
+  return "1.0.1";
+}
+
+function isThisOrgEvaluatedTemplate(item: ExtendedFadeEvaluatedTemplateDto): boolean {
+  return (
+    item.source_origin === "org_private" ||
+    item.source_scope === "this_org" ||
+    item.entry.catalog_scope === "org_private"
+  );
 }
 
 interface OssItem {
@@ -202,16 +312,31 @@ export default function TemplatesView({
   onUseGitHubRepository,
   initialIndustrySolutions = [],
 }: Props) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [subTab, setSubTab] = useState<TemplateSubTab>(initialSubTab);
   const hasProjectDir = Boolean(projectDir.trim());
   const [selectedPrimaryCat, setSelectedPrimaryCat] = useState<string>("all");
   const [selectedSubCat, setSelectedSubCat] = useState<string>("all");
+  const [unifiedQuery, setUnifiedQuery] = useState("");
+  const [cloudTagFilter, setCloudTagFilter] = useState("");
+  const [sourceOriginFilter, setSourceOriginFilter] = useState<
+    "all" | TemplateSourceOrigin
+  >("all");
   const [officialTemplates, setOfficialTemplates] = useState<OfficialTemplateSummaryDto[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
-  const [fadeTemplates, setFadeTemplates] = useState<Array<FadeEvaluatedTemplateDto & { source_scope?: string }>>([]);
+  const [cloudPageMeta, setCloudPageMeta] = useState<{
+    next_cursor: string | null;
+    has_more: boolean;
+    total_visible: number | null;
+  }>({ next_cursor: null, has_more: false, total_visible: null });
+  const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
+  const [fadeTemplates, setFadeTemplates] = useState<ExtendedFadeEvaluatedTemplateDto[]>([]);
   const [orgCatalogTemplates, setOrgCatalogTemplates] = useState<OrgTemplateCatalogEntryDto[]>([]);
+  const [orgCatalogUnavailable, setOrgCatalogUnavailable] = useState(false);
+  const [orgCatalogError, setOrgCatalogError] = useState<string | null>(null);
+  const [inspectingTemplateId, setInspectingTemplateId] = useState<string | null>(null);
   const [orgSubmitReload, setOrgSubmitReload] = useState(0);
+  const [orgSubmitTargetTemplateId, setOrgSubmitTargetTemplateId] = useState<string | null>(null);
   const [orgSubmitName, setOrgSubmitName] = useState("");
   const [orgSubmitKind, setOrgSubmitKind] = useState("app_template");
   const [orgSubmitVersion, setOrgSubmitVersion] = useState("1.0.0");
@@ -223,23 +348,55 @@ export default function TemplatesView({
   const [orgSubmitBusy, setOrgSubmitBusy] = useState(false);
   const [orgSubmitNotice, setOrgSubmitNotice] = useState<string | null>(null);
   const [orgSubmitError, setOrgSubmitError] = useState<string | null>(null);
+  const [showAdvancedCatalogSource, setShowAdvancedCatalogSource] = useState(false);
+  const [autoSyncStatus, setAutoSyncStatus] = useState<
+    "idle" | "syncing" | "synced" | "offline_cache" | "failed"
+  >("idle");
+  const [autoSyncError, setAutoSyncError] = useState<string | null>(null);
+  const requestVersionRef = useRef(0);
+  const autoSyncedRef = useRef(false);
   const isPersonalFadeWorkspace = activeWorkspace?.workspace_type === "personal";
   const activeWorkspaceId = activeWorkspace?.workspace_id ?? "personal";
 
-  useEffect(() => {
-    void (async () => {
-      const offRes = await dispatch(null, { command: "template_catalog_official" });
-      if (offRes.ok && offRes.data && Array.isArray((offRes.data as { templates?: unknown[] }).templates)) {
-        setOfficialTemplates((offRes.data as { templates: OfficialTemplateSummaryDto[] }).templates);
-      }
-      const cldRes = await dispatch(null, {
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Official Remote Catalog Sync & 2-D Taxonomy state
+  const [catalogApiUrl, setCatalogApiUrl] = useState("");
+  const [catalogVersion, setCatalogVersion] = useState("2026.12.1");
+  const [catalogSeq, setCatalogSeq] = useState(0);
+  const [catalogSyncSource, setCatalogSyncSource] = useState("uninitialized_offline");
+
+  const loadTemplateCatalogs = useCallback(async () => {
+    const reqVersion = ++requestVersionRef.current;
+    setCloudLoadError(null);
+    setOrgCatalogUnavailable(false);
+    setOrgCatalogError(null);
+
+    const cloudSourceParam =
+      sourceOriginFilter === "official_curated" || sourceOriginFilter === "official_indexed"
+        ? "official"
+        : sourceOriginFilter === "community"
+          ? "community"
+          : null;
+
+    const [offRes, cldRes, rawFadeRes] = await Promise.all([
+      dispatch(null, { command: "template_catalog_official" }).catch(() => null),
+      dispatch(null, {
         command: "cloud_templates_list",
-        params: { api_base_url: null, category: null, profile: null },
-      });
-      if (cldRes.ok && cldRes.data && Array.isArray((cldRes.data as { items?: unknown[] }).items)) {
-        setCloudTemplates((cldRes.data as { items: CloudTemplateItemDto[] }).items);
-      }
-      const rawFadeRes = await dispatch(null, {
+        params: {
+          api_base_url: catalogApiUrl.trim() || null,
+          profile: null,
+          primary_category: selectedPrimaryCat === "all" ? null : selectedPrimaryCat,
+          category: selectedSubCat === "all" ? null : selectedSubCat,
+          source: cloudSourceParam,
+          query: unifiedQuery.trim() || null,
+          tag: cloudTagFilter.trim() || null,
+          limit: 50,
+          cursor: null,
+        },
+      }).catch((err) => ({ ok: false as const, error: { code: "ENV_UNAVAILABLE", message: String(err) }, data: null })),
+      dispatch(null, {
         command: "fade_template_catalog_query",
         params: {
           workspace_id: activeWorkspaceId,
@@ -247,26 +404,152 @@ export default function TemplatesView({
           target_platform: null,
           direct_template_id: null,
         },
-      });
-      if (rawFadeRes.ok && rawFadeRes.data) {
-        const data = rawFadeRes.data as {
-          templates?: Array<FadeEvaluatedTemplateDto & { source_scope?: string }>;
-          org_templates?: OrgTemplateCatalogEntryDto[];
-        };
-        if (Array.isArray(data.templates)) {
-          setFadeTemplates(data.templates);
-        } else {
-          const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
-          setFadeTemplates(fadeList);
-        }
-        setOrgCatalogTemplates(Array.isArray(data.org_templates) ? data.org_templates : []);
+      }).catch(() => null),
+    ]);
+
+    if (reqVersion !== requestVersionRef.current) return;
+
+    if (offRes?.ok && offRes.data && Array.isArray((offRes.data as { templates?: unknown[] }).templates)) {
+      setOfficialTemplates((offRes.data as { templates: OfficialTemplateSummaryDto[] }).templates);
+    }
+
+    if (cldRes && cldRes.ok) {
+      const parsed = parseCloudTemplatesResponse(cldRes.data);
+      if (parsed) {
+        setCloudTemplates(parsed.templates);
+        setCloudPageMeta({
+          next_cursor: parsed.next_cursor,
+          has_more: parsed.has_more,
+          total_visible: parsed.total_visible,
+        });
+        setCloudLoadError(null);
+      } else {
+        setCloudTemplates([]);
+        setCloudPageMeta({ next_cursor: null, has_more: false, total_visible: null });
+        setCloudLoadError(t("tplCloudUnexpectedFormatErr"));
+      }
+    } else if (cldRes && !cldRes.ok && (hasUiBridge() || isTauriRuntime())) {
+      setCloudTemplates([]);
+      setCloudPageMeta({ next_cursor: null, has_more: false, total_visible: null });
+      setCloudLoadError(formatHumanErrorText(cldRes.error, lang));
+    }
+
+    if (rawFadeRes?.ok && rawFadeRes.data) {
+      const data = rawFadeRes.data as {
+        templates?: ExtendedFadeEvaluatedTemplateDto[];
+        org_templates?: OrgTemplateCatalogEntryDto[];
+        org_catalog_unavailable?: boolean;
+        org_catalog_error?: string | null;
+      };
+      if (Array.isArray(data.templates)) {
+        setFadeTemplates(data.templates);
       } else {
         const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
+        if (reqVersion !== requestVersionRef.current) return;
         setFadeTemplates(fadeList);
-        setOrgCatalogTemplates([]);
       }
-    })();
-  }, [refreshToken, activeWorkspaceId, orgSubmitReload]);
+      setOrgCatalogTemplates(Array.isArray(data.org_templates) ? data.org_templates : []);
+      if (data.org_catalog_unavailable === true) {
+        setOrgCatalogUnavailable(true);
+        setOrgCatalogError(data.org_catalog_error ?? null);
+      } else {
+        setOrgCatalogUnavailable(false);
+        setOrgCatalogError(null);
+      }
+    } else {
+      const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
+      if (reqVersion !== requestVersionRef.current) return;
+      setFadeTemplates(fadeList);
+      setOrgCatalogTemplates([]);
+    }
+  }, [
+    activeWorkspaceId,
+    catalogApiUrl,
+    cloudTagFilter,
+    lang,
+    selectedPrimaryCat,
+    selectedSubCat,
+    sourceOriginFilter,
+    unifiedQuery,
+  ]);
+
+  // Reset workspace-scoped org catalog state immediately on workspace switch so stale org templates never linger.
+  useEffect(() => {
+    requestVersionRef.current += 1;
+    setOrgCatalogTemplates([]);
+    setOrgCatalogUnavailable(false);
+    setOrgCatalogError(null);
+    setOrgSubmitTargetTemplateId(null);
+  }, [activeWorkspaceId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadTemplateCatalogs();
+    }, unifiedQuery.trim() || cloudTagFilter.trim() ? 220 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      requestVersionRef.current += 1;
+    };
+  }, [loadTemplateCatalogs, refreshToken, orgSubmitReload, unifiedQuery, cloudTagFilter]);
+
+  function handleInstallTemplateWithContext(item: ExtendedFadeEvaluatedTemplateDto) {
+    try {
+      if (typeof window !== "undefined" && window.sessionStorage) {
+        window.sessionStorage.setItem(
+          "wpmmcc.prefill_template_meta",
+          JSON.stringify({
+            template_id: item.entry.template_id,
+            version: item.entry.version,
+            digest: item.digest ?? item.package_sha256 ?? null,
+            name: item.entry.name,
+            summary: item.entry.summary,
+            maturity: item.effective_maturity,
+            source_origin: resolveTemplateSourceOrigin(item),
+          })
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+    onInstallTemplateToApps?.(item.entry.template_id);
+  }
+
+  function handleOpenTemplateInWizard(item: ExtendedFadeEvaluatedTemplateDto) {
+    if (onUseTemplateInWizard) {
+      const prefill: WizardTemplatePrefill & {
+        templateVersion?: string;
+        templateDigest?: string | null;
+        templateName?: string;
+      } = {
+        mode: "official",
+        officialTemplateId: item.entry.template_id,
+        profile: item.entry.resource_kind === "app_template" ? "web" : null,
+        templateVersion: item.entry.version,
+        templateDigest: item.digest ?? item.package_sha256 ?? null,
+        templateName: item.entry.name,
+      };
+      onUseTemplateInWizard(prefill);
+    } else {
+      onOpenWizard();
+    }
+  }
+
+  function startSubmitNewVersionForOrgTemplate(tpl: {
+    template_id: string;
+    name: string;
+    resource_kind: string;
+    version?: string | null;
+    summary?: string | null;
+  }) {
+    setOrgSubmitTargetTemplateId(tpl.template_id);
+    setOrgSubmitName(tpl.name);
+    setOrgSubmitKind(tpl.resource_kind || "app_template");
+    setOrgSubmitVersion(bumpPatchVersion(tpl.version));
+    setOrgSubmitSummary(tpl.summary ?? "");
+    setOrgSubmitError(null);
+    setOrgSubmitNotice(null);
+    setSubTab("projectTemplates");
+  }
 
   async function handleBrowseOrgTemplateArchive() {
     const selected = await pickFile();
@@ -294,7 +577,7 @@ export default function TemplatesView({
         params: {
           req: {
             workspace_id: activeWorkspace.workspace_id,
-            template_id: null,
+            template_id: orgSubmitTargetTemplateId,
             name: orgSubmitName.trim(),
             resource_kind: orgSubmitKind,
             version: orgSubmitVersion.trim() || "1.0.0",
@@ -307,28 +590,21 @@ export default function TemplatesView({
         },
       });
       if (!res.ok) {
-        setOrgSubmitError(res.error?.message ?? "SUBMIT_FAILED");
+        setOrgSubmitError(formatHumanErrorText(res.error, lang));
       } else {
         setOrgSubmitNotice(t("orgTplSubmittedOk", { name: orgSubmitName.trim() }));
+        setOrgSubmitTargetTemplateId(null);
         setOrgSubmitName("");
         setOrgSubmitSummary("");
         setOrgSubmitArchivePath("");
         setOrgSubmitReload((n) => n + 1);
       }
     } catch (e) {
-      setOrgSubmitError(String(e));
+      setOrgSubmitError(formatHumanErrorText(String(e), lang));
     } finally {
       setOrgSubmitBusy(false);
     }
   }
-  const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  // Official Remote Catalog Sync & 2-D Taxonomy state
-  const [catalogApiUrl, setCatalogApiUrl] = useState("");
-  const [catalogVersion, setCatalogVersion] = useState("2026.12.1");
-  const [catalogSeq, setCatalogSeq] = useState(0);
-  const [catalogSyncSource, setCatalogSyncSource] = useState("uninitialized_offline");
 
   // 1. Open-Source Projects state
   const [ossQuery, setOssQuery] = useState("");
@@ -539,31 +815,72 @@ export default function TemplatesView({
     }
   }, []);
 
-  const handleSyncOfficialCatalogNow = async () => {
+  const handleSyncOfficialCatalogNow = useCallback(async () => {
     setBusy(true);
     setNotice(null);
+    setAutoSyncStatus("syncing");
+    setAutoSyncError(null);
     try {
       const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter, true, catalogApiUrl);
       await Promise.all([
         loadSkills(skillQuery, skillDomainFilter, skillKindFilter, false, catalogApiUrl),
         loadIndustrySolutions(true, catalogApiUrl),
+        loadTemplateCatalogs(),
       ]);
       if (d && d.sequence) {
+        setAutoSyncStatus(
+          d.sync_source === "official_cloud_synced" ? "synced" : "offline_cache"
+        );
         setNotice(
           t("officialCatSyncedOkMsg", {
             version: d.catalog_version || "2026.12.1",
             seq: d.sequence,
           })
         );
+      } else {
+        setAutoSyncStatus("offline_cache");
       }
+    } catch (err) {
+      setAutoSyncStatus("failed");
+      setAutoSyncError(formatHumanErrorText(String(err), lang));
     } finally {
       setBusy(false);
     }
-  };
+  }, [
+    catalogApiUrl,
+    lang,
+    loadIndustrySolutions,
+    loadOss,
+    loadSkills,
+    loadTemplateCatalogs,
+    ossDomainFilter,
+    ossFormFilter,
+    ossQuery,
+    skillDomainFilter,
+    skillKindFilter,
+    skillQuery,
+    t,
+  ]);
 
   useEffect(() => {
-    void loadOss(ossQuery, ossDomainFilter, ossFormFilter);
-  }, [ossDomainFilter, ossFormFilter, refreshToken]);
+    void (async () => {
+      const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter);
+      // U04: In personal workspace, automatically sync official catalog once on first mount when catalog is empty.
+      if (
+        (isPersonalFadeWorkspace || !activeWorkspace) &&
+        !autoSyncedRef.current &&
+        (hasUiBridge() || isTauriRuntime()) &&
+        (!d || ((d.items?.length ?? 0) === 0 && d.sync_source === "uninitialized_offline"))
+      ) {
+        autoSyncedRef.current = true;
+        await handleSyncOfficialCatalogNow();
+      } else if (d?.sync_source === "official_cloud_synced") {
+        setAutoSyncStatus("synced");
+      } else if (d?.sync_source === "local_verified_cache") {
+        setAutoSyncStatus("offline_cache");
+      }
+    })();
+  }, [ossDomainFilter, ossFormFilter, refreshToken, activeWorkspaceId]);
 
   useEffect(() => {
     void loadSkills(skillQuery, skillDomainFilter, skillKindFilter);
@@ -952,54 +1269,237 @@ export default function TemplatesView({
 
       <div
         data-testid="official-catalog-sync-bar"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-ink-200 bg-white px-4 py-3 text-xs"
+        className="space-y-2.5 rounded-xl border border-ink-200 bg-white px-4 py-3 text-xs"
       >
-        <div className="space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2 font-semibold text-ink-900">
-            <span>{t("officialCatSyncBarTitle")}</span>
-            <Badge
-              tone={
-                catalogSyncSource === "official_cloud_synced"
-                  ? "good"
-                  : catalogSyncSource === "local_verified_cache"
-                    ? "neutral"
-                    : "warn"
-              }
-            >
-              {catalogSyncSource === "official_cloud_synced"
-                ? t("officialCatSourceCloudBadge")
-                : catalogSyncSource === "local_verified_cache"
-                  ? t("officialCatSourceCacheBadge")
-                  : t("officialCatSourceOfflineBadge")}
-            </Badge>
-            {catalogSeq > 0 && (
-              <span className="font-mono text-[11px] text-ink-500">
-                {`v${catalogVersion} · #${catalogSeq}`}
-              </span>
-            )}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2 font-semibold text-ink-900">
+              <span>{t("officialCatSyncBarTitle")}</span>
+              <Badge
+                tone={
+                  autoSyncStatus === "syncing"
+                    ? "accent"
+                    : catalogSyncSource === "official_cloud_synced"
+                      ? "good"
+                      : catalogSyncSource === "local_verified_cache"
+                        ? "neutral"
+                        : "warn"
+                }
+              >
+                {autoSyncStatus === "syncing"
+                  ? t("tplCatalogSyncingBadge")
+                  : catalogSyncSource === "official_cloud_synced"
+                    ? t("officialCatSourceCloudBadge")
+                    : catalogSyncSource === "local_verified_cache"
+                      ? t("officialCatSourceCacheBadge")
+                      : t("officialCatSourceOfflineBadge")}
+              </Badge>
+              {(catalogSyncSource === "official_cloud_synced" ||
+                catalogSyncSource === "local_verified_cache") && (
+                <span data-testid="official-catalog-sig-verified-badge">
+                  <Badge tone="good">
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>{t("tplCatalogSigVerifiedBadge")}</span>
+                  </Badge>
+                </span>
+              )}
+              {catalogSeq > 0 && (
+                <span className="font-mono text-[11px] text-ink-500">
+                  {`v${catalogVersion} · #${catalogSeq}`}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-ink-500">{t("officialCatSyncBarDesc")}</p>
           </div>
-          <p className="text-[11px] text-ink-500">{t("officialCatSyncBarDesc")}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="official-catalog-sync-btn"
+              disabled={busy}
+              onClick={() => void handleSyncOfficialCatalogNow()}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy || autoSyncStatus === "syncing" ? "animate-spin" : ""}`} />
+              <span>{t("officialCatSyncNowBtn")}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="official-catalog-advanced-source-toggle"
+              onClick={() => setShowAdvancedCatalogSource((v) => !v)}
+            >
+              {showAdvancedCatalogSource ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              <span>{t("tplCatalogAdvancedSourceToggle")}</span>
+            </Button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+
+        {(autoSyncStatus === "failed" ||
+          (catalogSyncSource === "uninitialized_offline" && ossItems.length === 0)) && (
+          <div
+            data-testid="official-catalog-offline-fallback"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900"
+          >
+            <span>
+              {autoSyncError ?? t("tplCatalogOfflineFallbackDesc")}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy}
+                onClick={() => void handleSyncOfficialCatalogNow()}
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>{t("tplCatalogRetrySyncBtn")}</span>
+              </Button>
+              <Button size="sm" variant="secondary" onClick={onOpenWizard}>
+                <FolderPlus className="h-3 w-3" />
+                <span>{t("tplCatalogNewBlankProjectBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setSubTab("projectTemplates")}
+              >
+                <Package className="h-3 w-3" />
+                <span>{t("tplCatalogImportTplpkgBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {showAdvancedCatalogSource && (
+          <div
+            data-testid="official-catalog-advanced-source-panel"
+            className="flex flex-wrap items-center gap-2 border-t border-ink-100 pt-2"
+          >
+            <label className="text-[11px] text-ink-600">
+              {t("tplCatalogCustomApiUrlLabel")}
+            </label>
+            <input
+              type="text"
+              data-testid="official-catalog-api-url-input"
+              value={catalogApiUrl}
+              onChange={(e) => setCatalogApiUrl(e.target.value)}
+              placeholder={t("officialCatApiUrlPlaceholder")}
+              className="w-72 rounded-lg border border-ink-200 px-2.5 py-1 font-mono text-xs"
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Unified Template Search & Filter Bar (T05 / T06 / C07) */}
+      <div
+        data-testid="templates-unified-search-bar"
+        className="flex flex-wrap items-center gap-2 rounded-xl border border-ink-200 bg-white px-4 py-2.5 text-xs"
+      >
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
           <input
             type="text"
-            value={catalogApiUrl}
-            onChange={(e) => setCatalogApiUrl(e.target.value)}
-            placeholder={t("officialCatApiUrlPlaceholder")}
-            className="w-64 rounded-lg border border-ink-200 px-2.5 py-1 font-mono text-xs"
+            data-testid="templates-unified-search-input"
+            value={unifiedQuery}
+            onChange={(e) => setUnifiedQuery(e.target.value)}
+            placeholder={t("tplUnifiedSearchPlaceholder")}
+            className="w-full rounded-lg border border-ink-200 py-1.5 pl-8 pr-3 text-xs"
           />
+        </div>
+        <select
+          data-testid="templates-source-filter"
+          value={sourceOriginFilter}
+          onChange={(e) =>
+            setSourceOriginFilter(e.target.value as "all" | TemplateSourceOrigin)
+          }
+          className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+        >
+          <option value="all">{t("tplUnifiedAllSourcesOpt")}</option>
+          <option value="official_curated">{t("tplSrcOfficialCurated")}</option>
+          <option value="official_indexed">{t("tplSrcOfficialIndexed")}</option>
+          <option value="community">{t("tplSrcCommunity")}</option>
+          {!isPersonalFadeWorkspace && (
+            <option value="org_private">{t("tplSrcThisOrg")}</option>
+          )}
+        </select>
+        <input
+          type="text"
+          data-testid="templates-tag-filter-input"
+          value={cloudTagFilter}
+          onChange={(e) => setCloudTagFilter(e.target.value)}
+          placeholder={t("tplUnifiedTagFilterPlaceholder")}
+          className="w-44 rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+        />
+        {(unifiedQuery || cloudTagFilter || sourceOriginFilter !== "all") && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setUnifiedQuery("");
+              setCloudTagFilter("");
+              setSourceOriginFilter("all");
+            }}
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>{t("tplUnifiedClearFiltersBtn")}</span>
+          </Button>
+        )}
+      </div>
+
+      {orgCatalogUnavailable && (
+        <div
+          data-testid="templates-org-catalog-unavailable-banner"
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <div className="font-semibold">
+                {t("tplOrgCatalogUnavailableTitle")}
+              </div>
+              {orgCatalogError && (
+                <div className="mt-0.5 font-mono text-[11px] text-amber-800">{orgCatalogError}</div>
+              )}
+            </div>
+          </div>
           <Button
             size="sm"
             variant="secondary"
-            data-testid="official-catalog-sync-btn"
             disabled={busy}
-            onClick={() => void handleSyncOfficialCatalogNow()}
+            onClick={() => void loadTemplateCatalogs()}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t("officialCatSyncNowBtn")}</span>
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>{t("tplOrgCatalogRetryBtn")}</span>
           </Button>
         </div>
-      </div>
+      )}
+
+      {cloudLoadError && (
+        <div
+          data-testid="templates-cloud-error-banner"
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+            <span>{cloudLoadError}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid="templates-cloud-retry-btn"
+            disabled={busy}
+            onClick={() => void loadTemplateCatalogs()}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>{t("tplCloudRetryBtn")}</span>
+          </Button>
+        </div>
+      )}
 
       <Panel>
         <PanelHeader
@@ -1007,7 +1507,7 @@ export default function TemplatesView({
           desc={t("fadeTplMaturityDesc")}
         />
         <div data-testid="fade-template-maturity-panel" className="space-y-4 px-4 py-3">
-          {/* Scope 1: Official (never mixed with This Org) */}
+          {/* Scope 1: Public / Official / Community (never mixed with This Org) */}
           <div data-testid="templates-scope-official-section" className="space-y-2">
             <div className="flex items-center gap-2">
               <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
@@ -1017,10 +1517,28 @@ export default function TemplatesView({
             </div>
             <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
               {fadeTemplates
-                .filter((item) => !isThisOrgEvaluatedTemplate(item))
+                .filter((item) => {
+                  if (isThisOrgEvaluatedTemplate(item)) return false;
+                  const origin = resolveTemplateSourceOrigin(item);
+                  if (sourceOriginFilter !== "all" && origin !== sourceOriginFilter) return false;
+                  const kw = unifiedQuery.trim().toLowerCase();
+                  if (!kw) return true;
+                  return (
+                    item.entry.name.toLowerCase().includes(kw) ||
+                    item.entry.template_id.toLowerCase().includes(kw) ||
+                    item.entry.summary.toLowerCase().includes(kw)
+                  );
+                })
                 .map((item) => {
                   const tier = item.effective_maturity;
                   const tplId = item.entry.template_id;
+                  const origin = resolveTemplateSourceOrigin(item);
+                  const originBadge = formatSourceOriginBadge(origin, lang);
+                  const isInstallable =
+                    item.installable !== undefined
+                      ? item.installable
+                      : item.allows_verified_one_click || tier === "T2";
+                  const isInspectOpen = inspectingTemplateId === tplId;
                   return (
                     <div
                       key={tplId}
@@ -1031,8 +1549,11 @@ export default function TemplatesView({
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold text-ink-900">{item.entry.name}</span>
                           <div className="flex items-center gap-1">
-                            <span data-testid={`tpl-scope-badge-official-${tplId}`}>
-                              <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
+                            <span
+                              data-testid={`tpl-scope-badge-official-${tplId}`}
+                              data-source-origin={origin}
+                            >
+                              <Badge tone={originBadge.tone}>{originBadge.label}</Badge>
                             </span>
                             <Badge
                               tone={
@@ -1043,31 +1564,49 @@ export default function TemplatesView({
                                     : "neutral"
                               }
                             >
-                              {`${tier} · ${item.entry.version}`}
+                              {`${tier} · v${item.entry.version}`}
                             </Badge>
                           </div>
                         </div>
                         <div className="font-mono text-[10px] text-ink-500">
-                          {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
+                          {`${item.entry.resource_kind} · ${item.target_platform}${item.executor_kind ? ` · ${item.executor_kind}` : ""}`}
                         </div>
                         <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
+                        {!isInstallable && item.unavailable_reason && (
+                          <div className="rounded bg-ink-50 px-2 py-1 text-[10px] text-ink-600">
+                            {item.unavailable_reason}
+                          </div>
+                        )}
+                        {isInspectOpen && (
+                          <div
+                            data-testid={`fade-tpl-inspect-detail-${tplId}`}
+                            className="space-y-1 rounded-lg border border-ink-200 bg-ink-50 p-2 font-mono text-[10px] text-ink-700"
+                          >
+                            <div>{`id=${tplId} · version=${item.entry.version}`}</div>
+                            <div>{`origin=${origin} · executor=${item.executor_kind ?? "none"}`}</div>
+                            {(item.digest || item.package_sha256) && (
+                              <div className="truncate">{`digest=${item.digest ?? item.package_sha256}`}</div>
+                            )}
+                            {item.unavailable_reason && <div>{item.unavailable_reason}</div>}
+                          </div>
+                        )}
                       </div>
-                      <div className="flex justify-end pt-1">
-                        {item.allows_verified_one_click ? (
+                      <div className="flex justify-end gap-1.5 pt-1">
+                        {isInstallable && item.allows_verified_one_click ? (
                           <Button
                             size="sm"
                             data-testid={`fade-tpl-install-${tplId}`}
-                            onClick={() => onInstallTemplateToApps?.(tplId)}
+                            onClick={() => handleInstallTemplateWithContext(item)}
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             <span>{t("fadeTplOneClickInstallBtn")}</span>
                           </Button>
-                        ) : tier === "T2" ? (
+                        ) : isInstallable && tier === "T2" ? (
                           <Button
                             size="sm"
                             variant="secondary"
                             data-testid={`fade-tpl-try-${tplId}`}
-                            onClick={() => onInstallTemplateToApps?.(tplId)}
+                            onClick={() => handleInstallTemplateWithContext(item)}
                           >
                             <span>{t("fadeTplTryInstallT2Btn")}</span>
                           </Button>
@@ -1076,18 +1615,23 @@ export default function TemplatesView({
                             size="sm"
                             variant="secondary"
                             data-testid={`fade-tpl-dev-${tplId}`}
-                            onClick={onOpenWizard}
+                            onClick={() => handleOpenTemplateInWizard(item)}
                           >
                             <FolderPlus className="h-3.5 w-3.5" />
                             <span>{t("fadeTplImportDevT1Btn")}</span>
                           </Button>
                         ) : (
-                          <span
+                          <Button
+                            size="sm"
+                            variant="secondary"
                             data-testid={`fade-tpl-inspect-${tplId}`}
-                            className="rounded-md bg-ink-100 px-2 py-1 text-[11px] font-medium text-ink-600"
+                            onClick={() =>
+                              setInspectingTemplateId((prev) => (prev === tplId ? null : tplId))
+                            }
                           >
-                            {t("fadeTplInspectT0Badge")}
-                          </span>
+                            <Eye className="h-3.5 w-3.5" />
+                            <span>{t("tplInspectAnalyzeBtn")}</span>
+                          </Button>
                         )}
                       </div>
                     </div>
@@ -1107,10 +1651,26 @@ export default function TemplatesView({
               </div>
               <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
                 {fadeTemplates
-                  .filter(isThisOrgEvaluatedTemplate)
+                  .filter((item) => {
+                    if (!isThisOrgEvaluatedTemplate(item)) return false;
+                    if (sourceOriginFilter !== "all" && sourceOriginFilter !== "org_private") {
+                      return false;
+                    }
+                    const kw = unifiedQuery.trim().toLowerCase();
+                    if (!kw) return true;
+                    return (
+                      item.entry.name.toLowerCase().includes(kw) ||
+                      item.entry.template_id.toLowerCase().includes(kw) ||
+                      item.entry.summary.toLowerCase().includes(kw)
+                    );
+                  })
                   .map((item) => {
                     const tier = item.effective_maturity;
                     const tplId = item.entry.template_id;
+                    const isInstallable =
+                      item.installable !== undefined
+                        ? item.installable
+                        : item.allows_verified_one_click;
                     return (
                       <div
                         key={tplId}
@@ -1121,8 +1681,11 @@ export default function TemplatesView({
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-semibold text-ink-900">{item.entry.name}</span>
                             <div className="flex items-center gap-1">
-                              <span data-testid={`tpl-scope-badge-this-org-${tplId}`}>
-                                <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                              <span
+                                data-testid={`tpl-scope-badge-this-org-${tplId}`}
+                                data-source-origin="org_private"
+                              >
+                                <Badge tone="warn">{t("tplSrcThisOrg")}</Badge>
                               </span>
                               <Badge
                                 tone={
@@ -1133,7 +1696,7 @@ export default function TemplatesView({
                                       : "neutral"
                                 }
                               >
-                                {`${tier} · ${item.entry.version}`}
+                                {`${tier} · v${item.entry.version}`}
                               </Badge>
                             </div>
                           </div>
@@ -1142,12 +1705,29 @@ export default function TemplatesView({
                           </div>
                           <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
                         </div>
-                        <div className="flex justify-end pt-1">
-                          {item.allows_verified_one_click ? (
+                        <div className="flex flex-wrap justify-end gap-1.5 pt-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`org-tpl-new-version-btn-${tplId}`}
+                            onClick={() =>
+                              startSubmitNewVersionForOrgTemplate({
+                                template_id: tplId,
+                                name: item.entry.name,
+                                resource_kind: item.entry.resource_kind,
+                                version: item.entry.version,
+                                summary: item.entry.summary,
+                              })
+                            }
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>{t("tplOrgSubmitNewVersionBtn")}</span>
+                          </Button>
+                          {isInstallable ? (
                             <Button
                               size="sm"
                               data-testid={`fade-tpl-install-${tplId}`}
-                              onClick={() => onInstallTemplateToApps?.(tplId)}
+                              onClick={() => handleInstallTemplateWithContext(item)}
                             >
                               <CheckCircle2 className="h-3.5 w-3.5" />
                               <span>{t("fadeTplOneClickInstallBtn")}</span>
@@ -1157,7 +1737,7 @@ export default function TemplatesView({
                               size="sm"
                               variant="secondary"
                               data-testid={`fade-tpl-dev-${tplId}`}
-                              onClick={onOpenWizard}
+                              onClick={() => handleOpenTemplateInWizard(item)}
                             >
                               <FolderPlus className="h-3.5 w-3.5" />
                               <span>{t("fadeTplImportDevT1Btn")}</span>
@@ -1168,7 +1748,21 @@ export default function TemplatesView({
                     );
                   })}
                 {orgCatalogTemplates
-                  .filter((ot) => !fadeTemplates.some((ft) => ft.entry.template_id === ot.template_id))
+                  .filter((ot) => {
+                    if (fadeTemplates.some((ft) => ft.entry.template_id === ot.template_id)) {
+                      return false;
+                    }
+                    if (sourceOriginFilter !== "all" && sourceOriginFilter !== "org_private") {
+                      return false;
+                    }
+                    const kw = unifiedQuery.trim().toLowerCase();
+                    if (!kw) return true;
+                    return (
+                      ot.name.toLowerCase().includes(kw) ||
+                      ot.template_id.toLowerCase().includes(kw) ||
+                      (ot.summary ?? "").toLowerCase().includes(kw)
+                    );
+                  })
                   .map((ot) => (
                     <div
                       key={ot.template_id}
@@ -1179,8 +1773,11 @@ export default function TemplatesView({
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold text-ink-900">{ot.name}</span>
                           <div className="flex items-center gap-1">
-                            <span data-testid={`tpl-scope-badge-this-org-${ot.template_id}`}>
-                              <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                            <span
+                              data-testid={`tpl-scope-badge-this-org-${ot.template_id}`}
+                              data-source-origin="org_private"
+                            >
+                              <Badge tone="warn">{t("tplSrcThisOrg")}</Badge>
                             </span>
                             <Badge tone={ot.approved_internal ? "good" : "neutral"}>
                               {ot.latest_version ?? ot.review_status ?? "draft"}
@@ -1191,6 +1788,25 @@ export default function TemplatesView({
                           {`${ot.resource_kind} · ${ot.visibility ?? "all_members"} · ${ot.review_status ?? "pending_review"}`}
                         </div>
                         {ot.summary && <p className="line-clamp-2 text-[11px] text-ink-600">{ot.summary}</p>}
+                      </div>
+                      <div className="flex justify-end gap-1.5 pt-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-testid={`org-tpl-new-version-btn-${ot.template_id}`}
+                          onClick={() =>
+                            startSubmitNewVersionForOrgTemplate({
+                              template_id: ot.template_id,
+                              name: ot.name,
+                              resource_kind: ot.resource_kind,
+                              version: ot.latest_version,
+                              summary: ot.summary,
+                            })
+                          }
+                        >
+                          <Upload className="h-3 w-3" />
+                          <span>{t("tplOrgSubmitNewVersionBtn")}</span>
+                        </Button>
                       </div>
                     </div>
                   ))}
@@ -1672,6 +2288,24 @@ export default function TemplatesView({
                 action={<Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>}
               />
               <div data-testid="templates-org-submit-panel" className="space-y-3 px-4 py-3 text-xs">
+                {orgSubmitTargetTemplateId && (
+                  <div
+                    data-testid="templates-org-submit-target-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-950"
+                  >
+                    <span>
+                      {t("tplOrgSubmitTargetBanner", { id: orgSubmitTargetTemplateId })}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setOrgSubmitTargetTemplateId(null)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>{t("tplOrgSubmitSwitchNewBtn")}</span>
+                    </Button>
+                  </div>
+                )}
                 <div className="grid gap-3 md:grid-cols-4">
                   <Field label={t("backupPlanNameLabel")}>
                     <input
@@ -2051,7 +2685,18 @@ export default function TemplatesView({
               )}
 
               {cloudTemplates.length > 0 && (
-                <div className="grid gap-3 pt-2 md:grid-cols-2 lg:grid-cols-3">
+                <div className="space-y-2 pt-2">
+                  {cloudPageMeta.total_visible !== null && (
+                    <div className="flex items-center justify-between text-[11px] text-ink-500">
+                      <span>
+                        {t("tplCloudVisibleCount", { count: cloudPageMeta.total_visible })}
+                      </span>
+                      {cloudPageMeta.has_more && cloudPageMeta.next_cursor && (
+                        <Badge tone="neutral">{t("tplCloudMoreAvailableBadge")}</Badge>
+                      )}
+                    </div>
+                  )}
+                  <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
                   {cloudTemplates
                     .filter((tpl) => {
                       const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
@@ -2059,6 +2704,15 @@ export default function TemplatesView({
                         return false;
                       }
                       if (selectedSubCat !== "all" && cat.subId !== selectedSubCat) {
+                        return false;
+                      }
+                      const kw = unifiedQuery.trim().toLowerCase();
+                      if (
+                        kw &&
+                        !tpl.name.toLowerCase().includes(kw) &&
+                        !tpl.slug.toLowerCase().includes(kw) &&
+                        !tpl.description.toLowerCase().includes(kw)
+                      ) {
                         return false;
                       }
                       return true;
@@ -2074,9 +2728,11 @@ export default function TemplatesView({
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-semibold text-ink-900">{tpl.name}</span>
                               <div className="flex items-center gap-1">
-                                {tpl.is_official && (
-                                  <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
-                                )}
+                                <Badge tone={tpl.is_official ? "good" : "accent"}>
+                                  {tpl.is_official
+                                    ? t("tplSrcOfficialCurated")
+                                    : t("tplSrcCommunity")}
+                                </Badge>
                                 <Badge tone="good">{tpl.latest_version}</Badge>
                               </div>
                             </div>
@@ -2109,6 +2765,7 @@ export default function TemplatesView({
                         </div>
                       );
                     })}
+                  </div>
                 </div>
               )}
             </div>

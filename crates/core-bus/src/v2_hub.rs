@@ -27,8 +27,10 @@ use wpmmcc_env_providers::process_mgr::{detect_binary_in_path, sanitize_local_do
 use wpmmcc_env_providers::{EnvContext, ensure_local_docker_image_smart, extract_compose_images_from_yaml};
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
-use wpmmcc_remote_deploy::broker::{ResolvedTargetAuth, load_target_auth};
-use wpmmcc_remote_deploy::config::{StoredRemoteTarget, load_targets_store};
+use wpmmcc_remote_deploy::broker::{ResolvedTargetAuth, load_target_auth, store_target_secrets};
+use wpmmcc_remote_deploy::config::{
+    StoredRemoteTarget, StoredSshConfig, load_targets_store, save_targets_store,
+};
 use wpmmcc_remote_deploy::image_pull::ensure_remote_images_smart;
 use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
 use wpmmcc_protocol::{
@@ -339,33 +341,33 @@ pub fn evaluate_skill_gates(item: &SkillCatalogItem, content_to_scan: &str) -> (
     (can_publish, state, passed, failures)
 }
 
-const CONTAINER_RUNTIME_SIDECAR_FILE: &str = "container-runtime-state.json";
+pub(crate) const CONTAINER_RUNTIME_SIDECAR_FILE: &str = "container-runtime-state.json";
 const CONTAINER_RUNTIME_SIDECAR_SCHEMA_VERSION: u32 = 1;
 const STANDALONE_KEEPALIVE_CMD: [&str; 3] = ["sh", "-c", "while true; do sleep 3600; done"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ContainerRuntimeSidecarEntry {
-    container_id: String,
-    engine_container_id: String,
-    engine_driver: String,
+pub(crate) struct ContainerRuntimeSidecarEntry {
+    pub(crate) container_id: String,
+    pub(crate) engine_container_id: String,
+    pub(crate) engine_driver: String,
     #[serde(default)]
-    compose_project_dir: Option<String>,
+    pub(crate) compose_project_dir: Option<String>,
     #[serde(default)]
-    compose_project_name: Option<String>,
-    target_kind: String,
+    pub(crate) compose_project_name: Option<String>,
+    pub(crate) target_kind: String,
     #[serde(default)]
-    server_id: Option<String>,
-    last_observed_state: String,
-    updated_at: String,
+    pub(crate) server_id: Option<String>,
+    pub(crate) last_observed_state: String,
+    pub(crate) updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct ContainerRuntimeSidecarStore {
-    schema_version: u32,
+pub(crate) struct ContainerRuntimeSidecarStore {
+    pub(crate) schema_version: u32,
     #[serde(default)]
-    entries: BTreeMap<String, ContainerRuntimeSidecarEntry>,
+    pub(crate) entries: BTreeMap<String, ContainerRuntimeSidecarEntry>,
 }
 
 impl Default for ContainerRuntimeSidecarStore {
@@ -377,7 +379,65 @@ impl Default for ContainerRuntimeSidecarStore {
     }
 }
 
-fn load_container_runtime_sidecar(path: &Path) -> Result<ContainerRuntimeSidecarStore, CommandError> {
+fn build_container_delete_impact(
+    c: &ManagedContainerRecord,
+    sidecar: Option<&ContainerRuntimeSidecarEntry>,
+    part: Option<&crate::fade_runtime::WorkspacePartitionStore>,
+) -> Value {
+    let app_name = c.app_id.as_deref().and_then(|aid| {
+        part.and_then(|p| {
+            p.applications
+                .iter()
+                .find(|a| a.app_id == aid)
+                .map(|a| a.name.clone())
+        })
+    });
+    let dep = c.deployment_id.as_deref().and_then(|did| {
+        part.and_then(|p| p.deployments.iter().find(|d| d.deployment_id == did))
+    });
+    let retained_volumes: Vec<String> = dep
+        .map(|d| d.attached_volume_ids.clone())
+        .unwrap_or_default();
+    let is_app_deployment = c.binding_kind == "app_deployment";
+    let can_delete_directly = !is_app_deployment;
+    let blocked_reason = if is_app_deployment {
+        Some("该容器绑定到受管应用部署，请通过应用管理卸载（卸载默认保留数据卷与源项目）".to_string())
+    } else {
+        None
+    };
+    let mut parts = Vec::new();
+    if let Some(ref aname) = app_name {
+        parts.push(format!("关联应用 `{aname}`"));
+    } else if let Some(ref aid) = c.app_id {
+        parts.push(format!("关联应用 `{aid}`"));
+    }
+    if let Some(ref pid) = c.project_id {
+        parts.push(format!("关联项目 `{pid}`"));
+    }
+    if !retained_volumes.is_empty() {
+        parts.push(format!("关联数据卷 {} 个（默认保留）", retained_volumes.len()));
+    }
+    if let Some(sc) = sidecar
+        && let Some(ref cproj) = sc.compose_project_name
+    {
+        parts.push(format!("Compose 服务 `{cproj}`"));
+    }
+    if parts.is_empty() {
+        parts.push(format!("独立容器 `{}`（端口 {}）", c.name, c.host_port));
+    }
+    json!({
+        "can_delete_directly": can_delete_directly,
+        "blocked_reason": blocked_reason,
+        "associated_app_id": c.app_id,
+        "associated_app_name": app_name,
+        "associated_project_id": c.project_id,
+        "associated_deployment_id": c.deployment_id,
+        "retained_volumes": retained_volumes,
+        "summary": parts.join("；"),
+    })
+}
+
+pub(crate) fn load_container_runtime_sidecar(path: &Path) -> Result<ContainerRuntimeSidecarStore, CommandError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -833,6 +893,7 @@ impl CommandBus {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_container_list(
         &self,
         caller: &CallerContext,
@@ -841,8 +902,11 @@ impl CommandBus {
         containers_file: &Path,
         server_id: Option<&str>,
         project_id: Option<&str>,
+        query: Option<&str>,
+        status_filter: Option<&str>,
+        app_id_filter: Option<&str>,
     ) -> Result<Value, CommandError> {
-        self.enforce_v2_active_workspace_auth(
+        let active_ws = self.enforce_v2_active_workspace_auth(
             caller,
             FadeAction::ProjectReadMeta,
             None,
@@ -850,24 +914,16 @@ impl CommandBus {
         let live_engine = crate::fade_runtime::probe_live_container_engine();
         let sidecar = load_container_runtime_sidecar(&store.join(CONTAINER_RUNTIME_SIDECAR_FILE))?;
         let mut containers: Vec<ManagedContainerRecord> = read_json_vec(containers_file)?;
-        let active_ws_id = if containers.iter().any(|c| {
-            c.binding_kind == "app_deployment"
-                && c.target_kind == "local"
-                && c.runtime_driver.starts_with("docker_compose")
-        }) {
-            Some(self.load_fade_registry()?.active_workspace_id)
-        } else {
-            None
-        };
+        let active_ws_id = active_ws.workspace_id.clone();
+        let part_opt = self.load_workspace_partition(&active_ws_id).ok();
+
         for c in &mut containers {
             if c.target_kind == "local" {
                 if c.binding_kind == "app_deployment"
                     && c.runtime_driver.starts_with("docker_compose")
                 {
-                    let observed = match (active_ws_id.as_deref(), c.deployment_id.as_deref()) {
-                        (Some(ws_id), Some(did)) => {
-                            self.observe_local_compose_status(ws_id, did).await
-                        }
+                    let observed = match c.deployment_id.as_deref() {
+                        Some(did) => self.observe_local_compose_status(&active_ws_id, did).await,
                         _ => None,
                     };
                     c.status = match observed {
@@ -899,9 +955,64 @@ impl CommandBus {
         if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
             containers.retain(|c| c.project_id.as_deref() == Some(pid.trim()));
         }
+        if let Some(aid) = app_id_filter.filter(|s| !s.trim().is_empty()) {
+            containers.retain(|c| c.app_id.as_deref() == Some(aid.trim()));
+        }
+        if let Some(st) = status_filter.filter(|s| !s.trim().is_empty()) {
+            let st_low = st.trim().to_ascii_lowercase();
+            containers.retain(|c| c.status.to_ascii_lowercase() == st_low);
+        }
+        if let Some(q_raw) = query.filter(|s| !s.trim().is_empty()) {
+            let q_norm = q_raw
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            containers.retain(|c| {
+                let sc = sidecar.entries.get(&c.container_id);
+                let eng_id = sc.map(|e| e.engine_container_id.as_str()).unwrap_or("");
+                let compose_svc = sc
+                    .and_then(|e| e.compose_project_name.as_deref())
+                    .unwrap_or("");
+                let fields = [
+                    c.name.as_str(),
+                    c.container_id.as_str(),
+                    eng_id,
+                    compose_svc,
+                    c.image.as_str(),
+                    c.server_name.as_deref().unwrap_or(""),
+                    c.server_id.as_deref().unwrap_or(""),
+                ];
+                fields.iter().any(|f| f.to_lowercase().contains(&q_norm))
+            });
+        }
+
+        // C04: Enrich each container JSON record with real engine identity & delete impact preview (additive fields).
+        let enriched: Vec<Value> = containers
+            .into_iter()
+            .map(|c| {
+                let sc = sidecar.entries.get(&c.container_id);
+                let delete_impact =
+                    build_container_delete_impact(&c, sc, part_opt.as_ref());
+                let mut val = serde_json::to_value(&c).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "engine_container_id".into(),
+                        json!(sc.map(|e| e.engine_container_id.clone())),
+                    );
+                    obj.insert(
+                        "compose_service".into(),
+                        json!(sc.and_then(|e| e.compose_project_name.clone())),
+                    );
+                    obj.insert("delete_impact".into(), delete_impact);
+                }
+                val
+            })
+            .collect();
+
         Ok(json!({
             "engine_connected": live_engine.is_some(),
-            "containers": containers,
+            "containers": enriched,
         }))
     }
 
@@ -1687,12 +1798,26 @@ impl CommandBus {
             .find(|c| c.container_id == container_id.trim())
             .cloned()
             .ok_or_else(|| bad_req(format!("未找到容器: {container_id}")))?;
-        let (req_action, host_ref) = if existing_ctr.target_kind == "remote" {
+        let (req_action, host_ref) = if action.trim() == "delete_preview" {
+            (FadeAction::ProjectReadMeta, None)
+        } else if existing_ctr.target_kind == "remote" {
             (FadeAction::AppOperate, existing_ctr.server_id.as_deref())
         } else {
             (FadeAction::LocalRuntimeExec, Some("local"))
         };
-        self.enforce_v2_active_workspace_auth(caller, req_action, host_ref)?;
+        let active_ws = self.enforce_v2_active_workspace_auth(caller, req_action, host_ref)?;
+        if action.trim() == "delete_preview" {
+            let part_opt = self.load_workspace_partition(&active_ws.workspace_id).ok();
+            let impact = build_container_delete_impact(
+                &existing_ctr,
+                sidecar.entries.get(container_id.trim()),
+                part_opt.as_ref(),
+            );
+            return Ok(json!({
+                "container_id": existing_ctr.container_id,
+                "delete_impact": impact,
+            }));
+        }
         if existing_ctr.binding_kind == "app_deployment"
             && !matches!(action.trim(), "start" | "stop" | "restart")
         {
@@ -2541,7 +2666,7 @@ impl CommandBus {
                                 credential_ref: Some(format!("keyring:{}", tgt.target_id)),
                                 runtime_kind: format!("docker-{}", tgt.env_tier),
                                 workspace_dir: "/opt/wpmmcc-containers".to_string(),
-                                status: if has_pin { "ready".to_string() } else { "unprobed".to_string() },
+                                status: "registered".to_string(),
                                 os_arch: match (tgt.os.as_deref(), tgt.arch.as_deref()) {
                                     (Some(o), Some(a)) => Some(format!("{o}/{a}")),
                                     _ => None,
@@ -2549,7 +2674,14 @@ impl CommandBus {
                                 cpu_cores: None,
                                 memory_mb: None,
                                 last_probed_at: None,
-                                probe_note: Some("已由底层 remote-deploy SSH 安全凭据代理纳管".to_string()),
+                                probe_note: Some(if has_pin {
+                                    "已关联底层 SSH 钉扎目标，请执行探针确认实时 SSH 与容器引擎状态".to_string()
+                                } else {
+                                    "已登记主机信息，尚未完成 SSH 指纹钉扎与探针验证".to_string()
+                                }),
+                                probe_stage: Some("registered".to_string()),
+                                probe_stages: None,
+                                linked_target_id: Some(tgt.target_id.clone()),
                             });
                         }
                     }
@@ -2566,8 +2698,11 @@ impl CommandBus {
                 credential_ref,
                 runtime_kind,
                 workspace_dir,
+                host_key_sha256,
+                ssh_password,
+                ssh_privkey,
             } => {
-                self.enforce_v2_active_workspace_auth(
+                let ws = self.enforce_v2_active_workspace_auth(
                     caller,
                     FadeAction::HostManage,
                     server_id.as_deref(),
@@ -2575,6 +2710,30 @@ impl CommandBus {
                 if name.trim().is_empty() || host.trim().is_empty() {
                     return Err(bad_req("服务器名称与主机地址不能为空"));
                 }
+                let has_host_key = host_key_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_password = ssh_password
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_privkey = ssh_privkey
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization
+                    && (has_password.is_some() || has_privkey.is_some())
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "组织工作空间禁止在本地保存 SSH 私钥或密码，请由管理员写入组织 Vault / Bastion".into(),
+                        hint: "组织服务器凭据由 org-server 加密托管并通过 Bastion 代理执行。".into(),
+                        retryable: false,
+                    });
+                }
+
                 let mut servers: Vec<RemoteServerRecord> = read_json_vec(&servers_file)?;
                 let sid = server_id
                     .as_deref()
@@ -2582,22 +2741,101 @@ impl CommandBus {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("srv_{}", &Uuid::new_v4().simple().to_string()[..12]));
+                let eff_port = if *port == 0 { 22 } else { *port };
+                let eff_user = if ssh_user.trim().is_empty() {
+                    "root".to_string()
+                } else {
+                    ssh_user.trim().to_string()
+                };
+
+                // U07: Atomically create/link unified `StoredRemoteTarget` + Vault credentials in personal workspace!
+                let mut eff_cred_ref = credential_ref.clone();
+                let mut linked_target_id: Option<String> = eff_cred_ref
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("keyring:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                if ws.workspace_id == PERSONAL_WORKSPACE_ID
+                    && (has_host_key.is_some() || has_password.is_some() || has_privkey.is_some())
+                {
+                    let mut targets_store = load_targets_store(&self.profile.data_dir)
+                        .map_err(crate::remote_err_to_cmd_err)?;
+                    let existing_ssh = targets_store
+                        .targets
+                        .iter()
+                        .find(|t| t.target_id == sid)
+                        .and_then(|t| t.ssh_config.clone());
+                    let merged_host_key = has_host_key
+                        .map(str::to_string)
+                        .or_else(|| existing_ssh.as_ref().and_then(|s| s.host_key_sha256.clone()));
+                    let unified_target = StoredRemoteTarget {
+                        target_id: sid.clone(),
+                        display_name: name.trim().to_string(),
+                        env_tier: "staging".to_string(),
+                        connection_kind: "ssh".to_string(),
+                        host: host.trim().to_string(),
+                        mesh_ip: None,
+                        port: eff_port,
+                        os: None,
+                        arch: None,
+                        capabilities: vec!["ssh".to_string()],
+                        labels: vec![],
+                        public_port_map: BTreeMap::new(),
+                        ssh_config: Some(StoredSshConfig {
+                            enabled: true,
+                            port: eff_port,
+                            username: eff_user.clone(),
+                            host_key_sha256: merged_host_key,
+                            ssh_key_ref: has_privkey
+                                .map(|_| format!("keyring:{sid}:ssh_privkey"))
+                                .or_else(|| existing_ssh.as_ref().and_then(|s| s.ssh_key_ref.clone())),
+                            passphrase_ref: existing_ssh.as_ref().and_then(|s| s.passphrase_ref.clone()),
+                            password_ref: has_password
+                                .map(|_| format!("keyring:{sid}:ssh_password"))
+                                .or_else(|| existing_ssh.as_ref().and_then(|s| s.password_ref.clone())),
+                        }),
+                        panel_config: None,
+                    };
+                    if let Some(slot) = targets_store
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.target_id == sid)
+                    {
+                        *slot = unified_target;
+                    } else {
+                        targets_store.targets.push(unified_target);
+                    }
+                    if has_password.is_some() || has_privkey.is_some() {
+                        store_target_secrets(
+                            &self.effective_secrets(),
+                            &sid,
+                            has_privkey,
+                            None,
+                            has_password,
+                            None,
+                        )
+                        .map_err(crate::remote_err_to_cmd_err)?;
+                    }
+                    save_targets_store(&self.profile.data_dir, &targets_store)
+                        .map_err(crate::remote_err_to_cmd_err)?;
+                    eff_cred_ref = Some(format!("keyring:{sid}"));
+                    linked_target_id = Some(sid.clone());
+                }
+
                 let rec = RemoteServerRecord {
                     server_id: sid.clone(),
                     name: name.trim().to_string(),
                     host: host.trim().to_string(),
-                    port: if *port == 0 { 22 } else { *port },
-                    ssh_user: if ssh_user.trim().is_empty() {
-                        "root".to_string()
-                    } else {
-                        ssh_user.trim().to_string()
-                    },
+                    port: eff_port,
+                    ssh_user: eff_user,
                     auth_mode: if auth_mode.trim().is_empty() {
                         "ssh_key".to_string()
                     } else {
                         auth_mode.trim().to_string()
                     },
-                    credential_ref: credential_ref.clone(),
+                    credential_ref: eff_cred_ref,
                     runtime_kind: if runtime_kind.trim().is_empty() {
                         "auto".to_string()
                     } else {
@@ -2614,6 +2852,15 @@ impl CommandBus {
                     memory_mb: None,
                     last_probed_at: None,
                     probe_note: None,
+                    probe_stage: Some("registered".to_string()),
+                    probe_stages: Some(json!({
+                        "registered": true,
+                        "tcp_reachable": false,
+                        "ssh_authenticated": false,
+                        "engine_ready": false,
+                        "deployable": false,
+                    })),
+                    linked_target_id,
                 };
                 if let Some(existing) = servers.iter_mut().find(|s| s.server_id == sid) {
                     *existing = rec.clone();
@@ -2626,15 +2873,49 @@ impl CommandBus {
                 Ok(json!({ "server": rec }))
             }
             CommandRequest::ServerProbe { server_id } => {
-                self.enforce_v2_active_workspace_auth(
+                let ws = self.enforce_v2_active_workspace_auth(
                     caller,
                     FadeAction::HostManage,
                     Some(server_id),
                 )?;
                 let mut servers: Vec<RemoteServerRecord> = read_json_vec(&servers_file)?;
+                let sid_trim = server_id.trim();
+                // Allow probing a personal target stored only in `remote-targets.json` by materializing its server view.
+                if !servers.iter().any(|s| s.server_id == sid_trim)
+                    && ws.workspace_id == PERSONAL_WORKSPACE_ID
+                    && let Ok(rd_store) = load_targets_store(&self.profile.data_dir)
+                    && let Some(tgt) = rd_store.targets.iter().find(|t| t.target_id == sid_trim)
+                {
+                    let port = tgt.ssh_config.as_ref().map(|s| s.port).unwrap_or(tgt.port);
+                    let ssh_user = tgt
+                        .ssh_config
+                        .as_ref()
+                        .map(|s| s.username.clone())
+                        .unwrap_or_else(|| "root".to_string());
+                    servers.push(RemoteServerRecord {
+                        server_id: tgt.target_id.clone(),
+                        name: tgt.display_name.clone(),
+                        host: tgt.host.clone(),
+                        port: if port == 0 { 22 } else { port },
+                        ssh_user,
+                        auth_mode: format!("russh_{}", tgt.connection_kind),
+                        credential_ref: Some(format!("keyring:{}", tgt.target_id)),
+                        runtime_kind: "auto".to_string(),
+                        workspace_dir: "/opt/wpmmcc-containers".to_string(),
+                        status: "registered".to_string(),
+                        os_arch: None,
+                        cpu_cores: None,
+                        memory_mb: None,
+                        last_probed_at: None,
+                        probe_note: None,
+                        probe_stage: Some("registered".to_string()),
+                        probe_stages: None,
+                        linked_target_id: Some(tgt.target_id.clone()),
+                    });
+                }
                 let srv = servers
                     .iter_mut()
-                    .find(|s| s.server_id == server_id.trim())
+                    .find(|s| s.server_id == sid_trim)
                     .ok_or_else(|| bad_req(format!("未找到服务器: {server_id}")))?;
                 let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
                     host_id: srv.server_id.clone(),
@@ -2654,6 +2935,19 @@ impl CommandBus {
                     } else {
                         "unreachable".to_string()
                     };
+                    srv.probe_stage = Some(if bastion_resp.ok {
+                        "deployable".to_string()
+                    } else {
+                        "registered".to_string()
+                    });
+                    srv.probe_stages = Some(json!({
+                        "registered": true,
+                        "tcp_reachable": bastion_resp.ok,
+                        "ssh_authenticated": bastion_resp.ok,
+                        "engine_ready": bastion_resp.ok,
+                        "deployable": bastion_resp.ok,
+                        "via_org_bastion": true,
+                    }));
                     srv.os_arch = Some("linux/x86_64".to_string());
                     srv.probe_note = Some(format!(
                         "[org-bastion] {}",
@@ -2668,22 +2962,237 @@ impl CommandBus {
                         .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
                     return Ok(json!({ "server": updated, "bastion": bastion_resp }));
                 }
+
+                // U06: Personal workspace 5-stage real probe:
+                // registered -> tcp_reachable -> ssh_authenticated -> engine_ready -> deployable
+                srv.last_probed_at = Some(Utc::now().to_rfc3339());
+                srv.os_arch = None; // Never fabricate or carry stale hardcoded os_arch!
                 let addr_str = format!("{}:{}", srv.host, srv.port);
-                let reachable = addr_str
+                let tcp_reachable = addr_str
                     .to_socket_addrs()
                     .ok()
                     .and_then(|mut it| it.next())
                     .map(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(1800)).is_ok())
                     .unwrap_or(false);
-                srv.last_probed_at = Some(Utc::now().to_rfc3339());
-                if reachable {
-                    srv.status = "ready".to_string();
-                    srv.os_arch = Some("linux/x86_64".to_string());
-                    srv.probe_note = Some(format!("TCP 端口 {}:{} 连通正常，可用于远程容器编排", srv.host, srv.port));
-                } else {
+                if !tcp_reachable {
                     srv.status = "unreachable".to_string();
-                    srv.probe_note = Some(format!("无法连接 {}:{}，请检查 SSH 端口、防火墙或密钥授权", srv.host, srv.port));
+                    srv.probe_stage = Some("registered".to_string());
+                    srv.probe_note = Some(format!(
+                        "无法连接 {}:{}，请检查网络、防火墙或端口配置",
+                        srv.host, srv.port
+                    ));
+                    srv.probe_stages = Some(json!({
+                        "registered": true,
+                        "tcp_reachable": false,
+                        "ssh_authenticated": false,
+                        "engine_ready": false,
+                        "deployable": false,
+                    }));
+                    let updated = srv.clone();
+                    atomic_write_json(&servers_file, &servers)
+                        .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
+                    return Ok(json!({ "server": updated }));
                 }
+
+                // Stage 2: Resolve linked pinned SSH target + Vault auth
+                let targets_store = load_targets_store(&self.profile.data_dir).ok();
+                let is_pinned_ssh = |t: &StoredRemoteTarget| {
+                    t.connection_kind == "ssh"
+                        && t.ssh_config.as_ref().is_some_and(|s| {
+                            s.enabled
+                                && s.host_key_sha256
+                                    .as_deref()
+                                    .is_some_and(|fp| !fp.trim().is_empty())
+                        })
+                        && !t.host.trim().is_empty()
+                };
+                let cred_target_id = srv
+                    .credential_ref
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix("keyring:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matched_target = targets_store.as_ref().and_then(|ts| {
+                    ts.targets.iter().find(|t| {
+                        is_pinned_ssh(t)
+                            && (srv.linked_target_id.as_deref() == Some(t.target_id.as_str())
+                                || cred_target_id == Some(t.target_id.as_str())
+                                || t.target_id == srv.server_id
+                                || (t.host.trim() == srv.host.trim()
+                                    && t.ssh_config
+                                        .as_ref()
+                                        .map(|s| if s.port > 0 { s.port } else { t.port })
+                                        .unwrap_or(t.port)
+                                        == srv.port))
+                    })
+                });
+                let resolved_auth = matched_target.and_then(|tgt| {
+                    load_target_auth(&self.effective_secrets(), &tgt.target_id)
+                        .ok()
+                        .filter(|a| a.ssh_privkey.is_some() || a.ssh_password.is_some())
+                        .map(|auth| (tgt.clone(), auth))
+                });
+
+                let Some((ssh_target, ssh_auth)) = resolved_auth else {
+                    srv.status = "tcp_reachable".to_string();
+                    srv.probe_stage = Some("tcp_reachable".to_string());
+                    srv.os_arch = None;
+                    srv.probe_note = Some(
+                        "TCP 端口连通，但尚未完成 SSH 凭据/指纹认证，不可用于部署".to_string(),
+                    );
+                    srv.probe_stages = Some(json!({
+                        "registered": true,
+                        "tcp_reachable": true,
+                        "ssh_authenticated": false,
+                        "engine_ready": false,
+                        "deployable": false,
+                        "reason": "missing_pinned_ssh_target_or_credentials",
+                    }));
+                    let updated = srv.clone();
+                    atomic_write_json(&servers_file, &servers)
+                        .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
+                    return Ok(json!({ "server": updated }));
+                };
+
+                srv.linked_target_id = Some(ssh_target.target_id.clone());
+
+                // Stage 3-5: Real SSH handshake + safe read-only OS/engine/disk probe
+                let ssh_connect = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    SshClientSession::connect(&ssh_target, &ssh_auth),
+                )
+                .await;
+                let mut sess = match ssh_connect {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        srv.status = "tcp_reachable".to_string();
+                        srv.probe_stage = Some("tcp_reachable".to_string());
+                        srv.os_arch = None;
+                        srv.probe_note = Some(format!(
+                            "TCP 端口连通，但尚未完成 SSH 凭据/指纹认证，不可用于部署 ({err})"
+                        ));
+                        srv.probe_stages = Some(json!({
+                            "registered": true,
+                            "tcp_reachable": true,
+                            "ssh_authenticated": false,
+                            "engine_ready": false,
+                            "deployable": false,
+                            "ssh_error": err.to_string(),
+                        }));
+                        let updated = srv.clone();
+                        atomic_write_json(&servers_file, &servers)
+                            .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
+                        return Ok(json!({ "server": updated }));
+                    }
+                    Err(_) => {
+                        srv.status = "tcp_reachable".to_string();
+                        srv.probe_stage = Some("tcp_reachable".to_string());
+                        srv.os_arch = None;
+                        srv.probe_note = Some(
+                            "TCP 端口连通，但尚未完成 SSH 凭据/指纹认证，不可用于部署 (SSH 握手超时)"
+                                .to_string(),
+                        );
+                        srv.probe_stages = Some(json!({
+                            "registered": true,
+                            "tcp_reachable": true,
+                            "ssh_authenticated": false,
+                            "engine_ready": false,
+                            "deployable": false,
+                            "ssh_error": "ssh_handshake_timeout",
+                        }));
+                        let updated = srv.clone();
+                        atomic_write_json(&servers_file, &servers)
+                            .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
+                        return Ok(json!({ "server": updated }));
+                    }
+                };
+
+                let probe_cmd = "uname -s && uname -m && (docker version --format '{{.Server.Version}}' 2>/dev/null || podman --version 2>/dev/null || echo NO_ENGINE) && df -Pk / | tail -n 1";
+                let probe_res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    sess.exec_redacted(probe_cmd, Some(&ssh_auth)),
+                )
+                .await;
+                sess.close().await;
+
+                match probe_res {
+                    Ok(Ok(out)) if out.exit_code == 0 => {
+                        let lines: Vec<&str> = out
+                            .stdout
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let os_raw = lines.first().copied().unwrap_or("unknown");
+                        let arch_raw = lines.get(1).copied().unwrap_or("unknown");
+                        let engine_line = lines.get(2).copied().unwrap_or("NO_ENGINE");
+                        let df_line = lines.get(3).copied().unwrap_or("");
+                        let disk_free_mib: Option<u64> = df_line
+                            .split_whitespace()
+                            .nth(3)
+                            .and_then(|kb| kb.parse::<u64>().ok())
+                            .map(|kb| kb / 1024);
+
+                        let real_os_arch = format!("{}/{}", os_raw.to_ascii_lowercase(), arch_raw);
+                        srv.os_arch = Some(real_os_arch.clone());
+
+                        if engine_line.is_empty() || engine_line.eq_ignore_ascii_case("NO_ENGINE") {
+                            srv.status = "ssh_authenticated".to_string();
+                            srv.probe_stage = Some("ssh_authenticated".to_string());
+                            srv.probe_note =
+                                Some("SSH 认证通过，但未检测到 Docker/Podman 运行时".to_string());
+                            srv.probe_stages = Some(json!({
+                                "registered": true,
+                                "tcp_reachable": true,
+                                "ssh_authenticated": true,
+                                "engine_ready": false,
+                                "deployable": false,
+                                "os_arch": real_os_arch,
+                                "disk_free_mib": disk_free_mib,
+                            }));
+                        } else {
+                            srv.status = "deployable".to_string();
+                            srv.probe_stage = Some("deployable".to_string());
+                            srv.probe_note = Some(format!(
+                                "SSH 认证与容器引擎就绪 ({engine_line})，系统 {real_os_arch}{}，可用于部署",
+                                disk_free_mib
+                                    .map(|m| format!("，根分区可用 {m} MiB"))
+                                    .unwrap_or_default()
+                            ));
+                            srv.probe_stages = Some(json!({
+                                "registered": true,
+                                "tcp_reachable": true,
+                                "ssh_authenticated": true,
+                                "engine_ready": true,
+                                "deployable": true,
+                                "os_arch": real_os_arch,
+                                "engine_version": engine_line,
+                                "disk_free_mib": disk_free_mib,
+                            }));
+                        }
+                    }
+                    other => {
+                        let detail = match other {
+                            Ok(Ok(out)) => out.stderr.trim().to_string(),
+                            Ok(Err(e)) => e.to_string(),
+                            Err(_) => "probe_command_timeout".to_string(),
+                        };
+                        srv.status = "ssh_authenticated".to_string();
+                        srv.probe_stage = Some("ssh_authenticated".to_string());
+                        srv.probe_note = Some(format!(
+                            "SSH 认证通过，但远程环境探针执行未通过，尚不可用于部署 ({detail})"
+                        ));
+                        srv.probe_stages = Some(json!({
+                            "registered": true,
+                            "tcp_reachable": true,
+                            "ssh_authenticated": true,
+                            "engine_ready": false,
+                            "deployable": false,
+                            "probe_error": detail,
+                        }));
+                    }
+                }
+
                 let updated = srv.clone();
                 atomic_write_json(&servers_file, &servers)
                     .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
@@ -2722,6 +3231,9 @@ impl CommandBus {
             CommandRequest::ContainerList {
                 server_id,
                 project_id,
+                query,
+                status,
+                app_id,
             } => {
                 Box::pin(self.handle_container_list(
                     caller,
@@ -2730,6 +3242,9 @@ impl CommandBus {
                     &containers_file,
                     server_id.as_deref(),
                     project_id.as_deref(),
+                    query.as_deref(),
+                    status.as_deref(),
+                    app_id.as_deref(),
                 ))
                 .await
             }
@@ -5110,6 +5625,9 @@ mod tests {
                     credential_ref: None,
                     runtime_kind: "docker".into(),
                     workspace_dir: None,
+                    host_key_sha256: None,
+                    ssh_password: None,
+                    ssh_privkey: None,
                 },
             )
             .await;
@@ -5945,6 +6463,9 @@ exit 1
                 CommandRequest::ContainerList {
                     server_id: Some(target_id.into()),
                     project_id: None,
+                    query: None,
+                    status: None,
+                    app_id: None,
                 },
             )
             .await;
@@ -6007,6 +6528,9 @@ exit 1
                 CommandRequest::ContainerList {
                     server_id: Some(target_id.into()),
                     project_id: None,
+                    query: None,
+                    status: None,
+                    app_id: None,
                 },
             )
             .await;
@@ -6349,6 +6873,9 @@ exit 1
                     credential_ref: None,
                     runtime_kind: "docker".into(),
                     workspace_dir: None,
+                    host_key_sha256: None,
+                    ssh_password: None,
+                    ssh_privkey: None,
                 },
             )
             .await;

@@ -224,6 +224,7 @@ pub struct TemplateCatalogItem {
     pub status: String,
     pub description: String,
     pub created_at: String,
+    pub updated_at: String,
     pub is_official: bool,
     pub primary_category: String,
     pub category: String,
@@ -243,10 +244,12 @@ pub struct TemplateListQuery {
     pub category: Option<String>,
     pub source: Option<String>,
     pub visibility: Option<String>,
+    /// Phase 3 (T05): exact normalized tag filter (case-insensitive, trimmed).
+    pub tag: Option<String>,
     pub q: Option<String>,
     /// PERF-02: page size (clamped to 1..=TEMPLATE_LIST_MAX_LIMIT; default 50).
     pub limit: Option<u32>,
-    /// PERF-02: opaque keyset cursor from a prior `next_cursor`.
+    /// PERF-02 / Phase 3 (T05): opaque query-bound keyset cursor from a prior `next_cursor`.
     pub cursor: Option<String>,
 }
 
@@ -257,16 +260,23 @@ pub struct TemplateListFilters {
     pub category: Option<String>,
     pub is_official: Option<bool>,
     pub visibility: Option<String>,
+    pub tag_norm: Option<String>,
+    pub q_norm: Option<String>,
+    pub q_prefix: Option<String>,
     pub q_like: Option<String>,
     pub limit: u32,
     pub cursor: Option<TemplateListCursor>,
+    pub filter_fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct TemplateListCursor {
     pub is_official: bool,
+    pub rank: i64,
     pub created_at: String,
+    pub updated_at: String,
     pub id: String,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +284,7 @@ pub struct TemplateListPage {
     pub templates: Vec<TemplateCatalogItem>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    pub total_visible: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -668,13 +679,13 @@ pub async fn list_templates(
     Query(q): Query<TemplateListQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_optional(&state, &headers).await?;
-    let filters = build_list_filters(&q)?;
+    let uid = authed.as_ref().map(|u| u.user_id.as_str());
+    let filters = build_list_filters(&q, uid)?;
 
     let page = if let Some(pg) = &state.pg_store {
-        pg.list_templates(authed.as_ref().map(|u| u.user_id.as_str()), &filters)
-            .await?
+        pg.list_templates(uid, &filters).await?
     } else {
-        list_templates_sqlite(&state, authed.as_ref().map(|u| u.user_id.as_str()), &filters)?
+        list_templates_sqlite(&state, uid, &filters)?
     };
 
     Ok(Json(serde_json::json!({
@@ -682,6 +693,7 @@ pub async fn list_templates(
         "templates": page.templates,
         "next_cursor": page.next_cursor,
         "has_more": page.has_more,
+        "total_visible": page.total_visible,
         "limit": filters.limit,
     })))
 }
@@ -693,59 +705,145 @@ fn list_templates_sqlite(
 ) -> Result<TemplateListPage, CloudError> {
     let conn = state.db.conn.lock().expect("db lock");
     let is_official_param = filters.is_official.map(|b| if b { 1i64 } else { 0i64 });
-    let q_like_lower = filters.q_like.as_deref().map(|s| s.to_lowercase());
     let fetch_limit = i64::from(filters.limit.saturating_add(1));
-    let (c_off, c_at, c_id) = match &filters.cursor {
-        Some(c) => (
-            Some(if c.is_official { 1i64 } else { 0i64 }),
-            Some(c.created_at.as_str()),
-            Some(c.id.as_str()),
+
+    // Permission & visibility filter executes FIRST inside `visible`, BEFORE any
+    // keyword/tag filter, ranking, counting (`total_visible`), or cursor pagination.
+    const SQLITE_FILTERED_CTE: &str = "
+        WITH visible AS (
+            SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
+                   t.latest_version, t.status, t.description, t.created_at,
+                   COALESCE(NULLIF(t.updated_at, ''), t.created_at) AS eff_updated_at,
+                   t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
+            FROM templates t
+            WHERE t.status = 'active'
+              AND (
+                t.visibility = 'free_public'
+                OR (?1 IS NOT NULL AND (
+                     t.owner_user_id = ?1
+                     OR EXISTS (
+                         SELECT 1 FROM template_grants g
+                         WHERE g.template_id = t.id AND g.grantee_user_id = ?1 AND g.revoked_at IS NULL
+                     )
+                     OR (
+                         t.visibility = 'org' AND t.org_id IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM org_members om
+                             WHERE om.org_id = t.org_id AND om.user_id = ?1
+                         )
+                     )
+                ))
+              )
         ),
+        filtered AS (
+            SELECT v.*,
+                   CASE
+                     WHEN ?8 IS NULL THEN 0
+                     WHEN LOWER(v.name) = ?8 OR LOWER(v.slug) = ?8 THEN 0
+                     WHEN LOWER(v.name) LIKE ?9 ESCAPE '\\' OR LOWER(v.slug) LIKE ?9 ESCAPE '\\' THEN 1
+                     WHEN json_valid(v.tags_json) AND json_type(v.tags_json) = 'array' AND EXISTS (
+                         SELECT 1 FROM json_each(v.tags_json) je
+                         WHERE LOWER(TRIM(CAST(je.value AS TEXT))) = ?8
+                     ) THEN 2
+                     WHEN LOWER(v.name) LIKE ?10 ESCAPE '\\' OR LOWER(v.slug) LIKE ?10 ESCAPE '\\' THEN 3
+                     WHEN LOWER(COALESCE(v.tags_json, '')) LIKE ?10 ESCAPE '\\' THEN 4
+                     ELSE 5
+                   END AS match_rank
+            FROM visible v
+            WHERE (?2 IS NULL OR v.profile = ?2)
+              AND (?3 IS NULL OR v.primary_category = ?3)
+              AND (?4 IS NULL OR v.category = ?4 OR v.primary_category = ?4)
+              AND (?5 IS NULL OR v.is_official = ?5)
+              AND (?6 IS NULL OR v.visibility = ?6)
+              AND (?7 IS NULL OR (
+                   json_valid(v.tags_json) AND json_type(v.tags_json) = 'array' AND EXISTS (
+                       SELECT 1 FROM json_each(v.tags_json) je
+                       WHERE LOWER(TRIM(CAST(je.value AS TEXT))) = ?7
+                   )
+              ))
+              AND (?10 IS NULL OR (
+                   LOWER(v.name) LIKE ?10 ESCAPE '\\'
+                   OR LOWER(v.slug) LIKE ?10 ESCAPE '\\'
+                   OR LOWER(COALESCE(v.description, '')) LIKE ?10 ESCAPE '\\'
+                   OR LOWER(COALESCE(v.tags_json, '')) LIKE ?10 ESCAPE '\\'
+                   OR LOWER(COALESCE(v.upstream_url, '')) LIKE ?10 ESCAPE '\\'
+              ))
+        )
+    ";
+
+    let count_sql = format!("{SQLITE_FILTERED_CTE} SELECT COUNT(*) FROM filtered");
+    let total_visible_i64: i64 = conn.query_row(
+        &count_sql,
+        params![
+            uid,
+            filters.profile.as_deref(),
+            filters.primary_category.as_deref(),
+            filters.category.as_deref(),
+            is_official_param,
+            filters.visibility.as_deref(),
+            filters.tag_norm.as_deref(),
+            filters.q_norm.as_deref(),
+            filters.q_prefix.as_deref(),
+            filters.q_like.as_deref(),
+        ],
+        |r| r.get(0),
+    )?;
+    let total_visible = total_visible_i64.max(0) as u64;
+
+    let (c_primary, c_at, c_id) = match &filters.cursor {
+        Some(c) => {
+            let primary = if filters.q_norm.is_some() {
+                c.rank
+            } else if c.is_official {
+                1i64
+            } else {
+                0i64
+            };
+            (
+                Some(primary),
+                Some(c.updated_at.as_str()),
+                Some(c.id.as_str()),
+            )
+        }
         None => (None, None, None),
     };
 
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
-                t.latest_version, t.status, t.description, t.created_at,
-                t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
-         FROM templates t
-         WHERE t.status = 'active'
-           AND (
-             t.visibility = 'free_public'
-             OR (?1 IS NOT NULL AND (
-                  t.owner_user_id = ?1
-                  OR EXISTS (
-                      SELECT 1 FROM template_grants g
-                      WHERE g.template_id = t.id AND g.grantee_user_id = ?1 AND g.revoked_at IS NULL
-                  )
-                  OR (
-                      t.visibility = 'org' AND t.org_id IS NOT NULL AND EXISTS (
-                          SELECT 1 FROM org_members om
-                          WHERE om.org_id = t.org_id AND om.user_id = ?1
-                      )
-                  )
-             ))
-           )
-           AND (?2 IS NULL OR t.profile = ?2)
-           AND (?3 IS NULL OR t.primary_category = ?3)
-           AND (?4 IS NULL OR t.category = ?4 OR t.primary_category = ?4)
-           AND (?5 IS NULL OR t.is_official = ?5)
-           AND (?6 IS NULL OR t.visibility = ?6)
-           AND (?7 IS NULL OR (
-                LOWER(t.name) LIKE ?7 ESCAPE '\\'
-                OR LOWER(t.slug) LIKE ?7 ESCAPE '\\'
-                OR LOWER(t.description) LIKE ?7 ESCAPE '\\'
-                OR LOWER(t.tags_json) LIKE ?7 ESCAPE '\\'
-           ))
-           AND (
-             ?8 IS NULL OR
-             (t.is_official < ?8) OR
-             (t.is_official = ?8 AND t.created_at < ?9) OR
-             (t.is_official = ?8 AND t.created_at = ?9 AND t.id < ?10)
-           )
-         ORDER BY t.is_official DESC, t.created_at DESC, t.id DESC
-         LIMIT ?11",
-    )?;
+    let page_sql = if filters.q_norm.is_some() {
+        format!(
+            "{SQLITE_FILTERED_CTE}
+             SELECT f.id, f.owner_user_id, f.slug, f.name, f.profile, f.visibility,
+                    f.latest_version, f.status, f.description, f.created_at,
+                    f.is_official, f.primary_category, f.category, f.tags_json, f.license,
+                    f.upstream_url, f.eff_updated_at, f.match_rank
+             FROM filtered f
+             WHERE (
+               ?11 IS NULL OR
+               (f.match_rank > ?11) OR
+               (f.match_rank = ?11 AND f.eff_updated_at < ?12) OR
+               (f.match_rank = ?11 AND f.eff_updated_at = ?12 AND f.id < ?13)
+             )
+             ORDER BY f.match_rank ASC, f.eff_updated_at DESC, f.id DESC
+             LIMIT ?14"
+        )
+    } else {
+        format!(
+            "{SQLITE_FILTERED_CTE}
+             SELECT f.id, f.owner_user_id, f.slug, f.name, f.profile, f.visibility,
+                    f.latest_version, f.status, f.description, f.created_at,
+                    f.is_official, f.primary_category, f.category, f.tags_json, f.license,
+                    f.upstream_url, f.eff_updated_at, f.match_rank
+             FROM filtered f
+             WHERE (
+               ?11 IS NULL OR
+               (f.is_official < ?11) OR
+               (f.is_official = ?11 AND f.eff_updated_at < ?12) OR
+               (f.is_official = ?11 AND f.eff_updated_at = ?12 AND f.id < ?13)
+             )
+             ORDER BY f.is_official DESC, f.eff_updated_at DESC, f.id DESC
+             LIMIT ?14"
+        )
+    };
+
+    let mut stmt = conn.prepare(&page_sql)?;
     let rows = stmt.query_map(
         params![
             uid,
@@ -754,19 +852,27 @@ fn list_templates_sqlite(
             filters.category.as_deref(),
             is_official_param,
             filters.visibility.as_deref(),
-            q_like_lower.as_deref(),
-            c_off,
+            filters.tag_norm.as_deref(),
+            filters.q_norm.as_deref(),
+            filters.q_prefix.as_deref(),
+            filters.q_like.as_deref(),
+            c_primary,
             c_at,
             c_id,
             fetch_limit,
         ],
-        map_template_row,
+        map_ranked_template_row,
     )?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
     }
-    Ok(paginate_template_rows(out, filters.limit))
+    Ok(paginate_ranked_template_rows(
+        out,
+        filters.limit,
+        total_visible,
+        &filters.filter_fingerprint,
+    ))
 }
 
 pub async fn publish_template(
@@ -1554,8 +1660,8 @@ async fn insert_template_and_version(
     }
     let is_official_int: i64 = if rec.is_official { 1 } else { 0 };
     tx.execute(
-        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
         params![
             rec.tpl_id,
             rec.owner_user_id,
@@ -1769,7 +1875,8 @@ async fn persist_new_template_version(
                  security_scan_json = ?5,
                  status = CASE WHEN ?8 = 1 THEN ?6 WHEN status IN ('suspended', 'banned') THEN status ELSE ?6 END,
                  review_status = ?7,
-                 rejection_reason = ''
+                 rejection_reason = '',
+                 updated_at = ?9
              WHERE id = ?1 AND (?8 = 1 OR status NOT IN ('suspended', 'banned'))",
             params![
                 rec.tpl_id,
@@ -1780,15 +1887,17 @@ async fn persist_new_template_version(
                 rec.status,
                 rec.review_status,
                 is_admin_update,
+                rec.created_at,
             ],
         )?
     } else {
         // PUB-07 gray: keep prior latest_version so authorized users are not auto-pushed.
         tx.execute(
             "UPDATE templates
-             SET security_scan_json = ?2
+             SET security_scan_json = ?2,
+                 updated_at = ?4
              WHERE id = ?1 AND (?3 = 1 OR status NOT IN ('suspended', 'banned'))",
-            params![rec.tpl_id, rec.security_scan_json, is_admin_update],
+            params![rec.tpl_id, rec.security_scan_json, is_admin_update, rec.created_at],
         )?
     };
     if changed == 0 {
@@ -2942,14 +3051,16 @@ pub async fn delist_template(
             return Err(CloudError::NotFound("模板不存在".to_string()));
         };
         if cur != "suspended" {
+            let now_str = Utc::now().to_rfc3339();
             tx.execute(
                 "UPDATE templates
                  SET status = 'suspended',
                      review_status = 'suspended',
                      author_delist_prior_status = ?2,
-                     author_delist_prior_review_status = ?3
+                     author_delist_prior_review_status = ?3,
+                     updated_at = ?4
                  WHERE id = ?1 AND status != 'deleted'",
-                params![tpl_id, cur, review_status],
+                params![tpl_id, cur, review_status, now_str],
             )?;
         }
         tx.commit()?;
@@ -3014,14 +3125,16 @@ pub async fn relist_template(
         } else {
             let (restore_status, restore_review) =
                 author_relist_restore_targets(prior_status.as_deref(), prior_review.as_deref());
+            let now_str = Utc::now().to_rfc3339();
             tx.execute(
                 "UPDATE templates
                  SET status = ?2,
                      review_status = ?3,
                      author_delist_prior_status = NULL,
-                     author_delist_prior_review_status = NULL
+                     author_delist_prior_review_status = NULL,
+                     updated_at = ?4
                  WHERE id = ?1 AND status = 'suspended'",
-                params![tpl_id, restore_status, restore_review],
+                params![tpl_id, restore_status, restore_review, now_str],
             )?;
             tx.commit()?;
             (restore_status, restore_review)
@@ -3907,11 +4020,74 @@ mod validation_bundle_tests {
     }
 }
 
-fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, CloudError> {
+pub(crate) fn normalize_search_query(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+pub(crate) fn normalize_tag_filter(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_filter_fingerprint(
+    uid: Option<&str>,
+    profile: Option<&str>,
+    primary_category: Option<&str>,
+    category: Option<&str>,
+    is_official: Option<bool>,
+    visibility: Option<&str>,
+    tag_norm: Option<&str>,
+    q_norm: Option<&str>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tpl_list_v2\0");
+    hasher.update(uid.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(profile.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(primary_category.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(category.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(match is_official {
+        Some(true) => b"1",
+        Some(false) => b"0",
+        None => b"*",
+    });
+    hasher.update(b"\0");
+    hasher.update(visibility.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(tag_norm.unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(q_norm.unwrap_or("").as_bytes());
+    let hex = hasher.finalize().to_hex();
+    hex.as_str()[..16].to_string()
+}
+
+fn build_list_filters(
+    q: &TemplateListQuery,
+    uid: Option<&str>,
+) -> Result<TemplateListFilters, CloudError> {
     let profile = clean_filter(q.profile.as_deref());
     let primary_category = clean_filter(q.primary_category.as_deref());
     let category = clean_filter(q.category.as_deref());
     let visibility = clean_filter(q.visibility.as_deref());
+    let tag_norm = normalize_tag_filter(q.tag.as_deref());
     let is_official = match q
         .source
         .as_deref()
@@ -3927,18 +4103,43 @@ fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, Clou
             )));
         }
     };
-    let q_like = q
-        .q
+    let q_norm = normalize_search_query(q.q.as_deref());
+    let q_prefix = q_norm
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .map(|s| format!("{}%", escape_like_pattern(s)));
+    let q_like = q_norm
+        .as_deref()
         .map(|s| format!("%{}%", escape_like_pattern(s)));
     let limit = q
         .limit
         .unwrap_or(TEMPLATE_LIST_DEFAULT_LIMIT)
         .clamp(1, TEMPLATE_LIST_MAX_LIMIT);
+    let filter_fingerprint = compute_filter_fingerprint(
+        uid,
+        profile.as_deref(),
+        primary_category.as_deref(),
+        category.as_deref(),
+        is_official,
+        visibility.as_deref(),
+        tag_norm.as_deref(),
+        q_norm.as_deref(),
+    );
     let cursor = match q.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(decode_list_cursor(raw)?),
+        Some(raw) => {
+            let decoded = decode_list_cursor(raw)?;
+            if let Some(ref fp) = decoded.fingerprint {
+                if fp != &filter_fingerprint {
+                    return Err(CloudError::BadRequest(
+                        "分页 cursor 与当前查询筛选条件不匹配，请重新获取首页".to_string(),
+                    ));
+                }
+            } else if q_norm.is_some() {
+                return Err(CloudError::BadRequest(
+                    "搜索模式下不兼容旧版分页 cursor，请重新获取首页".to_string(),
+                ));
+            }
+            Some(decoded)
+        }
         None => None,
     };
 
@@ -3948,9 +4149,13 @@ fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, Clou
         category,
         is_official,
         visibility,
+        tag_norm,
+        q_norm,
+        q_prefix,
         q_like,
         limit,
         cursor,
+        filter_fingerprint,
     })
 }
 
@@ -3965,6 +4170,21 @@ pub(crate) fn encode_list_cursor(is_official: bool, created_at: &str, id: &str) 
     URL_SAFE_NO_PAD.encode(raw.as_bytes())
 }
 
+pub(crate) fn encode_list_cursor_v2(
+    fingerprint: &str,
+    rank: i64,
+    is_official: bool,
+    updated_at: &str,
+    id: &str,
+) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let raw = format!(
+        "v2|{fingerprint}|{rank}|{}|{updated_at}|{id}",
+        if is_official { "1" } else { "0" }
+    );
+    URL_SAFE_NO_PAD.encode(raw.as_bytes())
+}
+
 pub(crate) fn decode_list_cursor(raw: &str) -> Result<TemplateListCursor, CloudError> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let bytes = URL_SAFE_NO_PAD
@@ -3972,6 +4192,51 @@ pub(crate) fn decode_list_cursor(raw: &str) -> Result<TemplateListCursor, CloudE
         .map_err(|_| CloudError::BadRequest("无效的分页 cursor".to_string()))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| CloudError::BadRequest("无效的分页 cursor".to_string()))?;
+    if text.starts_with("v2|") {
+        let mut parts = text.splitn(6, '|');
+        let _ver = parts.next();
+        let fp = parts
+            .next()
+            .ok_or_else(|| CloudError::BadRequest("无效的分页 cursor".to_string()))?
+            .to_string();
+        let rank_str = parts
+            .next()
+            .ok_or_else(|| CloudError::BadRequest("无效的分页 cursor".to_string()))?;
+        let flag = parts
+            .next()
+            .ok_or_else(|| CloudError::BadRequest("无效的分页 cursor".to_string()))?;
+        let updated_at = parts
+            .next()
+            .ok_or_else(|| CloudError::BadRequest("无效的分页 cursor".to_string()))?
+            .to_string();
+        let id = parts
+            .next()
+            .ok_or_else(|| CloudError::BadRequest("无效的分页 cursor".to_string()))?
+            .to_string();
+        if fp.len() != 16 || updated_at.is_empty() || id.is_empty() {
+            return Err(CloudError::BadRequest("无效的分页 cursor".to_string()));
+        }
+        let rank: i64 = rank_str
+            .parse()
+            .map_err(|_| CloudError::BadRequest("无效的分页 cursor".to_string()))?;
+        if !(0..=10).contains(&rank) {
+            return Err(CloudError::BadRequest("无效的分页 cursor".to_string()));
+        }
+        let is_official = match flag {
+            "1" => true,
+            "0" => false,
+            _ => return Err(CloudError::BadRequest("无效的分页 cursor".to_string())),
+        };
+        return Ok(TemplateListCursor {
+            is_official,
+            rank,
+            created_at: updated_at.clone(),
+            updated_at,
+            id,
+            fingerprint: Some(fp),
+        });
+    }
+
     let mut parts = text.splitn(3, '|');
     let flag = parts
         .next()
@@ -3994,15 +4259,20 @@ pub(crate) fn decode_list_cursor(raw: &str) -> Result<TemplateListCursor, CloudE
     };
     Ok(TemplateListCursor {
         is_official,
-        created_at,
+        rank: 0,
+        created_at: created_at.clone(),
+        updated_at: created_at,
         id,
+        fingerprint: None,
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn paginate_template_rows(
     mut rows: Vec<TemplateCatalogItem>,
     limit: u32,
 ) -> TemplateListPage {
+    let total_visible = rows.len() as u64;
     let has_more = rows.len() as u32 > limit;
     if has_more {
         rows.truncate(limit as usize);
@@ -4018,6 +4288,39 @@ pub(crate) fn paginate_template_rows(
         templates: rows,
         next_cursor,
         has_more,
+        total_visible,
+    }
+}
+
+pub(crate) fn paginate_ranked_template_rows(
+    mut rows: Vec<(TemplateCatalogItem, i64)>,
+    limit: u32,
+    total_visible: u64,
+    filter_fingerprint: &str,
+) -> TemplateListPage {
+    let has_more = rows.len() as u32 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|(item, rank)| {
+            encode_list_cursor_v2(
+                filter_fingerprint,
+                *rank,
+                item.is_official,
+                &item.updated_at,
+                &item.id,
+            )
+        })
+    } else {
+        None
+    };
+    let templates = rows.into_iter().map(|(item, _)| item).collect();
+    TemplateListPage {
+        templates,
+        next_cursor,
+        has_more,
+        total_visible,
     }
 }
 
@@ -4346,7 +4649,9 @@ fn ensure_template_owner(
     Ok(())
 }
 
-fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalogItem> {
+fn map_ranked_template_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(TemplateCatalogItem, i64)> {
     let tags_json: String = row.get(13)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     let category: String = row.get(12)?;
@@ -4356,24 +4661,31 @@ fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalog
     } else {
         raw_primary
     };
-    Ok(TemplateCatalogItem {
-        id: row.get(0)?,
-        owner_user_id: row.get(1)?,
-        slug: row.get(2)?,
-        name: row.get(3)?,
-        profile: row.get(4)?,
-        visibility: row.get(5)?,
-        latest_version: row.get(6)?,
-        status: row.get(7)?,
-        description: row.get(8)?,
-        created_at: row.get(9)?,
-        is_official: row.get::<_, i64>(10)? != 0,
-        primary_category,
-        category,
-        tags,
-        license: row.get(14)?,
-        upstream_url: row.get(15)?,
-    })
+    let created_at: String = row.get(9)?;
+    let updated_at: String = row.get(16)?;
+    let rank: i64 = row.get(17)?;
+    Ok((
+        TemplateCatalogItem {
+            id: row.get(0)?,
+            owner_user_id: row.get(1)?,
+            slug: row.get(2)?,
+            name: row.get(3)?,
+            profile: row.get(4)?,
+            visibility: row.get(5)?,
+            latest_version: row.get(6)?,
+            status: row.get(7)?,
+            description: row.get(8)?,
+            created_at,
+            updated_at,
+            is_official: row.get::<_, i64>(10)? != 0,
+            primary_category,
+            category,
+            tags,
+            license: row.get(14)?,
+            upstream_url: row.get(15)?,
+        },
+        rank,
+    ))
 }
 
 fn base64_url_encode(input: &[u8]) -> String {
@@ -5250,6 +5562,7 @@ mod perf_h08_tests {
             status: "active".into(),
             description: String::new(),
             created_at: created_at.into(),
+            updated_at: created_at.into(),
             is_official: official,
             primary_category: "general".into(),
             category: "general".into(),
