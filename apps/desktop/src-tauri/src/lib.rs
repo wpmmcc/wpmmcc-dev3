@@ -5385,7 +5385,38 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
 
     const wizardSection = findSectionByHeading("向导式初始化项目") || document;
 
-    // Step 1: Select Web profile card & click Next
+    // Step 1 (U02): Select Official Template source card & click Next
+    const officialSourceCard = await waitUntil(
+      () => document.querySelector('[data-testid="wizard-source-official"]'),
+      3000,
+      80
+    );
+    if (!officialSourceCard) {
+      throw new Error("Wizard Step 1 official source card not found");
+    }
+    officialSourceCard.click();
+    await sleep(120);
+    const nextBtn1 =
+      document.querySelector('[data-testid="wizard-step1-next-btn"]') ||
+      Array.from(wizardSection.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "下一步"
+      );
+    if (!nextBtn1) {
+      throw new Error("Wizard Step 1 Next button not found");
+    }
+    nextBtn1.click();
+
+    // Step 2 (U02): Select Web profile card, fill project name & verify isolated default_projects_dir
+    const step2Ready = await waitUntil(
+      () =>
+        Boolean(document.querySelector('[data-testid="wizard-step2-config"]')) &&
+        (wizardSection.innerText || "").includes("目标本地目录"),
+      3000,
+      80
+    );
+    if (!step2Ready) {
+      throw new Error("Wizard Step 2 did not render");
+    }
     const webCard = await waitUntil(
       () =>
         Array.from(wizardSection.querySelectorAll("button")).find((b) =>
@@ -5395,27 +5426,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       80
     );
     if (!webCard) {
-      throw new Error("Wizard Step 1 Web profile card not found");
+      throw new Error("Wizard Step 2 Web profile card not found");
     }
     webCard.click();
     await sleep(120);
-    const nextBtn1 = Array.from(wizardSection.querySelectorAll("button")).find(
-      (b) => (b.textContent || "").trim() === "下一步"
-    );
-    if (!nextBtn1) {
-      throw new Error("Wizard Step 1 Next button not found");
-    }
-    nextBtn1.click();
-
-    // Step 2: Fill project name & verify isolated default_projects_dir
-    const step2Ready = await waitUntil(
-      () => (wizardSection.innerText || "").includes("目标本地目录"),
-      3000,
-      80
-    );
-    if (!step2Ready) {
-      throw new Error("Wizard Step 2 did not render");
-    }
     const suffix = Date.now().toString().slice(-5);
     const step2Inputs = Array.from(wizardSection.querySelectorAll("input"));
     if (step2Inputs.length >= 2) {
@@ -5428,9 +5442,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         await sleep(100);
       }
     }
-    const nextBtn2 = Array.from(wizardSection.querySelectorAll("button")).find(
-      (b) => (b.textContent || "").trim() === "下一步"
-    );
+    const nextBtn2 =
+      document.querySelector('[data-testid="wizard-step2-next-btn"]') ||
+      Array.from(wizardSection.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "下一步"
+      );
     if (!nextBtn2) {
       throw new Error("Wizard Step 2 Next button not found");
     }
@@ -5894,6 +5910,23 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("Settings activity button not found");
     }
     settingsBtn.click();
+    // Phase 3 U13: Settings uses 3-tier navigation -> Tier 2 (Local & Backup) -> Local Env & Runtimes (MachineView)
+    const tierLocalBackupBtn = await waitUntil(
+      () => document.querySelector('[data-testid="settings-tier-local-backup"]'),
+      3000,
+      80
+    );
+    if (tierLocalBackupBtn) {
+      tierLocalBackupBtn.click();
+      const subLocalEnvBtn = await waitUntil(
+        () => document.querySelector('[data-testid="settings-subtab-local-env"]'),
+        3000,
+        80
+      );
+      if (subLocalEnvBtn) {
+        subLocalEnvBtn.click();
+      }
+    }
     const dockerTabBtn = await waitUntil(
       () => document.querySelector('[data-testid="machine-tab-docker"]'),
       3000,

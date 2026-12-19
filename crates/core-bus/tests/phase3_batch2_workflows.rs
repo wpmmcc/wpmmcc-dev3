@@ -106,15 +106,46 @@ fn reserve_loopback_port() -> u16 {
 }
 
 fn find_workspace_bin(stem: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let bin_dir = exe.parent()?.parent()?;
     let fname = if cfg!(windows) {
         format!("{stem}.exe")
     } else {
         stem.to_string()
     };
-    let cand = bin_dir.join(fname);
-    if cand.is_file() { Some(cand) } else { None }
+    let locate = || -> Option<PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1) {
+                let cand = ancestor.join(&fname);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                if ancestor.file_name().is_some_and(|n| n == "target") {
+                    for sub in ["debug", "release"] {
+                        let c = ancestor.join(sub).join(&fname);
+                        if c.is_file() {
+                            return Some(c);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+        for sub in ["debug", "release"] {
+            let c = ws_root.join("target").join(sub).join(&fname);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+        None
+    };
+    if let Some(found) = locate() {
+        return Some(found);
+    }
+    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let _ = Command::new(cargo_bin)
+        .args(["build", "-p", stem, "--bin", stem])
+        .status();
+    locate()
 }
 
 async fn wait_http_ready(url: &str, mut child: Option<&mut ChildGuard>, timeout: Duration) {

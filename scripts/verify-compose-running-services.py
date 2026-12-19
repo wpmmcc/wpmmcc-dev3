@@ -193,7 +193,12 @@ def main():
         home = root / "home"
         home.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("WPMMCC_")}
-        env.update(HOME=str(home), DOCKER_HOST=host, WPMMCC_SECRET_BACKEND="file")
+        env.update(
+            HOME=str(home),
+            DOCKER_HOST=host,
+            WPMMCC_SECRET_BACKEND="file",
+            WPMMCC_VAULT_PASSPHRASE=os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "compose-inventory-vault-passphrase",
+        )
         for name in ("PG_PASS", "DOCKER_CONTEXT", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME"):
             env.pop(name, None)
         proc = subprocess.Popen(

@@ -96,11 +96,11 @@ jobs:
       - name: Run Clippy strict lints (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build workspace binaries for tests and fast containerless E2E gates
+        run: cargo build --bins
+
       - name: Run full Rust workspace tests (L3 firewall, sandbox, MCP tool audit)
         run: cargo test --workspace
-
-      - name: Build workspace binaries for fast containerless E2E gates
-        run: cargo build --bins
 
       - name: Run Web Portal API + download honesty unit tests
         run: node --test apps/web-portal/tests/api.test.mjs apps/web-portal/tests/desktop-download.test.mjs
