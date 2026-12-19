@@ -103,6 +103,10 @@ def reserve_port() -> int:
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     env = isolated_fixture_env(home_dir)
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+    env.setdefault(
+        "WPMMCC_VAULT_PASSPHRASE",
+        os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "iss01-23-fixture-vault-passphrase",
+    )
     if extra:
         env.update(extra)
     return env
@@ -894,11 +898,11 @@ def main() -> int:
         # ISS-03, ISS-04, ISS-05: Client E2EE opacity in relay.sqlite + incremental + fresh transfer_id + conflict
         # =====================================================================
         _, p2p_tok = register_and_login(cloud_url, "p2p-owner@example.com")
-        ord_p2p = checkout_order(cloud_url, p2p_tok, "membership_annual_15usd", "stripe")
+        ord_p2p = checkout_order(cloud_url, p2p_tok, "relay_topup_1tb_3usd", "stripe")
         stripe_settle_order(cloud_url, ord_p2p["order_id"])
 
         _, p2p_collab_tok = register_and_login(cloud_url, "p2p-collab@example.com")
-        ord_p2p_c = checkout_order(cloud_url, p2p_collab_tok, "membership_annual_15usd", "stripe")
+        ord_p2p_c = checkout_order(cloud_url, p2p_collab_tok, "relay_topup_1tb_3usd", "stripe")
         stripe_settle_order(cloud_url, ord_p2p_c["order_id"])
 
         st_sp, sp_resp = http_json(
@@ -1398,7 +1402,7 @@ def main() -> int:
         # ISS-11: Stripe nested Event JSON; legacy flat rejected (400); unpaid ignored
         # =====================================================================
         _, st_tok = register_and_login(cloud_url, "iss11-stripe@example.com")
-        ord11 = checkout_order(cloud_url, st_tok, "membership_annual_15usd", "stripe")
+        ord11 = checkout_order(cloud_url, st_tok, "relay_topup_1tb_3usd", "stripe")
         oid11 = ord11["order_id"]
 
         # 11a. Signed legacy flat payload MUST be rejected with 400
@@ -1435,7 +1439,10 @@ def main() -> int:
         )
         assert_true(st_unp == 200 and unp_r.get("activated") is False, f"ISS-11 unpaid should be ignored: {st_unp} {unp_r}")
         _, me11 = http_json(f"{cloud_url}/v1/me", token=st_tok)
-        assert_true(me11.get("is_paid_member") is False, f"ISS-11 unpaid activated membership: {me11}")
+        assert_true(
+            me11.get("is_paid_member") is False and int(me11.get("relay_topup_bytes", -1)) == 0,
+            f"ISS-11 unpaid activated membership or topup quota: {me11}",
+        )
 
         # 11c. Valid nested paid event activates & saves provider_trade_no
         stripe_settle_order(cloud_url, oid11, payment_intent="pi_iss11_verified")
@@ -1455,7 +1462,7 @@ def main() -> int:
         # ISS-12: Official Alipay RSA2 & WeChat Pay v3 RSA2048+AEAD_AES_256_GCM; legacy HMAC rejected
         # =====================================================================
         _, cn_tok = register_and_login(cloud_url, "iss12-cn@example.com")
-        ord_ali = checkout_order(cloud_url, cn_tok, "membership_annual_15usd", "alipay")
+        ord_ali = checkout_order(cloud_url, cn_tok, "relay_topup_1tb_3usd", "alipay")
         oid_ali = ord_ali["order_id"]
 
         # Reject legacy HMAC JSON on /alipay
@@ -1467,16 +1474,16 @@ def main() -> int:
         )
         assert_true(st_ali_bad == 401, f"ISS-12 legacy Alipay HMAC expected 401, got {st_ali_bad}")
 
-        # Valid official Alipay RSA2 form-urlencoded notify (CNY 108.00 -> 200 text/plain "success")
+        # Valid official Alipay RSA2 form-urlencoded notify (CNY 22.00 -> 200 text/plain "success")
         assert_true(
-            ord_ali.get("currency") == "CNY" and ord_ali.get("amount_cents") == 10800,
-            f"ISS-12 expected Alipay membership order CNY 10800 fen, got {ord_ali}",
+            ord_ali.get("currency") == "CNY" and ord_ali.get("amount_cents") == 2200,
+            f"ISS-12 expected Alipay top-up order CNY 2200 fen, got {ord_ali}",
         )
         ali_params = {
             "app_id": ALIPAY_APP_ID,
             "charset": "utf-8",
             "out_trade_no": oid_ali,
-            "total_amount": "108.00",
+            "total_amount": "22.00",
             "trade_no": "2026113022001400001",
             "trade_status": "TRADE_SUCCESS",
             "version": "1.0",
@@ -1496,7 +1503,10 @@ def main() -> int:
             f"ISS-12 Alipay RSA2 notify must return 200 text/plain 'success', got: {st_ali_ok} ct={ali_ct!r} body={ali_raw!r}",
         )
         _, me_cn = http_json(f"{cloud_url}/v1/me", token=cn_tok)
-        assert_true(me_cn.get("is_paid_member") is True, f"ISS-12 Alipay notify did not activate membership: {me_cn}")
+        assert_true(
+            int(me_cn.get("relay_topup_bytes", -1)) == ONE_TB_BYTES,
+            f"ISS-12 Alipay notify did not credit 1TB top-up quota: {me_cn}",
+        )
 
         # WeChat Pay v3 (CNY 2200 fen)
         ord_wx = checkout_order(cloud_url, cn_tok, "relay_topup_1tb_3usd", "wechat_pay")
@@ -1574,7 +1584,10 @@ def main() -> int:
             f"ISS-13 expected 502 keeping order paid, got {st_rf_fail} {rf_fail}",
         )
         _, me13_still = http_json(f"{cloud_url}/v1/me", token=st_tok)
-        assert_true(me13_still.get("is_paid_member") is True, "ISS-13 failed upstream refund must NOT revoke membership")
+        assert_true(
+            int(me13_still.get("relay_topup_bytes", -1)) == ONE_TB_BYTES,
+            f"ISS-13 failed upstream refund must NOT revoke top-up quota: {me13_still}",
+        )
 
         mock_state["stripe_refund_fail"] = False
         st_rf_ok, rf_ok = http_json(
@@ -1597,7 +1610,7 @@ def main() -> int:
 
         # Sandbox-only cloud-api order -> refund_channel_status == "sandbox_ledger_only"
         _, sb_tok = register_and_login(sb_cloud_url, "iss13-sb@example.com")
-        sb_ord = checkout_order(sb_cloud_url, sb_tok, "membership_annual_15usd", "sandbox")
+        sb_ord = checkout_order(sb_cloud_url, sb_tok, "relay_topup_1tb_3usd", "sandbox")
         sb_wh = json.dumps({"order_id": sb_ord["order_id"], "status": "paid"}).encode("utf-8")
         sb_sig = base64.b64encode(hmac.new(BILLING_SECRET.encode("utf-8"), sb_wh, hashlib.sha256).digest()).decode("ascii")
         st_sbw, _ = http_json(
@@ -1623,8 +1636,31 @@ def main() -> int:
         # ISS-14: Order-level entitlement ledger (2 renewals + FIFO 0.6TB consumed topup A + untouched topup B)
         # =====================================================================
         u14_id, u14_tok = register_and_login(cloud_url, "iss14-ledger@example.com")
-        m1 = checkout_order(cloud_url, u14_tok, "membership_annual_15usd", "stripe")["order_id"]
-        m2 = checkout_order(cloud_url, u14_tok, "membership_annual_15usd", "stripe")["order_id"]
+        # Decision #21: retired legacy membership checkout returns 410 FADE_LEGACY_MODULAR_RETIRED
+        st_ret14, ret14_r = http_json(
+            f"{cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=u14_tok,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        assert_true(
+            st_ret14 == 410 and ret14_r.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"ISS-14 expected 410 FADE_LEGACY_MODULAR_RETIRED on retired membership checkout, got {st_ret14} {ret14_r}",
+        )
+        # Seed historical legacy pending orders directly in DB to verify legacy Pro ledger & K01 cycle clamping
+        m1 = f"ord_iss14_leg1_{secrets.token_hex(6)}"
+        m2 = f"ord_iss14_leg2_{secrets.token_hex(6)}"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        seed_con = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        try:
+            seed_con.executemany(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at) "
+                "VALUES (?, ?, 'membership_annual_15usd', 1500, 'USD', 0, 'pending', 'stripe', ?)",
+                [(m1, u14_id, now_iso), (m2, u14_id, now_iso)],
+            )
+            seed_con.commit()
+        finally:
+            seed_con.close()
         stripe_settle_order(cloud_url, m1)
         stripe_settle_order(cloud_url, m2)
         # K01: Two stacked annual memberships MUST expose strictly 1 TiB active annual-cycle quota (NOT 2 TiB stacking)
@@ -1982,20 +2018,22 @@ def main() -> int:
         assert_true(pg_h.get("storage_backend") == "postgres", f"ISS-17 expected postgres backend: {pg_h}")
 
         _, pg_owner_tok = register_and_login(pg_cloud_url, "pg-owner@example.com")
-        pg_ord = checkout_order(pg_cloud_url, pg_owner_tok, "membership_annual_15usd", "stripe")
-        stripe_settle_order(pg_cloud_url, pg_ord["order_id"])
+        # Decision #21: personal shared projects are free; retired membership checkout returns 410
+        st_pg_ret, pg_ret_r = http_json(
+            f"{pg_cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=pg_owner_tok,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        assert_true(
+            st_pg_ret == 410 and pg_ret_r.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"ISS-17 expected 410 FADE_LEGACY_MODULAR_RETIRED on retired membership checkout, got {st_pg_ret} {pg_ret_r}",
+        )
 
         member_toks: dict[int, str] = {}
         for idx in (2, 3, 4, 5, 6):
-            mid, mtok = register_and_login(pg_cloud_url, f"pg-m{idx}@example.com")
+            _, mtok = register_and_login(pg_cloud_url, f"pg-m{idx}@example.com")
             member_toks[idx] = mtok
-            st_mg, mg_r = http_json(
-                f"{pg_cloud_url}/v1/admin/users/{mid}/membership-grant",
-                method="POST",
-                headers={"X-Admin-Secret": ADMIN_SECRET},
-                json_body={"days": 365, "reason": "ISS-17 test member"},
-            )
-            assert_true(st_mg == 200, f"ISS-17 grant member {idx} failed: {st_mg} {mg_r}")
 
         st_psp, psp = http_json(
             f"{pg_cloud_url}/v1/shared-projects",

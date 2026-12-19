@@ -1171,7 +1171,7 @@ class SixPlatformRunner:
             else:
                 raise RuntimeError("PLAT-06 wpmmcc-cloud-api timed out")
 
-            def _reg_and_pay(email: str) -> str:
+            def _reg_user(email: str, assert_retired_sku: bool = False, settle_relay_topup: bool = False) -> str:
                 st, r = http_json(
                     f"{cloud_url}/v1/auth/register",
                     method="POST",
@@ -1179,25 +1179,38 @@ class SixPlatformRunner:
                 )
                 assert_true(st == 200 and r.get("access_token"), f"register {email} failed: {st} {r}")
                 tok = str(r["access_token"])
-                st_c, co = http_json(
-                    f"{cloud_url}/v1/billing/checkout",
-                    method="POST",
-                    token=tok,
-                    json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
-                )
-                assert_true(st_c == 200 and co.get("order_id"), f"checkout failed: {st_c} {co}")
-                wb = json.dumps({"order_id": co["order_id"], "status": "paid"}).encode("utf-8")
-                st_w, _ = http_json(
-                    f"{cloud_url}/v1/billing/webhook",
-                    method="POST",
-                    raw_body=wb,
-                    headers={"Content-Type": "application/json", "X-Billing-Signature": sign_hmac_b64(billing_sec, wb)},
-                )
-                assert_true(st_w == 200, f"sandbox settle failed: {st_w}")
+                if assert_retired_sku:
+                    # Decision #21: legacy personal paywall SKUs are retired (HTTP 410 FADE_LEGACY_MODULAR_RETIRED).
+                    st_ret, ret_body = http_json(
+                        f"{cloud_url}/v1/billing/checkout",
+                        method="POST",
+                        token=tok,
+                        json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+                    )
+                    assert_true(
+                        st_ret == 410 and ret_body.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+                        f"expected 410 FADE_LEGACY_MODULAR_RETIRED for retired SKU membership_annual_15usd: {st_ret} {ret_body}",
+                    )
+                if settle_relay_topup:
+                    st_c, co = http_json(
+                        f"{cloud_url}/v1/billing/checkout",
+                        method="POST",
+                        token=tok,
+                        json_body={"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
+                    )
+                    assert_true(st_c == 200 and co.get("order_id"), f"checkout failed: {st_c} {co}")
+                    wb = json.dumps({"order_id": co["order_id"], "status": "paid"}).encode("utf-8")
+                    st_w, _ = http_json(
+                        f"{cloud_url}/v1/billing/webhook",
+                        method="POST",
+                        raw_body=wb,
+                        headers={"Content-Type": "application/json", "X-Billing-Signature": sign_hmac_b64(billing_sec, wb)},
+                    )
+                    assert_true(st_w == 200, f"sandbox settle failed: {st_w}")
                 return tok
 
-            tok_a = _reg_and_pay("plat06-a@example.com")
-            tok_b = _reg_and_pay("plat06-b@example.com")
+            tok_a = _reg_user("plat06-a@example.com", assert_retired_sku=True, settle_relay_topup=True)
+            tok_b = _reg_user("plat06-b@example.com")
             st_sp, sp = http_json(
                 f"{cloud_url}/v1/shared-projects",
                 method="POST",

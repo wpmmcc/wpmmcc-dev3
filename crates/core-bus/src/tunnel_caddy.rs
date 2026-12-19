@@ -309,52 +309,82 @@ impl CommandBus {
                 let sim = self.load_simulation_mode().unwrap_or_default();
                 let integrations_file = store_dir.join("integrations-vault.json");
                 let int_store = self.load_integrations_store_pub(&integrations_file)?;
-                if sim.enabled
-                    && let Some(mock_url) = sim.mock_service_url.as_deref().filter(|s| !s.trim().is_empty())
+                #[cfg(any(test, feature = "mock-suite"))]
                 {
-                    let client = build_org_http_client()?;
-                    let resp = client
-                        .put(format!(
-                            "{}/mock-cf/client/v4/accounts/{}/cfd_tunnel/routes",
-                            mock_url.trim_end_matches('/'),
-                            if int_store.view.cf_tunnel.account_id.is_empty() {
-                                "sim-acct"
-                            } else {
-                                int_store.view.cf_tunnel.account_id.as_str()
-                            }
-                        ))
-                        .json(&json!({
-                            "hostname": clean_domain,
-                            "service": local_target,
-                        }))
-                        .send()
-                        .await;
-                    status = if resp.is_ok_and(|r| r.status().is_success()) {
-                        "active".to_string()
+                    if sim.enabled
+                        && let Some(mock_url) = sim.mock_service_url.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        let client = build_org_http_client()?;
+                        let resp = client
+                            .put(format!(
+                                "{}/mock-cf/client/v4/accounts/{}/cfd_tunnel/routes",
+                                mock_url.trim_end_matches('/'),
+                                if int_store.view.cf_tunnel.account_id.is_empty() {
+                                    "sim-acct"
+                                } else {
+                                    int_store.view.cf_tunnel.account_id.as_str()
+                                }
+                            ))
+                            .json(&json!({
+                                "hostname": clean_domain,
+                                "service": local_target,
+                            }))
+                            .send()
+                            .await;
+                        status = if resp.is_ok_and(|r| r.status().is_success()) {
+                            "active".to_string()
+                        } else {
+                            "active_simulated".to_string()
+                        };
+                    } else if int_store.view.cf_tunnel.token_configured {
+                        let synced = self
+                            .sync_tunnel_route_remote(
+                                req.project_id.as_deref().unwrap_or(""),
+                                "prod",
+                                &clean_domain,
+                                local_target,
+                            )
+                            .await;
+                        if synced.is_none() && !int_store.view.cf_tunnel.api_base_url.trim().is_empty() {
+                            return Err(CommandError {
+                                code: ErrorCode::EnvUnavailable,
+                                message: "Cloudflare Tunnel API 同步失败".into(),
+                                hint: "请核对 CF Account ID、API Token 与网络连通性。".into(),
+                                retryable: true,
+                            });
+                        }
+                        let _cf_bin = cloudflared_available();
+                        status = "active".to_string();
                     } else {
-                        "active_simulated".to_string()
-                    };
-                } else if int_store.view.cf_tunnel.token_configured {
-                    let synced = self
-                        .sync_tunnel_route_remote(
-                            req.project_id.as_deref().unwrap_or(""),
-                            "prod",
-                            &clean_domain,
-                            local_target,
-                        )
-                        .await;
-                    if synced.is_none() && !int_store.view.cf_tunnel.api_base_url.trim().is_empty() {
-                        return Err(CommandError {
-                            code: ErrorCode::EnvUnavailable,
-                            message: "Cloudflare Tunnel API 同步失败".into(),
-                            hint: "请核对 CF Account ID、API Token 与网络连通性。".into(),
-                            retryable: true,
-                        });
+                        status = "configured_awaiting_cf_token".to_string();
                     }
-                    let _cf_bin = cloudflared_available();
-                    status = "active".to_string();
-                } else {
-                    status = "configured_awaiting_cf_token".to_string();
+                }
+                #[cfg(not(any(test, feature = "mock-suite")))]
+                {
+                    if int_store.view.cf_tunnel.token_configured {
+                        let synced = self
+                            .sync_tunnel_route_remote(
+                                req.project_id.as_deref().unwrap_or(""),
+                                "prod",
+                                &clean_domain,
+                                local_target,
+                            )
+                            .await;
+                        if synced.is_none() && !int_store.view.cf_tunnel.api_base_url.trim().is_empty() {
+                            return Err(CommandError {
+                                code: ErrorCode::EnvUnavailable,
+                                message: "Cloudflare Tunnel API 同步失败".into(),
+                                hint: "请核对 CF Account ID、API Token 与网络连通性。".into(),
+                                retryable: true,
+                            });
+                        }
+                        let _cf_bin = cloudflared_available();
+                        status = "active".to_string();
+                    } else if sim.enabled {
+                        status = "active_simulated".to_string();
+                    } else {
+                        status = "configured_awaiting_cf_token".to_string();
+                    }
                 }
             }
         } else {

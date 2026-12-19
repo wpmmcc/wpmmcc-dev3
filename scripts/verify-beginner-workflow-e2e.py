@@ -3515,7 +3515,7 @@ class BeginnerWorkflowE2ERunner:
                 f"{cloud_url}/v1/billing/checkout",
                 method="POST",
                 token=tok,
-                json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+                json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
             )
             assert_true(st_c == 200 and chk.get("order_id"), f"checkout {email} failed: {st_c} {chk}")
             oid = str(chk["order_id"])
@@ -3529,7 +3529,7 @@ class BeginnerWorkflowE2ERunner:
                             "id": f"cs_test_{oid}",
                             "payment_intent": pi,
                             "payment_status": "paid",
-                            "amount_total": 1500,
+                            "amount_total": 300,
                             "currency": "usd",
                             "client_reference_id": oid,
                             "metadata": {"order_id": oid},
@@ -3548,6 +3548,16 @@ class BeginnerWorkflowE2ERunner:
 
         # S1: Owner deletes account -> shared project key_epoch increments & owner's public_key_b64 disappears
         owner_uid, owner_tok, _, _ = _register_and_pay("s1-owner@beginner.test")
+        st_ret, ret_body = http_json(
+            f"{cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=owner_tok,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        assert_true(
+            st_ret == 410 and ret_body.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"Legacy membership_annual_15usd checkout expected 410 FADE_LEGACY_MODULAR_RETIRED, got {st_ret} {ret_body}",
+        )
         collab_uid, collab_tok, _, _ = _register_and_pay("s1-collab@beginner.test")
 
         st_sp, sp = http_json(
@@ -3630,13 +3640,13 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("S1", "Owner account deletion incremented shared project key_epoch (1 -> 2) & revoked owner's public_key_b64")
 
-        # S2: Late paid Stripe webhook for deleted user MUST NOT reactivate membership
+        # S2: Late paid Stripe webhook for deleted user MUST NOT reactivate entitlements
         s2_uid, s2_tok, _, _ = _register_and_pay("s2-deleted@beginner.test")
         st_c2, chk2 = http_json(
             f"{cloud_url}/v1/billing/checkout",
             method="POST",
             token=s2_tok,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
         )
         assert_true(st_c2 == 200 and chk2.get("order_id"), f"S2 pending checkout failed: {st_c2} {chk2}")
         s2_ord = str(chk2["order_id"])
@@ -3658,7 +3668,7 @@ class BeginnerWorkflowE2ERunner:
                         "id": f"cs_s2_late_{s2_ord}",
                         "payment_intent": f"pi_s2_late_{s2_ord}",
                         "payment_status": "paid",
-                        "amount_total": 1500,
+                        "amount_total": 300,
                         "currency": "usd",
                         "metadata": {"order_id": s2_ord},
                     }
@@ -3673,13 +3683,20 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(st_l2 == 200 and l2.get("activated") is False, f"S2 late webhook MUST not reactivate deleted user: {st_l2} {l2}")
         con_s2 = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        active_batches = con_s2.execute(
+            "SELECT COUNT(*) FROM quota_topup_batches WHERE user_id = ? AND status = 'active'",
+            (s2_uid,),
+        ).fetchone()[0]
         active_grants = con_s2.execute(
             "SELECT COUNT(*) FROM membership_grants WHERE user_id = ? AND status = 'active'",
             (s2_uid,),
         ).fetchone()[0]
         con_s2.close()
-        assert_true(active_grants == 0, f"S2 deleted user wrongly received active membership_grants={active_grants}")
-        self.mark_pass("S2", "Late paid Stripe webhook for deleted account reconciled order without reactivating membership (activated=false)")
+        assert_true(
+            active_batches == 0 and active_grants == 0,
+            f"S2 deleted user wrongly received active entitlements: batches={active_batches} grants={active_grants}",
+        )
+        self.mark_pass("S2", "Late paid Stripe webhook for deleted account reconciled order without reactivating entitlements (activated=false)")
 
         # S3: Paid order marked `refund_pending` receives Stripe signed `refund.updated` (`status="failed"`) -> reverts to `paid`!
         _, s3_tok, s3_ord, s3_pi = _register_and_pay("s3-refund@beginner.test")
@@ -3699,7 +3716,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": "re_s3_fail_1",
                         "status": "failed",
-                        "amount": 1500,
+                        "amount": 300,
                         "payment_intent": s3_pi,
                     }
                 },
@@ -3726,8 +3743,11 @@ class BeginnerWorkflowE2ERunner:
         con_chk.close()
         assert_true(ord_row == ("paid", "failed"), f"S3 order did not revert to status='paid': {ord_row}")
         st_me3, me3 = http_json(f"{cloud_url}/v1/me", token=s3_tok)
-        assert_true(st_me3 == 200 and me3.get("is_paid_member") is True, f"S3 membership should remain active: {me3}")
-        self.mark_pass("S3", "Stripe refund.updated(status=failed) cleanly reverted refund_pending -> paid while keeping membership active")
+        assert_true(
+            st_me3 == 200 and me3.get("relay_topup_bytes") == 1_099_511_627_776,
+            f"S3 top-up quota should remain active: {me3}",
+        )
+        self.mark_pass("S3", "Stripe refund.updated(status=failed) cleanly reverted refund_pending -> paid while keeping top-up quota active")
 
         # N-40: Stale Stripe `refund.updated(status='failed', id='re_old_1')` MUST NOT revert active `refund_pending` order bound to `re_new_2`!
         _, _, n40_ord, n40_pi = _register_and_pay("n40-stale-refund@beginner.test")
@@ -3747,7 +3767,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": "re_old_1",
                         "status": "failed",
-                        "amount": 1500,
+                        "amount": 300,
                         "payment_intent": n40_pi,
                     }
                 },
@@ -3798,7 +3818,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": "re_old_first",
                         "status": "failed",
-                        "amount": 1500,
+                        "amount": 300,
                         "payment_intent": r415_pi,
                     }
                 },
@@ -3915,7 +3935,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": "re_n42_pend_2",
                         "status": "canceled",
-                        "amount": 1500,
+                        "amount": 300,
                         "payment_intent": n42_pi,
                     }
                 },
@@ -3952,12 +3972,12 @@ class BeginnerWorkflowE2ERunner:
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         con_r11.execute(
             "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at) VALUES (?, ?, ?, ?)",
-            (f"stripe_evt:legacy_{r11_ord}", r11_ord, 800, now_iso),
+            (f"stripe_evt:legacy_{r11_ord}", r11_ord, 150, now_iso),
         )
         con_r11.commit()
         con_r11.close()
 
-        ref_800 = json.dumps(
+        ref_150_a = json.dumps(
             {
                 "id": f"evt_r11_item1_{r11_ord}",
                 "type": "refund.updated",
@@ -3965,7 +3985,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": f"re_r11_1_{r11_ord}",
                         "status": "succeeded",
-                        "amount": 800,
+                        "amount": 150,
                         "payment_intent": r11_pi,
                     }
                 },
@@ -3974,17 +3994,20 @@ class BeginnerWorkflowE2ERunner:
         st_r1, r1 = http_json(
             f"{cloud_url}/v1/billing/webhook/stripe",
             method="POST",
-            raw_body=ref_800,
-            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ref_800),
+            raw_body=ref_150_a,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ref_150_a),
         )
         assert_true(
             st_r1 == 200 and r1.get("action") == "partially_refunded",
-            f"R-11 legacy cumulative + 800c itemized refund wrongly double-counted: {st_r1} {r1}",
+            f"R-11 legacy cumulative + 150c itemized refund wrongly double-counted: {st_r1} {r1}",
         )
         st_me_r1, me_r1 = http_json(f"{cloud_url}/v1/me", token=r11_tok)
-        assert_true(st_me_r1 == 200 and me_r1.get("is_paid_member") is True, f"R-11 partial refund wrongly revoked membership: {me_r1}")
+        assert_true(
+            st_me_r1 == 200 and me_r1.get("relay_topup_bytes") == 1_099_511_627_776,
+            f"R-11 partial refund wrongly revoked top-up quota: {me_r1}",
+        )
 
-        ref_700 = json.dumps(
+        ref_150_b = json.dumps(
             {
                 "id": f"evt_r11_item2_{r11_ord}",
                 "type": "refund.updated",
@@ -3992,7 +4015,7 @@ class BeginnerWorkflowE2ERunner:
                     "object": {
                         "id": f"re_r11_2_{r11_ord}",
                         "status": "succeeded",
-                        "amount": 700,
+                        "amount": 150,
                         "payment_intent": r11_pi,
                     }
                 },
@@ -4001,85 +4024,41 @@ class BeginnerWorkflowE2ERunner:
         st_r2, r2 = http_json(
             f"{cloud_url}/v1/billing/webhook/stripe",
             method="POST",
-            raw_body=ref_700,
-            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ref_700),
+            raw_body=ref_150_b,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ref_150_b),
         )
-        assert_true(st_r2 == 200 and r2.get("action") == "refunded", f"R-11 second 700c refund failed to complete full refund: {st_r2} {r2}")
+        assert_true(st_r2 == 200 and r2.get("action") == "refunded", f"R-11 second 150c refund failed to complete full refund: {st_r2} {r2}")
         st_me_r2, me_r2 = http_json(f"{cloud_url}/v1/me", token=r11_tok)
-        assert_true(st_me_r2 == 200 and me_r2.get("is_paid_member") is False, f"R-11 full refund failed to revoke membership: {me_r2}")
-        self.mark_pass("R-11", "Legacy unprefixed stripe_evt:* cumulative refund + itemized refund.updated did not double-count (800->partial, +700->refunded)")
+        assert_true(
+            st_me_r2 == 200 and me_r2.get("relay_topup_bytes") == 0,
+            f"R-11 full refund failed to revoke top-up quota: {me_r2}",
+        )
+        self.mark_pass("R-11", "Legacy unprefixed stripe_evt:* cumulative refund + itemized refund.updated did not double-count (150->partial, +150->refunded)")
 
         # R-10: Multi-order legacy backfill user (2 annual orders, 730d combined) — refunding 1 order deducts 365d & preserves remaining membership!
-        r10_uid, r10_tok, r10_ord1, r10_pi1 = _register_and_pay("r10-multi@beginner.test")
-        st_c_r10, chk_r10 = http_json(
-            f"{cloud_url}/v1/billing/checkout",
-            method="POST",
-            token=r10_tok,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
-        )
-        assert_true(st_c_r10 == 200 and chk_r10.get("order_id"), f"R-10 second checkout failed: {st_c_r10} {chk_r10}")
-        r10_ord2 = str(chk_r10["order_id"])
+        # Seed legacy `membership_annual_15usd` orders directly in SQLite (Decision #21 retired new checkouts while keeping historical orders refundable).
+        def _register_only(email: str, password: str = "Passw0rd!2026") -> tuple[str, str]:
+            st_r, reg = http_json(
+                f"{cloud_url}/v1/auth/register",
+                method="POST",
+                json_body={"email": email, "password": password, "device_id": f"dev-{email.split('@')[0]}"},
+            )
+            assert_true(st_r == 200 and reg.get("ok"), f"register {email} failed: {st_r} {reg}")
+            return str(reg["user_id"]), str(reg["access_token"])
+
+        r10_uid, r10_tok = _register_only("r10-multi@beginner.test")
+        r10_ord1 = "ord_r10_leg_1"
+        r10_pi1 = f"pi_beg_{r10_ord1}"
+        r10_ord2 = "ord_r10_leg_2"
         r10_pi2 = f"pi_beg_{r10_ord2}"
-        ev_r10_2 = json.dumps(
-            {
-                "id": f"evt_paid_{r10_ord2}",
-                "type": "checkout.session.completed",
-                "data": {
-                    "object": {
-                        "id": f"cs_test_{r10_ord2}",
-                        "payment_intent": r10_pi2,
-                        "payment_status": "paid",
-                        "amount_total": 1500,
-                        "currency": "usd",
-                        "client_reference_id": r10_ord2,
-                        "metadata": {"order_id": r10_ord2},
-                    }
-                },
-            }
-        ).encode("utf-8")
-        st_w10, w10 = http_json(
-            f"{cloud_url}/v1/billing/webhook/stripe",
-            method="POST",
-            raw_body=ev_r10_2,
-            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ev_r10_2),
-        )
-        assert_true(st_w10 == 200 and w10.get("activated") is True, f"R-10 settle second order failed: {st_w10} {w10}")
 
         # R-10 historical repair (0008 parity): Seed a second user with 2 legacy annual orders (`ord_1`='paid', `ord_2`='refunded')
         # and a pre-bug `mgr_legacy_<uid>` still active with days=730, included_bytes=2TB -> verify startup reconciliation!
-        hist_uid, hist_tok, hist_ord1, _ = _register_and_pay("r10-hist-repair@beginner.test")
-        st_hc, hchk = http_json(
-            f"{cloud_url}/v1/billing/checkout",
-            method="POST",
-            token=hist_tok,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
-        )
-        assert_true(st_hc == 200 and hchk.get("order_id"), f"R-10-HIST second checkout failed: {st_hc} {hchk}")
-        hist_ord2 = str(hchk["order_id"])
-        ev_hist2 = json.dumps(
-            {
-                "id": f"evt_paid_{hist_ord2}",
-                "type": "checkout.session.completed",
-                "data": {
-                    "object": {
-                        "id": f"cs_test_{hist_ord2}",
-                        "payment_intent": f"pi_beg_{hist_ord2}",
-                        "payment_status": "paid",
-                        "amount_total": 1500,
-                        "currency": "usd",
-                        "client_reference_id": hist_ord2,
-                        "metadata": {"order_id": hist_ord2},
-                    }
-                },
-            }
-        ).encode("utf-8")
-        st_hw, hw = http_json(
-            f"{cloud_url}/v1/billing/webhook/stripe",
-            method="POST",
-            raw_body=ev_hist2,
-            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ev_hist2),
-        )
-        assert_true(st_hw == 200 and hw.get("activated") is True, f"R-10-HIST settle second order failed: {st_hw} {hw}")
+        hist_uid, hist_tok = _register_only("r10-hist-repair@beginner.test")
+        hist_ord1 = "ord_hist_leg_1"
+        hist_pi1 = f"pi_beg_{hist_ord1}"
+        hist_ord2 = "ord_hist_leg_2"
+        hist_pi2 = f"pi_beg_{hist_ord2}"
 
         # Convert r10_uid's grants into a pre-0006/0007 over-bound single legacy grant (730d linked to ord2)
         # AND convert hist_uid into a pre-0008 historically corrupted legacy grant (ord_1=paid, ord_2=refunded, still 730d / 2TB active),
@@ -4093,16 +4072,52 @@ class BeginnerWorkflowE2ERunner:
         earlier_rfc = (now_dt - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
         granted_30d_ago_rfc = (now_dt - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         exp_35_rfc = (now_dt + timedelta(days=35)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exp_730_rfc = (now_dt + timedelta(days=730)).strftime("%Y-%m-%dT%H:%M:%SZ")
         exp_past_rfc = (now_dt - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         con_r10 = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        con_r10.execute(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, provider_trade_no, created_at, paid_at) "
+            "VALUES (?, ?, 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'stripe', ?, ?, ?)",
+            (r10_ord1, r10_uid, r10_pi1, earlier_rfc, earlier_rfc),
+        )
+        con_r10.execute(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, provider_trade_no, created_at, paid_at) "
+            "VALUES (?, ?, 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'stripe', ?, ?, ?)",
+            (r10_ord2, r10_uid, r10_pi2, now_rfc, now_rfc),
+        )
+        con_r10.execute(
+            "INSERT OR REPLACE INTO memberships (user_id, status, expires_at, updated_at) VALUES (?, 'active', ?, ?)",
+            (r10_uid, exp_730_rfc, now_rfc),
+        )
+        con_r10.execute(
+            "INSERT OR REPLACE INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at) VALUES (?, ?, 0, 0, ?)",
+            (r10_uid, 2 * one_tb, now_rfc),
+        )
         con_r10.execute("DELETE FROM membership_grants WHERE user_id = ?", (r10_uid,))
         con_r10.execute(
             "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at) "
             "VALUES (?, ?, ?, 730, ?, ?, 'active', ?, NULL)",
             (f"mgr_legacy_{r10_uid}", r10_uid, r10_ord2, 2 * one_tb, 2 * one_tb, now_iso),
         )
-        con_r10.execute("UPDATE billing_orders SET status = 'refunded' WHERE order_id = ?", (hist_ord2,))
+        con_r10.execute(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, provider_trade_no, created_at, paid_at) "
+            "VALUES (?, ?, 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'stripe', ?, ?, ?)",
+            (hist_ord1, hist_uid, hist_pi1, earlier_rfc, earlier_rfc),
+        )
+        con_r10.execute(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, provider_trade_no, created_at, paid_at, refunded_at) "
+            "VALUES (?, ?, 'membership_annual_15usd', 1500, 'USD', 1500, 'refunded', 'stripe', ?, ?, ?, ?)",
+            (hist_ord2, hist_uid, hist_pi2, now_rfc, now_rfc, now_rfc),
+        )
+        con_r10.execute(
+            "INSERT OR REPLACE INTO memberships (user_id, status, expires_at, updated_at) VALUES (?, 'active', ?, ?)",
+            (hist_uid, exp_730_rfc, now_rfc),
+        )
+        con_r10.execute(
+            "INSERT OR REPLACE INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at) VALUES (?, ?, 0, 0, ?)",
+            (hist_uid, 2 * one_tb, now_rfc),
+        )
         con_r10.execute("DELETE FROM membership_grants WHERE user_id = ?", (hist_uid,))
         con_r10.execute(
             "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at) "

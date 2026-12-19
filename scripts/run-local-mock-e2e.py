@@ -316,6 +316,10 @@ class LocalMockHarness:
         env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
         env["WPMMCC_UI_BRIDGE_TOKEN"] = tok
+        env.setdefault(
+            "WPMMCC_VAULT_PASSPHRASE",
+            os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "local-mock-e2e-vault-passphrase",
+        )
         proc = subprocess.Popen(
             [str(self.desktop_bin), "--profile", profile, "--ui-bridge", "127.0.0.1:0"],
             env=env,
@@ -348,6 +352,10 @@ class LocalMockHarness:
     ) -> tuple[int, dict[str, Any]]:
         env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+        env.setdefault(
+            "WPMMCC_VAULT_PASSPHRASE",
+            os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "local-mock-e2e-vault-passphrase",
+        )
         # Dual-key localhost registry: official packages advertise official pubkey.
         if self.template_official_pubkey_b64:
             env["WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64"] = self.template_official_pubkey_b64
@@ -433,7 +441,7 @@ class LocalMockHarness:
     def checkout_and_pay(
         self,
         token: str,
-        sku: str = "membership_annual_15usd",
+        sku: str = "relay_topup_1tb_3usd",
         provider: str = "sandbox",
     ) -> str:
         st, co = http_json(
@@ -659,25 +667,36 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.pass_check("Admin published v1.1.0 for official template & recorded immutable audit logs")
 
     # =========================================================================
-    # Scenario 2: Paid Creator ($15/yr), Community/Paid Templates, Review & ACL
+    # Scenario 2: Creator ($3 1TB Relay), Community/Paid Templates, Review & ACL
     # =========================================================================
-    log("\n[Scenario 2] Paid Creator Publishing, Quarantine/Reject Moderation & 10,000+ ACL")
+    log("\n[Scenario 2] Creator Publishing, Quarantine/Reject Moderation & 10,000+ ACL")
 
     creator_uid, creator_tok = h.register_user("creator@mock.local")
-    h.checkout_and_pay(creator_tok, "membership_annual_15usd")
+    # Decision #21: legacy membership checkout is retired (410 FADE_LEGACY_MODULAR_RETIRED)
+    st_ret, ret_resp = http_json(
+        f"{h.cloud_url}/v1/billing/checkout",
+        method="POST",
+        token=creator_tok,
+        json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+    )
+    h.assert_true(
+        st_ret == 410 and ret_resp.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+        f"expected 410 FADE_LEGACY_MODULAR_RETIRED on legacy membership checkout, got {st_ret} {ret_resp}",
+    )
+    h.checkout_and_pay(creator_tok, "relay_topup_1tb_3usd")
     st, me_creator = http_json(f"{h.cloud_url}/v1/me", token=creator_tok)
     h.assert_true(
         st == 200
-        and me_creator.get("is_paid_member") is True
         and me_creator.get("published_templates_limit") == 100
+        and me_creator.get("relay_topup_bytes") == ONE_TB_BYTES
         and me_creator.get("relay_remaining_bytes") == ONE_TB_BYTES,
         f"creator /v1/me mismatch: {me_creator}",
     )
 
     free_uid, free_tok = h.register_user("free@mock.local")
     collab_uid, collab_tok = h.register_user("collab@mock.local")
-    collab_order_id = h.checkout_and_pay(collab_tok, "membership_annual_15usd")
-    h.pass_check("Registered creator ($15 Paid), collab ($15 Paid), and free (Unpaid) accounts")
+    collab_order_id = h.checkout_and_pay(collab_tok, "relay_topup_1tb_3usd")
+    h.pass_check("Verified 410 legacy retirement & registered creator ($3 1TB), collab ($3 1TB), and free (0-quota) accounts")
 
     # Creator builds and uploads a `free_public` Web starter template
     pub_stage = h.tmp_root / "stage-creator-free"
@@ -875,12 +894,12 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
         f"{h.cloud_url}/v1/templates/{paid1_id}/grants/csv",
         method="POST",
         token=creator_tok,
-        json_body={"csv_text": "email\ncollab@mock.local\nfree@mock.local\nmissing@mock.local\n"},
+        json_body={"csv_text": "email\ncollab@mock.local\nmissing@mock.local\n"},
     )
     h.assert_true(
         st == 200
         and csv_resp.get("granted_count") == 1
-        and csv_resp.get("skipped_unpaid") == 1
+        and csv_resp.get("skipped_unpaid") == 0
         and csv_resp.get("skipped_unregistered") == 1,
         f"csv grant result mismatch: {st} {csv_resp}",
     )
@@ -892,7 +911,7 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     )
     h.assert_true(st == 200 and inv_resp.get("max_uses") == 10000, f"invite code creation failed: {inv_resp}")
     invite_code = inv_resp["invite_code"]
-    h.pass_check("CSV batch ACL granted paid user only (skipped unpaid/unregistered) & created 10,000-use invite code")
+    h.pass_check("CSV batch ACL granted registered user (skipped unregistered) & created 10,000-use invite code")
 
     # =========================================================================
     # Scenario 3: Free User (Zero Login & Unpaid Account) Project Creation & Gates
@@ -936,7 +955,7 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.assert_true((free_wp_dir / "deploy/docker-compose.yml").is_file(), "missing wp docker-compose.yml")
     h.assert_true((free_wp_dir / ".template-lock.json").is_file(), "missing .template-lock.json")
     wp_wt = free_wp_dir / "workspace.toml"
-    if wp_wt.is_file() and not (shutil.which("uv") or shutil.which("mise")):
+    if wp_wt.is_file():
         host_py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
         wp_wt.write_text(
             wp_wt.read_text(encoding="utf-8").replace('python = "3.12"', f'python = "{host_py_mm}"'),
@@ -1049,8 +1068,9 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.assert_true(preflight_env["ok"] and preflight_env["data"]["passed"] is True, f"cloud installed preflight failed: {preflight_env}")
     h.pass_check("Anonymous user filtered the catalog and installed both free templates after L3 test approval")
 
-    # 3D: Unpaid registered user blocked from paid creator/collab features
-    st, unpaid_upload = http_json(
+    # 3D: Decision #21 — personal template publish & shared-project creation are free;
+    # ungranted designated_paid templates remain 403 & 0-quota relay tickets remain 402
+    st_free_up, free_upload = http_json(
         f"{h.cloud_url}/v1/templates/upload",
         method="POST",
         token=free_tok,
@@ -1058,34 +1078,44 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
         headers={
             **validation_header(pub_evidence),
             "Content-Type": "application/octet-stream",
-            "X-Template-Slug": "unpaid-try",
-            "X-Template-Name": "Unpaid Try",
+            "X-Template-Slug": "free-user-community-tpl",
+            "X-Template-Name": "Free User Community Template",
             "X-Template-Profile": "web",
             "X-Template-Visibility": "free_public",
             "X-Template-Version": "1.0.0",
         },
     )
     h.assert_true(
-        st == 403 and "project_template（项目模板）权限模块" in str(unpaid_upload),
-        f"expected template publish quota denial for a valid unpaid upload, got {st} {unpaid_upload}",
+        st_free_up == 200 and free_upload.get("ok") is True,
+        f"Decision #21 expected free personal template publish to succeed (200), got {st_free_up} {free_upload}",
     )
     st, _ = http_json(f"{h.cloud_url}/v1/templates/{paid1_id}/acquire", method="POST", token=free_tok)
-    h.assert_true(st == 403, f"expected 403 for unpaid designated_paid acquire, got {st}")
-    st, _ = http_json(
+    h.assert_true(st == 403, f"expected 403 for ungranted designated_paid acquire, got {st}")
+    st_bad_inv, _ = http_json(
         f"{h.cloud_url}/v1/templates/redeem",
         method="POST",
         token=free_tok,
-        json_body={"code": invite_code},
+        json_body={"code": "INV-DOESNOTEXIST"},
     )
-    h.assert_true(st == 403, f"expected 403 for unpaid invite redeem, got {st}")
-    st, _ = http_json(
+    h.assert_true(st_bad_inv == 404, f"expected 404 for nonexistent invite code redeem, got {st_bad_inv}")
+    st_free_sp, free_sp_resp = http_json(
         f"{h.cloud_url}/v1/shared-projects",
         method="POST",
         token=free_tok,
-        json_body={"name": "Free Should Fail"},
+        json_body={"name": "Free Personal Shared Project"},
     )
-    h.assert_true(st == 403, f"expected 403 for unpaid shared project create, got {st}")
-    h.pass_check("Registered unpaid user strictly blocked (403) from uploading templates, paid templates, invite redeem & shared projects")
+    h.assert_true(
+        st_free_sp == 200 and bool(free_sp_resp.get("shared_project_id")),
+        f"Decision #21 expected free personal shared project creation to succeed (200), got {st_free_sp} {free_sp_resp}",
+    )
+    st_free_tkt, _ = http_json(
+        f"{h.cloud_url}/v1/shared-projects/{free_sp_resp['shared_project_id']}/relay-ticket",
+        method="POST",
+        token=free_tok,
+        json_body={"node_id": "nd_free_zero"},
+    )
+    h.assert_true(st_free_tkt == 402, f"expected 402 PaymentRequired for 0-quota relay-ticket, got {st_free_tkt}")
+    h.pass_check("Decision #21 personal free publish + shared project allowed (200); ungranted paid template (403) & 0-quota relay (402) blocked")
 
     # =========================================================================
     # Scenario 4: Paid Collaborator Invite, Install & Living Upgrade v1.0->1.1
@@ -1238,7 +1268,17 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
         f"K29 expected 410 DIRECT_ADD_DEPRECATED for direct POST /members, got {st_gone} {gone_resp}",
     )
 
-    # Inviting free user returns opaque 200 (anti-enumeration) while free user's inbox receives 0 invitations
+    # Inviting nonexistent email returns opaque 200 (anti-enumeration); inviting free@mock.local delivers invitation (personal collab is free)
+    st_unk, unk_inv_resp = http_json(
+        f"{h.cloud_url}/v1/shared-projects/{shr_id}/invitations",
+        method="POST",
+        token=creator_tok,
+        json_body={"email_or_id": "nonexistent-k29@mock.local"},
+    )
+    h.assert_true(
+        st_unk == 200 and unk_inv_resp.get("ok") and unk_inv_resp.get("accepted") is True,
+        f"expected opaque 200 inviting nonexistent email, got {st_unk} {unk_inv_resp}",
+    )
     st, free_inv_resp = http_json(
         f"{h.cloud_url}/v1/shared-projects/{shr_id}/invitations",
         method="POST",
@@ -1247,12 +1287,12 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     )
     h.assert_true(
         st == 200 and free_inv_resp.get("ok") and free_inv_resp.get("accepted") is True,
-        f"expected opaque 200 inviting free user, got {st} {free_inv_resp}",
+        f"expected 200 inviting free user, got {st} {free_inv_resp}",
     )
     st_fi, free_inbox = http_json(f"{h.cloud_url}/v1/shared-projects/invitations", token=free_tok)
     h.assert_true(
-        st_fi == 200 and len(free_inbox.get("invitations", [])) == 0,
-        f"unpaid user must receive 0 invitations, got {st_fi} {free_inbox}",
+        st_fi == 200 and len(free_inbox.get("invitations", [])) == 1,
+        f"free user should receive personal project invitation under Decision #21, got {st_fi} {free_inbox}",
     )
 
     # Inviting paid collaborator delivers pending invitation to collaborator's inbox; collaborator explicitly accepts
@@ -1287,7 +1327,7 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
         f"{h.cloud_url}/v1/shared-projects/{shr_id}/members", token=collab_tok
     )
     h.assert_true(st == 200 and len(mem_resp.get("members", [])) == 2, f"expected 2 members: {mem_resp}")
-    h.pass_check("Shared project (100x5) enforced K29 (POST /members=410, opaque free invite=0 inbox, paid invite+accept -> 2 members)")
+    h.pass_check("Shared project (100x5) enforced K29 (POST /members=410, opaque unknown invite, free+collab invite+accept -> 2 members)")
 
     # Prepare Creator sender & Collaborator receiver workspaces
     sender_dir = h.tmp_root / "sync-sender"
@@ -1527,7 +1567,7 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     )
     h.assert_true(st in (401, 403), f"expected 401/403 for removed member rendezvous, got {st}")
 
-    # Admin refunds Collaborator $15 membership order -> membership immediately downgraded
+    # Admin refunds Collaborator $3 1TB relay top-up order -> relay quota immediately revoked to 0
     st, ref_resp = http_json(
         f"{h.cloud_url}/v1/admin/orders/{collab_order_id}/refund",
         method="POST",
@@ -1536,15 +1576,30 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     )
     h.assert_true(st == 200 and ref_resp.get("status") == "refunded", f"refund failed: {st} {ref_resp}")
     st, me_collab_after = http_json(f"{h.cloud_url}/v1/me", token=collab_tok)
-    h.assert_true(st == 200 and me_collab_after.get("is_paid_member") is False, f"expected downgraded membership: {me_collab_after}")
-    st, _ = http_json(
+    h.assert_true(
+        st == 200
+        and me_collab_after.get("relay_topup_bytes") == 0
+        and me_collab_after.get("relay_remaining_bytes") == 0,
+        f"expected 0 relay quota after refund: {me_collab_after}",
+    )
+    st_sp_after, sp_after_resp = http_json(
         f"{h.cloud_url}/v1/shared-projects",
         method="POST",
         token=collab_tok,
-        json_body={"name": "After Refund Fail"},
+        json_body={"name": "After Refund Free Project"},
     )
-    h.assert_true(st == 403, f"expected 403 creating shared project after refund, got {st}")
-    h.pass_check("Live Assist L3 gated, Collaborator removed cleanly, and Admin refund downgraded membership immediately")
+    h.assert_true(
+        st_sp_after == 200 and bool(sp_after_resp.get("shared_project_id")),
+        f"expected 200 creating free shared project after relay refund, got {st_sp_after} {sp_after_resp}",
+    )
+    st_tkt_after, _ = http_json(
+        f"{h.cloud_url}/v1/shared-projects/{sp_after_resp['shared_project_id']}/relay-ticket",
+        method="POST",
+        token=collab_tok,
+        json_body={"node_id": "nd_after_refund"},
+    )
+    h.assert_true(st_tkt_after == 402, f"expected 402 relay-ticket after relay order refund, got {st_tkt_after}")
+    h.pass_check("Live Assist L3 gated, Collaborator removed cleanly, and Admin refund revoked relay quota (402) immediately")
 
 
 def main() -> int:

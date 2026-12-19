@@ -5924,6 +5924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "Requires live configured local antigravity CLI; run explicitly for live R11 verification"]
     async fn r11_real_agy_worktree_execute_test_and_merge_when_ready() {
         let home = dirs::home_dir().unwrap_or_default();
         let pf = probe_agent_execution_preflight("antigravity", &home, None);

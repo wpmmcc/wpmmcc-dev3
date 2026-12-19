@@ -20536,6 +20536,44 @@ mod tests {
                 workflow_id: "wf_l3_test".into(),
                 workspace_id: None,
             },
+            CommandRequest::TunnelCaddyDeploy {
+                req: wpmmcc_protocol::TunnelCaddyDeployReq {
+                    workspace_id: "personal".into(),
+                    target_host_id: "srv_1".into(),
+                    admin_listen_addr: Some("127.0.0.1:2019".into()),
+                    image: None,
+                    domains: vec!["app.example.com".into()],
+                    upstream_port: Some(8080),
+                    enable_https: true,
+                },
+            },
+            CommandRequest::GitOrgGiteaDeploy {
+                req: wpmmcc_protocol::GitOrgGiteaDeployReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    target_host_id: "srv_1".into(),
+                    container_name: None,
+                    image: None,
+                    http_port: Some(3000),
+                    ssh_port: Some(2222),
+                    root_url: None,
+                    admin_username: None,
+                },
+            },
+            CommandRequest::OrgTemplateReview {
+                req: wpmmcc_protocol::OrgTemplateReviewReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    template_id: "otpl_1".into(),
+                    approved: true,
+                    review_note: None,
+                    visibility_mode: Some("departments".into()),
+                    visible_department_ids: vec!["dept_rd".into()],
+                    visible_member_ids: vec![],
+                },
+            },
+            CommandRequest::OrgTemplatePolicyUpdate {
+                workspace_id: "org_ws_1_1".into(),
+                policy: wpmmcc_protocol::OrgTemplatePolicyDto::default(),
+            },
         ];
 
         let declared_l3: BTreeSet<_> = ALL_COMMAND_DESCRIPTORS

@@ -1028,7 +1028,7 @@ class PortalBrowserE2E:
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
         )
         self.assert_true(
             co_st == 200 and co.get("ok") is True,
@@ -1368,6 +1368,18 @@ class PortalBrowserE2E:
                     json_body={"manual_mode": True, "device_name": "portal-e2e-bridge"},
                 )
                 assert st_dcode == 200 and str(dcode_body.get("code", "")).startswith("wpc_"), (st_dcode, dcode_body)
+                vault_st = bridge.dispatch(None, {"command": "vault_status"})
+                if vault_st.get("ok") and not vault_st.get("data", {}).get("unlocked"):
+                    vault_pass = os.environ.get("WPMMCC_VAULT_PASSPHRASE") or "portal-e2e-vault-passphrase"
+                    if not vault_st.get("data", {}).get("master_password_configured"):
+                        unlock_res = bridge.dispatch(None, {"command": "vault_set_master_password", "params": {
+                            "current_passphrase": None, "new_passphrase": vault_pass, "idle_lock_secs": 900,
+                        }})
+                    else:
+                        unlock_res = bridge.dispatch(None, {"command": "vault_unlock", "params": {
+                            "passphrase": vault_pass, "idle_lock_secs": 900,
+                        }})
+                    assert unlock_res["ok"], unlock_res.get("error")
                 ex_res = bridge.dispatch(None, {"command": "cloud_auth_exchange_code", "params": {
                     "api_base_url": self.cloud_url, "code": dcode_body["code"], "allow_custom_api_url": True,
                 }})
@@ -1514,24 +1526,34 @@ class PortalBrowserE2E:
         self._ui_wait_signed_in(email, device_id)
 
     def _provision_legacy_pro_for_current_session(self) -> str:
-        """Provision legacy `membership_annual_15usd` via API (new-purchase UI retired by FADE R18)."""
+        """Verify retired `membership_annual_15usd` returns 410 and provision active `relay_topup_1tb_3usd` via API."""
         assert self.cdp is not None
         cdp = self.cdp
         token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token") || ""')
-        self.assert_true(bool(token), "Missing active portal token before API Pro provisioning")
-        co_st, co = http_json(
+        self.assert_true(bool(token), "Missing active portal token before API relay top-up provisioning")
+        leg_st, leg = http_json(
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=str(token),
             json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
         )
         self.assert_true(
+            leg_st == 410 and isinstance(leg, dict) and leg.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+            f"Expected retired membership_annual_15usd checkout to return 410 FADE_LEGACY_MODULAR_RETIRED, got HTTP {leg_st} {leg}",
+        )
+        co_st, co = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=str(token),
+            json_body={"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
+        )
+        self.assert_true(
             co_st == 200 and isinstance(co, dict) and co.get("ok") is True,
-            f"legacy entitlement API checkout failed: HTTP {co_st} {co}",
+            f"relay_topup_1tb_3usd API checkout failed: HTTP {co_st} {co}",
         )
         order_id = str(co["order_id"])
         self._settle_order_webhook(order_id)
-        log(f"  legacy entitlement provisioned via API (new-purchase UI retired by FADE R18): {order_id}")
+        log(f"  1 TB relay top-up provisioned via API (retired membership_annual_15usd -> 410 FADE_LEGACY_MODULAR_RETIRED): {order_id}")
         cdp.wait_for(
             """(() => {
                 const h = document.querySelector("header");
@@ -1547,14 +1569,14 @@ class PortalBrowserE2E:
         return order_id
 
     def _ui_sandbox_subscribe(self) -> str:
-        """Provision legacy Pro via API (R18 retired UI) and verify BillingPanel 10 GB traffic checkout + modal."""
+        """Provision 1 TB relay top-up via API (after verifying 410 retired Pro) and verify BillingPanel 10 GB traffic checkout + modal."""
         assert self.cdp is not None
         cdp = self.cdp
         self._provision_legacy_pro_for_current_session()
         self._ui_click_portal_tab("账号与设备会话")
         cdp.wait_for(
-            'document.body.innerText.includes("Pro 年费有效")',
-            desc="Pro membership reflected in AccountPanel after API provisioning + UI refresh",
+            '/(?:1024|1034)\\.00 GB/.test(document.body.innerText || "")',
+            desc="1 TB relay quota reflected in AccountPanel after API top-up + UI refresh",
             timeout=25,
         )
         self._ui_click_portal_tab("按需项目计费与流量充值")
@@ -2037,12 +2059,11 @@ class PortalBrowserE2E:
         self.pass_check(
             "FIN finance surface: Mock/sandbox channel + 10 GB traffic + $2.00 visible"
         )
-        # Provision Creator legacy Pro entitlement via API (R18 retired UI checkout) for Panel 5 shared project gates.
+        # Provision Creator 1 TB relay top-up via API (and verify legacy Pro checkout returns 410 FADE_LEGACY_MODULAR_RETIRED).
         self._provision_legacy_pro_for_current_session()
         cdp.wait_for(
-            'document.body.innerText.includes("Pro 年费有效") && '
             '/(?:1024|1034)\\.00 GB/.test(document.body.innerText || "")',
-            desc="Creator legacy Pro badge and >= 1 TB relay quota rendered in AccountPanel",
+            desc="Creator >= 1 TB relay quota rendered in AccountPanel",
             timeout=25,
         )
 
@@ -2616,8 +2637,8 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
         cdp.click_button_text("验证并进入管理后台", exact=True)
 
-        # Creator + Collaborator each have API Pro ($15) + UI 10 GB traffic top-up ($2) = 4 orders / $34.00
-        expected_revenue_cents = 3700 if self.fixture_database_url is not None else 3400
+        # Creator + Collaborator each have API 1 TB relay top-up ($3) + UI 10 GB traffic top-up ($2) = 4 orders / $10.00
+        expected_revenue_cents = 1300 if self.fixture_database_url is not None else 1000
         expected_paid_orders = 5 if self.fixture_database_url is not None else 4
         cdp.wait_for(
             'document.body.innerText.includes("已验证解锁") && '
@@ -2632,7 +2653,7 @@ class PortalBrowserE2E:
         overview_data = json.loads(str(overview_raw))
         self.assert_true(
             int(overview_data.get("users_total", 0)) >= 2
-            and int(overview_data.get("active_paid_memberships", 0)) >= 2
+            and int(overview_data.get("active_paid_memberships", -1)) >= 0
             and int(overview_data.get("templates_total", 0)) >= 1
             and int(overview_data.get("orders_paid", 0)) == expected_paid_orders
             and int(overview_data.get("total_revenue_cents", 0)) == expected_revenue_cents

@@ -414,7 +414,7 @@ LEDGER_COLUMNS = {
     ),
     "billing_refund_events": "refund_key,order_id,amount_cents,created_at",
     "fade_org_instance_licenses": (
-        "license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,signed_license_json,"
+        "license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,seat_limit,signed_license_json,"
         "activated_at,activated_org_pubkey_b64,expires_at,renewed_count,created_at,updated_at"
     ),
     "fade_org_instance_audit_events": "event_id,license_id,org_instance_id,event_kind,detail_json,created_at",
@@ -478,10 +478,10 @@ def verify_ledger_copy(container_name: str, schema_path: Path, uid: str) -> None
                        ("fixture_refund", "fixture_legacy", 75, refunded))
         source.execute("""
             INSERT INTO fade_org_instance_licenses
-                (license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,signed_license_json,
+                (license_id,order_id,buyer_user_id,org_instance_id,plan_sku,status,seat_limit,signed_license_json,
                  activated_at,activated_org_pubkey_b64,expires_at,renewed_count,created_at,updated_at)
             VALUES ('fixture_license','fixture_instance',?,'fixture','org_instance_annual','revoked_refunded',
-                    'not-distributable',?,'fixture-pin','2027-01-01T00:00:00Z',0,?,?)
+                    NULL,'not-distributable',?,'fixture-pin','2027-01-01T00:00:00Z',0,?,?)
         """, (uid, created, created, refunded))
         source.execute("INSERT INTO fade_org_instance_audit_events VALUES (?,?,?,?,?,?)",
                        ("fixture_event", "fixture_license", "fixture", "refunded", "{}", refunded))
@@ -516,7 +516,7 @@ def verify_instance_ledger(container_name: str, cloud_url: str, uid: str, owner:
     sql = ""
     migrations = ROOT / "apps/cloud-api/migrations"
     for filename in ("0021_v2_project_modular_entitlements.sql", "0022_fade_org_instance_licensing.sql",
-                     "0023_official_curated_catalog_and_license_pin.sql"):
+                     "0023_official_curated_catalog_and_license_pin.sql", "0025_org_instance_seats_commercial.sql"):
         sql += "\n" + (migrations / filename).read_text(encoding="utf-8")
     subprocess.run(
         ["docker", "exec", "-i", container_name, "psql", "-Xq", "-U", PG_USER, "-d", PG_DB,
@@ -569,7 +569,7 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
         assert_true(st == 200 and resp.get("ok"), f"register {email} failed: {st} {resp}")
         return resp["user_id"], resp["access_token"]
 
-    def checkout_and_pay(token: str, sku: str = "membership_annual_15usd") -> str:
+    def checkout_and_pay(token: str, sku: str = "relay_topup_1tb_3usd") -> str:
         st, co = http_json(
             f"{cloud_url}/v1/billing/checkout",
             method="POST",
@@ -646,9 +646,29 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     pass_check("5-device session cap evicted oldest (dev-1 -> 401) & DELETE /v1/auth/sessions/dev-2 revoked dev-2 (401)")
 
     creator_tok = dev_tokens["dev-6"]
+    st_retired_co, retired_co = http_json(
+        f"{cloud_url}/v1/billing/checkout",
+        method="POST",
+        token=creator_tok,
+        json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+    )
+    assert_true(
+        st_retired_co == 410 and retired_co.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+        f"Expected retired membership_annual_15usd checkout to return 410 FADE_LEGACY_MODULAR_RETIRED, got {st_retired_co} {retired_co}",
+    )
+    st_retired_qt, retired_qt = http_json(
+        f"{cloud_url}/v1/billing/quote",
+        method="POST",
+        json_body={"plan_type": "membership_annual_15usd", "provider": "stripe"},
+    )
+    assert_true(
+        st_retired_qt == 410 and retired_qt.get("code") == "FADE_LEGACY_MODULAR_RETIRED",
+        f"Expected retired membership_annual_15usd quote to return 410 FADE_LEGACY_MODULAR_RETIRED, got {st_retired_qt} {retired_qt}",
+    )
+
     st_disabled, _ = http_json(
         f"{cloud_url}/v1/billing/checkout", method="POST", token=creator_tok,
-        json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
+        json_body={"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
     )
     assert_true(st_disabled == 403, "Disabled sandbox checkout must be rejected")
 
@@ -659,21 +679,21 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
         f"{cloud_url}/v1/billing/checkout",
         method="POST",
         token=creator_tok,
-        json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        json_body={"sku": "relay_topup_1tb_3usd", "provider": "stripe"},
     )
     assert_true(
         st_unconf == 502 and "checkout_url" not in unconf_resp,
         f"Expected unconfigured stripe checkout to fail closed with HTTP 502 (no fake URL), got {st_unconf} {unconf_resp}",
     )
 
-    order_id = checkout_and_pay(creator_tok, "membership_annual_15usd")
+    order_id = checkout_and_pay(creator_tok, "relay_topup_1tb_3usd")
     st, orders_resp = http_json(f"{cloud_url}/v1/billing/orders", token=creator_tok)
     assert_true(st == 200 and orders_resp.get("ok"), f"list orders failed: {st} {orders_resp}")
     matched_orders = [o for o in orders_resp.get("orders", []) if o["order_id"] == order_id]
     assert_true(
         len(matched_orders) == 1
         and matched_orders[0]["status"] == "paid"
-        and matched_orders[0]["amount_cents"] == 1500
+        and matched_orders[0]["amount_cents"] == 300
         and bool(matched_orders[0].get("paid_at")),
         f"Paid order mismatch in /v1/billing/orders: {matched_orders}",
     )
@@ -683,12 +703,12 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     rcp_num = str(rcp_resp.get("receipt_number", ""))
     assert_true(
         rcp_num.startswith(("RCPT-", "RCP-"))
-        and rcp_resp.get("amount_cents") == 1500
+        and rcp_resp.get("amount_cents") == 300
         and rcp_resp.get("email") == cap_email
         and rcp_resp.get("status") == "paid",
         f"Electronic receipt assertion failed: {rcp_resp}",
     )
-    pass_check(f"Billing orders & electronic receipt verified ({rcp_num}, amount_cents=1500, email={cap_email})")
+    pass_check(f"Billing orders & electronic receipt verified ({rcp_num}, amount_cents=300, email={cap_email})")
 
     # -------------------------------------------------------------------------
     # 2.3: Third-Party Auto-Grant Webhook + Signed CDN Download & Tamper Guard
@@ -718,7 +738,7 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     buyer_uid, buyer_tok = register_user(buyer_email, buyer_pass, device_id="buyer-1")
     verify_instance_ledger(container_name, cloud_url, cap_uid, creator_tok, buyer_tok,
                            root / "cloud-data" / "cloud.sqlite")
-    checkout_and_pay(buyer_tok, "membership_annual_15usd")
+    checkout_and_pay(buyer_tok, "relay_topup_1tb_3usd")
 
     # Cross-account receipt protection check
     st_other_rcp, _ = http_json(f"{cloud_url}/v1/billing/orders/{order_id}/receipt", token=buyer_tok)
@@ -1048,8 +1068,8 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     topup_ord = checkout_and_pay(creator_tok, "relay_topup_1tb_3usd")
     st_me_top, me_top = http_json(f"{cloud_url}/v1/me", token=creator_tok)
     assert_true(
-        st_me_top == 200 and me_top.get("relay_topup_bytes") == ONE_TB_BYTES,
-        f"Expected 1TB topup after settle: {me_top}",
+        st_me_top == 200 and me_top.get("relay_topup_bytes") == 2 * ONE_TB_BYTES,
+        f"Expected 2TB total topup after second settle: {me_top}",
     )
     stripe_ts = int(time.time())
     stripe_body = json.dumps(
@@ -1087,17 +1107,21 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     legacy_ids = [o["order_id"] for o in ledger["legacy_seat_or_module_orders"]]
     assert_true(
         ledger_status == 200
-        and set(legacy_ids) == {order_id, "fixture_legacy"}
+        and set(legacy_ids) == {"fixture_legacy"}
+        and order_id not in legacy_ids
         and topup_ord not in legacy_ids
         and "fixture_instance" not in legacy_ids,
         f"Traffic and instance orders must not count as legacy membership: {ledger}",
     )
-    assert_true([(o["order_id"], o["net_cents"]) for o in ledger["traffic_orders"]] == [(topup_ord, 0)],
-                "Refunded traffic ledger mismatch")
+    traffic_pairs = {(o["order_id"], o["net_cents"]) for o in ledger["traffic_orders"]}
+    assert_true(
+        traffic_pairs == {(order_id, 300), (topup_ord, 0)},
+        f"Traffic ledger mismatch: {ledger}",
+    )
     st_me_post_ref, me_post_ref = http_json(f"{cloud_url}/v1/me", token=creator_tok)
     assert_true(
-        st_me_post_ref == 200 and me_post_ref.get("relay_topup_bytes") == 0,
-        f"Expected 0 topup bytes after refund: {me_post_ref}",
+        st_me_post_ref == 200 and me_post_ref.get("relay_topup_bytes") == ONE_TB_BYTES,
+        f"Expected 1TB remaining topup bytes after refund: {me_post_ref}",
     )
 
     # Shared projects list + rendezvous + non-null last_seen_at in list_members
@@ -1140,7 +1164,7 @@ def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, ke
     gdpr_email = "gdpr_throwaway@pg-e2e.local"
     gdpr_pass = "GdprPass2026!"
     gdpr_uid, gdpr_tok = register_user(gdpr_email, gdpr_pass, device_id="gdpr-dev-1")
-    gdpr_order_id = checkout_and_pay(gdpr_tok, "membership_annual_15usd")
+    gdpr_order_id = checkout_and_pay(gdpr_tok, "relay_topup_1tb_3usd")
 
     st_exp, exp_resp = http_json(f"{cloud_url}/v1/account/export", token=gdpr_tok)
     assert_true(
