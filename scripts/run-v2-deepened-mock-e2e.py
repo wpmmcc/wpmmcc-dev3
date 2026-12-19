@@ -11,8 +11,10 @@ import hmac
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -27,6 +29,28 @@ DESKTOP_URL = "http://127.0.0.1:5174"
 MOCK_URL = "http://127.0.0.1:18977"
 BILLING_SECRET = "dev_billing_hmac_secret_2026"
 ADMIN_SECRET = "dev_admin_master_secret_2026"
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+os.environ.setdefault("WPMMCC_SECRET_BACKEND", "file")
+os.environ.setdefault("WPMMCC_VAULT_PASSPHRASE", "ci_deep_mock_pass_2026")
+
+
+def exe_name(base: str) -> str:
+    return f"{base}.exe" if os.name == "nt" else base
+
+
+def resolve_desktop_bin() -> Path:
+    candidates: list[Path] = []
+    if os.environ.get("WPMMCC_DESKTOP_BIN"):
+        candidates.append(Path(os.environ["WPMMCC_DESKTOP_BIN"]))
+    candidates.append(HOME / ".wpmmcc-dev/bin" / exe_name("wpmmcc-desktop"))
+    if os.environ.get("CARGO_TARGET_DIR"):
+        candidates.append(Path(os.environ["CARGO_TARGET_DIR"]) / "debug" / exe_name("wpmmcc-desktop"))
+    candidates.append(REPO_ROOT / "target/debug" / exe_name("wpmmcc-desktop"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(f"wpmmcc-desktop binary not found; checked: {[str(c) for c in candidates]}")
 
 
 def http_json(method: str, url: str, payload=None, headers=None, raw_body: bytes | None = None):
@@ -37,7 +61,7 @@ def http_json(method: str, url: str, payload=None, headers=None, raw_body: bytes
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with LOCAL_HTTP.open(req, timeout=15) as resp:
             text = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(text) if text.strip().startswith(("{", "[")) else text)
     except urllib.error.HTTPError as e:
@@ -58,6 +82,106 @@ def run_cli(*args: str, cwd: str | None = None, unset_env: tuple[str, ...] = ())
     except Exception as exc:
         raise RuntimeError(f"CLI {args} non-JSON output (rc={res.returncode}): stdout={out} stderr={res.stderr}") from exc
     return parsed
+
+
+def bind_mock_integrations_via_ui_bridge() -> dict:
+    desktop_bin = resolve_desktop_bin()
+    ui_token = f"d12_ui_bridge_{os.urandom(8).hex()}"
+    env = dict(os.environ)
+    env["HOME"] = str(HOME)
+    env["USERPROFILE"] = str(HOME)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["WPMMCC_UI_BRIDGE_TOKEN"] = ui_token
+    env["WPMMCC_SECRET_BACKEND"] = os.environ["WPMMCC_SECRET_BACKEND"]
+    env["WPMMCC_VAULT_PASSPHRASE"] = os.environ["WPMMCC_VAULT_PASSPHRASE"]
+    env["PATH"] = f"{desktop_bin.parent}{os.pathsep}{HOME / '.wpmmcc-dev/bin'}{os.pathsep}{env.get('PATH', os.defpath)}"
+
+    bridge_proc = subprocess.Popen(
+        [str(desktop_bin), "--ui-bridge", "127.0.0.1:0"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **({"start_new_session": True} if os.name != "nt" else {}),
+    )
+    try:
+        assert bridge_proc.stdout is not None and bridge_proc.stderr is not None
+        line_box: list[bytes] = []
+        read_err: list[BaseException] = []
+
+        def _read_banner() -> None:
+            try:
+                line_box.append(bridge_proc.stdout.readline())  # type: ignore[union-attr]
+            except BaseException as exc:
+                read_err.append(exc)
+
+        reader = threading.Thread(target=_read_banner, daemon=True)
+        reader.start()
+        reader.join(timeout=60.0)
+        if reader.is_alive() or read_err or not line_box or not line_box[0].strip():
+            err_tail = ""
+            if not reader.is_alive() and bridge_proc.poll() is not None:
+                err_tail = bridge_proc.stderr.read().decode("utf-8", errors="replace")[-2000:]
+            raise RuntimeError(f"wpmmcc-desktop --ui-bridge failed to emit banner (err={read_err}, stderr={err_tail!r})")
+
+        banner = json.loads(line_box[0].decode("utf-8", errors="replace").strip())
+        for stream in (bridge_proc.stdout, bridge_proc.stderr):
+            threading.Thread(target=lambda s=stream: s.read(), daemon=True).start()
+
+        bridge_url = f"http://{banner['listen_addr']}"
+        save_input = {
+            "oss_provider": "aliyun_oss",
+            "oss_endpoint": f"{MOCK_URL}/s3-oss",
+            "oss_bucket": "wpmmcc-oss-mock",
+            "oss_region": "cn-hangzhou",
+            "oss_access_key_id": "LTAI_MOCK_OSS_2026",
+            "oss_secret_key": "mock_oss_secret_key_sigv4_verified_2026",
+            "r2_account_id": "mock_cf_acct_wpmmcc",
+            "r2_endpoint": f"{MOCK_URL}/s3-r2",
+            "r2_bucket": "wpmmcc-r2-mock",
+            "r2_access_key_id": "AKIA_MOCK_R2_2026",
+            "r2_secret_key": "mock_r2_secret_key_sigv4_verified_2026",
+            "cf_tunnel_enabled": True,
+            "cf_tunnel_account_id": "mock_cf_acct_wpmmcc",
+            "cf_tunnel_zone_domain": "preview.wpmmcc.local",
+            "cf_tunnel_name": "wpmmcc-local-mock-tunnel",
+            "cf_tunnel_token": "cf_tun_mock_bearer_2026",
+            "cf_tunnel_api_base_url": f"{MOCK_URL}/mock-cf",
+            "git_platform": "github",
+            "git_base_url": f"{MOCK_URL}/mock-git/github",
+            "git_username": "wpmmcc-mock-user",
+            "git_token": "ghp_mock_git_pat_2026",
+        }
+        st, resp = http_json(
+            "POST",
+            f"{bridge_url}/api/ui/dispatch",
+            payload={"project_dir": None, "request": {"command": "integrations_save", "params": {"input": save_input}}},
+            headers={"X-Wpmmcc-Ui-Token": ui_token},
+        )
+        assert st == 200 and isinstance(resp, dict) and resp.get("ok") is True, f"integrations_save failed: {st} {resp}"
+        return resp
+    finally:
+        try:
+            if os.name != "nt" and bridge_proc.poll() is None and os.getpgid(bridge_proc.pid) != os.getpgrp():
+                os.killpg(os.getpgid(bridge_proc.pid), signal.SIGTERM)
+            elif bridge_proc.poll() is None:
+                bridge_proc.terminate()
+            bridge_proc.wait(timeout=5)
+        except Exception:
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(bridge_proc.pid), signal.SIGKILL)
+                else:
+                    bridge_proc.kill()
+            except Exception:
+                pass
+        for stream in (bridge_proc.stdout, bridge_proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
 
 
 def sign_billing_webhook(body_bytes: bytes) -> str:
@@ -83,6 +207,9 @@ def main():
         mock_st = run_cli("integrations", "mock", "--action", "status", "--auto-bind", "false")
         assert mock_st["ok"] and mock_st["data"]["running"] is True
         record("D01", "6 大常驻服务与内置 Mock 套件存活校验", f"Cloud(:8787) / Relay(:8788) / Portal(:5173) / Desktop(:5174) / Owner / Mock(:18977 services={h_m['services']})")
+
+        # Bind mock S3/R2/OSS/CF/Git credentials via formal UI-bridge `integrations_save`
+        bind_mock_integrations_via_ui_bridge()
 
         # D02: Real AWS SigV4 Cryptographic Verification & Tamper 403 Rejection
         ver = run_cli("integrations", "verify", "--target", "all")

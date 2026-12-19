@@ -4065,6 +4065,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
     return h2 ? h2.closest("section") : null;
   };
+  const CONFIRM_L3_SELECTOR = '[role="dialog"][data-testid="confirm-l3-modal"]';
+  const findConfirmL3Dialog = (needle) =>
+    Array.from(document.querySelectorAll(CONFIRM_L3_SELECTOR)).find(
+      (dlg) => !needle || (dlg.innerText || "").includes(needle)
+    ) || null;
+  const hasOpenConfirmL3Dialog = () => Boolean(document.querySelector(CONFIRM_L3_SELECTOR));
 
   const isTauriRuntime = Boolean(
     window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function"
@@ -4230,16 +4236,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     // 3. Emit & verify wpmmcc://deeplink-auth (K30 confirmation modal gate!) & wpmmcc://bus-event AFTER React mount
     await sleep(350);
     await invoke("emit_e2e_native_probes");
-    let authDlg = await waitUntil(() => {
-      const dlg = document.querySelector('[role="dialog"]');
-      return dlg && (dlg.innerText || "").includes("127.0.0.1:18999") ? dlg : null;
-    }, 3000, 100);
+    let authDlg = await waitUntil(() => findConfirmL3Dialog("127.0.0.1:18999"), 3000, 100);
     if (!authDlg) {
       await invoke("emit_e2e_native_probes");
-      authDlg = await waitUntil(() => {
-        const dlg = document.querySelector('[role="dialog"]');
-        return dlg && (dlg.innerText || "").includes("127.0.0.1:18999") ? dlg : null;
-      }, 4000, 100);
+      authDlg = await waitUntil(() => findConfirmL3Dialog("127.0.0.1:18999"), 4000, 100);
     }
     const deeplinkModalOpened = Boolean(authDlg);
     if (authDlg) {
@@ -4248,7 +4248,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       );
       if (cancelAuthBtn) {
         cancelAuthBtn.click();
-        await waitUntil(() => !document.querySelector('[role="dialog"]'), 2000, 80);
+        await waitUntil(() => !hasOpenConfirmL3Dialog(), 2000, 80);
       }
     }
     report.deeplink_received = deeplinkModalOpened;
@@ -4692,10 +4692,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     restoreBtn1.click();
 
-    const l3Dialog1 = await waitUntil(() => {
-      const dlg = document.querySelector('[role="dialog"]');
-      return dlg && (dlg.innerText || "").includes("确认还原时光机快照") ? dlg : null;
-    }, 3000, 80);
+    const l3Dialog1 = await waitUntil(
+      () => findConfirmL3Dialog("确认还原时光机快照"),
+      3000,
+      80
+    );
     if (!l3Dialog1) {
       throw new Error("ConfirmL3Modal did not open on checkpoint restore click");
     }
@@ -4707,7 +4708,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     cancelL3Btn.click();
     const l3ClosedAfterCancel = await waitUntil(
-      () => !document.querySelector('[role="dialog"]'),
+      () => !hasOpenConfirmL3Dialog(),
       2500,
       80
     );
@@ -4719,10 +4720,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("Checkpoint restore button disappeared after L3 cancel");
     }
     restoreBtn2.click();
-    const l3Dialog2 = await waitUntil(() => {
-      const dlg = document.querySelector('[role="dialog"]');
-      return dlg && (dlg.innerText || "").includes("确认还原时光机快照") ? dlg : null;
-    }, 3000, 80);
+    const l3Dialog2 = await waitUntil(
+      () => findConfirmL3Dialog("确认还原时光机快照"),
+      3000,
+      80
+    );
     if (!l3Dialog2) {
       throw new Error("ConfirmL3Modal did not reopen on second restore click");
     }
@@ -4735,7 +4737,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     await waitForProjectIdle(createdDir, "checkpoint restore");
     confirmL3Btn.click();
     const restoredFeedback = await waitUntil(() => {
-      if (document.querySelector('[role="dialog"]')) return null;
+      if (hasOpenConfirmL3Dialog()) return null;
       const feedback = checkpointFeedback();
       return feedback.includes(`已恢复 ${checkpointId}`) || feedback.includes("回滚失败") ? feedback : null;
     }, 12000, 120);
@@ -4815,10 +4817,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("DeliveryTab L3 export button not found");
     }
     exportBtn.click();
-    const exportDialog = await waitUntil(() => {
-      const dlg = document.querySelector('[role="dialog"]');
-      return dlg && (dlg.innerText || "").includes("确认导出交付包 .tar.gz") ? dlg : null;
-    }, 3000, 80);
+    const exportDialog = await waitUntil(
+      () => findConfirmL3Dialog("确认导出交付包 .tar.gz"),
+      3000,
+      80
+    );
     if (!exportDialog) {
       throw new Error("DeliveryTab export ConfirmL3Modal did not open");
     }
@@ -4830,7 +4833,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     exportConfirmBtn.click();
     const exportOutputText = await waitUntil(() => {
-      if (document.querySelector('[role="dialog"]')) return null;
+      if (hasOpenConfirmL3Dialog()) return null;
       const pre = deliverySection.querySelector('[data-testid="delivery-bundle-output"]');
       const txt = pre?.textContent || "";
       return txt.includes(".tar.gz") && !txt.includes("导出 .tar.gz 失败") ? txt : null;

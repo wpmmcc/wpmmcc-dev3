@@ -215,6 +215,8 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$TMP_D12/home"
+          export WPMMCC_SECRET_BACKEND=file
+          export WPMMCC_VAULT_PASSPHRASE=ci_deep_mock_pass_2026
           mkdir -p "$HOME/.wpmmcc-dev/bin"
           cp target/debug/wpmmcc-dev target/debug/wpmmcc-dev-mcp "$HOME/.wpmmcc-dev/bin/"
           PIDS=()
@@ -222,6 +224,12 @@ jobs:
           cleanup() {
             set +e
             "$HOME/.wpmmcc-dev/bin/wpmmcc-dev" --json integrations mock --action stop >/dev/null 2>&1 || true
+            if [ -f "$HOME/.wpmmcc-dev/daemon.json" ]; then
+              OWNER_PID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pid",""))' "$HOME/.wpmmcc-dev/daemon.json" 2>/dev/null || true)
+              if [ -n "$OWNER_PID" ]; then
+                kill "$OWNER_PID" >/dev/null 2>&1 || true
+              fi
+            fi
             for pid in "${PIDS[@]}"; do
               kill "$pid" >/dev/null 2>&1 || true
             done
@@ -275,6 +283,18 @@ jobs:
             done
           done
 
+          target/debug/wpmmcc-platform-mock \
+            --listen 127.0.0.1:18977 \
+            --data-dir "$TMP_D12/mock-data" \
+            >"$TMP_D12/platform-mock.log" 2>&1 &
+          PIDS+=($!)
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:18977/healthz >/dev/null 2>&1 && break
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18977/healthz >/dev/null
+
+          "$HOME/.wpmmcc-dev/bin/wpmmcc-dev" --json simulation-mode set --enabled --mock-service-url http://127.0.0.1:18977 >/dev/null
           "$HOME/.wpmmcc-dev/bin/wpmmcc-dev" --json integrations mock --action start --port 18977 --auto-bind true >/dev/null
           curl -fsS http://127.0.0.1:18977/healthz >/dev/null
 
