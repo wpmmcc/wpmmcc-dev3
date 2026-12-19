@@ -37,6 +37,7 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+_RUN_VAULT_PASSPHRASE = secrets.token_urlsafe(32)
 
 FORBIDDEN_BYTE_TOKENS: tuple[bytes, ...] = (
     # `--ui-e2e` is intentionally retained for fail-closed rejection on release
@@ -98,6 +99,7 @@ def _isolated_env(home_dir: pathlib.Path) -> dict[str, str]:
     env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
     env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env["WPMMCC_VAULT_PASSPHRASE"] = _RUN_VAULT_PASSPHRASE
     existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
     parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
     for host in ("127.0.0.1", "localhost"):

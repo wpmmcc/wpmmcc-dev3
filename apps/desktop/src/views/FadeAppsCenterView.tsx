@@ -4,13 +4,23 @@ import {
   Archive,
   ArrowUpCircle,
   Code2,
+  Database,
   ExternalLink,
   LayoutGrid,
+  Link2,
   Play,
+  Plus,
   RotateCcw,
   Square,
   Trash2,
+  Workflow,
 } from "lucide-react";
+import type {
+  AppDataConnectionSpec_Serialize,
+  AppShortcutSpec_Serialize,
+  FadeAppType,
+  WorkflowNodeDescriptor_Serialize,
+} from "../bindings";
 import {
   fetchFadeApps,
   fetchFadeTemplateCatalog,
@@ -24,9 +34,52 @@ import {
   type FadeRetainedAppDataDto,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
-import { useI18n } from "../i18n";
+import { useI18n, type MessageKey } from "../i18n";
 import { dispatch } from "../services/bridge";
-import { Badge, Button, Panel, PanelHeader } from "../shell/primitives";
+import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+
+type TypedFadeApplicationDto = FadeApplicationDto & {
+  app_type?: FadeAppType;
+  shortcut_spec?: AppShortcutSpec_Serialize | null;
+  data_connection_spec?: AppDataConnectionSpec_Serialize | null;
+  workflow_node_capable?: boolean;
+  workflow_node_descriptor?: WorkflowNodeDescriptor_Serialize | null;
+};
+
+type AppTypeFilter = "all" | FadeAppType;
+
+const APP_TYPE_LABEL_KEYS: Record<FadeAppType, MessageKey> = {
+  container_service: "fadeAppTypeContainerService",
+  shortcut: "fadeAppTypeShortcut",
+  data_connection: "fadeAppTypeDataConnection",
+  project_output: "fadeAppTypeProjectOutput",
+};
+
+function resolveAppType(app: TypedFadeApplicationDto): FadeAppType {
+  if (
+    app.app_type === "container_service" ||
+    app.app_type === "shortcut" ||
+    app.app_type === "data_connection" ||
+    app.app_type === "project_output"
+  ) {
+    return app.app_type;
+  }
+  if (app.origin_kind === "shortcut") return "shortcut";
+  if (app.origin_kind === "data_connection") return "data_connection";
+  if (app.origin_kind === "project_release" && !app.source_template_id && app.has_source_code) {
+    return "project_output";
+  }
+  return "container_service";
+}
+
+function notifyVaultIfRequired(code?: string | null) {
+  if (
+    (code === "VAULT_LOCKED" || code === "KEYRING_UNAVAILABLE") &&
+    typeof window !== "undefined"
+  ) {
+    window.dispatchEvent(new CustomEvent("wpmmcc:vault-action-required", { detail: { code } }));
+  }
+}
 
 interface Props {
   activeWorkspace: FadeWorkspaceDto;
@@ -91,7 +144,21 @@ export default function FadeAppsCenterView({
   initialRetainedAppData = [],
 }: Props) {
   const { t } = useI18n();
-  const [apps, setApps] = useState<FadeApplicationDto[]>([]);
+  const [apps, setApps] = useState<TypedFadeApplicationDto[]>([]);
+  const [typeFilter, setTypeFilter] = useState<AppTypeFilter>("all");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [registerType, setRegisterType] = useState<"shortcut" | "data_connection">("shortcut");
+  const [regAppName, setRegAppName] = useState("");
+  const [shortcutTargetKind, setShortcutTargetKind] = useState<"local_binary" | "external_url" | "system_app">("external_url");
+  const [shortcutTarget, setShortcutTarget] = useState("");
+  const [shortcutArgs, setShortcutArgs] = useState("");
+  const [dcPlatformId, setDcPlatformId] = useState("github");
+  const [dcTransportKind, setDcTransportKind] = useState<"official_remote_http" | "self_hosted_container" | "org_mcp_gateway">("official_remote_http");
+  const [dcAuthMode, setDcAuthMode] = useState<"oauth2_pkce" | "bearer_token" | "api_key" | "org_gateway">("bearer_token");
+  const [dcCredentialRef, setDcCredentialRef] = useState("");
+  const [dcGrantedScopes, setDcGrantedScopes] = useState<"read_only" | "read_write">("read_only");
+  const [dcSourceScope, setDcSourceScope] = useState<"personal" | "org_gateway">("personal");
+  const [dcEndpointUrl, setDcEndpointUrl] = useState("");
   const [releases, setReleases] = useState<FadeReleaseDto[]>([]);
   const [deployments, setDeployments] = useState<FadeDeploymentDto[]>([]);
   const [backups, setBackups] = useState<FadeAppBackupRecordDto[]>([]);
@@ -221,11 +288,90 @@ export default function FadeAppsCenterView({
         },
       });
       if (!res.ok) {
+        notifyVaultIfRequired(res.error?.code);
         setErrorBanner(`${res.error?.code ?? "INSTALL_FAILED"}: ${res.error?.message ?? ""}`);
       } else {
         setNoticeBanner(`${appName.trim()} -> ${installHost}:${portNum} (${selectedTemplateTier})`);
         await loadApps();
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegisterTypedApp = async () => {
+    const cleanName = regAppName.trim();
+    if (!cleanName) {
+      setErrorBanner("INVALID_PARAMS: app name required");
+      return;
+    }
+    if (registerType === "shortcut" && !shortcutTarget.trim()) {
+      setErrorBanner("INVALID_PARAMS: shortcut target required");
+      return;
+    }
+    if (registerType === "data_connection" && !dcPlatformId.trim()) {
+      setErrorBanner("INVALID_PARAMS: platform_id required");
+      return;
+    }
+    setBusy(true);
+    setErrorBanner(null);
+    setNoticeBanner(null);
+    try {
+      const parsedArgs = shortcutArgs
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await dispatch(null, {
+        command: "fade_app_register_typed",
+        params: {
+          workspace_id: activeWorkspace.workspace_id,
+          app_name: cleanName,
+          app_type: registerType,
+          shortcut_spec:
+            registerType === "shortcut"
+              ? {
+                  target_kind: shortcutTargetKind,
+                  target: shortcutTarget.trim(),
+                  args: parsedArgs,
+                  working_dir: null,
+                  open_in_browser: shortcutTargetKind === "external_url",
+                  icon: null,
+                }
+              : null,
+          data_connection_spec:
+            registerType === "data_connection"
+              ? {
+                  platform_id: dcPlatformId.trim(),
+                  transport_kind: dcTransportKind,
+                  credential_ref: dcCredentialRef.trim() || null,
+                  auth_mode: dcAuthMode,
+                  granted_scopes: dcGrantedScopes,
+                  source_scope: dcSourceScope,
+                  endpoint_url: dcEndpointUrl.trim() || null,
+                  container_id: null,
+                  org_connection_id: null,
+                }
+              : null,
+          target_host_id: null,
+          host_port: null,
+          source_template_id: null,
+          source_project_id: null,
+          workflow_node_descriptor: null,
+        },
+      });
+      if (!res.ok) {
+        notifyVaultIfRequired(res.error?.code);
+        setErrorBanner(`${res.error?.code ?? "REGISTER_APP_FAILED"}: ${res.error?.message ?? ""}`);
+        return;
+      }
+      setRegAppName("");
+      setShortcutTarget("");
+      setShortcutArgs("");
+      setDcCredentialRef("");
+      setDcEndpointUrl("");
+      setDrawerOpen(false);
+      setNoticeBanner(`${cleanName} (${registerType})`);
+      await loadApps();
     } finally {
       setBusy(false);
     }
@@ -413,10 +559,34 @@ export default function FadeAppsCenterView({
         }))
       : [{ id: templateId, label: templateId }];
 
+  const filteredApps =
+    typeFilter === "all" ? apps : apps.filter((app) => resolveAppType(app) === typeFilter);
+  const typeCounts: Record<AppTypeFilter, number> = {
+    all: apps.length,
+    container_service: apps.filter((a) => resolveAppType(a) === "container_service").length,
+    shortcut: apps.filter((a) => resolveAppType(a) === "shortcut").length,
+    data_connection: apps.filter((a) => resolveAppType(a) === "data_connection").length,
+    project_output: apps.filter((a) => resolveAppType(a) === "project_output").length,
+  };
+
   return (
     <div data-testid="fade-apps-workbench" className="space-y-4">
       <Panel>
-        <PanelHeader title={t("fadeAppsTitle")} desc={t("fadeAppsSubtitle")} />
+        <PanelHeader
+          title={t("fadeAppsTitle")}
+          desc={t("fadeAppsSubtitle")}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="fade-apps-register-typed-toggle-btn"
+              onClick={() => setDrawerOpen((prev) => !prev)}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t("fadeAppRegisterTypedBtn")}</span>
+            </Button>
+          }
+        />
         <div className="space-y-3 px-4 py-4">
           <div className="text-xs font-semibold text-ink-800">{t("fadeAppsDirectInstallTitle")}</div>
           <div className="grid gap-2.5 md:grid-cols-5">
@@ -507,6 +677,233 @@ export default function FadeAppsCenterView({
         </div>
       </Panel>
 
+      {drawerOpen && (
+        <Panel data-testid="fade-apps-register-drawer">
+          <PanelHeader
+            title={t("fadeAppCreateDrawerTitle")}
+            action={
+              <Button size="sm" variant="secondary" onClick={() => setDrawerOpen(false)}>
+                <span>{t("close")}</span>
+              </Button>
+            }
+          />
+          <div className="space-y-3 px-4 py-4 text-xs">
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                data-testid="fade-apps-drawer-type-shortcut"
+                variant={registerType === "shortcut" ? "primary" : "secondary"}
+                onClick={() => setRegisterType("shortcut")}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>{t("fadeAppTypeShortcut")}</span>
+              </Button>
+              <Button
+                size="sm"
+                data-testid="fade-apps-drawer-type-data-connection"
+                variant={registerType === "data_connection" ? "primary" : "secondary"}
+                onClick={() => setRegisterType("data_connection")}
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>{t("fadeAppTypeDataConnection")}</span>
+              </Button>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <Field label={t("fadeAppsNamePlaceholder")}>
+                <input
+                  data-testid="fade-apps-typed-name-input"
+                  type="text"
+                  value={regAppName}
+                  onChange={(e) => setRegAppName(e.target.value)}
+                  placeholder={t("fadeAppsNamePlaceholder")}
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
+                />
+              </Field>
+
+              {registerType === "shortcut" ? (
+                <>
+                  <Field label={t("fadeAppShortcutTargetKindLabel")}>
+                    <select
+                      data-testid="fade-apps-shortcut-kind-select"
+                      value={shortcutTargetKind}
+                      onChange={(e) =>
+                        setShortcutTargetKind(
+                          e.target.value as "local_binary" | "external_url" | "system_app"
+                        )
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <option value="external_url">external_url</option>
+                      <option value="local_binary">local_binary</option>
+                      <option value="system_app">system_app</option>
+                    </select>
+                  </Field>
+                  <Field label={t("fadeAppShortcutTargetLabel")}>
+                    <input
+                      data-testid="fade-apps-shortcut-target-input"
+                      type="text"
+                      value={shortcutTarget}
+                      onChange={(e) => setShortcutTarget(e.target.value)}
+                      placeholder="https://... or /Applications/..."
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label={t("fadeAppShortcutArgsLabel")}>
+                    <input
+                      data-testid="fade-apps-shortcut-args-input"
+                      type="text"
+                      value={shortcutArgs}
+                      onChange={(e) => setShortcutArgs(e.target.value)}
+                      placeholder="--profile work"
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </>
+              ) : (
+                <>
+                  <Field label={t("fadeAppDataPlatformLabel")}>
+                    <input
+                      data-testid="fade-apps-dc-platform-input"
+                      type="text"
+                      value={dcPlatformId}
+                      onChange={(e) => setDcPlatformId(e.target.value)}
+                      placeholder="github / feishu / notion"
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label={t("fadeAppDataTransportLabel")}>
+                    <select
+                      data-testid="fade-apps-dc-transport-select"
+                      value={dcTransportKind}
+                      onChange={(e) =>
+                        setDcTransportKind(
+                          e.target.value as
+                            | "official_remote_http"
+                            | "self_hosted_container"
+                            | "org_mcp_gateway"
+                        )
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <option value="official_remote_http">official_remote_http</option>
+                      <option value="self_hosted_container">self_hosted_container</option>
+                      <option value="org_mcp_gateway">org_mcp_gateway</option>
+                    </select>
+                  </Field>
+                  <Field label={t("fadeAppDataAuthModeLabel")}>
+                    <select
+                      data-testid="fade-apps-dc-auth-select"
+                      value={dcAuthMode}
+                      onChange={(e) =>
+                        setDcAuthMode(
+                          e.target.value as
+                            | "oauth2_pkce"
+                            | "bearer_token"
+                            | "api_key"
+                            | "org_gateway"
+                        )
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <option value="bearer_token">bearer_token</option>
+                      <option value="oauth2_pkce">oauth2_pkce</option>
+                      <option value="api_key">api_key</option>
+                      <option value="org_gateway">org_gateway</option>
+                    </select>
+                  </Field>
+                  <Field label="Scope">
+                    <select
+                      data-testid="fade-apps-dc-scope-select"
+                      value={dcGrantedScopes}
+                      onChange={(e) =>
+                        setDcGrantedScopes(e.target.value as "read_only" | "read_write")
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <option value="read_only">{t("fadeAppDataScopeReadOnly")}</option>
+                      <option value="read_write">{t("fadeAppDataScopeReadWrite")}</option>
+                    </select>
+                  </Field>
+                  <Field label="Source">
+                    <select
+                      data-testid="fade-apps-dc-source-select"
+                      value={dcSourceScope}
+                      onChange={(e) =>
+                        setDcSourceScope(e.target.value as "personal" | "org_gateway")
+                      }
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <option value="personal">{t("fadeAppSourcePersonalBadge")}</option>
+                      <option value="org_gateway">{t("fadeAppSourceOrgGatewayBadge")}</option>
+                    </select>
+                  </Field>
+                  <Field label="Credential Ref">
+                    <input
+                      data-testid="fade-apps-dc-cred-input"
+                      type="text"
+                      value={dcCredentialRef}
+                      onChange={(e) => setDcCredentialRef(e.target.value)}
+                      placeholder="vault://mcp/github"
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label="Endpoint URL">
+                    <input
+                      data-testid="fade-apps-dc-endpoint-input"
+                      type="text"
+                      value={dcEndpointUrl}
+                      onChange={(e) => setDcEndpointUrl(e.target.value)}
+                      placeholder="https://mcp.example.com/sse"
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </>
+              )}
+            </div>
+
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                data-testid="fade-apps-register-typed-submit-btn"
+                disabled={busy}
+                onClick={() => void handleRegisterTypedApp()}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("fadeAppRegisterTypedBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      <div
+        data-testid="fade-apps-type-filter-tabs"
+        className="flex flex-wrap gap-1.5"
+      >
+        {(
+          [
+            ["all", "fadeAppTypeAll"],
+            ["container_service", "fadeAppTypeContainerService"],
+            ["shortcut", "fadeAppTypeShortcut"],
+            ["data_connection", "fadeAppTypeDataConnection"],
+            ["project_output", "fadeAppTypeProjectOutput"],
+          ] as const
+        ).map(([filterKey, labelKey]) => (
+          <Button
+            key={filterKey}
+            size="sm"
+            data-testid={`fade-apps-filter-${filterKey}`}
+            variant={typeFilter === filterKey ? "primary" : "secondary"}
+            onClick={() => setTypeFilter(filterKey)}
+          >
+            <span>
+              {t(labelKey)} ({typeCounts[filterKey]})
+            </span>
+          </Button>
+        ))}
+      </div>
+
       {errorBanner && (
         <div
           data-testid="fade-apps-error-banner"
@@ -551,7 +948,7 @@ export default function FadeAppsCenterView({
         </div>
       )}
 
-      {apps.length === 0 ? (
+      {filteredApps.length === 0 ? (
         <Panel>
           <div
             data-testid="fade-apps-empty"
@@ -563,12 +960,14 @@ export default function FadeAppsCenterView({
         </Panel>
       ) : (
         <div className="space-y-3">
-          {apps.map((app) => {
+          {filteredApps.map((app) => {
+            const appType = resolveAppType(app);
             const appReleases = releases.filter((r) => r.app_id === app.app_id);
             const appDeployments = deployments.filter((d) => d.app_id === app.app_id);
             const appBackups = backups.filter((b) => b.app_id === app.app_id);
             const latestRel = appReleases[appReleases.length - 1] ?? null;
             const latestBak = [...appBackups].reverse().find((backup) => backup.format_version === 1);
+            const isWorkflowCapable = app.workflow_node_capable !== false;
             return (
               <Panel key={app.app_id}>
                 <div
@@ -576,17 +975,66 @@ export default function FadeAppsCenterView({
                   className="space-y-3 px-4 py-3.5 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2 font-semibold text-ink-900">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 font-semibold text-ink-900">
                         <span>{app.name || app.envelope.display_name}</span>
-                        <Badge tone="accent">{app.origin_kind}</Badge>
+                        <span data-testid={`fade-app-type-badge-${app.app_id}`}>
+                          <Badge tone="accent">
+                            {t(APP_TYPE_LABEL_KEYS[appType])}
+                          </Badge>
+                        </span>
+                        <Badge tone="neutral">{app.origin_kind}</Badge>
+                        {isWorkflowCapable && (
+                          <span data-testid={`fade-app-workflow-badge-${app.app_id}`}>
+                            <Badge tone="good">
+                              <span className="inline-flex items-center gap-1">
+                                <Workflow className="h-3 w-3" />
+                                {t("fadeAppWorkflowNodeCapableBadge")}
+                              </span>
+                            </Badge>
+                          </span>
+                        )}
+                        {appType === "data_connection" && app.data_connection_spec && (
+                          <Badge
+                            tone={
+                              app.data_connection_spec.source_scope === "org_gateway"
+                                ? "warn"
+                                : "neutral"
+                            }
+                          >
+                            {app.data_connection_spec.source_scope === "org_gateway"
+                              ? t("fadeAppSourceOrgGatewayBadge")
+                              : t("fadeAppSourcePersonalBadge")}
+                          </Badge>
+                        )}
                         <span className="font-mono text-[11px] text-ink-500">
                           {app.license_spdx}
                         </span>
                       </div>
                       <div className="font-mono text-[11px] text-ink-500">
-                        {`app_id=${app.app_id} · releases=${appReleases.length} · backups=${appBackups.length} · source=${String(app.has_source_code)}`}
+                        {`app_id=${app.app_id} · type=${appType} · releases=${appReleases.length} · backups=${appBackups.length} · source=${String(app.has_source_code)}`}
+                        {app.workflow_node_descriptor
+                          ? ` · node=${app.workflow_node_descriptor.invocation_kind}`
+                          : ""}
                       </div>
+                      {appType === "shortcut" && app.shortcut_spec && (
+                        <div className="font-mono text-[11px] text-ink-700">
+                          {`${app.shortcut_spec.target_kind}: ${app.shortcut_spec.target}${
+                            app.shortcut_spec.args?.length
+                              ? ` ${app.shortcut_spec.args.join(" ")}`
+                              : ""
+                          }`}
+                        </div>
+                      )}
+                      {appType === "data_connection" && app.data_connection_spec && (
+                        <div className="font-mono text-[11px] text-ink-700">
+                          {`platform=${app.data_connection_spec.platform_id} · transport=${app.data_connection_spec.transport_kind} · auth=${app.data_connection_spec.auth_mode} · scope=${app.data_connection_spec.granted_scopes}${
+                            app.data_connection_spec.credential_ref
+                              ? ` · ref=${app.data_connection_spec.credential_ref}`
+                              : ""
+                          }`}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">

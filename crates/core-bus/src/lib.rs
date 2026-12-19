@@ -198,6 +198,7 @@ pub struct CommandBus {
     events: broadcast::Sender<BusEvent>,
     index: Arc<LocalIndex>,
     secrets: Arc<SecretBackend>,
+    vault_backend_override: Arc<std::sync::RwLock<Option<SecretBackend>>>,
     echo_suppressor: EchoSuppressor,
     orchestrator: Arc<EnvOrchestrator>,
     identity: Arc<DeviceIdentity>,
@@ -296,6 +297,7 @@ impl CommandBus {
             events: tx,
             index: Arc::new(index),
             secrets: Arc::new(secrets),
+            vault_backend_override: Arc::new(std::sync::RwLock::new(None)),
             echo_suppressor: EchoSuppressor::new(),
             orchestrator: Arc::new(EnvOrchestrator::default()),
             identity: Arc::new(identity),
@@ -322,6 +324,141 @@ impl CommandBus {
     /// Access the split `LocalIndex` (`index.sqlite` + `control.sqlite`).
     pub fn index(&self) -> &Arc<LocalIndex> {
         &self.index
+    }
+
+    pub(crate) fn effective_secrets(&self) -> SecretBackend {
+        self.vault_backend_override
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| (*self.secrets).clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_unlocked(profile: ProfileConfig) -> Self {
+        let bus = Self::new(profile);
+        let _ = bus
+            .effective_secrets()
+            .vault_set_master_password(None, "test-vault-pass", Some(3600));
+        bus
+    }
+
+    /// Clear any cached RAM master key in the active vault backend (`VaultLock` / Owner shutdown).
+    pub fn lock_vault_session(&self) {
+        let _ = self.effective_secrets().vault_lock();
+    }
+
+    pub(crate) fn active_workspace_is_org(&self) -> bool {
+        self.load_fade_registry()
+            .ok()
+            .is_some_and(|reg| {
+                reg.workspaces.iter().any(|w| {
+                    w.workspace_id == reg.active_workspace_id
+                        && w.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization
+                })
+            })
+    }
+
+    pub(crate) async fn call_org_bastion(
+        &self,
+        caller: &CallerContext,
+        endpoint_suffix: &str,
+        payload: &wpmmcc_protocol::OrgBastionExecRequest,
+    ) -> Result<Option<wpmmcc_protocol::OrgBastionExecResponse>, CommandError> {
+        let reg = self.load_fade_registry()?;
+        let Some(ws) = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == reg.active_workspace_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if ws.workspace_type != wpmmcc_protocol::FadeWorkspaceType::Organization {
+            return Ok(None);
+        }
+        self.check_workspace_auth(
+            &reg,
+            &ws.workspace_id,
+            None,
+            wpmmcc_protocol::FadeAction::BastionUse,
+            caller,
+            false,
+        )?;
+        let base_url = ws
+            .org_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "组织工作区缺少 org_server_url，禁止绕过堡垒机直连 SSH".to_string(),
+                hint: "请重新连接组织工作区后再操作远程主机。".to_string(),
+                retryable: false,
+            })?;
+        let token = reg
+            .org_tokens
+            .get(&ws.workspace_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "组织成员访问令牌缺失，无法通过堡垒机代理执行远端操作".to_string(),
+                hint: "请先完成组织工作区身份认证。".to_string(),
+                retryable: false,
+            })?;
+        let url = format!(
+            "{}/v1/org/bastion/{}",
+            base_url.trim_end_matches('/'),
+            endpoint_suffix.trim_start_matches('/')
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| internal_err(&format!("初始化 Bastion HTTP 客户端失败: {e}")))?;
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("调用组织堡垒机 `{url}` 失败: {e}"),
+                hint: "请检查 org-server 服务连通性与成员令牌状态。".to_string(),
+                retryable: true,
+            })?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!("组织堡垒机鉴权或主机授权被拒绝 ({status}): {}", txt.trim()),
+                hint: "请联系组织管理员核对主机授权或成员权限。".to_string(),
+                retryable: false,
+            });
+        }
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("组织堡垒机执行返回异常 ({status}): {}", txt.trim()),
+                hint: "请检查组织服务器或远端 Docker 主机状态。".to_string(),
+                retryable: true,
+            });
+        }
+        let parsed = resp
+            .json::<wpmmcc_protocol::OrgBastionExecResponse>()
+            .await
+            .map_err(|e| CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("解析组织堡垒机响应失败: {e}"),
+                hint: "请确认 org-server 已升级至 Phase 2A 版本。".to_string(),
+                retryable: false,
+            })?;
+        Ok(Some(parsed))
     }
 
     fn active_membership_key(&self) -> String {
@@ -371,13 +508,13 @@ impl CommandBus {
     }
 
     fn set_cloud_access_token(&self, token: &str) -> Result<(), CommandError> {
-        self.secrets
+        self.effective_secrets()
             .set_membership_secret(&self.active_membership_key(), "access_token", token)
             .map_err(pm_err_to_cmd_err)
     }
 
     fn get_cloud_access_token(&self) -> Option<String> {
-        self.secrets
+        self.effective_secrets()
             .get_membership_secret(&self.active_membership_key(), "access_token")
             .ok()
             .flatten()
@@ -386,7 +523,7 @@ impl CommandBus {
     }
 
     fn delete_cloud_access_token(&self) -> Result<(), CommandError> {
-        self.secrets
+        self.effective_secrets()
             .delete_membership_secret(&self.active_membership_key(), "access_token")
             .map_err(pm_err_to_cmd_err)
     }
@@ -753,11 +890,16 @@ impl CommandBus {
         });
         let verifier_profile = self.profile.clone();
         let verifier_secrets = self.secrets.clone();
+        let verifier_override = self.vault_backend_override.clone();
         let verifier_identity = self.identity.clone();
         let member_verifier: DirectPullMemberVerifier =
             Arc::new(move |proj_id, requester_node_id, _req_epoch| {
                 let profile = verifier_profile.clone();
-                let secrets = verifier_secrets.clone();
+                let secrets = verifier_override
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| (*verifier_secrets).clone());
                 let identity = verifier_identity.clone();
                 Box::pin(async move {
                     let clean_proj_id = validate_safe_remote_id(&proj_id, "shared_project_id")
@@ -1044,6 +1186,7 @@ impl CommandBus {
                     | CommandRequest::FadeRevocationSync { .. }
                     | CommandRequest::FadeLegacyMigrate { .. }
                     | CommandRequest::FadeAppList { .. }
+                    | CommandRequest::FadeAppRegisterTyped { .. }
                     | CommandRequest::FadeAppInstallDirect { .. }
                     | CommandRequest::FadeProjectPublishRelease { .. }
                     | CommandRequest::FadeAppDeployManage { .. }
@@ -1052,7 +1195,19 @@ impl CommandBus {
                     | CommandRequest::FadeOrgTemplateManage { .. }
                     | CommandRequest::FadeTaskQueueList { .. }
                     | CommandRequest::FadeTaskQueueManage { .. }
+                    | CommandRequest::FadeTaskProjectKanbanSummary { .. }
                     | CommandRequest::FadeProjectExportGuard { .. }
+                    | CommandRequest::VaultStatus
+                    | CommandRequest::VaultUnlock { .. }
+                    | CommandRequest::VaultLock
+                    | CommandRequest::VaultSetMasterPassword { .. }
+                    | CommandRequest::TaskAgentLaunch { .. }
+                    | CommandRequest::DeployContinuationConfirmApp { .. }
+                    | CommandRequest::AdeTaskClaim { .. }
+                    | CommandRequest::AdeTaskProgress { .. }
+                    | CommandRequest::AdeTaskSubmit { .. }
+                    | CommandRequest::DeployRecipeSubmit { .. }
+                    | CommandRequest::DataConnectionList { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -1079,35 +1234,36 @@ impl CommandBus {
                     });
                 }
             }
-            if !is_global
-                && let Some(project_root) = project_dir.and_then(sandbox::find_project_root)
-                && let Ok(project) = load_project(&project_root)
-            {
-                match session_project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            if !is_global {
+                if let Some(project_root) = project_dir.and_then(sandbox::find_project_root)
+                    && let Ok(project) = load_project(&project_root)
                 {
-                    None => {
-                        return Err(CommandError {
-                            code: ErrorCode::AuthScopeViolation,
-                            message: "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝项目级操作".to_string(),
-                            hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。".to_string(),
-                            retryable: false,
-                        });
+                    match session_project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        None => {
+                            return Err(CommandError {
+                                code: ErrorCode::AuthScopeViolation,
+                                message: "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝项目级操作".to_string(),
+                                hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。".to_string(),
+                                retryable: false,
+                            });
+                        }
+                        Some(bound_id) if bound_id != project.project_id => {
+                            return Err(CommandError {
+                                code: ErrorCode::AuthScopeViolation,
+                                message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
+                                hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
+                                retryable: false,
+                            });
+                        }
+                        _ => {}
                     }
-                    Some(bound_id) if bound_id != project.project_id => {
-                        return Err(CommandError {
-                            code: ErrorCode::AuthScopeViolation,
-                            message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
-                            hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
-                            retryable: false,
-                        });
-                    }
-                    _ => {}
                 }
+                self.require_agent_project(caller, project_dir)?;
             }
-            self.require_agent_project(caller, project_dir)?;
         }
         Ok(())
     }
@@ -1938,7 +2094,18 @@ impl CommandBus {
         if let Err(err) = self.authorize_caller(caller, project_dir, &req) {
             return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
         }
+        let is_global_mcp_v22 = matches!(
+            req,
+            CommandRequest::AdeTaskList { .. }
+                | CommandRequest::AdeTaskClaim { .. }
+                | CommandRequest::AdeTaskProgress { .. }
+                | CommandRequest::AdeTaskSubmit { .. }
+                | CommandRequest::DeployRecipeSubmit { .. }
+                | CommandRequest::DataConnectionList { .. }
+        );
         if matches!(caller, CallerContext::AgentMcp { .. })
+            && (!is_global_mcp_v22
+                || project_dir.is_some_and(|d| crate::sandbox::find_project_root(d).is_some()))
             && let Err(err) = self.require_agent_project(caller, project_dir)
         {
             return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
@@ -2490,6 +2657,71 @@ impl CommandBus {
                         command_id,
                         None,
                         invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::VaultStatus => {
+                return match self.effective_secrets().vault_status() {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::VaultUnlock {
+                passphrase,
+                idle_lock_secs,
+            } => {
+                return match self
+                    .effective_secrets()
+                    .vault_unlock(passphrase, *idle_lock_secs)
+                {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::VaultLock => {
+                return match self.effective_secrets().vault_lock() {
+                    Ok(st) => ok_json(command_id, None, &st, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase,
+                new_passphrase,
+                idle_lock_secs,
+            } => {
+                let mut backend = self.effective_secrets();
+                return match backend.vault_set_master_password(
+                    current_passphrase.as_deref(),
+                    new_passphrase,
+                    *idle_lock_secs,
+                ) {
+                    Ok(st) => {
+                        *self
+                            .vault_backend_override
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(backend);
+                        ok_json(command_id, None, &st, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
                         meta_elapsed(started),
                     ),
                 };
@@ -4375,17 +4607,57 @@ impl CommandBus {
                 action,
                 command,
             } => {
-                self.handle_env_control_with_cancel(
-                    &project_root,
-                    &project,
-                    caller,
-                    target_service,
-                    action,
-                    command,
-                    operation_id,
-                    cancel_rx,
-                )
-                .await
+                let res = self
+                    .handle_env_control_with_cancel(
+                        &project_root,
+                        &project,
+                        caller,
+                        target_service,
+                        action,
+                        command,
+                        operation_id,
+                        cancel_rx,
+                    )
+                    .await;
+                if action == EnvAction::Up
+                    && let Err(err) = res
+                {
+                    let repo_url = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&project_root)
+                        .args(["remote", "get-url", "origin"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Some(repo_url) = repo_url
+                        && let Ok(ticket) = self
+                            .capture_deploy_failure_continuation(
+                                &repo_url,
+                                "local",
+                                Some(&project.name),
+                                None,
+                                vec!["env_prepare".to_string()],
+                                "env_control_up",
+                                &err.message,
+                                Some(project_root.to_string_lossy().to_string()),
+                            )
+                            .await
+                    {
+                        Err(CommandError {
+                            message: format!(
+                                "{} (continuation_task={})",
+                                err.message, ticket.task_id
+                            ),
+                            ..err
+                        })
+                    } else {
+                        Err(err)
+                    }
+                } else {
+                    res
+                }
             }
             CommandRequest::BoardList => self.handle_board_list(&project_root),
             CommandRequest::BoardUpsert {
@@ -4697,8 +4969,9 @@ impl CommandBus {
                 impacted_specs,
             ),
             CommandRequest::SecretListKeys { env_profile } => {
+                let secrets = self.effective_secrets();
                 match list_secret_keys(
-                    &self.secrets,
+                    &secrets,
                     &project_root,
                     &project.project_id,
                     env_profile.as_deref(),
@@ -4713,10 +4986,11 @@ impl CommandBus {
                 env_profile,
             } => {
                 let _lock = ProjectWriteLock::acquire(&project_root).map_err(pm_err_to_cmd_err);
+                let secrets = self.effective_secrets();
                 match _lock {
                     Err(err) => Err(err),
                     Ok(_guard) => match set_secret(
-                        &self.secrets,
+                        &secrets,
                         &project_root,
                         &project.project_id,
                         &env_profile,
@@ -5315,6 +5589,7 @@ impl CommandBus {
                     | CommandRequest::FadeRevocationSync { .. }
                     | CommandRequest::FadeLegacyMigrate { .. }
                     | CommandRequest::FadeAppList { .. }
+                    | CommandRequest::FadeAppRegisterTyped { .. }
                     | CommandRequest::FadeAppInstallDirect { .. }
                     | CommandRequest::FadeProjectPublishRelease { .. }
                     | CommandRequest::FadeAppDeployManage { .. }
@@ -5323,7 +5598,19 @@ impl CommandBus {
                     | CommandRequest::FadeOrgTemplateManage { .. }
                     | CommandRequest::FadeTaskQueueList { .. }
                     | CommandRequest::FadeTaskQueueManage { .. }
-                    | CommandRequest::FadeProjectExportGuard { .. } => unreachable!(),
+                    | CommandRequest::FadeTaskProjectKanbanSummary { .. }
+                    | CommandRequest::FadeProjectExportGuard { .. }
+                    | CommandRequest::VaultStatus
+                    | CommandRequest::VaultUnlock { .. }
+                    | CommandRequest::VaultLock
+                    | CommandRequest::VaultSetMasterPassword { .. }
+                    | CommandRequest::TaskAgentLaunch { .. }
+                    | CommandRequest::DeployContinuationConfirmApp { .. }
+                    | CommandRequest::AdeTaskClaim { .. }
+                    | CommandRequest::AdeTaskProgress { .. }
+                    | CommandRequest::AdeTaskSubmit { .. }
+                    | CommandRequest::DeployRecipeSubmit { .. }
+                    | CommandRequest::DataConnectionList { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -6456,7 +6743,8 @@ impl CommandBus {
         let issues: Vec<IssueRecord> = read_dir_json(&root.join("issues"));
         let changes = read_change_deltas(root);
         let secret_keys =
-            list_secret_keys(&self.secrets, root, &project.project_id, None).unwrap_or_default();
+            list_secret_keys(&self.effective_secrets(), root, &project.project_id, None)
+                .unwrap_or_default();
         let port_leases = self
             .index
             .list_port_leases(&project.project_id)
@@ -6789,9 +7077,10 @@ impl CommandBus {
         let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
             .map_err(remote_err_to_cmd_err)?;
         let mut summaries = Vec::with_capacity(store.targets.len());
+        let secrets = self.effective_secrets();
         for t in &store.targets {
             summaries.push(
-                wpmmcc_remote_deploy::config::summarize_target(t, &self.secrets)
+                wpmmcc_remote_deploy::config::summarize_target(t, &secrets)
                     .map_err(remote_err_to_cmd_err)?,
             );
         }
@@ -6868,6 +7157,14 @@ impl CommandBus {
             let stores_creds = [ssh_privkey.as_deref(), ssh_passphrase.as_deref(), ssh_password.as_deref()]
                 .into_iter()
                 .any(|s| s.map(str::trim).is_some_and(|v| !v.is_empty()));
+            if stores_creds && self.active_workspace_is_org() {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "组织工作区禁止在本地存储服务器 SSH 密钥或口令".to_string(),
+                    hint: "请由组织管理员上传到 org-server 加密凭据库，并通过组织堡垒机代理执行。".to_string(),
+                    retryable: false,
+                });
+            }
             let existing_fp = existing
                 .as_ref()
                 .and_then(|e| e.ssh_config.as_ref())
@@ -6914,8 +7211,9 @@ impl CommandBus {
             None
         };
 
+        let secrets = self.effective_secrets();
         wpmmcc_remote_deploy::broker::store_target_secrets(
-            &self.secrets,
+            &secrets,
             &clean_id,
             ssh_privkey.as_deref(),
             ssh_passphrase.as_deref(),
@@ -6944,7 +7242,7 @@ impl CommandBus {
             ssh_config: ssh_cfg,
             panel_config: panel_cfg,
         };
-        let summary = wpmmcc_remote_deploy::config::summarize_target(&next, &self.secrets)
+        let summary = wpmmcc_remote_deploy::config::summarize_target(&next, &secrets)
             .map_err(remote_err_to_cmd_err)?;
         if let Some(slot) = store.targets.iter_mut().find(|t| t.target_id == clean_id) {
             *slot = next;
@@ -6974,7 +7272,7 @@ impl CommandBus {
         wpmmcc_remote_deploy::config::save_targets_store(&self.profile.data_dir, &store)
             .map_err(remote_err_to_cmd_err)?;
         if purge_credentials {
-            wpmmcc_remote_deploy::broker::purge_target_secrets(&self.secrets, &clean_id)
+            wpmmcc_remote_deploy::broker::purge_target_secrets(&self.effective_secrets(), &clean_id)
                 .map_err(remote_err_to_cmd_err)?;
         }
         Ok(serde_json::json!({ "target_id": clean_id, "removed": true }))
@@ -7098,14 +7396,58 @@ impl CommandBus {
         project: &WpmmccProject,
         profile_name: Option<&str>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        if self.active_workspace_is_org()
+            && let Ok(plan) = wpmmcc_remote_deploy::config::load_remote_plan(project_root)
+            && let Ok(prof) = wpmmcc_remote_deploy::resolve_active_profile(&plan, profile_name)
+        {
+            let mut nodes = Vec::new();
+            let mut healthy = true;
+            for b in &prof.bindings {
+                let req = wpmmcc_protocol::OrgBastionExecRequest {
+                    host_id: b.target_id.clone(),
+                    action: "probe".to_string(),
+                    container_id: None,
+                    compose_action: None,
+                    compose_yaml: None,
+                    service_name: Some(b.service_id.clone()),
+                    tail_lines: None,
+                };
+                if let Some(resp) = self
+                    .call_org_bastion(&CallerContext::HumanUi, "probe", &req)
+                    .await?
+                {
+                    if !resp.ok {
+                        healthy = false;
+                    }
+                    nodes.push(serde_json::json!({
+                        "target_id": b.target_id,
+                        "service_id": b.service_id,
+                        "reachable": resp.ok,
+                        "stdout_redacted": resp.stdout_redacted,
+                        "stderr_redacted": resp.stderr_redacted,
+                        "via_bastion": true,
+                    }));
+                }
+            }
+            return Ok((
+                serde_json::json!({
+                    "profile_name": prof.profile_name,
+                    "nodes": nodes,
+                    "healthy": healthy,
+                    "via_bastion": true,
+                }),
+                vec![],
+            ));
+        }
         let hw = self.get_cached_hardware_report();
         let active_preset = self.profile.effective_mirror_preset();
         let mirrors_override = self.profile.mirrors_override_path();
+        let secrets = self.effective_secrets();
         let rep = wpmmcc_remote_deploy::probe_plan(
             project,
             project_root,
             &self.profile.data_dir,
-            &self.secrets,
+            &secrets,
             profile_name,
             Some(&hw),
             &active_preset,
@@ -7123,13 +7465,64 @@ impl CommandBus {
         profile_name: Option<&str>,
         version: Option<&str>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        if self.active_workspace_is_org()
+            && let Ok(plan) = wpmmcc_remote_deploy::config::load_remote_plan(project_root)
+            && let Ok(prof) = wpmmcc_remote_deploy::resolve_active_profile(&plan, profile_name)
+        {
+            let mut steps = Vec::new();
+            for b in &prof.bindings {
+                let req = wpmmcc_protocol::OrgBastionExecRequest {
+                    host_id: b.target_id.clone(),
+                    action: "deploy".to_string(),
+                    container_id: None,
+                    compose_action: Some("up".to_string()),
+                    compose_yaml: None,
+                    service_name: Some(b.service_id.clone()),
+                    tail_lines: None,
+                };
+                if let Some(resp) = self
+                    .call_org_bastion(&CallerContext::HumanUi, "deploy", &req)
+                    .await?
+                {
+                    if !resp.ok {
+                        return Err(CommandError {
+                            code: ErrorCode::EnvUnavailable,
+                            message: format!(
+                                "组织堡垒机部署服务 `{}` 失败: {}",
+                                b.service_id,
+                                resp.stderr_redacted.trim()
+                            ),
+                            hint: "请检查组织主机授权或部署配置。".to_string(),
+                            retryable: true,
+                        });
+                    }
+                    steps.push(serde_json::json!({
+                        "service_id": b.service_id,
+                        "target_id": b.target_id,
+                        "ok": resp.ok,
+                        "audit_log_id": resp.audit_log_id,
+                    }));
+                }
+            }
+            let rel_id = format!("v{}", version.unwrap_or("1.0.0").trim_start_matches('v'));
+            self.emit("remote.deployed", Some(&project.project_id), &rel_id);
+            return Ok((
+                serde_json::json!({
+                    "release_id": rel_id,
+                    "via_bastion": true,
+                    "steps": steps,
+                }),
+                vec![],
+            ));
+        }
         let active_preset = self.profile.effective_mirror_preset();
         let mirrors_override = self.profile.mirrors_override_path();
+        let secrets = self.effective_secrets();
         let rep = wpmmcc_remote_deploy::deploy_plan(
             project,
             project_root,
             &self.profile.data_dir,
-            &self.secrets,
+            &secrets,
             profile_name,
             version,
             &active_preset,
@@ -7155,7 +7548,7 @@ impl CommandBus {
             project,
             project_root,
             &self.profile.data_dir,
-            &self.secrets,
+            &self.effective_secrets(),
             profile_name,
             service_id,
             to_release,
@@ -7182,7 +7575,7 @@ impl CommandBus {
             project,
             project_root,
             &self.profile.data_dir,
-            &self.secrets,
+            &self.effective_secrets(),
             profile_name,
             service_id,
             tail,
@@ -7291,7 +7684,8 @@ impl CommandBus {
         project: &WpmmccProject,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let secret_statuses =
-            list_secret_keys(&self.secrets, root, &project.project_id, None).unwrap_or_default();
+            list_secret_keys(&self.effective_secrets(), root, &project.project_id, None)
+                .unwrap_or_default();
         let mut present_set = BTreeSet::new();
         let mut required_secret_keys = BTreeSet::new();
         for status in secret_statuses {
@@ -7631,7 +8025,7 @@ impl CommandBus {
         // identically across both `all` (`service_id: None`) and targeted service calls (`R-05`).
         let mut explicit_env_keys = BTreeSet::new();
         let runtime_secrets =
-            resolve_runtime_secrets(&self.secrets, root, &project.project_id, "dev");
+            resolve_runtime_secrets(&self.effective_secrets(), root, &project.project_id, "dev");
         for (k, v) in runtime_secrets {
             explicit_env_keys.insert(k.clone());
             scoped_env.insert(k, v);
@@ -7771,12 +8165,13 @@ impl CommandBus {
 
         // DevLocal: project `.env` wins for required compose vars (also repairs stale vault junk
         // that previously auto-filled connection URLs with random tokens).
+        let secrets = self.effective_secrets();
         if let Ok(dotenv_text) = fs::read_to_string(canonical_root.join(".env")) {
             for (key, value) in parse_dotenv_assignments(&dotenv_text) {
                 if !required.iter().any(|r| r == &key) || value.is_empty() {
                     continue;
                 }
-                if set_secret(&self.secrets, root, &project.project_id, "dev", &key, &value).is_ok()
+                if set_secret(&secrets, root, &project.project_id, "dev", &key, &value).is_ok()
                 {
                     ctx.scoped_env.insert(key.clone(), value);
                     if !auto_keys.contains(&key) {
@@ -7796,7 +8191,7 @@ impl CommandBus {
             } else {
                 random_dev_secret_token(24)
             };
-            if set_secret(&self.secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
+            if set_secret(&secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
                 ctx.scoped_env.insert(var.clone(), secret);
                 auto_keys.push(var.clone());
             }
@@ -7816,7 +8211,7 @@ impl CommandBus {
                 });
                 continue;
             };
-            if set_secret(&self.secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
+            if set_secret(&secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
                 ctx.scoped_env.insert(var.clone(), secret);
                 auto_keys.push(var.clone());
             }
@@ -10770,7 +11165,7 @@ impl CommandBus {
                 RunningServiceRuntime::Compose(ctx, svc) => {
                     let mut ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
                     for (key, value) in resolve_runtime_secrets(
-                        &self.secrets, &ctx.project_root, &service.summary.project_id, "dev",
+                        &self.effective_secrets(), &ctx.project_root, &service.summary.project_id, "dev",
                     ) {
                         ctx.explicit_env_keys.insert(key.clone());
                         ctx.scoped_env.insert(key, value);
@@ -11556,7 +11951,7 @@ impl CommandBus {
     fn require_cloud_session(&self) -> Result<(String, String), CommandError> {
         require_cloud_session_parts(
             &self.cloud_session_path(),
-            &self.secrets,
+            &self.effective_secrets(),
             &self.active_membership_key(),
         )
     }
@@ -13308,7 +13703,7 @@ impl CommandBus {
         let my_addrs = self.active_direct_addrs_if_bound().await;
         let resolved = resolve_project_member_directory(
             &self.profile,
-            &self.secrets,
+            &self.effective_secrets(),
             &self.identity,
             clean_proj_id,
             &my_addrs,
@@ -14205,7 +14600,7 @@ impl CommandBus {
                 let my_addrs = self.active_direct_addrs_if_bound().await;
                 let resolved = resolve_project_member_directory(
                     &self.profile,
-                    &self.secrets,
+                    &self.effective_secrets(),
                     &self.identity,
                     &clean_proj_id,
                     &my_addrs,
@@ -18367,8 +18762,14 @@ fn worktree_port_lease_release_failed_warning(err: &impl std::fmt::Display) -> A
     }
 }
 
-fn pm_err_to_cmd_err(err: PmError) -> CommandError {
+pub(crate) fn pm_err_to_cmd_err(err: PmError) -> CommandError {
     match err {
+        PmError::VaultLocked(msg) => CommandError {
+            code: ErrorCode::VaultLocked,
+            message: msg,
+            hint: "请先通过 vault.unlock 解锁密钥保险箱，或设置 WPMMCC_VAULT_PASSPHRASE。".to_string(),
+            retryable: true,
+        },
         PmError::SecurityBlocked(msg) => CommandError {
             code: ErrorCode::GuardrailPathOutOfSandbox,
             message: msg,
@@ -19437,7 +19838,7 @@ fn permission_level_str(level: PermissionLevel) -> &'static str {
     }
 }
 
-fn error_code_str(code: ErrorCode) -> &'static str {
+pub(crate) fn error_code_str(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::AuthScopeViolation => "AUTH_SCOPE_VIOLATION",
         ErrorCode::AuthHumanApprovalRequired => "AUTH_HUMAN_APPROVAL_REQUIRED",
@@ -19458,6 +19859,7 @@ fn error_code_str(code: ErrorCode) -> &'static str {
         ErrorCode::UntrustedProject => "UNTRUSTED_PROJECT",
         ErrorCode::RecoveryRequired => "RECOVERY_REQUIRED",
         ErrorCode::KeyringUnavailable => "KEYRING_UNAVAILABLE",
+        ErrorCode::VaultLocked => "VAULT_LOCKED",
         ErrorCode::RemoteHostKeyMismatch => "REMOTE_HOST_KEY_MISMATCH",
         ErrorCode::RemoteAuthFailed => "REMOTE_AUTH_FAILED",
         ErrorCode::RemoteDockerMissing => "REMOTE_DOCKER_MISSING",
@@ -19466,7 +19868,7 @@ fn error_code_str(code: ErrorCode) -> &'static str {
     }
 }
 
-fn remote_err_to_cmd_err(err: wpmmcc_remote_deploy::error::RemoteDeployError) -> CommandError {
+pub(crate) fn remote_err_to_cmd_err(err: wpmmcc_remote_deploy::error::RemoteDeployError) -> CommandError {
     CommandError {
         code: err.protocol_error_code(),
         message: err.to_string(),
@@ -19999,6 +20401,20 @@ mod tests {
                 project_dir_override: None,
                 scope: None,
             },
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase: None,
+                new_passphrase: "master-pass-test".into(),
+                idle_lock_secs: Some(900),
+            },
+            CommandRequest::DeployContinuationConfirmApp {
+                workspace_id: "personal".into(),
+                task_id: "ttask_1".into(),
+                app_name: "demo".into(),
+                target_host_id: "local".into(),
+                host_port: 18080,
+                worktree_path: None,
+                compose_yaml: None,
+            },
         ];
 
         let declared_l3: BTreeSet<_> = ALL_COMMAND_DESCRIPTORS
@@ -20365,7 +20781,7 @@ mod tests {
     #[tokio::test]
     async fn phase1b_persistence_templates_secrets_and_daemon_roundtrip() {
         let home = temp_dir("p1b-home");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p1b")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("p1b")));
         let proj = temp_dir("p1b-proj");
         let tpl_pkg = home.join("starter.tplpkg");
         let dest = temp_dir("p1b-dest");
@@ -20843,7 +21259,7 @@ mod tests {
         use tokio::sync::Mutex;
 
         let home = temp_dir("cloud-tpl-home");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("cloud-tpl")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("cloud-tpl")));
         let mut events_rx = bus.subscribe();
 
         // Build a real .tplpkg archive from an initialized project
@@ -21231,7 +21647,7 @@ mod tests {
         };
 
         let home = temp_dir("cloud-p2p-home");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("cloud-p2p")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("cloud-p2p")));
         let mut events_rx = bus.subscribe();
 
         let cloud_signer = Arc::new(DeviceIdentity::generate_ephemeral().unwrap());
@@ -22484,7 +22900,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::write(
                     &mcp_bin,
-                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":11,\"l3_exposed\":false}'\n",
+                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":17,\"l3_exposed\":false}'\n",
                 )
                 .unwrap();
                 fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -22494,7 +22910,7 @@ mod tests {
                 let stub_rs = home.join("mcp_self_check_stub.rs");
                 fs::write(
                     &stub_rs,
-                    "fn main() { println!(\"{{\\\"ok\\\":true,\\\"tool_count\\\":11,\\\"l3_exposed\\\":false}}\"); }\n",
+                    "fn main() { println!(\"{{\\\"ok\\\":true,\\\"tool_count\\\":17,\\\"l3_exposed\\\":false}}\"); }\n",
                 )
                 .unwrap();
                 let st = std::process::Command::new("rustc")
@@ -22581,7 +22997,7 @@ mod tests {
 
         let home = temp_dir("compose-autosecret");
         let profile = ProfileConfig::resolve_with_home(&home, Some("autosecret"));
-        let bus = CommandBus::new(profile.clone());
+        let bus = CommandBus::new_test_unlocked(profile.clone());
 
         // Stage a mock `docker` binary in profile.bin_dir so it wins PATH resolution safely.
         let capture_file = home.join("docker_capture.txt");
@@ -23261,7 +23677,7 @@ profile = "script"
     async fn iss01_l3_ui_tickets_enforce_crypto_hmac_single_use_scope_params_and_expiry() {
         let home = temp_dir("iss01-tickets");
         let profile = ProfileConfig::resolve_with_home(&home, Some("iss01"));
-        let bus = CommandBus::new(profile.clone());
+        let bus = CommandBus::new_test_unlocked(profile.clone());
 
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
@@ -23608,8 +24024,8 @@ profile = "script"
         use tokio::sync::Mutex;
 
         let home = temp_dir("iss030405");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("peer-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("peer-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("peer-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("peer-b")));
 
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
@@ -24177,7 +24593,7 @@ profile = "script"
     async fn r01_s09_cli_l3_queues_pending_request_and_requires_human_ui_approval() {
         let home = temp_dir("r01-s09-queue");
         let profile = ProfileConfig::resolve_with_home(&home, Some("r01-s09"));
-        let bus = CommandBus::new(profile);
+        let bus = CommandBus::new_test_unlocked(profile);
 
         let proj = home.join("proj");
         assert!(
@@ -24319,8 +24735,8 @@ profile = "script"
         use tokio::sync::Mutex;
 
         let home = temp_dir("r02-s05");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r02-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r02-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r02-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r02-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [
@@ -24567,8 +24983,8 @@ profile = "script"
         use tokio::net::TcpListener;
 
         let home = temp_dir("r09-pubkey");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r09-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r09-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [(&bus_a, &proj_a, "Active A"), (&bus_b, &proj_b, "Active B")] {
@@ -24736,7 +25152,7 @@ profile = "script"
 
         let home = temp_dir("r05-resume");
         let profile = ProfileConfig::resolve_with_home(&home, Some("r05-resume"));
-        let bus = CommandBus::new(profile.clone());
+        let bus = CommandBus::new_test_unlocked(profile.clone());
         let proj = home.join("proj");
         assert!(
             bus.dispatch(
@@ -25125,7 +25541,7 @@ profile = "script"
     #[tokio::test]
     async fn p0_07_13_audit_log_board_acceptance_state_machine_and_issue_claim_locking() {
         let home = temp_dir("p013-gov");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p013")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("p013")));
         let proj = home.join("proj");
 
         let init = bus
@@ -25707,8 +26123,8 @@ profile = "script"
         use tokio::net::TcpListener;
 
         let home = temp_dir("r09-fail-closed");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09fc-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09fc-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r09fc-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("r09fc-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [(&bus_a, &proj_a, "FC A"), (&bus_b, &proj_b, "FC B")] {
@@ -26805,8 +27221,8 @@ profile = "script"
 
         // End-to-end check: expired cache file MUST return EnvUnavailable on offline P2pNetPull
         let home = temp_dir("p2p-cache-ttl");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("ttl-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("ttl-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("ttl-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("ttl-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [(&bus_a, &proj_a, "TTL A"), (&bus_b, &proj_b, "TTL B")] {
@@ -27683,7 +28099,7 @@ profile = "script"
         ));
 
         let home = temp_dir("s1-p2p-epoch");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("s1-epoch")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("s1-epoch")));
         let sender_pk = bus.identity.public_key_b64.clone();
 
         // Seed previous local member cache at key_epoch = 1
@@ -28085,7 +28501,7 @@ profile = "script"
         // 2. Replace with healthy --self-check binary (different mtime) -> cache invalidates & reports connected_healthy!
         fs::write(
             &mcp_bin,
-            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":11,\"l3_exposed\":false}'\n",
+            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":17,\"l3_exposed\":false}'\n",
         )
         .unwrap();
         fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -28161,7 +28577,7 @@ profile = "script"
     #[tokio::test]
     async fn sa01_sa02_worktree_compose_project_isolation_and_run_target_context() {
         let home = temp_dir("sa01-wt-iso");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("sa01")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("sa01")));
         let proj = home.join("proj");
         assert!(
             bus.dispatch(
@@ -29065,7 +29481,7 @@ profile = "script"
         let script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"good\" ]; then\n\
-               echo '{{\"ok\":true,\"tool_count\":11}}'\n\
+               echo '{{\"ok\":true,\"tool_count\":17}}'\n\
                exit 0\n\
              fi\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -29073,7 +29489,7 @@ profile = "script"
                echo '{{\"ok\":false,\"tool_count\":0}}'\n\
                exit 0\n\
              fi\n\
-             echo '{{\"ok\":true,\"tool_count\":11}}'\n",
+             echo '{{\"ok\":true,\"tool_count\":17}}'\n",
             counter_file.display(),
             counter_file.display()
         );
@@ -29335,13 +29751,15 @@ profile = "script"
             }
         }
         let (py_bin, ver_str) = found?;
-        let has_uv_or_mise = ["uv", "mise"].iter().any(|tool| {
-            std::process::Command::new(tool)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        });
-        if has_uv_or_mise || ver_str.contains("Python 3.12") {
+        let has_uv_py312 = std::process::Command::new("uv")
+            .args(["python", "find", "3.12"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let has_mise = std::process::Command::new("mise")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_uv_py312 || has_mise || ver_str.contains("Python 3.12") {
             return Some(py_bin);
         }
 
@@ -29351,7 +29769,7 @@ profile = "script"
             use std::os::unix::fs::PermissionsExt;
             let uv_stub = bin_dir.join("uv");
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  shift\n  while [ \"$1\" = \"--python\" ] || [ \"$1\" = \"-p\" ]; do\n    shift 2\n  done\n  if [ \"$1\" = \"python\" ] || [ \"$1\" = \"python3\" ]; then\n    shift\n  fi\n  exec {py_bin} \"$@\"\nfi\nexec \"$@\"\n"
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"uv 0.5.0-test-stub\"\n  exit 0\nfi\nif [ \"$1\" = \"run\" ]; then\n  shift\n  while [ \"$1\" = \"--python\" ] || [ \"$1\" = \"-p\" ]; do\n    shift 2\n  done\n  if [ \"$1\" = \"python\" ] || [ \"$1\" = \"python3\" ]; then\n    shift\n  fi\n  exec {py_bin} \"$@\"\nfi\nexec \"$@\"\n"
             );
             let _ = fs::write(&uv_stub, script);
             let _ = fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755));
@@ -29414,8 +29832,8 @@ profile = "script"
 
         // End-to-end offline P2pNetPull with future updated_at MUST fail closed with EnvUnavailable.
         let home = temp_dir("m02-future-e2e");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m02-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m02-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("m02-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("m02-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [(&bus_a, &proj_a, "M02 A"), (&bus_b, &proj_b, "M02 B")] {
@@ -29623,10 +30041,10 @@ profile = "script"
         use tokio::net::TcpListener;
 
         let home = temp_dir("m03-bus-e2e");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m03-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m03-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("m03-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("m03-b")));
         let bus_outsider =
-            CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m03-outsider")));
+            CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("m03-outsider")));
 
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
@@ -30599,7 +31017,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         let home = temp_dir("r05-bus-port");
         let proj = home.join("proj");
         let profile = ProfileConfig::resolve_with_home(&home, Some("r05bus"));
-        let bus = CommandBus::new(profile);
+        let bus = CommandBus::new_test_unlocked(profile);
 
         let init = bus
             .dispatch(
@@ -31533,7 +31951,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
 
         let home = temp_dir("wave2-cloud-auth");
         let profile = ProfileConfig::resolve_with_home(&home, Some("w2cloud"));
-        let bus = CommandBus::new(profile);
+        let bus = CommandBus::new_test_unlocked(profile);
 
         // 2. A8: Official template registry enforces compiled-in root pubkey (never silent TOFU)
         assert_eq!(
@@ -31792,8 +32210,8 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         let home = temp_dir("wave2-p2p-suite");
         let peer_a = home.join("peer-a");
         let peer_b = home.join("peer-b");
-        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("w2p2p-a")));
-        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("w2p2p-b")));
+        let bus_a = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("w2p2p-a")));
+        let bus_b = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("w2p2p-b")));
 
         for (bus, dir, name) in [(&bus_a, &peer_a, "P2PA"), (&bus_b, &peer_b, "P2PB")] {
             assert!(
@@ -32500,7 +32918,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         ));
         let proj = home.join("proj-w8");
         fs::create_dir_all(&proj).unwrap();
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("test")));
 
         // 1. W6 HwSetupCheck returns all 5 lights & includes runtimes disk free MB
         let setup_env = bus
@@ -32627,7 +33045,7 @@ compose_service = "db"
         let author = home.join("author");
         let dest = home.join("consumer");
         let pkg_path = home.join("agent-starter.tplpkg");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("cloudpub")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("cloudpub")));
 
         // 1. Initialize author repo with a parameterized AGENTS.md and pack with L1/L2 + custom wizard_fields
         assert!(
@@ -33208,7 +33626,7 @@ compose_service = "db"
     #[tokio::test]
     async fn remote_deploy_agent_broker_plan_proposal_and_staging_lease_gates() {
         let home = temp_dir("remote-broker-e2e");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("test")));
         let proj = temp_dir("remote-broker-proj");
 
         let init = bus
@@ -34248,7 +34666,7 @@ compose_service = "db"
         });
 
         let home = temp_dir("org-seat-bus");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("org")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("org")));
         seed_offline_cloud_session_for_test(&bus, &api_url, "owner@org.test", "wpt_org_test");
 
         let list = bus

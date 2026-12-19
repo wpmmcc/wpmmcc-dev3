@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Container, Network, RefreshCw, Server, SlidersHorizontal } from "lucide-react";
+import { AlertTriangle, ArrowRight, Container, Network, RefreshCw, Server, SlidersHorizontal } from "lucide-react";
 import type { HardwareReport_Serialize, ProjectProfile } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
+import DeployContinuationModal, {
+  type DeployContinuationTicket,
+} from "../components/DeployContinuationModal";
 import EnvContrastPanel from "../components/EnvContrastPanel";
 import ManagedEnvPanel from "../components/ManagedEnvPanel";
 import TestingTab from "../components/TestingTab";
@@ -90,6 +93,8 @@ export default function EnvironmentView({
   const [smartBusy, setSmartBusy] = useState(false);
   const [smartFeedback, setSmartFeedback] = useState<string | null>(null);
   const [smartOverwriteModal, setSmartOverwriteModal] = useState(false);
+  const [matchingContinuation, setMatchingContinuation] = useState<DeployContinuationTicket | null>(null);
+  const [localContinuationOpen, setLocalContinuationOpen] = useState(false);
 
   const projectRunning = useMemo(() => {
     if (!activeProject) return [];
@@ -137,6 +142,48 @@ export default function EnvironmentView({
     });
     return () => { cancelled = true; };
   }, [projectDir, projectId, activeProject?.exists_on_disk, refreshToken]);
+
+  useEffect(() => {
+    if (!projectDir.trim() && !origin) {
+      setMatchingContinuation(null);
+      return;
+    }
+    let cancelled = false;
+    void dispatch(null, {
+      command: "ade_task_list",
+      params: { filter_project_id: activeProject?.project_id ?? null },
+    })
+      .then((res) => {
+        if (cancelled || !res.ok || !res.data || typeof res.data !== "object") return;
+        const assignments =
+          (res.data as {
+            assignments?: Array<{
+              status?: string;
+              item_kind?: string;
+              project_dir?: string;
+              continuation_ticket?: DeployContinuationTicket | null;
+            }>;
+          }).assignments ?? [];
+        const normDir = projectDir.trim().replace(/[\\/]+$/, "");
+        const hit = assignments.find((a) => {
+          if (a.status === "resolved" || !a.continuation_ticket) return false;
+          const tk = a.continuation_ticket;
+          const dirMatch =
+            Boolean(normDir) &&
+            ((tk.worktree_path && tk.worktree_path.replace(/[\\/]+$/, "") === normDir) ||
+              (a.project_dir && a.project_dir.replace(/[\\/]+$/, "") === normDir));
+          const repoMatch = Boolean(origin) && tk.repo_url === origin;
+          return dirMatch || repoMatch;
+        });
+        setMatchingContinuation(hit?.continuation_ticket ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setMatchingContinuation(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDir, origin, activeProject?.project_id, refreshToken]);
 
   useEffect(() => {
     if (activeProject?.profile) {
@@ -521,6 +568,39 @@ export default function EnvironmentView({
         projectId={activeProject?.project_id}
       />
 
+      {matchingContinuation && (
+        <Panel data-testid="env-deploy-continuation-banner">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{t("deployContModalTitle")}</div>
+                <div className="font-mono text-[11px] text-amber-900">
+                  {`${matchingContinuation.task_id} · ${t("deployContStuckStep")}: ${matchingContinuation.stuck_step}`}
+                </div>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              data-testid="env-open-deploy-continuation-btn"
+              onClick={() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(
+                    new CustomEvent("wpmmcc:deploy-continuation-open", {
+                      detail: matchingContinuation,
+                    })
+                  );
+                } else {
+                  setLocalContinuationOpen(true);
+                }
+              }}
+            >
+              <span>{t("deployContModalTitle")}</span>
+            </Button>
+          </div>
+        </Panel>
+      )}
+
       <TestingTab
         sections={["env"]}
         projectDir={projectDir}
@@ -545,6 +625,18 @@ export default function EnvironmentView({
         busy={smartBusy}
         onCancel={() => setSmartOverwriteModal(false)}
         onConfirm={() => void applySmartConfigure(true)}
+      />
+
+      <DeployContinuationModal
+        open={localContinuationOpen && matchingContinuation !== null}
+        ticket={matchingContinuation}
+        workspaceId="personal"
+        onClose={() => setLocalContinuationOpen(false)}
+        onAppCreated={() => {
+          setLocalContinuationOpen(false);
+          void load();
+          onProjectsChanged?.();
+        }}
       />
     </div>
   );

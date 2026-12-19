@@ -428,6 +428,7 @@ mod tests {
             envelope: env(FadeAssetType::Application, "fapp_obs", None),
             app_id: "fapp_obs".into(),
             name: "Test n8n".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
@@ -436,6 +437,10 @@ mod tests {
             license_spdx: "Apache-2.0".into(),
             license_allows_modification: true,
             active_release_id: Some("frel_obs".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
         };
         let release = FadeRelease {
             envelope: env(FadeAssetType::Release, "frel_obs", None),

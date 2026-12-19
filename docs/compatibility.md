@@ -13,7 +13,7 @@
 | 协议层 | 权威常量（`crates/protocol/src/lib.rs`） | 当前版本 | 兼容窗口与协商规则 |
 |---|---|---|---|
 | **CommandBus / Owner 协议** | `PROTOCOL_VERSION` / `MIN_SUPPORTED_PROTOCOL_VERSION` | `"2.0"` | 接受 `1.0..=2.x`；拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` |
-| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.1"` | 固定暴露 **11 个 L0–L2 工具**（10 个领域工具 + 正交 `manage_operation`）、**0 个 L3**、stdio-first |
+| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.2"` | 移除 11 个工具数量上限（Phase 2A 暴露 **17 个 L0–L2 工具**）、**严格保持 0 个 L3**、stdio-first |
 
 ### 2. SQLite 数据库版本（`PRAGMA user_version`）
 
@@ -23,6 +23,7 @@
 |---|---|---|---|
 | **`index.sqlite`** | **v6** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**）；**v5→v6** H02 增加 `trusted_root_path` / `trusted_at`，执行信任绑定规范化根路径 |
 | **`control.sqlite`** | **v5** | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离），以及 **v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交，彻底废弃旧版 4096 条侧车 JSON） |
+| **`org-server.sqlite`** | **v2** *(2A)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验） |
 
 > 云端 `apps/cloud-api` 维护 SQLite 与 PostgreSQL 16 双后端迁移（`apps/cloud-api/migrations/0001_*.sql` 起顺序编号），任何表结构变更须双后端同步推进并保持 `PRAGMA`-free 的纯标准 PostgreSQL SQL。
 
@@ -35,7 +36,7 @@
 | **`<project>/workspace.toml`** | `"1.0"` | `crates/env-providers` | 严格白名单解析；拒绝未知顶级键、非法 `provider` 及不支持的 `schema_version` |
 | **`<profile>/host-admission.json`** | `"1.0"` | `crates/core-bus` | 可选宿主启动门槛；已存在但损坏、版本不符或为符号链接时拒绝重型启动，不覆盖文件 |
 | **`<project>/.wpmmcc-dev/env-schema.json`** | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 仅存密钥**键名与修订元信息**（永不存明文值）；原子写入 |
-| **`<profile>/secrets-vault.json`** *(及历史 `secrets-fallback.json`)* | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 受 Profile 级 `fs2` 串行锁与 `0600` 权限保护；兼容读取旧版扁平键值映射并在写入时无损升级为版本化信封；**文件损坏时严格 Fail-Closed，绝不视为空表 `{}` 静默覆写（`K16`）** |
+| **`<profile>/secrets-vault.json`** *(及历史 `secrets-fallback.json`)* | **`2`** *(v2 加密信封)* | `crates/pm-engine/src/secrets.rs` | 受 Profile 级 `fs2` 串行锁与 `0o600` 权限保护；`v2` 采用 PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 主密码加密信封，未解锁返回 `ErrorCode::VaultLocked`；只读兼容读取旧版 `v1` 扁平键值映射（`// compat: since 2026-12-19, remove from v1.0-ga`）；**文件损坏或未知未来版本严格 Fail-Closed，绝不静默覆写（`K16`）** |
 | **`<profile>/trusted-template-registries.json`** | `"1.0"` | `crates/core-bus/src/lib.rs` | 模板注册表 Ed25519 公钥固定存储；非普通文件/符号链接/空文件/JSON 损坏/空条目均立即返回 **`ErrorCode::CorruptTrustStore`** 并阻断安装，绝不回退静默 TOFU；仅允许人类 L3 执行 `wpmmcc-dev template trust-reset` 先备份 `.corrupt-*` 再重置 |
 | **`<project>/.wpmmcc-dev/board-sync-state.json`** | `"1.0"` | `crates/pm-engine/src/issue_sync.rs` | 存储 `external_to_local`、`local_to_external` 及上次同步三向基线快照（`K13` 冲突检测）；兼容读取旧版纯映射文件并按需升级；JSON 损坏时 Fail-Closed 报错，防止误清空映射导致远端重复创建 Issue |
 | **`<project>/.wpmmcc-dev/export-history.json`** | `"1.0"` | `crates/delivery/src/lib.rs` | 离线交付审计历史；遇到损坏文件先备份至 `.corrupt-<ts>.bak` 再恢复写入，严禁静默丢失历史 |

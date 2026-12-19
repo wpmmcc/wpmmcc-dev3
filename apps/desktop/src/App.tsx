@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, Lock, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
 import {
@@ -36,6 +36,13 @@ import {
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
+import VaultUnlockModal, {
+  type VaultModalMode,
+  type VaultStatusDto,
+} from "./components/VaultUnlockModal";
+import DeployContinuationModal, {
+  type DeployContinuationTicket,
+} from "./components/DeployContinuationModal";
 import {
   type GlobalViewId,
   type PaletteItem,
@@ -144,6 +151,9 @@ const PURE_READ_COMMAND_IDS = new Set([
   "fade.app.list",
   "fade.template.catalog",
   "fade.task.list",
+  "vault.status",
+  "fade.task.project_kanban_summary",
+  "data_connection.list",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -195,10 +205,19 @@ export function handleBusEvent(
     bumpRefreshToken: () => void;
     refreshProfileInfo?: () => void;
     loadRunningServices?: () => void;
+    onDeployContinuationSuggested?: (ticket: DeployContinuationTicket) => void;
   }
 ): void {
   const detailText = formatBusEventDetail(evt.detail);
   actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+  if (
+    evt.event === "deploy.continuation_suggested" &&
+    evt.detail &&
+    typeof evt.detail === "object" &&
+    "task_id" in evt.detail
+  ) {
+    actions.onDeployContinuationSuggested?.(evt.detail as DeployContinuationTicket);
+  }
   if (
     evt.event === "hw.storage_migrated" ||
     evt.event === "hw.docker.assisted" ||
@@ -337,6 +356,19 @@ export default function App() {
   const [connectOrgBusy, setConnectOrgBusy] = useState(false);
   const [connectOrgError, setConnectOrgError] = useState<string | null>(null);
   const [appsPrefillTemplateId, setAppsPrefillTemplateId] = useState<string | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
+  const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
+  const [vaultModalErrorCode, setVaultModalErrorCode] = useState<string | null>(null);
+  const vaultDismissedRef = useRef(false);
+  const [continuationTicket, setContinuationTicket] =
+    useState<DeployContinuationTicket | null>(null);
+  const [continuationModalOpen, setContinuationModalOpen] = useState(false);
+  const [autoHandedOffAgent, setAutoHandedOffAgent] = useState<string | null>(null);
+  const autoHandoffConfigRef = useRef<{ enabled: boolean; agentId: string | null }>({
+    enabled: false,
+    agentId: null,
+  });
 
   void reindexing;
   void loading;
@@ -479,12 +511,53 @@ export default function App() {
     setLocation({ kind: "global", view: "settings" });
   };
 
+  const loadVaultAndHandoffSettings = async () => {
+    try {
+      const [vRes, iRes] = await Promise.all([
+        dispatch(null, { command: "vault_status" }).catch(() => null),
+        dispatch(null, { command: "integrations_get" }).catch(() => null),
+      ]);
+      if (vRes?.ok && vRes.data && typeof vRes.data === "object") {
+        const st = vRes.data as VaultStatusDto;
+        setVaultStatus(st);
+        if (st.backend === "profile_file_vault" && !st.unlocked && !vaultDismissedRef.current) {
+          setVaultModalErrorCode("VAULT_LOCKED");
+          setVaultModalMode(st.master_password_configured ? "unlock" : "set_password");
+          setVaultModalOpen(true);
+        }
+      } else if (
+        vRes &&
+        !vRes.ok &&
+        (vRes.error?.code === "KEYRING_UNAVAILABLE" || vRes.error?.code === "VAULT_LOCKED")
+      ) {
+        setVaultModalErrorCode(vRes.error.code);
+        setVaultModalMode(vRes.error.code === "KEYRING_UNAVAILABLE" ? "set_password" : "unlock");
+        if (!vaultDismissedRef.current) {
+          setVaultModalOpen(true);
+        }
+      }
+      if (iRes?.ok && iRes.data && typeof iRes.data === "object") {
+        const d = iRes.data as {
+          auto_handoff_deploy_failure?: boolean;
+          default_handoff_agent_id?: string | null;
+        };
+        autoHandoffConfigRef.current = {
+          enabled: Boolean(d.auto_handoff_deploy_failure),
+          agentId: d.default_handoff_agent_id ?? null,
+        };
+      }
+    } catch {
+      // ignore transient errors
+    }
+  };
+
   const refreshProfileInfo = async () => {
     try {
       const [fresh, freshHw] = await Promise.allSettled([
         getProfileInfo(),
         runHardwareDoctor(),
         loadSetupCheck(false),
+        loadVaultAndHandoffSettings(),
       ]);
       if (fresh.status === "fulfilled") {
         setProfileInfo(fresh.value);
@@ -676,6 +749,7 @@ export default function App() {
         getOwnerHandshake(),
         loadSetupCheck(false),
         loadFadeWorkspaceState(),
+        loadVaultAndHandoffSettings(),
       ]);
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
@@ -721,10 +795,55 @@ export default function App() {
         loadRunningServices: () => {
           void loadRunningServices();
         },
+        onDeployContinuationSuggested: (ticket) => {
+          setContinuationTicket(ticket);
+          const cfg = autoHandoffConfigRef.current;
+          if (cfg.enabled && cfg.agentId) {
+            setAutoHandedOffAgent(cfg.agentId);
+            setDiagMessage(`${t("deployContModalTitle")}: ${ticket.task_id} -> ${cfg.agentId}`);
+          } else {
+            setAutoHandedOffAgent(null);
+          }
+          setContinuationModalOpen(true);
+        },
       });
     }).then((fn) => {
       unlistenBus = fn;
     });
+
+    const onVaultActionRequired = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ code?: string }>).detail;
+      const code = detail?.code ?? "VAULT_LOCKED";
+      vaultDismissedRef.current = false;
+      setVaultModalErrorCode(code);
+      setVaultModalMode(code === "KEYRING_UNAVAILABLE" ? "set_password" : "unlock");
+      setVaultModalOpen(true);
+    };
+    const onDeployContinuationOpen = (ev: Event) => {
+      const ticket = (ev as CustomEvent<DeployContinuationTicket>).detail;
+      if (ticket && ticket.task_id) {
+        setContinuationTicket(ticket);
+        setAutoHandedOffAgent(null);
+        setContinuationModalOpen(true);
+      }
+    };
+    const onIntegrationsUpdated = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          auto_handoff_deploy_failure?: boolean;
+          default_handoff_agent_id?: string | null;
+        }>
+      ).detail;
+      if (detail) {
+        autoHandoffConfigRef.current = {
+          enabled: Boolean(detail.auto_handoff_deploy_failure),
+          agentId: detail.default_handoff_agent_id ?? null,
+        };
+      }
+    };
+    window.addEventListener("wpmmcc:vault-action-required", onVaultActionRequired);
+    window.addEventListener("wpmmcc:deploy-continuation-open", onDeployContinuationOpen);
+    window.addEventListener("wpmmcc:integrations-updated", onIntegrationsUpdated);
 
     // K30 / B5: NEVER auto-login silently! Always open ConfirmL3Modal showing target api_url.
     void subscribeCloudAuthCallback((payload) => {
@@ -804,6 +923,9 @@ export default function App() {
       window.clearTimeout(bgSyncTimer);
       window.clearInterval(policyTimer);
       window.removeEventListener("online", refreshOnReconnect);
+      window.removeEventListener("wpmmcc:vault-action-required", onVaultActionRequired);
+      window.removeEventListener("wpmmcc:deploy-continuation-open", onDeployContinuationOpen);
+      window.removeEventListener("wpmmcc:integrations-updated", onIntegrationsUpdated);
       workspaceRequest.current += 1;
       projectRequest.current += 1;
       if (unlistenBus) unlistenBus();
@@ -1228,6 +1350,38 @@ export default function App() {
           </div>
         )}
 
+        {vaultStatus && !vaultStatus.unlocked && (
+          <div
+            data-testid="vault-locked-banner"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-6 py-2 text-xs text-amber-950"
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <Lock className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                {t("vaultStatusLabel")}: {t("vaultStatusLocked")}
+                {vaultModalErrorCode === "KEYRING_UNAVAILABLE"
+                  ? ` — ${t("vaultKeyringUnavailableHint")}`
+                  : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="vault-banner-unlock-btn"
+              onClick={() => {
+                setVaultModalMode(
+                  vaultStatus.master_password_configured ? "unlock" : "set_password"
+                );
+                setVaultModalOpen(true);
+              }}
+              className="rounded-lg bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-slate-800"
+            >
+              {vaultStatus.master_password_configured
+                ? t("vaultUnlockBtn")
+                : t("vaultSetPasswordBtn")}
+            </button>
+          </div>
+        )}
+
         {/* A5: Owner Supervisor Banner (error / recovering / safe_mode / ownerError) */}
         {(ownerError ||
           (ownerStatus &&
@@ -1405,6 +1559,11 @@ export default function App() {
                 projects={workspaceProjects}
                 installTaskPrefill={installTask}
                 onOpenBoard={(dir) => openProjectDir(dir, "board")}
+                onOpenContinuation={(ticket) => {
+                  setContinuationTicket(ticket);
+                  setAutoHandedOffAgent(null);
+                  setContinuationModalOpen(true);
+                }}
               />
             )}
 
@@ -1519,6 +1678,8 @@ export default function App() {
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onProjectsChanged={() => void loadProjects()}
                 renderDiagSummary={(rep) => <DiagnosticsExportSummary report={rep} />}
+                vaultStatus={vaultStatus}
+                onVaultStatusChanged={(st) => setVaultStatus(st)}
               />
             )}
 
@@ -1890,6 +2051,36 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <VaultUnlockModal
+        open={vaultModalOpen}
+        initialMode={vaultModalMode}
+        vaultStatus={vaultStatus}
+        errorCode={vaultModalErrorCode}
+        onClose={() => {
+          vaultDismissedRef.current = true;
+          setVaultModalOpen(false);
+        }}
+        onSuccess={(nextStatus) => {
+          vaultDismissedRef.current = false;
+          setVaultStatus(nextStatus);
+          setVaultModalErrorCode(null);
+          setRefreshToken((n) => n + 1);
+        }}
+      />
+
+      <DeployContinuationModal
+        open={continuationModalOpen}
+        ticket={continuationTicket}
+        workspaceId={activeFadeWorkspace.workspace_id}
+        autoHandedOffAgent={autoHandedOffAgent}
+        onClose={() => setContinuationModalOpen(false)}
+        onAppCreated={() => {
+          setContinuationModalOpen(false);
+          setRefreshToken((n) => n + 1);
+          void loadFadeWorkspaceState();
+        }}
+      />
     </>
   );
 }

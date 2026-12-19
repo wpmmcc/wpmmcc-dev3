@@ -109,6 +109,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::TemplateApproveInternal,
                 FadeAction::TemplateSubmitPublic,
+                FadeAction::BastionUse,
             ],
             Self::Admin => vec![
                 FadeAction::ProjectReadMeta,
@@ -136,12 +137,14 @@ impl FadeOrgRole {
                 FadeAction::RemoteDeployStaging,
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
+                FadeAction::BastionUse,
             ],
             Self::Tester => vec![
                 FadeAction::ProjectReadMeta,
                 FadeAction::ProjectTestPreview,
                 FadeAction::TemplateUsePublic,
                 FadeAction::TemplateUseOrgPrivate,
+                FadeAction::BastionUse,
             ],
             Self::Viewer => vec![FadeAction::ProjectReadMeta],
         }
@@ -176,6 +179,7 @@ pub enum FadeAction {
     LicenseRenew,
     RevokeMemberOrDevice,
     AuditRead,
+    BastionUse,
 }
 
 impl FadeAction {
@@ -189,7 +193,7 @@ impl FadeAction {
             | Self::LicenseRenew
             | Self::RevokeMemberOrDevice
             | Self::BackupCreate => true,
-            Self::BackupRestore | Self::AppOperate => is_emergency_recovery,
+            Self::BackupRestore | Self::AppOperate | Self::BastionUse => is_emergency_recovery,
             Self::ProjectCreate
             | Self::ProjectSourceRead
             | Self::ProjectDevWrite
@@ -240,7 +244,8 @@ impl FadeAction {
             | Self::PolicyConfigure
             | Self::LicenseRenew
             | Self::RevokeMemberOrDevice
-            | Self::AuditRead => false,
+            | Self::AuditRead
+            | Self::BastionUse => false,
         }
     }
 
@@ -896,6 +901,7 @@ pub fn evaluate_fade_authorization(input: &FadeAuthorizationCheckInput) -> Resul
                             | FadeAction::RemoteDeployStaging
                             | FadeAction::RemoteDeployProd
                             | FadeAction::LocalRuntimeExec
+                            | FadeAction::BastionUse
                     )
                     && !member.granted_host_ids.contains(hid)
                 {
@@ -1011,13 +1017,86 @@ impl FadeHandoffManifest {
     }
 }
 
-/// First-class Application, Release, and Deployment models (`F04-01`..`F04-05`).
+/// Unified 4-Type Application taxonomy (Phase 2A Decision #19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeAppType {
+    ContainerService,
+    Shortcut,
+    DataConnection,
+    ProjectOutput,
+}
+
+fn default_container_service() -> FadeAppType {
+    FadeAppType::ContainerService
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Shortcut application launch specification (`FadeAppType::Shortcut`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AppShortcutSpec {
+    /// `"local_binary"` | `"external_url"` | `"system_app"`
+    pub target_kind: String,
+    pub target: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub open_in_browser: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// Data connection / MCP connector specification (`FadeAppType::DataConnection`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AppDataConnectionSpec {
+    pub platform_id: String,
+    /// `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"`
+    pub transport_kind: String,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    /// `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"`
+    pub auth_mode: String,
+    /// `"read_only"` | `"read_write"`
+    pub granted_scopes: String,
+    /// `"personal"` | `"org_gateway"`
+    pub source_scope: String,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub org_connection_id: Option<String>,
+}
+
+/// Uniform workflow node projection across all 4 application types (Phase 2A/2C).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowNodeDescriptor {
+    pub app_id: String,
+    pub app_type: FadeAppType,
+    #[serde(default)]
+    pub input_schema: serde_json::Value,
+    #[serde(default)]
+    pub output_schema: serde_json::Value,
+    /// `"http_endpoint"` | `"mcp_tool_call"` | `"local_exec"` | `"container_exec"`
+    pub invocation_kind: String,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+}
+
+/// First-class Application, Release, and Deployment models (`F04-01`..`F04-05`, Phase 2A Decision #19).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct FadeApplication {
     pub envelope: FadeAssetEnvelope,
     pub app_id: String,
     pub name: String,
-    /// `"direct_template"` | `"project_release"`
+    #[serde(default = "default_container_service")]
+    pub app_type: FadeAppType,
+    /// `"direct_template"` | `"project_release"` | `"shortcut"` | `"data_connection"`
     pub origin_kind: String,
     #[serde(default)]
     pub source_template_id: Option<String>,
@@ -1030,6 +1109,14 @@ pub struct FadeApplication {
     pub license_allows_modification: bool,
     #[serde(default)]
     pub active_release_id: Option<String>,
+    #[serde(default)]
+    pub shortcut_spec: Option<AppShortcutSpec>,
+    #[serde(default)]
+    pub data_connection_spec: Option<AppDataConnectionSpec>,
+    #[serde(default = "default_true")]
+    pub workflow_node_capable: bool,
+    #[serde(default)]
+    pub workflow_node_descriptor: Option<WorkflowNodeDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -1252,6 +1339,9 @@ pub struct FadeQueuedTask {
     pub pinned_policy_version: u64,
     /// `"dev_agent_probe"` | `"dev"` | `"install"` | `"deploy"` | `"backup"` | `"restore"` | `"revocation_cleanup"`
     pub task_kind: String,
+    /// `"deploy_continuation"` | `"container_ops"` | `"app_ops"` | `"workflow_trigger"` | `"backup_anomaly"` | `"revocation_cleanup"` | `"agent_probe"`
+    #[serde(default)]
+    pub task_category: Option<String>,
     /// `"formal"` | `"mock_test"` (`F06-03` — formal never silently falls back to mock!)
     pub execution_mode: String,
     pub title: String,
@@ -1518,6 +1608,7 @@ mod tests {
             envelope: env,
             app_id: "app_wp".into(),
             name: "WordPress".into(),
+            app_type: FadeAppType::ContainerService,
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_wp".into()),
             source_project_id: None,
@@ -1526,6 +1617,10 @@ mod tests {
             license_spdx: "GPL-2.0-or-later".into(),
             license_allows_modification: true,
             active_release_id: Some("rel_1".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
         };
         // Missing source code -> rejected!
         assert!(
@@ -1604,5 +1699,99 @@ mod tests {
             tpl.effective_maturity_for("2.0.0", "linux-x64"),
             TemplateMaturityTier::T2
         );
+    }
+
+    #[test]
+    fn phase2a_four_app_types_bastion_action_and_queued_task_category_compat() {
+        // Legacy FadeApplication JSON without app_type / workflow_node_capable defaults cleanly
+        let legacy_app_json = r#"{
+            "envelope": {
+                "workspace_id": "personal",
+                "workspace_type": "personal",
+                "organization_id": null,
+                "asset_type": "application",
+                "asset_id": "app_legacy",
+                "display_name": "Legacy",
+                "owner_id": "local",
+                "created_by": "local",
+                "policy_version": 1,
+                "host_id": "local",
+                "remote_only": false,
+                "export_allowed": true,
+                "created_at": "2026-12-17T00:00:00Z",
+                "updated_at": "2026-12-17T00:00:00Z"
+            },
+            "app_id": "app_legacy",
+            "name": "Legacy",
+            "origin_kind": "direct_template",
+            "has_source_code": false,
+            "license_spdx": "MIT",
+            "license_allows_modification": true
+        }"#;
+        let parsed: FadeApplication = serde_json::from_str(legacy_app_json).unwrap();
+        assert_eq!(parsed.app_type, FadeAppType::ContainerService);
+        assert!(parsed.workflow_node_capable);
+        assert!(parsed.shortcut_spec.is_none());
+        assert!(parsed.data_connection_spec.is_none());
+        assert!(parsed.workflow_node_descriptor.is_none());
+
+        // DataConnection + WorkflowNodeDescriptor round-trip
+        let dc_app = FadeApplication {
+            app_id: "app_gh_mcp".into(),
+            name: "GitHub MCP".into(),
+            app_type: FadeAppType::DataConnection,
+            origin_kind: "data_connection".into(),
+            shortcut_spec: None,
+            data_connection_spec: Some(AppDataConnectionSpec {
+                platform_id: "github".into(),
+                transport_kind: "official_remote_http".into(),
+                credential_ref: Some("vault:github_oauth".into()),
+                auth_mode: "oauth2_pkce".into(),
+                granted_scopes: "read_only".into(),
+                source_scope: "personal".into(),
+                endpoint_url: Some("https://api.githubcopilot.com/mcp/".into()),
+                container_id: None,
+                org_connection_id: None,
+            }),
+            workflow_node_capable: true,
+            workflow_node_descriptor: Some(WorkflowNodeDescriptor {
+                app_id: "app_gh_mcp".into(),
+                app_type: FadeAppType::DataConnection,
+                input_schema: serde_json::json!({"type":"object"}),
+                output_schema: serde_json::json!({"type":"object"}),
+                invocation_kind: "mcp_tool_call".into(),
+                entrypoint: Some("search_repositories".into()),
+            }),
+            ..parsed
+        };
+        let round: FadeApplication =
+            serde_json::from_str(&serde_json::to_string(&dc_app).unwrap()).unwrap();
+        assert_eq!(round, dc_app);
+
+        // BastionUse policy invariants
+        assert!(!FadeAction::BastionUse.allowed_in_personal_workspace());
+        assert!(!FadeAction::BastionUse.allowed_during_license_expiry(false));
+        assert!(FadeAction::BastionUse.allowed_during_license_expiry(true));
+        assert!(FadeOrgRole::Owner.default_template_actions().contains(&FadeAction::BastionUse));
+        assert!(FadeOrgRole::Operator.default_template_actions().contains(&FadeAction::BastionUse));
+        assert!(!FadeOrgRole::Viewer.default_template_actions().contains(&FadeAction::BastionUse));
+
+        // Legacy FadeQueuedTask without task_category deserializes cleanly
+        let legacy_task_json = r#"{
+            "task_id": "tsk_1",
+            "pinned_workspace_id": "personal",
+            "pinned_device_id": "dev_1",
+            "pinned_target_asset_id": "app_1",
+            "pinned_policy_version": 1,
+            "task_kind": "deploy",
+            "execution_mode": "formal",
+            "title": "Deploy",
+            "status": "failed",
+            "progress_pct": 40,
+            "created_at": "2026-12-19T00:00:00Z",
+            "updated_at": "2026-12-19T00:00:00Z"
+        }"#;
+        let qtask: FadeQueuedTask = serde_json::from_str(legacy_task_json).unwrap();
+        assert_eq!(qtask.task_category, None);
     }
 }

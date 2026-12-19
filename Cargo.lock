@@ -8013,6 +8013,8 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rusqlite",
+ "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8021,7 +8023,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wpmmcc-env-providers",
+ "wpmmcc-pm-engine",
  "wpmmcc-protocol",
+ "wpmmcc-recipe-parser",
+ "wpmmcc-remote-deploy",
 ]
 
 [[package]]

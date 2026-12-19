@@ -963,7 +963,7 @@ mod tests {
     async fn route_cutover_snapshots_apply_and_revert_tunnel_routes_atomically() {
         let base = std::env::temp_dir().join(format!("fade-route-cutover-{}", Uuid::new_v4()));
         fs::create_dir_all(&base).unwrap();
-        let bus = CommandBus::new(crate::ProfileConfig::resolve_with_home(&base, Some("route-cutover")));
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(&base, Some("route-cutover")));
         let ws = "personal";
         let store_dir = bus.v2_store_dir_for_ws(ws).unwrap();
         fs::create_dir_all(&store_dir).unwrap();
@@ -1061,16 +1061,35 @@ mod tests {
         assert_eq!(after_rollback[0].local_target_url, "http://127.0.0.1:18080");
         assert_eq!(after_rollback[0].container_id.as_deref(), Some("ctr_src"));
 
-        // Seed integrations-vault.json with a real cf_tunnel_token and verify cutover reads integrations-vault.json and invokes sync_tunnel_route_remote:
+        // Seed integrations-vault.json + SecretBackend with a real cf_tunnel_token and verify cutover reads integrations-vault.json and invokes sync_tunnel_route_remote:
         // 1) When api_base_url points to a closed port, remote sync fails closed and preserves the prior route.
-        let mut vault = crate::v2_hub::PersistedIntegrationsStore {
-            cf_tunnel_token: "tok_test_placeholder".into(),
-            ..Default::default()
+        let mut save_in = wpmmcc_protocol::GlobalIntegrationsSaveInput {
+            oss_provider: None,
+            oss_endpoint: None,
+            oss_bucket: None,
+            oss_region: None,
+            oss_access_key_id: None,
+            oss_secret_key: None,
+            r2_account_id: None,
+            r2_endpoint: None,
+            r2_bucket: None,
+            r2_access_key_id: None,
+            r2_secret_key: None,
+            cf_tunnel_enabled: Some(true),
+            cf_tunnel_account_id: Some("acct_demo".into()),
+            cf_tunnel_zone_domain: None,
+            cf_tunnel_name: Some("tun_demo".into()),
+            cf_tunnel_token: Some("tok_test_placeholder".into()),
+            cf_tunnel_api_base_url: Some("http://127.0.0.1:1".into()),
+            git_platform: None,
+            git_base_url: None,
+            git_username: None,
+            git_token: None,
+            auto_handoff_deploy_failure: None,
+            default_handoff_agent_id: None,
         };
-        vault.view.cf_tunnel.account_id = "acct_demo".into();
-        vault.view.cf_tunnel.tunnel_name = "tun_demo".into();
-        vault.view.cf_tunnel.api_base_url = "http://127.0.0.1:1".into();
-        save_json_atomic(&store_dir.join("integrations-vault.json"), &vault).unwrap();
+        let int_vault_path = store_dir.join("integrations-vault.json");
+        bus.save_integrations_store_pub(&int_vault_path, &save_in).unwrap();
         let sync_err = bus
             .apply_route_cutover_snapshots(ws, &snaps, true, Some("ctr_dst"))
             .await
@@ -1084,8 +1103,8 @@ mod tests {
         assert_eq!(unchanged[0].local_target_url, "http://127.0.0.1:18080");
 
         // 2) When api_base_url is empty with cf_tunnel_token present, sync_tunnel_route_remote returns active_cf_tunnel and updates route.status.
-        vault.view.cf_tunnel.api_base_url.clear();
-        save_json_atomic(&store_dir.join("integrations-vault.json"), &vault).unwrap();
+        save_in.cf_tunnel_api_base_url = Some(String::new());
+        bus.save_integrations_store_pub(&int_vault_path, &save_in).unwrap();
         bus.apply_route_cutover_snapshots(ws, &snaps, true, Some("ctr_dst"))
             .await
             .unwrap();

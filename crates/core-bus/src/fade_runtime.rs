@@ -529,6 +529,7 @@ impl CommandBus {
                 | CommandRequest::FadeRevocationSync { .. }
                 | CommandRequest::FadeLegacyMigrate { .. }
                 | CommandRequest::FadeAppList { .. }
+                | CommandRequest::FadeAppRegisterTyped { .. }
                 | CommandRequest::FadeAppInstallDirect { .. }
                 | CommandRequest::FadeProjectPublishRelease { .. }
                 | CommandRequest::FadeAppDeployManage { .. }
@@ -537,6 +538,8 @@ impl CommandBus {
                 | CommandRequest::FadeOrgTemplateManage { .. }
                 | CommandRequest::FadeTaskQueueList { .. }
                 | CommandRequest::FadeTaskQueueManage { .. }
+                | CommandRequest::FadeTaskProjectKanbanSummary { .. }
+                | CommandRequest::DataConnectionList { .. }
                 | CommandRequest::FadeProjectExportGuard { .. }
         )
     }
@@ -549,7 +552,7 @@ impl CommandBus {
         self.fade_root_dir().join("workspaces_registry.json")
     }
 
-    fn fade_workspace_dir(&self, workspace_id: &str) -> PathBuf {
+    pub(crate) fn fade_workspace_dir(&self, workspace_id: &str) -> PathBuf {
         let safe: String = workspace_id
             .chars()
             .map(|c| {
@@ -864,10 +867,20 @@ impl CommandBus {
             rec.project_id.clone()
         };
 
+        let task_cat = rec
+            .task_category
+            .clone()
+            .unwrap_or_else(|| match rec.item_kind.as_str() {
+                "deploy_continuation" => "deploy_continuation".to_string(),
+                "container_ops" => "container_ops".to_string(),
+                "app_business_ops" | "app_business_monitor" => "app_ops".to_string(),
+                _ => "agent_probe".to_string(),
+            });
         if let Some(existing) = part.tasks.iter_mut().find(|t| t.task_id == tid) {
             existing.status = f_status.into();
             existing.progress_pct = pct;
             existing.task_kind = task_kind;
+            existing.task_category = Some(task_cat);
             existing.result_summary = summary;
             existing.updated_at = now;
         } else {
@@ -882,6 +895,7 @@ impl CommandBus {
                     pinned_target_asset_id: target_asset,
                     pinned_policy_version: ws.policy_version,
                     task_kind,
+                    task_category: Some(task_cat),
                     execution_mode: rec.lifecycle_mode.clone(),
                     title: format!("[ADE/{}] {}", rec.scope_kind, rec.title),
                     status: f_status.into(),
@@ -894,6 +908,61 @@ impl CommandBus {
                 },
             );
         }
+        self.save_workspace_partition(&ws_id, &part)?;
+        Ok(tid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_fade_operational_task(
+        &self,
+        task_category: &str,
+        task_kind: &str,
+        title: &str,
+        target_asset_id: &str,
+        status: &str,
+        progress_pct: u8,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+        result_summary: Option<&str>,
+    ) -> Result<String, CommandError> {
+        let reg = self.load_fade_registry()?;
+        let ws_id = if reg.active_workspace_id.trim().is_empty() {
+            PERSONAL_WORKSPACE_ID.to_string()
+        } else {
+            reg.active_workspace_id.clone()
+        };
+        let ws = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "工作空间未找到", ""))?;
+        let mut part = self.load_workspace_partition(&ws_id)?;
+        let tid = format!("ftsk_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        part.tasks.insert(
+            0,
+            FadeQueuedTask {
+                task_id: tid.clone(),
+                pinned_workspace_id: ws.workspace_id,
+                pinned_organization_id: ws.organization_id,
+                pinned_member_id: ws.active_member_id,
+                pinned_device_id: reg.device_id,
+                pinned_target_asset_id: target_asset_id.to_string(),
+                pinned_policy_version: ws.policy_version,
+                task_kind: task_kind.to_string(),
+                task_category: Some(task_category.to_string()),
+                execution_mode: "formal".to_string(),
+                title: title.to_string(),
+                status: status.to_string(),
+                progress_pct,
+                error_code: error_code.map(str::to_string),
+                error_message: error_message.map(str::to_string),
+                result_summary: result_summary.map(str::to_string),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        );
         self.save_workspace_partition(&ws_id, &part)?;
         Ok(tid)
     }
@@ -1073,7 +1142,7 @@ impl CommandBus {
         Ok(reg)
     }
 
-    fn save_fade_registry(&self, reg: &PersistedFadeRegistry) -> Result<(), CommandError> {
+    pub(crate) fn save_fade_registry(&self, reg: &PersistedFadeRegistry) -> Result<(), CommandError> {
         write_secret_json_0600(&self.fade_registry_path(), reg)
     }
 
@@ -1160,7 +1229,7 @@ impl CommandBus {
         Ok(())
     }
 
-    fn check_workspace_auth(
+    pub(crate) fn check_workspace_auth(
         &self,
         reg: &PersistedFadeRegistry,
         workspace_id: &str,
@@ -1913,6 +1982,14 @@ impl CommandBus {
                         dep.last_health_checked_at = Some(now.clone());
                     }
                 }
+                for app in &mut part.applications {
+                    if app.workflow_node_descriptor.is_none() {
+                        app.workflow_node_descriptor = Some(synthesize_workflow_node_descriptor(
+                            app,
+                            &part.deployments,
+                        ));
+                    }
+                }
                 let targets = self.app_target_choices(&reg, &ws_id, caller);
                 Ok(json!({
                     "workspace_id": ws_id,
@@ -1924,6 +2001,157 @@ impl CommandBus {
                     "projects": part.projects,
                     "backups": part.backups,
                     "retained_app_data": part.retained_app_data,
+                }))
+            }
+
+            CommandRequest::FadeAppRegisterTyped {
+                workspace_id,
+                app_name,
+                app_type,
+                shortcut_spec,
+                data_connection_spec,
+                target_host_id,
+                host_port: _,
+                source_template_id,
+                source_project_id,
+                workflow_node_descriptor,
+            } => {
+                let clean_name = app_name.trim();
+                if clean_name.is_empty() {
+                    return Err(fade_err(ErrorCode::InvalidParams, "应用名称不能为空", ""));
+                }
+                let ws_id = if workspace_id.trim().is_empty() {
+                    reg.active_workspace_id.clone()
+                } else {
+                    workspace_id.trim().to_string()
+                };
+                let needed_action = match app_type {
+                    wpmmcc_protocol::FadeAppType::ContainerService => {
+                        let host = target_host_id.as_deref().map(str::trim).unwrap_or("local");
+                        if host.is_empty() || host == "local" {
+                            FadeAction::LocalRuntimeExec
+                        } else {
+                            self.remote_action_for_target(host)?
+                        }
+                    }
+                    _ => FadeAction::ProjectDevWrite,
+                };
+                let ws = self.check_workspace_auth(
+                    &reg,
+                    &ws_id,
+                    None,
+                    needed_action,
+                    caller,
+                    false,
+                )?;
+                match app_type {
+                    wpmmcc_protocol::FadeAppType::Shortcut => {
+                        let spec = shortcut_spec.as_ref().ok_or_else(|| {
+                            fade_err(ErrorCode::InvalidParams, "Shortcut 应用必须提供 shortcut_spec", "")
+                        })?;
+                        if spec.target.trim().is_empty()
+                            || !matches!(
+                                spec.target_kind.as_str(),
+                                "local_binary" | "external_url" | "system_app"
+                            )
+                        {
+                            return Err(fade_err(
+                                ErrorCode::InvalidParams,
+                                "shortcut_spec.target 不能为空且 target_kind 须为 local_binary / external_url / system_app",
+                                "",
+                            ));
+                        }
+                    }
+                    wpmmcc_protocol::FadeAppType::DataConnection => {
+                        let spec = data_connection_spec.as_ref().ok_or_else(|| {
+                            fade_err(ErrorCode::InvalidParams, "DataConnection 应用必须提供 data_connection_spec", "")
+                        })?;
+                        if spec.platform_id.trim().is_empty()
+                            || !matches!(
+                                spec.transport_kind.as_str(),
+                                "official_remote_http" | "self_hosted_container" | "org_mcp_gateway"
+                            )
+                            || !matches!(spec.granted_scopes.as_str(), "read_only" | "read_write")
+                        {
+                            return Err(fade_err(
+                                ErrorCode::InvalidParams,
+                                "data_connection_spec 参数非法",
+                                "",
+                            ));
+                        }
+                    }
+                    wpmmcc_protocol::FadeAppType::ProjectOutput
+                    | wpmmcc_protocol::FadeAppType::ContainerService => {}
+                }
+
+                let mut part = self.load_workspace_partition(&ws_id)?;
+                let app_id = format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let now = Utc::now().to_rfc3339();
+                let owner_id = ws
+                    .organization_id
+                    .clone()
+                    .unwrap_or_else(|| "local_personal".into());
+                let created_by = ws
+                    .active_member_id
+                    .clone()
+                    .unwrap_or_else(|| "local_personal".into());
+                let origin_kind = match app_type {
+                    wpmmcc_protocol::FadeAppType::ContainerService => {
+                        if source_project_id.is_some() { "project_release" } else { "direct_template" }
+                    }
+                    wpmmcc_protocol::FadeAppType::Shortcut => "shortcut",
+                    wpmmcc_protocol::FadeAppType::DataConnection => "data_connection",
+                    wpmmcc_protocol::FadeAppType::ProjectOutput => "project_release",
+                };
+                let mut app = FadeApplication {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Application,
+                        asset_id: app_id.clone(),
+                        display_name: clean_name.to_string(),
+                        owner_id,
+                        created_by,
+                        policy_version: ws.policy_version,
+                        host_id: target_host_id.clone(),
+                        remote_only: target_host_id.as_deref().is_some_and(|h| !h.trim().is_empty() && h.trim() != "local"),
+                        export_allowed: ws.workspace_type == FadeWorkspaceType::Personal,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    },
+                    app_id: app_id.clone(),
+                    name: clean_name.to_string(),
+                    app_type,
+                    origin_kind: origin_kind.to_string(),
+                    source_template_id,
+                    source_project_id,
+                    source_archive_path: None,
+                    has_source_code: false,
+                    license_spdx: "Proprietary-Internal".to_string(),
+                    license_allows_modification: true,
+                    active_release_id: None,
+                    shortcut_spec,
+                    data_connection_spec,
+                    workflow_node_capable: true,
+                    workflow_node_descriptor: workflow_node_descriptor.map(|mut d| {
+                        d.app_id = app_id.clone();
+                        d.app_type = app_type;
+                        d
+                    }),
+                };
+                if app.workflow_node_descriptor.is_none() {
+                    app.workflow_node_descriptor = Some(synthesize_workflow_node_descriptor(
+                        &app,
+                        &part.deployments,
+                    ));
+                }
+                part.applications.push(app.clone());
+                self.save_workspace_partition(&ws_id, &part)?;
+                Ok(json!({
+                    "workspace_id": ws_id,
+                    "application": app,
+                    "workflow_node_descriptor": app.workflow_node_descriptor,
                 }))
             }
 
@@ -2086,28 +2314,65 @@ impl CommandBus {
                     .fade_workspace_dir(&ws.workspace_id)
                     .join("apps")
                     .join(&app_id);
-                let runtime = if fixture {
-                    None
-                } else {
-                    Some(self.prepare_app_runtime(&app_dir, &tpl.template_id, app_name.trim(), &tpl.version, host_port, None)?)
-                };
-                let mut runtime_access_url = format!("http://127.0.0.1:{host_port}");
-                let (pid, engine_id, volumes, digest) = if let Some(rt) = &runtime {
-                    if remote_install {
-                        let observed = Box::pin(self.deploy_remote_app(rt, &app_id, &rel_id, target_host_id.trim(), None)).await?;
-                        runtime_access_url = observed.access_url.clone();
-                        (None, Some(observed.web_container_id), rt.volumes(), observed.artifact_digest)
+                let runtime_start_res = async {
+                    let runtime = if fixture {
+                        None
                     } else {
-                        let cid = rt.up(self).await?;
-                        (None, Some(cid), rt.volumes(), rt.digest.clone())
+                        Some(self.prepare_app_runtime(&app_dir, &tpl.template_id, app_name.trim(), &tpl.version, host_port, None)?)
+                    };
+                    let mut runtime_access_url = format!("http://127.0.0.1:{host_port}");
+                    let (pid, engine_id, volumes, digest) = if let Some(rt) = &runtime {
+                        if remote_install {
+                            let observed = Box::pin(self.deploy_remote_app(rt, &app_id, &rel_id, target_host_id.trim(), None)).await?;
+                            runtime_access_url = observed.access_url.clone();
+                            (None, Some(observed.web_container_id), rt.volumes(), observed.artifact_digest)
+                        } else {
+                            let cid = rt.up(self).await?;
+                            (None, Some(cid), rt.volumes(), rt.digest.clone())
+                        }
+                    } else {
+                        let pid = spawn_real_local_http_app(&dep_id, &app_dir, host_port, &tpl.version, false)?;
+                        if !probe_local_http_health(host_port).0 {
+                            stop_live_deployment_process(&dep_id)?;
+                            return Err(fade_err(ErrorCode::EnvUnavailable, "测试进程启动失败", ""));
+                        }
+                        (Some(pid), None, vec![format!("fixture_{app_id}")], sha256_bytes(b"fixture"))
+                    };
+                    Ok::<_, CommandError>((runtime, pid, engine_id, volumes, digest, runtime_access_url))
+                }
+                .await;
+                let (runtime, pid, engine_id, volumes, digest, runtime_access_url) = match runtime_start_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let raw_log = format!(
+                            "{}: {} ({})",
+                            crate::error_code_str(err.code),
+                            err.message,
+                            err.hint
+                        );
+                        if let Ok(ticket) = self
+                            .capture_deploy_failure_continuation(
+                                &tpl.template_id,
+                                target_host_id.trim(),
+                                Some(app_name.trim()),
+                                Some(host_port),
+                                vec![format!("fade.app.install_direct:validate:{}", tpl.template_id)],
+                                "fade.app.install_direct.start",
+                                &raw_log,
+                                Some(app_dir.to_string_lossy().into_owned()),
+                            )
+                            .await
+                        {
+                            return Err(CommandError {
+                                message: format!(
+                                    "{} (continuation_task={})",
+                                    err.message, ticket.task_id
+                                ),
+                                ..err
+                            });
+                        }
+                        return Err(err);
                     }
-                } else {
-                    let pid = spawn_real_local_http_app(&dep_id, &app_dir, host_port, &tpl.version, false)?;
-                    if !probe_local_http_health(host_port).0 {
-                        stop_live_deployment_process(&dep_id)?;
-                        return Err(fade_err(ErrorCode::EnvUnavailable, "测试进程启动失败", ""));
-                    }
-                    (Some(pid), None, vec![format!("fixture_{app_id}")], sha256_bytes(b"fixture"))
                 };
                 let has_source = fixture && tpl.template_id != "tpl_closed_binary_appliance";
                 let src_archive_opt = has_source.then(|| app_dir.join("_fade_http_runner.py").to_string_lossy().into_owned());
@@ -2121,7 +2386,7 @@ impl CommandBus {
                     .unwrap_or_else(|| "local_personal".into());
                 let export_ok = ws.workspace_type == FadeWorkspaceType::Personal;
 
-                let app = FadeApplication {
+                let mut app = FadeApplication {
                     envelope: FadeAssetEnvelope {
                         workspace_id: ws.workspace_id.clone(),
                         workspace_type: ws.workspace_type,
@@ -2140,6 +2405,7 @@ impl CommandBus {
                     },
                     app_id: app_id.clone(),
                     name: app_name.trim().to_string(),
+                    app_type: wpmmcc_protocol::FadeAppType::ContainerService,
                     origin_kind: "direct_template".into(),
                     source_template_id: Some(tpl.template_id.clone()),
                     source_project_id: None,
@@ -2148,7 +2414,15 @@ impl CommandBus {
                     license_spdx: tpl.license_spdx.clone(),
                     license_allows_modification: has_source && tpl.template_id == "tpl_official_wordpress_site",
                     active_release_id: Some(rel_id.clone()),
+                    shortcut_spec: None,
+                    data_connection_spec: None,
+                    workflow_node_capable: true,
+                    workflow_node_descriptor: None,
                 };
+                app.workflow_node_descriptor = Some(synthesize_workflow_node_descriptor(
+                    &app,
+                    &[],
+                ));
 
                 let rel = FadeRelease {
                     envelope: FadeAssetEnvelope {
@@ -2347,6 +2621,7 @@ impl CommandBus {
                         },
                         app_id: aid.clone(),
                         name: app_name.trim().to_string(),
+                        app_type: wpmmcc_protocol::FadeAppType::ProjectOutput,
                         origin_kind: "project_release".into(),
                         source_template_id: None,
                         source_project_id: Some(project_id.trim().to_string()),
@@ -2355,6 +2630,10 @@ impl CommandBus {
                         license_spdx: lic.clone(),
                         license_allows_modification: !lic.contains("No-Modify"),
                         active_release_id: None,
+                        shortcut_spec: None,
+                        data_connection_spec: None,
+                        workflow_node_capable: true,
+                        workflow_node_descriptor: None,
                     });
                     aid
                 };
@@ -2412,7 +2691,8 @@ impl CommandBus {
                 delete_volumes,
                 delete_project,
                 is_emergency_recovery,
-            } => Box::pin(async {
+            } => {
+                let manage_res = Box::pin(async {
                 let emergency = is_emergency_recovery.unwrap_or(false);
                 let mut part = self.load_workspace_partition(&workspace_id)?;
                 let action_trimmed = action.trim();
@@ -3017,7 +3297,29 @@ impl CommandBus {
                         "",
                     )),
                 }
-            }).await,
+            })
+            .await;
+                if let Err(ref err) = manage_res {
+                    let act_clean = action.trim();
+                    let category = if matches!(act_clean, "backup" | "restore") {
+                        "backup_anomaly"
+                    } else {
+                        "app_ops"
+                    };
+                    let _ = self.record_fade_operational_task(
+                        category,
+                        act_clean,
+                        &format!("应用操作失败 ({}/{})", app_id.trim(), act_clean),
+                        app_id.trim(),
+                        "failed",
+                        0,
+                        Some(crate::error_code_str(err.code)),
+                        Some(&err.message),
+                        None,
+                    );
+                }
+                manage_res
+            }
 
             CommandRequest::FadeAppConvertToProject {
                 workspace_id,
@@ -3471,7 +3773,13 @@ impl CommandBus {
                             pinned_device_id: reg.device_id.clone(),
                             pinned_target_asset_id: asset_id,
                             pinned_policy_version: ws.policy_version,
-                            task_kind: kind,
+                            task_kind: kind.clone(),
+                            task_category: Some(match kind.as_str() {
+                                "backup" | "restore" => "backup_anomaly".into(),
+                                "deploy" | "install" => "deploy_continuation".into(),
+                                "revocation_cleanup" => "revocation_cleanup".into(),
+                                _ => "agent_probe".into(),
+                            }),
                             execution_mode: mode.clone(),
                             title: title.unwrap_or_else(|| "FADE Queued Task".into()),
                             status: "running".into(),
@@ -3608,6 +3916,165 @@ impl CommandBus {
                 }
             }
 
+            CommandRequest::FadeTaskProjectKanbanSummary { workspace_id } => {
+                let ws_id = workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| reg.active_workspace_id.clone());
+                let ws = self.check_workspace_auth(
+                    &reg,
+                    &ws_id,
+                    None,
+                    FadeAction::ProjectReadMeta,
+                    caller,
+                    false,
+                )?;
+                let mut part = self.load_workspace_partition(&ws_id)?;
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && let Some(mg) = reg.member_grants.get(&ws_id)
+                    && !matches!(
+                        mg.role,
+                        wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
+                    )
+                    && !mg.granted_project_ids.is_empty()
+                {
+                    part.projects
+                        .retain(|p| mg.granted_project_ids.contains(&p.envelope.asset_id));
+                }
+
+                let mut seen_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                let mut project_roots: Vec<(String, String, PathBuf)> = Vec::new();
+                for p in &part.projects {
+                    let pdir = PathBuf::from(&p.project_dir);
+                    let canon = fs::canonicalize(&pdir).unwrap_or_else(|_| pdir.clone());
+                    if seen_dirs.insert(canon) {
+                        project_roots.push((
+                            p.envelope.asset_id.clone(),
+                            p.envelope.display_name.clone(),
+                            pdir,
+                        ));
+                    }
+                }
+                if ws.workspace_type == FadeWorkspaceType::Personal
+                    && let Ok(indexed) = self.index.list_projects()
+                {
+                    for p in indexed {
+                        let pdir = PathBuf::from(&p.root_path);
+                        let canon = fs::canonicalize(&pdir).unwrap_or_else(|_| pdir.clone());
+                        if seen_dirs.insert(canon) {
+                            project_roots.push((p.project_id, p.name, pdir));
+                        }
+                    }
+                }
+
+                let mut items: Vec<wpmmcc_protocol::ProjectKanbanSummaryItem> = Vec::new();
+                for (pid, pname, pdir) in project_roots {
+                    let board_dir = if pdir.join("board").is_dir() {
+                        pdir.join("board")
+                    } else {
+                        pdir.join(".wpmmcc-dev/board")
+                    };
+                    if !board_dir.is_dir() {
+                        continue;
+                    }
+                    let Ok(entries) = fs::read_dir(&board_dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                            continue;
+                        }
+                        if let Ok(bytes) = fs::read(&path)
+                            && let Ok(card) = serde_json::from_slice::<wpmmcc_protocol::BoardCard>(&bytes)
+                        {
+                            let col_str = serde_json::to_value(card.column)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_else(|| "todo".to_string());
+                            items.push(wpmmcc_protocol::ProjectKanbanSummaryItem {
+                                project_id: pid.clone(),
+                                project_name: pname.clone(),
+                                project_dir: pdir.to_string_lossy().to_string(),
+                                card_id: card.card_id,
+                                title: card.title,
+                                column: col_str,
+                                assigned_agent_id: card.claimed_by,
+                                updated_at: card.updated_at,
+                            });
+                        }
+                    }
+                }
+                items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                Ok(json!({
+                    "workspace_id": ws_id,
+                    "items": items,
+                }))
+            }
+
+            CommandRequest::DataConnectionList { workspace_id } => {
+                let ws_id = workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| reg.active_workspace_id.clone());
+                let ws = self.check_workspace_auth(
+                    &reg,
+                    &ws_id,
+                    None,
+                    FadeAction::ProjectReadMeta,
+                    caller,
+                    false,
+                )?;
+                let mut part = self.load_workspace_partition(&ws_id)?;
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && let Some(mg) = reg.member_grants.get(&ws_id)
+                    && !matches!(
+                        mg.role,
+                        wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
+                    )
+                    && !mg.granted_app_ids.is_empty()
+                {
+                    part.applications
+                        .retain(|a| mg.granted_app_ids.contains(&a.app_id));
+                }
+                let connections: Vec<Value> = part
+                    .applications
+                    .iter()
+                    .filter(|a| a.app_type == wpmmcc_protocol::FadeAppType::DataConnection)
+                    .map(|a| {
+                        let desc = a
+                            .workflow_node_descriptor
+                            .clone()
+                            .unwrap_or_else(|| synthesize_workflow_node_descriptor(a, &part.deployments));
+                        let safe_spec = a.data_connection_spec.as_ref().map(|s| json!({
+                            "platform_id": s.platform_id,
+                            "transport_kind": s.transport_kind,
+                            "credential_ref": s.credential_ref,
+                            "auth_mode": s.auth_mode,
+                            "granted_scopes": s.granted_scopes,
+                            "source_scope": s.source_scope,
+                            "endpoint_url": s.endpoint_url.as_deref().map(crate::redact_secrets),
+                            "container_id": s.container_id,
+                            "org_connection_id": s.org_connection_id,
+                        }));
+                        json!({
+                            "app_id": a.app_id,
+                            "name": a.name,
+                            "data_connection_spec": safe_spec,
+                            "workflow_node_descriptor": desc,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "workspace_id": ws_id,
+                    "connections": connections,
+                }))
+            }
+
             CommandRequest::FadeProjectExportGuard {
                 workspace_id,
                 project_id,
@@ -3652,6 +4119,108 @@ impl CommandBus {
 
             _ => unreachable!("non-fade command routed to handle_fade_command"),
         }
+    }
+}
+
+pub(crate) fn synthesize_workflow_node_descriptor(
+    app: &FadeApplication,
+    deployments: &[FadeDeployment],
+) -> wpmmcc_protocol::WorkflowNodeDescriptor {
+    let (invocation_kind, entrypoint, input_schema, output_schema) = match app.app_type {
+        wpmmcc_protocol::FadeAppType::ContainerService => {
+            let ep = deployments
+                .iter()
+                .find(|d| d.app_id == app.app_id)
+                .and_then(|d| d.access_url.clone())
+                .or_else(|| Some(format!("container://{}", app.app_id)));
+            (
+                "http_endpoint".to_string(),
+                ep,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "method": { "type": "string" },
+                        "payload": { "type": "object" }
+                    }
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "integer" },
+                        "body": {}
+                    }
+                }),
+            )
+        }
+        wpmmcc_protocol::FadeAppType::Shortcut => {
+            let is_url = app
+                .shortcut_spec
+                .as_ref()
+                .is_some_and(|s| s.target_kind == "external_url");
+            (
+                if is_url { "http_endpoint" } else { "local_exec" }.to_string(),
+                app.shortcut_spec.as_ref().map(|s| s.target.clone()),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "args": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "exit_code": { "type": "integer" },
+                        "stdout": { "type": "string" }
+                    }
+                }),
+            )
+        }
+        wpmmcc_protocol::FadeAppType::DataConnection => (
+            "mcp_tool_call".to_string(),
+            app.data_connection_spec
+                .as_ref()
+                .and_then(|d| d.endpoint_url.clone().or_else(|| Some(d.platform_id.clone()))),
+            json!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string" },
+                    "arguments": { "type": "object" }
+                }
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "result": {}
+                }
+            }),
+        ),
+        wpmmcc_protocol::FadeAppType::ProjectOutput => (
+            "http_endpoint".to_string(),
+            app.source_archive_path
+                .clone()
+                .or_else(|| app.source_project_id.clone()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "input": {}
+                }
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "artifact_path": { "type": "string" }
+                }
+            }),
+        ),
+    };
+    wpmmcc_protocol::WorkflowNodeDescriptor {
+        app_id: app.app_id.clone(),
+        app_type: app.app_type,
+        input_schema,
+        output_schema,
+        invocation_kind,
+        entrypoint,
     }
 }
 
@@ -6125,5 +6694,153 @@ mod tests {
         }
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase2a_four_type_apps_workflow_descriptors_and_kanban_summary() {
+        let base = std::env::temp_dir().join(format!("fade-2a-types-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&base, Some("phase2a")));
+
+        let shortcut_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppRegisterTyped {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    app_name: "Docs Portal".into(),
+                    app_type: wpmmcc_protocol::FadeAppType::Shortcut,
+                    shortcut_spec: Some(wpmmcc_protocol::AppShortcutSpec {
+                        target_kind: "external_url".into(),
+                        target: "https://example.invalid/docs".into(),
+                        args: vec![],
+                        working_dir: None,
+                        open_in_browser: true,
+                        icon: None,
+                    }),
+                    data_connection_spec: None,
+                    target_host_id: None,
+                    host_port: None,
+                    source_template_id: None,
+                    source_project_id: None,
+                    workflow_node_descriptor: None,
+                },
+            )
+            .await;
+        assert!(shortcut_res.ok, "{:?}", shortcut_res.error);
+        let d1 = shortcut_res.data.unwrap();
+        assert_eq!(d1["application"]["app_type"], "shortcut");
+        assert_eq!(d1["workflow_node_descriptor"]["invocation_kind"], "http_endpoint");
+
+        let conn_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppRegisterTyped {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    app_name: "GitHub MCP".into(),
+                    app_type: wpmmcc_protocol::FadeAppType::DataConnection,
+                    shortcut_spec: None,
+                    data_connection_spec: Some(wpmmcc_protocol::AppDataConnectionSpec {
+                        platform_id: "github".into(),
+                        transport_kind: "official_remote_http".into(),
+                        credential_ref: Some("vault://__integrations__/default/git_token_github".into()),
+                        auth_mode: "bearer_token".into(),
+                        granted_scopes: "read_only".into(),
+                        source_scope: "personal".into(),
+                        endpoint_url: Some("https://api.github.com/mcp".into()),
+                        container_id: None,
+                        org_connection_id: None,
+                    }),
+                    target_host_id: None,
+                    host_port: None,
+                    source_template_id: None,
+                    source_project_id: None,
+                    workflow_node_descriptor: None,
+                },
+            )
+            .await;
+        assert!(conn_res.ok, "{:?}", conn_res.error);
+
+        let conns = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::DataConnectionList { workspace_id: None },
+            )
+            .await;
+        assert!(conns.ok, "{:?}", conns.error);
+        let arr = conns.data.unwrap()["connections"].as_array().unwrap().clone();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["data_connection_spec"]["platform_id"], "github");
+
+        // Project Kanban Summary read-only check on a real board card file.
+        let proj_dir = base.join("sample-proj");
+        fs::create_dir_all(proj_dir.join("board")).unwrap();
+        let card = wpmmcc_protocol::BoardCard {
+            card_id: "card_01".into(),
+            title: "Build Feature".into(),
+            column: wpmmcc_protocol::BoardColumn::Todo,
+            note: None,
+            updated_by: "human".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+            checklist: vec![],
+            claimed_by: Some("codex".into()),
+            revision: 1,
+            created_at: None,
+            owner_session_id: None,
+            lease_expires_at: None,
+            baseline_commit: None,
+            changed_files: vec![],
+            unattributed_dirty_count: 0,
+            attributed_files: vec![],
+            heuristic_mtime_files: vec![],
+            unattributed_dirty_files: vec![],
+        };
+        fs::write(
+            proj_dir.join("board/card_01.json"),
+            serde_json::to_vec_pretty(&card).unwrap(),
+        )
+        .unwrap();
+        let mut reg = bus.load_fade_registry().unwrap();
+        let mut part = bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap();
+        part.projects.push(FadeProjectRecord {
+            envelope: FadeAssetEnvelope {
+                workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                workspace_type: FadeWorkspaceType::Personal,
+                organization_id: None,
+                asset_type: FadeAssetType::Project,
+                asset_id: "proj_sample".into(),
+                display_name: "Sample Project".into(),
+                owner_id: "local".into(),
+                created_by: "local".into(),
+                policy_version: 1,
+                host_id: None,
+                remote_only: false,
+                export_allowed: true,
+                created_at: "2026-12-19T00:00:00Z".into(),
+                updated_at: "2026-12-19T00:00:00Z".into(),
+            },
+            project_dir: proj_dir.to_string_lossy().to_string(),
+            source_app_id: None,
+            source_version: None,
+        });
+        bus.save_workspace_partition(PERSONAL_WORKSPACE_ID, &part).unwrap();
+        let _ = &mut reg;
+
+        let summary = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTaskProjectKanbanSummary { workspace_id: None },
+            )
+            .await;
+        assert!(summary.ok, "{:?}", summary.error);
+        let items = summary.data.unwrap()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["card_id"], "card_01");
+        assert_eq!(items[0]["assigned_agent_id"], "codex");
+
+        let _ = fs::remove_dir_all(base);
     }
 }

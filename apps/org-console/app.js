@@ -27,7 +27,8 @@ function clearSession() {
   if ($("#password-dialog").open) $("#password-dialog").close();
   $("#password-target").textContent = "";
   $("#password-form").reset();
-  for (const selector of ["nav", "#rows", "#actions", "#identity", "#title"]) $(selector).replaceChildren();
+  for (const selector of ["nav", "#rows", "#actions", "#identity", "#title", "#section-subtitle"]) $(selector).replaceChildren();
+  $("#section-subtitle").hidden = true;
   $("#entry").hidden = false;
   $("#workspace").hidden = $("#logout").hidden = true;
   $("#login").reset();
@@ -97,7 +98,7 @@ function submit(form, task) {
   form.onsubmit = event => {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(form));
-    form.querySelectorAll("input[type=password]").forEach(input => input.value = "");
+    form.querySelectorAll("input[type=password], [data-secret='1']").forEach(input => input.value = "");
     run(() => task(data));
   };
 }
@@ -221,18 +222,24 @@ const tabs = [
   ["templates", "组织模板", "template_use_org_private", { name: "模板", latest_version: "版本", visibility: "范围", approved_internal: "内部通过" }],
   ["revocations", "撤权进度", "audit_read", { member_id: "成员", target_device_id: "目标设备", state: "总状态", device_progress: "设备回执与移交", updated_at: "更新时间" }],
   ["backups", "备份与恢复", "audit_read", { backup_id: "备份", created_at: "时间", size_bytes: "字节", sha256: "SHA-256" }],
-  ["audit-logs", "审计", "audit_read", { created_at: "时间", actor_id: "操作人", action: "操作", target_id: "对象", outcome: "结果" }],
+  ["vault", "加密保险库", "policy_configure", { secret_id: "凭据编号", scope_kind: "作用域", target_id: "目标编号", label: "标签", auth_kind: "认证方式", host_key_sha256: "主机指纹 Pin", created_by: "创建人", updated_at: "更新时间" }],
+  ["host-grants", "主机与堡垒机授权", "policy_configure", { grant_id: "授权编号", subject_type: "主体类型", subject_id: "主体编号", host_id: "主机编号", allowed_actions: "允许操作", allowed_port_ranges: "允许端口段", allowed_domains: "允许域名", status: "状态", updated_at: "更新时间" }],
+  ["audit-logs", "审计", "audit_read", { created_at: "时间", actor_id: "操作人", action: "操作", target_id: "对象", outcome: "结果", detail: "详情" }],
   ["policy", "策略与授权", "policy_configure", {}],
 ];
 
 async function refresh(requested = current) {
-  for (const selector of ["nav", "#rows", "#actions", "#title", "#identity"]) $(selector).replaceChildren();
+  for (const selector of ["nav", "#rows", "#actions", "#title", "#identity", "#section-subtitle"]) $(selector).replaceChildren();
+  $("#section-subtitle").hidden = true;
   const me = await api("auth/me");
   const can = action => me.console_actions.includes(action);
   const restricted = me.license_state === "expired_restricted";
   const owner = me.member.role === "owner";
+  const isAdminOrOwner = owner || me.member.role === "admin";
   const available = tabs.filter(([id, , permission]) => can(permission)
     || (id === "templates" && (can("template_author_internal") || can("template_approve_internal")))
+    || (id === "vault" && can("host_manage"))
+    || (id === "host-grants" && (can("host_manage") || can("bastion_use")))
     || (id === "policy" && can("license_renew")));
   $("#identity").textContent = `${me.organization_id} · ${me.member.display_name} · ${me.member.role}`;
   const tab = available.find(([key]) => key === requested) || available[0];
@@ -394,6 +401,248 @@ async function refresh(requested = current) {
     }
     $("#rows").append(items.length ? table : element("p", "暂无可见资产"));
     return restricted ? "授权受限，不能新增或变更资产。已有业务继续运行。" : `共 ${items.length} 条可见资产`;
+  }
+
+  if (key === "vault") {
+    $("#section-subtitle").textContent = "只写加密凭据库（ChaCha20-Poly1305）：仅保存密文与元数据摘要，任何管理员或成员均无法回读明文。";
+    $("#section-subtitle").hidden = false;
+    if (!restricted) {
+      const scopeSel = select("scope_kind", [
+        ["host_ssh", "主机 SSH (host_ssh)"],
+        ["mcp_platform", "MCP 平台 (mcp_platform)"],
+        ["git_platform", "Git 平台 (git_platform)"],
+        ["storage_s3", "S3/对象存储 (storage_s3)"],
+        ["cf_tunnel", "Cloudflare Tunnel (cf_tunnel)"],
+        ["byo_model", "BYO 模型 (byo_model)"],
+      ]);
+      const authSel = select("auth_kind", [
+        ["ssh_privkey", "SSH 私钥"],
+        ["ssh_password", "SSH 密码"],
+        ["api_token", "API Token / 密钥"],
+      ]);
+      const targetInput = element("input");
+      targetInput.placeholder = "例如 host_prod 或 s5";
+      const labelInput = element("input");
+      labelInput.placeholder = "例如 生产节点 s5";
+      const fpInput = element("input");
+      fpInput.placeholder = "host_ssh 必填: SHA256:...";
+      const sshHostInput = element("input");
+      sshHostInput.placeholder = "可选：SSH 地址/域名（host_ssh）";
+      const sshPortInput = element("input");
+      sshPortInput.type = "number";
+      sshPortInput.min = "1";
+      sshPortInput.max = "65535";
+      sshPortInput.placeholder = "22";
+      const sshUserInput = element("input");
+      sshUserInput.placeholder = "root";
+      const secretInput = element("textarea");
+      secretInput.required = true;
+      secretInput.dataset.secret = "1";
+      secretInput.placeholder = "粘贴 SSH 私钥 PEM、SSH 密码或平台 Token（提交后立即清空，绝不明文回显）";
+      const passInput = element("input");
+      passInput.type = "password";
+      passInput.autocomplete = "new-password";
+      passInput.placeholder = "可选：SSH 私钥口令";
+
+      actionForm("vault-secret-form", [
+        ["scope_kind", "作用域", scopeSel],
+        ["target_id", "目标编号", targetInput],
+        ["label", "显示标签", labelInput, true],
+        ["auth_kind", "凭据类型", authSel],
+        ["host_key_sha256", "SSH 主机指纹 Pin", fpInput, true],
+        ["ssh_host", "SSH 主机地址", sshHostInput, true],
+        ["ssh_port", "SSH 端口", sshPortInput, true],
+        ["ssh_user", "SSH 用户名", sshUserInput, true],
+        ["secret_value", "凭据明文（加密写入，不可回读）", secretInput],
+        ["ssh_passphrase", "私钥口令（可选）", passInput, true],
+      ], "加密写入 / 轮换凭据", async body => {
+        const secretFields = {};
+        if (body.scope_kind === "host_ssh") {
+          if (body.auth_kind === "ssh_password") secretFields.ssh_password = body.secret_value;
+          else secretFields.ssh_privkey = body.secret_value;
+          if (body.ssh_passphrase) secretFields.ssh_passphrase = body.ssh_passphrase;
+        } else {
+          secretFields.api_token = body.secret_value;
+        }
+        const metadata = { auth_kind: body.auth_kind };
+        if (body.label?.trim()) metadata.label = body.label.trim();
+        if (body.host_key_sha256?.trim()) metadata.host_key_sha256 = body.host_key_sha256.trim();
+        if (body.ssh_host?.trim()) metadata.host = body.ssh_host.trim();
+        if (body.ssh_port?.trim()) metadata.port = body.ssh_port.trim();
+        if (body.ssh_user?.trim()) metadata.username = body.ssh_user.trim();
+        await api("vault/secrets", {
+          scope_kind: body.scope_kind,
+          target_id: body.target_id.trim(),
+          secret_fields: secretFields,
+          metadata,
+        });
+        $("#vault-secret-form").reset();
+        await refresh("vault");
+        return "凭据已使用 ChaCha20-Poly1305 加密写入组织保险库。";
+      });
+    }
+
+    const vaultData = await api("vault/secrets");
+    const items = vaultData.secret_details || vaultData.secrets || [];
+    const table = element("table");
+    table.id = "vault-secrets-table";
+    const head = table.createTHead().insertRow();
+    for (const label of [...Object.values(columns), "操作"]) head.append(element("th", label));
+    const tbody = table.createTBody();
+    for (const item of items) {
+      const row = tbody.insertRow();
+      for (const name of Object.keys(columns)) {
+        row.insertCell().textContent = item[name] ?? "—";
+      }
+      const actions = element("div");
+      actions.className = "controls";
+      if (isAdminOrOwner && !restricted) {
+        actions.append(button("删除", async () => {
+          if (!confirm(`确认从组织保险库删除凭据 ${item.target_id} (${item.secret_id})？`)) return "已取消。";
+          await api(`vault/secrets/${encodeURIComponent(item.secret_id)}`, undefined, "DELETE");
+          return refresh("vault");
+        }, true));
+      }
+      row.insertCell().append(actions);
+    }
+    $("#rows").append(items.length ? table : element("p", "保险库暂无已配置凭据"));
+    return restricted ? "授权受限，不可修改保险库凭据。" : `已配置 ${items.length} 条加密凭据（仅显示元数据，永不返回明文）`;
+  }
+
+  if (key === "host-grants") {
+    $("#section-subtitle").textContent = "按成员或部门授予主机堡垒机访问权限、允许端口段与域名，撤销后立即生效并全量审计。";
+    $("#section-subtitle").hidden = false;
+    if (isAdminOrOwner && can("policy_configure") && !restricted) {
+      const subjTypeSel = select("subject_type", [["member", "成员 (member)"], ["department", "部门 (department)"]]);
+      const subjInput = element("input");
+      subjInput.placeholder = "mem_... 或 dept_...";
+      const hostInput = element("input");
+      hostInput.placeholder = "例如 host_prod 或 *";
+      const actInput = element("input");
+      actInput.defaultValue = "probe,exec,deploy,logs";
+      actInput.value = "probe,exec,deploy,logs";
+      const portsInput = element("input");
+      portsInput.placeholder = "可选，如 8000-8999,443";
+      const domainsInput = element("input");
+      domainsInput.placeholder = "可选，如 *.internal.example";
+      actionForm("host-grant-form", [
+        ["subject_type", "主体类型", subjTypeSel],
+        ["subject_id", "主体编号", subjInput],
+        ["host_id", "主机编号", hostInput],
+        ["allowed_actions", "允许动作（逗号分隔）", actInput],
+        ["allowed_port_ranges", "允许端口段（逗号分隔）", portsInput, true],
+        ["allowed_domains", "允许域名（逗号分隔）", domainsInput, true],
+      ], "授予主机权限", async body => {
+        const splitCsv = raw => (raw || "").split(",").map(s => s.trim()).filter(Boolean);
+        await api("bastion/grants", {
+          subject_type: body.subject_type,
+          subject_id: body.subject_id.trim(),
+          host_id: body.host_id.trim(),
+          allowed_actions: splitCsv(body.allowed_actions),
+          allowed_port_ranges: splitCsv(body.allowed_port_ranges),
+          allowed_domains: splitCsv(body.allowed_domains),
+        });
+        $("#host-grant-form").reset();
+        return refresh("host-grants");
+      });
+    }
+
+    const grantQuery = isAdminOrOwner ? "bastion/grants?include_revoked=true" : "bastion/grants";
+    const grantData = await api(grantQuery);
+    const grants = grantData.grants || [];
+    const table = element("table");
+    table.id = "host-grants-table";
+    const head = table.createTHead().insertRow();
+    for (const label of [...Object.values(columns), "操作"]) head.append(element("th", label));
+    const tbody = table.createTBody();
+    for (const g of grants) {
+      const row = tbody.insertRow();
+      const cells = [
+        g.grant_id,
+        g.subject_type,
+        g.subject_id,
+        g.host_id,
+        (g.allowed_actions || []).join(", "),
+        (g.allowed_port_ranges || []).join(", ") || "—",
+        (g.allowed_domains || []).join(", ") || "—",
+        g.revoked_at ? `已撤销 (${g.revoked_at})` : "有效",
+        g.updated_at,
+      ];
+      for (const val of cells) row.insertCell().textContent = val ?? "—";
+      const actions = element("div");
+      actions.className = "controls";
+      if (isAdminOrOwner && !g.revoked_at) {
+        actions.append(button("撤销授权", async () => {
+          if (!confirm(`确认撤销授权 ${g.grant_id}（${g.subject_type}:${g.subject_id} -> ${g.host_id}）？`)) return "已取消。";
+          await api(`bastion/grants/${encodeURIComponent(g.grant_id)}`, undefined, "DELETE");
+          return refresh("host-grants");
+        }, true));
+      }
+      row.insertCell().append(actions);
+    }
+    $("#rows").append(grants.length ? table : element("p", "暂无主机堡垒机授权记录"));
+    return `共 ${grants.length} 条主机授权记录`;
+  }
+
+  if (key === "audit-logs") {
+    const auditData = await api("audit-logs");
+    const allLogs = auditData.audit_logs || [];
+    const bastionLogs = allLogs.filter(l => String(l.action || "").startsWith("bastion."));
+    const vaultLogs = allLogs.filter(l => String(l.action || "").startsWith("vault."));
+    const summary = element("div");
+    summary.className = "summary-bar";
+    for (const [text, cls] of [
+      [`全部事件 ${allLogs.length}`, "badge"],
+      [`堡垒机审计 ${bastionLogs.length}`, "badge allow"],
+      [`保险库审计 ${vaultLogs.length}`, "badge"],
+      [`堡垒机拒绝 ${bastionLogs.filter(l => l.outcome === "deny").length}`, "badge deny"],
+    ]) {
+      const b = element("span", text);
+      b.className = cls;
+      summary.append(b);
+    }
+    $("#rows").append(summary);
+
+    const renderAuditRows = filterKind => {
+      const existing = $("#audit-table-wrap");
+      if (existing) existing.remove();
+      const wrap = element("div");
+      wrap.id = "audit-table-wrap";
+      const filtered = allLogs.filter(l => {
+        const act = String(l.action || "");
+        if (filterKind === "bastion_vault") return act.startsWith("bastion.") || act.startsWith("vault.");
+        if (filterKind === "member_rev") return act.startsWith("member.") || act.startsWith("revocation.");
+        return true;
+      });
+      if (!filtered.length) {
+        wrap.append(element("p", "暂无匹配审计记录"));
+        $("#rows").append(wrap);
+        return;
+      }
+      const table = element("table");
+      const head = table.createTHead().insertRow();
+      for (const label of Object.values(columns)) head.append(element("th", label));
+      const tbody = table.createTBody();
+      for (const item of filtered) {
+        const row = tbody.insertRow();
+        for (const name of Object.keys(columns)) {
+          row.insertCell().textContent = item[name] ?? "—";
+        }
+      }
+      wrap.append(table);
+      $("#rows").append(wrap);
+    };
+
+    const filterBar = element("div");
+    filterBar.className = "filter-bar";
+    filterBar.append(
+      button("全部审计", async () => { renderAuditRows("all"); return `显示全部 ${allLogs.length} 条审计`; }, false, true),
+      button("堡垒机与保险库 (bastion/vault)", async () => { renderAuditRows("bastion_vault"); return `显示 ${bastionLogs.length + vaultLogs.length} 条堡垒机/保险库审计`; }, false, true),
+      button("成员与撤权", async () => { renderAuditRows("member_rev"); return "已筛选成员与撤权审计"; }, false, true),
+    );
+    $("#actions").append(filterBar);
+    renderAuditRows("all");
+    return `共 ${allLogs.length} 条审计记录（含 ${bastionLogs.length} 条堡垒机记录）`;
   }
 
   const data = await api(key);

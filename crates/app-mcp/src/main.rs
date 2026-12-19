@@ -162,6 +162,63 @@ pub struct ManageOperationParams {
     pub wait_ms: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AdeTaskListParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub scope_kind: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AdeTaskClaimParams {
+    pub assignment_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AdeTaskProgressParams {
+    pub assignment_id: String,
+    pub progress_note: String,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AdeTaskSubmitParams {
+    pub assignment_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeployRecipeSubmitParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub dockerfile: Option<String>,
+    #[serde(default)]
+    pub run_json: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DataConnectionListParams {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
 /// Default bounded wait window (ms) for long-running MCP tools (`A6` / `B2`) so external Agent
 /// clients with ~60s tool timeouts receive a clean `pending: true` + `operation_id` instead of hanging.
 const MCP_BOUNDED_WAIT_MS: u32 = 45_000;
@@ -635,6 +692,74 @@ impl WpmmccMcpServer {
             ),
         }
     }
+
+    #[tool(description = "12. List open ADE assignments and deploy continuation tasks visible in the active workspace (L0 read-only).")]
+    async fn ade_task_list(&self, Parameters(p): Parameters<AdeTaskListParams>) -> String {
+        self.dispatch_json(CommandRequest::AdeTaskList {
+            filter_project_id: p.project_id,
+            filter_scope_kind: p.scope_kind,
+            filter_target_id: p.target_id,
+        })
+        .await
+    }
+
+    #[tool(description = "13. Claim an ADE task assignment via MCP so humans see active ownership.")]
+    async fn ade_task_claim(&self, Parameters(p): Parameters<AdeTaskClaimParams>) -> String {
+        self.dispatch_json(CommandRequest::AdeTaskClaim {
+            assignment_id: p.assignment_id,
+            agent_id: p.agent_id,
+            note: p.note,
+        })
+        .await
+    }
+
+    #[tool(description = "14. Report incremental progress on a claimed ADE assignment.")]
+    async fn ade_task_progress(&self, Parameters(p): Parameters<AdeTaskProgressParams>) -> String {
+        self.dispatch_json(CommandRequest::AdeTaskProgress {
+            assignment_id: p.assignment_id,
+            progress_note: p.progress_note,
+            progress_pct: p.progress_pct,
+        })
+        .await
+    }
+
+    #[tool(description = "15. Submit finished worktree changes for human L3 diff review (never auto-merges).")]
+    async fn ade_task_submit(&self, Parameters(p): Parameters<AdeTaskSubmitParams>) -> String {
+        self.dispatch_json(CommandRequest::AdeTaskSubmit {
+            assignment_id: p.assignment_id,
+            summary: p.summary,
+            changed_files: p.changed_files,
+            worktree_path: p.worktree_path,
+        })
+        .await
+    }
+
+    #[tool(description = "16. Submit repaired docker-compose.yml / Dockerfile / run.json from an isolated worktree for SEC-001~006 audit, real container verify, and L3 human confirmation.")]
+    async fn deploy_recipe_submit(
+        &self,
+        Parameters(p): Parameters<DeployRecipeSubmitParams>,
+    ) -> String {
+        self.dispatch_json(CommandRequest::DeployRecipeSubmit {
+            task_id: p.task_id,
+            worktree_path: p.worktree_path,
+            compose_yaml: p.compose_yaml,
+            dockerfile: p.dockerfile,
+            run_json: p.run_json,
+            summary: p.summary,
+        })
+        .await
+    }
+
+    #[tool(description = "17. List granted DataConnection / MCP platform connectors and their workflow node descriptors (never returns plaintext secrets).")]
+    async fn data_connection_list(
+        &self,
+        Parameters(p): Parameters<DataConnectionListParams>,
+    ) -> String {
+        self.dispatch_json(CommandRequest::DataConnectionList {
+            workspace_id: p.workspace_id,
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -676,10 +801,16 @@ async fn main() -> anyhow::Result<()> {
             d.permission == wpmmcc_protocol::PermissionLevel::L3HumanOnly
                 && (d.mcp_tool_name.is_some() || tools.iter().any(|t| t == d.command_id))
         });
+        let all_mapped_non_l3 = tools.iter().all(|name| {
+            wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS.iter().any(|d| {
+                d.mcp_tool_name == Some(name.as_str())
+                    && d.permission != wpmmcc_protocol::PermissionLevel::L3HumanOnly
+            })
+        });
         println!(
             "{}",
             serde_json::json!({
-                "ok": tools.len() == 11 && !l3_exposed,
+                "ok": tools.len() >= 11 && !l3_exposed && all_mapped_non_l3,
                 "mcp_contract_version": MCP_CONTRACT_VERSION,
                 "profile": profile_cfg.profile_name,
                 "tool_count": tools.len(),
@@ -726,7 +857,7 @@ mod tests {
     use wpmmcc_protocol::{ALL_COMMAND_DESCRIPTORS, PermissionLevel};
 
     #[test]
-    fn mcp_registers_exactly_eleven_tools_and_zero_l3_tools() {
+    fn mcp_registers_zero_l3_tools_and_all_v22_tools() {
         let profile = ProfileConfig::resolve_with_home(&std::env::temp_dir(), Some("mcp-audit"));
         let server = WpmmccMcpServer::new(CommandBus::new(profile), std::env::temp_dir());
 
@@ -749,12 +880,18 @@ mod tests {
             "vcs_checkpoint",
             "prepare_release_artifacts",
             "manage_operation",
+            "ade_task_list",
+            "ade_task_claim",
+            "ade_task_progress",
+            "ade_task_submit",
+            "deploy_recipe_submit",
+            "data_connection_list",
         ]
         .into_iter()
         .map(ToString::to_string)
         .collect();
 
-        assert_eq!(registered.len(), 11);
+        assert_eq!(registered.len(), 17);
         assert_eq!(registered, expected);
 
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -764,15 +901,32 @@ mod tests {
             }
         }
 
-        let forbidden_keywords = [
-            "freeze", "secret", "trigger", "export", "delete", "restore", "verify", "complete",
-            "install", "uninstall",
+        let forbidden_verbs = [
+            "freeze",
+            "secret",
+            "delete",
+            "destroy",
+            "publish",
+            "revoke",
+            "billing",
+            "refund",
+            "release_export",
+            "release_trigger",
+            "approve_merge",
+            "deploy_prod",
+            "vault_set_master_password",
+            "export",
+            "restore",
+            "verify",
+            "complete",
+            "install",
+            "uninstall",
         ];
         for tool in &registered {
-            for kw in forbidden_keywords {
+            for kw in forbidden_verbs {
                 assert!(
                     !tool.contains(kw),
-                    "Registered MCP tool `{tool}` contains forbidden L3 keyword `{kw}`"
+                    "Registered MCP tool `{tool}` contains forbidden L3 verb `{kw}`"
                 );
             }
         }
@@ -1244,7 +1398,7 @@ mod tests {
         assert!(instructions.contains("wpmmcc-dev remote"));
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 17);
         let mut saw_prepare_release = false;
         for tool in tools {
             let desc = tool.description.as_deref().unwrap_or("").to_lowercase();

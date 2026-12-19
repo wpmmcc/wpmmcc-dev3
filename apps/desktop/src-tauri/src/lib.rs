@@ -5936,6 +5936,19 @@ mod tests {
             .expect("dispatch project init");
         assert!(init_env.ok, "project init failed: {:?}", init_env.error);
 
+        let vault_init = owner
+            .dispatch_human_ui(
+                None,
+                CommandRequest::VaultSetMasterPassword {
+                    current_passphrase: None,
+                    new_passphrase: "ui-bridge-test-vault-pass".to_string(),
+                    idle_lock_secs: Some(3600),
+                },
+            )
+            .await
+            .expect("dispatch vault set master password");
+        assert!(vault_init.ok, "vault init failed: {:?}", vault_init.error);
+
         let token = Uuid::new_v4().simple().to_string();
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),

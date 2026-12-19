@@ -18,7 +18,7 @@ use specta::Type;
 pub const PROTOCOL_VERSION: &str = "2.0";
 
 /// MCP tool-surface contract version advertised to external AI Agents (DOC-05).
-pub const MCP_CONTRACT_VERSION: &str = "2.1";
+pub const MCP_CONTRACT_VERSION: &str = "2.2";
 
 /// Minimum protocol version accepted by the runtime execution owner.
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: &str = "1.0";
@@ -147,6 +147,7 @@ pub enum ErrorCode {
     UntrustedProject,
     RecoveryRequired,
     KeyringUnavailable,
+    VaultLocked,
     RemoteHostKeyMismatch,
     RemoteAuthFailed,
     RemoteDockerMissing,
@@ -247,6 +248,12 @@ pub struct BusEvent {
     pub detail: serde_json::Value,
     #[serde(default)]
     pub resync_required: bool,
+}
+
+impl BusEvent {
+    pub const DEPLOY_CONTINUATION_SUGGESTED: &'static str = "deploy.continuation_suggested";
+    pub const L3_APPROVAL_REQUESTED: &'static str = "l3.approval_requested";
+    pub const L3_APPROVAL_GRANTED: &'static str = "l3.approval_granted";
 }
 
 /// Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`.
@@ -533,7 +540,7 @@ pub struct OfficialSkillItemDto {
     /// When an Agent should load this skill.
     #[serde(default)]
     pub when_to_use: String,
-    /// MCP tool names this skill typically uses (subset of the 11 L0–L2 tools).
+    /// MCP tool names this skill typically uses (subset of L0–L2 tools).
     #[serde(default)]
     pub mcp_tools: Vec<String>,
     /// Mock-verifiable checklist after import (no real Agent session required).
@@ -3288,7 +3295,7 @@ pub struct ProjectBriefData {
     #[serde(default)]
     pub project_asset_files: Vec<String>,
     /// T10: ID-stable associated-resources narrow projection (template/container/server/…).
-    /// Opt-in via `BriefGet.include_associated_resources`; never invents IDs; MCP stays 11/0.
+    /// Opt-in via `BriefGet.include_associated_resources`; never invents IDs; L3 stays 0 on MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub associated_resources: Option<AssociatedResourcesReportDto>,
 }
@@ -4573,6 +4580,105 @@ pub enum CommandRequest {
         project_id: String,
         output_path: String,
     },
+    // --- Phase 2A Contracts (4-Type App, Master-Password Vault, Task Center, Git Deploy Continuation) ---
+    FadeAppRegisterTyped {
+        workspace_id: String,
+        app_name: String,
+        app_type: FadeAppType,
+        #[serde(default)]
+        shortcut_spec: Option<AppShortcutSpec>,
+        #[serde(default)]
+        data_connection_spec: Option<AppDataConnectionSpec>,
+        #[serde(default)]
+        target_host_id: Option<String>,
+        #[serde(default)]
+        host_port: Option<u16>,
+        #[serde(default)]
+        source_template_id: Option<String>,
+        #[serde(default)]
+        source_project_id: Option<String>,
+        #[serde(default)]
+        workflow_node_descriptor: Option<WorkflowNodeDescriptor>,
+    },
+    VaultStatus,
+    VaultUnlock {
+        passphrase: String,
+        #[serde(default)]
+        idle_lock_secs: Option<u32>,
+    },
+    VaultLock,
+    VaultSetMasterPassword {
+        #[serde(default)]
+        current_passphrase: Option<String>,
+        new_passphrase: String,
+        #[serde(default)]
+        idle_lock_secs: Option<u32>,
+    },
+    FadeTaskProjectKanbanSummary {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    TaskAgentLaunch {
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        assignment_id: Option<String>,
+        agent_id: String,
+        #[serde(default)]
+        worktree_path: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        bound_skill_ids: Vec<String>,
+    },
+    DeployContinuationConfirmApp {
+        workspace_id: String,
+        task_id: String,
+        app_name: String,
+        target_host_id: String,
+        host_port: u16,
+        #[serde(default)]
+        worktree_path: Option<String>,
+        #[serde(default)]
+        compose_yaml: Option<String>,
+    },
+    AdeTaskClaim {
+        assignment_id: String,
+        agent_id: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    AdeTaskProgress {
+        assignment_id: String,
+        progress_note: String,
+        #[serde(default)]
+        progress_pct: Option<u8>,
+    },
+    AdeTaskSubmit {
+        assignment_id: String,
+        summary: String,
+        #[serde(default)]
+        changed_files: Vec<String>,
+        #[serde(default)]
+        worktree_path: Option<String>,
+    },
+    DeployRecipeSubmit {
+        task_id: String,
+        #[serde(default)]
+        worktree_path: Option<String>,
+        #[serde(default)]
+        compose_yaml: Option<String>,
+        #[serde(default)]
+        dockerfile: Option<String>,
+        #[serde(default)]
+        run_json: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    DataConnectionList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -4846,7 +4952,7 @@ const DESC_SKILL_UPGRADE: CommandDescriptor = desc("skill.upgrade", PermissionLe
 const DESC_SKILL_UNINSTALL: CommandDescriptor = desc("skill.uninstall", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.skill_uninstall.v2", "wpmmcc.res.skill_uninstall.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_PROJECT_TEMPLATE_EXPORT: CommandDescriptor = desc("project.template.export", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_template_export.v2", "wpmmcc.res.project_template_export.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_TEMPLATE_RESTORE: CommandDescriptor = desc("project.template.restore", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_template_restore.v2", "wpmmcc.res.project_template_restore.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
-const DESC_ADE_TASK_LIST: CommandDescriptor = desc("ade.task.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.ade_task_list.v2", "wpmmcc.res.ade_task_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_ADE_TASK_LIST: CommandDescriptor = desc("ade.task.list", PermissionLevel::L0Read, Some("ade_task_list"), "wpmmcc.cmd.ade_task_list.v2", "wpmmcc.res.ade_task_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
 const DESC_ADE_TASK_ASSIGN: CommandDescriptor = desc("ade.task.assign", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.ade_task_assign.v2", "wpmmcc.res.ade_task_assign.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_AGENT_TOOLS_PROBE: CommandDescriptor = desc("agent.tools.probe", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_tools_probe.v2", "wpmmcc.res.agent_tools_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_AGENT_CONFIG_GET: CommandDescriptor = desc("agent.config.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_config_get.v2", "wpmmcc.res.agent_config_get.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -4879,6 +4985,19 @@ const DESC_FADE_ORG_TEMPLATE_MANAGE: CommandDescriptor = desc("fade.template.org
 const DESC_FADE_TASK_QUEUE_LIST: CommandDescriptor = desc("fade.task.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_task_list.v2", "wpmmcc.res.fade_task_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_FADE_TASK_QUEUE_MANAGE: CommandDescriptor = desc("fade.task.manage", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_task_manage.v2", "wpmmcc.res.fade_task.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_FADE_PROJECT_EXPORT_GUARD: CommandDescriptor = desc("fade.project.export", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_project_export.v2", "wpmmcc.res.fade_project_export.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_REGISTER_TYPED: CommandDescriptor = desc("fade.app.register_typed", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_app_register_typed.v2", "wpmmcc.res.fade_application.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_VAULT_STATUS: CommandDescriptor = desc("vault.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.vault_status.v2", "wpmmcc.res.vault_status.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_VAULT_UNLOCK: CommandDescriptor = desc("vault.unlock", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.vault_unlock.v2", "wpmmcc.res.vault_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_VAULT_LOCK: CommandDescriptor = desc("vault.lock", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.vault_lock.v2", "wpmmcc.res.vault_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_VAULT_SET_MASTER_PASSWORD: CommandDescriptor = desc("vault.set_master_password", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.vault_set_master_password.v2", "wpmmcc.res.vault_status.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_ONLY);
+const DESC_FADE_TASK_PROJECT_KANBAN_SUMMARY: CommandDescriptor = desc("fade.task.project_kanban_summary", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_task_project_kanban_summary.v2", "wpmmcc.res.fade_task_project_kanban_summary.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TASK_AGENT_LAUNCH: CommandDescriptor = desc("task.agent.launch", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.task_agent_launch.v2", "wpmmcc.res.task_agent_launch.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_DEPLOY_CONTINUATION_CONFIRM_APP: CommandDescriptor = desc("deploy.continuation.confirm_app", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.deploy_continuation_confirm_app.v2", "wpmmcc.res.fade_application.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
+const DESC_ADE_TASK_CLAIM: CommandDescriptor = desc("ade.task.claim", PermissionLevel::L1LocalSoftWrite, Some("ade_task_claim"), "wpmmcc.cmd.ade_task_claim.v2", "wpmmcc.res.ade_task_assign.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_ADE_TASK_PROGRESS: CommandDescriptor = desc("ade.task.progress", PermissionLevel::L1LocalSoftWrite, Some("ade_task_progress"), "wpmmcc.cmd.ade_task_progress.v2", "wpmmcc.res.ade_task_assign.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_ADE_TASK_SUBMIT: CommandDescriptor = desc("ade.task.submit", PermissionLevel::L1LocalSoftWrite, Some("ade_task_submit"), "wpmmcc.cmd.ade_task_submit.v2", "wpmmcc.res.ade_task_assign.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_DEPLOY_RECIPE_SUBMIT: CommandDescriptor = desc("deploy.recipe.submit", PermissionLevel::L1LocalSoftWrite, Some("deploy_recipe_submit"), "wpmmcc.cmd.deploy_recipe_submit.v2", "wpmmcc.res.deploy_recipe_submit.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_DATA_CONNECTION_LIST: CommandDescriptor = desc("data_connection.list", PermissionLevel::L0Read, Some("data_connection_list"), "wpmmcc.cmd.data_connection_list.v2", "wpmmcc.res.data_connection_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5084,6 +5203,19 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_FADE_TASK_QUEUE_LIST,
     DESC_FADE_TASK_QUEUE_MANAGE,
     DESC_FADE_PROJECT_EXPORT_GUARD,
+    DESC_FADE_APP_REGISTER_TYPED,
+    DESC_VAULT_STATUS,
+    DESC_VAULT_UNLOCK,
+    DESC_VAULT_LOCK,
+    DESC_VAULT_SET_MASTER_PASSWORD,
+    DESC_FADE_TASK_PROJECT_KANBAN_SUMMARY,
+    DESC_TASK_AGENT_LAUNCH,
+    DESC_DEPLOY_CONTINUATION_CONFIRM_APP,
+    DESC_ADE_TASK_CLAIM,
+    DESC_ADE_TASK_PROGRESS,
+    DESC_ADE_TASK_SUBMIT,
+    DESC_DEPLOY_RECIPE_SUBMIT,
+    DESC_DATA_CONNECTION_LIST,
 ];
 
 impl CommandRequest {
@@ -5292,6 +5424,19 @@ impl CommandRequest {
             Self::FadeTaskQueueList { .. } => &DESC_FADE_TASK_QUEUE_LIST,
             Self::FadeTaskQueueManage { .. } => &DESC_FADE_TASK_QUEUE_MANAGE,
             Self::FadeProjectExportGuard { .. } => &DESC_FADE_PROJECT_EXPORT_GUARD,
+            Self::FadeAppRegisterTyped { .. } => &DESC_FADE_APP_REGISTER_TYPED,
+            Self::VaultStatus => &DESC_VAULT_STATUS,
+            Self::VaultUnlock { .. } => &DESC_VAULT_UNLOCK,
+            Self::VaultLock => &DESC_VAULT_LOCK,
+            Self::VaultSetMasterPassword { .. } => &DESC_VAULT_SET_MASTER_PASSWORD,
+            Self::FadeTaskProjectKanbanSummary { .. } => &DESC_FADE_TASK_PROJECT_KANBAN_SUMMARY,
+            Self::TaskAgentLaunch { .. } => &DESC_TASK_AGENT_LAUNCH,
+            Self::DeployContinuationConfirmApp { .. } => &DESC_DEPLOY_CONTINUATION_CONFIRM_APP,
+            Self::AdeTaskClaim { .. } => &DESC_ADE_TASK_CLAIM,
+            Self::AdeTaskProgress { .. } => &DESC_ADE_TASK_PROGRESS,
+            Self::AdeTaskSubmit { .. } => &DESC_ADE_TASK_SUBMIT,
+            Self::DeployRecipeSubmit { .. } => &DESC_DEPLOY_RECIPE_SUBMIT,
+            Self::DataConnectionList { .. } => &DESC_DATA_CONNECTION_LIST,
         }
     }
 
@@ -5381,12 +5526,22 @@ impl CommandRequest {
             | Self::FadeWorkspaceList
             | Self::FadeAppList { .. }
             | Self::FadeTemplateCatalogQuery { .. }
-            | Self::FadeTaskQueueList { .. } => PermissionLevel::L0Read,
+            | Self::FadeTaskQueueList { .. }
+            | Self::VaultStatus
+            | Self::FadeTaskProjectKanbanSummary { .. }
+            | Self::DataConnectionList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
             } => PermissionLevel::L0Read,
             Self::FadeAppInstallDirect { target_host_id, .. } if target_host_id.trim() != "local" => {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::FadeAppRegisterTyped { target_host_id, .. }
+                if target_host_id
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local") =>
+            {
                 PermissionLevel::L3HumanOnly
             }
             Self::FadeAppDeployManage {
@@ -5438,7 +5593,13 @@ impl CommandRequest {
             | Self::TemplateTaskUpsert { .. }
             | Self::AdeTaskAssign { .. }
             | Self::IntegrationVerify { .. }
-            | Self::FadeWorkspaceSwitch { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::FadeWorkspaceSwitch { .. }
+            | Self::VaultUnlock { .. }
+            | Self::VaultLock
+            | Self::AdeTaskClaim { .. }
+            | Self::AdeTaskProgress { .. }
+            | Self::AdeTaskSubmit { .. }
+            | Self::DeployRecipeSubmit { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -5478,7 +5639,9 @@ impl CommandRequest {
             | Self::FadeAppConvertToProject { .. }
             | Self::FadeOrgTemplateManage { .. }
             | Self::FadeTaskQueueManage { .. }
-            | Self::FadeProjectExportGuard { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::FadeProjectExportGuard { .. }
+            | Self::FadeAppRegisterTyped { .. }
+            | Self::TaskAgentLaunch { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -5529,7 +5692,9 @@ impl CommandRequest {
             | Self::RemoteRollback { .. }
             | Self::RemoteStagingLeaseGrant { .. }
             | Self::RemoteStagingLeaseRevoke { .. }
-            | Self::SkillUninstall { .. } => PermissionLevel::L3HumanOnly,
+            | Self::SkillUninstall { .. }
+            | Self::VaultSetMasterPassword { .. }
+            | Self::DeployContinuationConfirmApp { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -5733,7 +5898,15 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 11, "org commands must not expand MCP tools");
+        assert!(mcp_tools.len() >= 11, "MCP tools must retain >= 11 L0-L2 tools");
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0,
+            "L3 MCP tools must remain strictly 0"
+        );
     }
 
     #[test]
@@ -5836,8 +6009,15 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 11);
-        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
+        assert!(mcp_tools.len() >= 11);
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
     }
 
     #[test]
@@ -5936,7 +6116,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 202);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 215);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -6816,6 +6996,72 @@ mod tests {
                 project_id: "proj_1".into(),
                 output_path: "/tmp/out.tar.zst".into(),
             },
+            CommandRequest::FadeAppRegisterTyped {
+                workspace_id: "personal".into(),
+                app_name: "GitHub MCP".into(),
+                app_type: FadeAppType::DataConnection,
+                shortcut_spec: None,
+                data_connection_spec: None,
+                target_host_id: Some("local".into()),
+                host_port: None,
+                source_template_id: None,
+                source_project_id: None,
+                workflow_node_descriptor: None,
+            },
+            CommandRequest::VaultStatus,
+            CommandRequest::VaultUnlock {
+                passphrase: "secret".into(),
+                idle_lock_secs: Some(900),
+            },
+            CommandRequest::VaultLock,
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase: None,
+                new_passphrase: "new-secret".into(),
+                idle_lock_secs: Some(900),
+            },
+            CommandRequest::FadeTaskProjectKanbanSummary { workspace_id: None },
+            CommandRequest::TaskAgentLaunch {
+                task_id: Some("tsk_1".into()),
+                assignment_id: None,
+                agent_id: "claude".into(),
+                worktree_path: None,
+                prompt: None,
+                bound_skill_ids: vec![],
+            },
+            CommandRequest::DeployContinuationConfirmApp {
+                workspace_id: "personal".into(),
+                task_id: "tsk_1".into(),
+                app_name: "demo".into(),
+                target_host_id: "local".into(),
+                host_port: 18090,
+                worktree_path: None,
+                compose_yaml: None,
+            },
+            CommandRequest::AdeTaskClaim {
+                assignment_id: "ade_1".into(),
+                agent_id: "claude".into(),
+                note: None,
+            },
+            CommandRequest::AdeTaskProgress {
+                assignment_id: "ade_1".into(),
+                progress_note: "working".into(),
+                progress_pct: Some(50),
+            },
+            CommandRequest::AdeTaskSubmit {
+                assignment_id: "ade_1".into(),
+                summary: "done".into(),
+                changed_files: vec!["docker-compose.yml".into()],
+                worktree_path: None,
+            },
+            CommandRequest::DeployRecipeSubmit {
+                task_id: "tsk_1".into(),
+                worktree_path: None,
+                compose_yaml: Some("services: {}".into()),
+                dockerfile: None,
+                run_json: None,
+                summary: None,
+            },
+            CommandRequest::DataConnectionList { workspace_id: None },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -7015,23 +7261,30 @@ mod tests {
             other => panic!("expected TemplatePack with migrations, got {other:?}"),
         }
 
-        // Strictly 11 L0-L2 MCP tools (0 L3 tools)
+        // Strictly 0 L3 MCP tools, >= 11 L0-L2 MCP tools (Phase 2A contract v2.2)
         let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 11);
-        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
+        assert!(mcp_tools.len() >= 11);
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
     }
 
     #[test]
-    fn wave2_additive_contracts_mcp_11_tools_and_schema_export() {
-        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
+    fn wave2_additive_contracts_mcp_l0_l2_tools_and_schema_export() {
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
         let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 11);
+        assert!(mcp_tools.len() >= 11);
         assert!(mcp_tools.contains("manage_operation"));
         let l3_mcp_count = ALL_COMMAND_DESCRIPTORS
             .iter()
@@ -7356,5 +7609,82 @@ mod tests {
                 assert_eq!(v["ok"], false);
             }
         }
+    }
+
+    #[test]
+    fn phase2a_contract_freeze_vault_continuation_and_mcp_zero_l3() {
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::VaultLocked).unwrap(),
+            "\"VAULT_LOCKED\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::KeyringUnavailable).unwrap(),
+            "\"KEYRING_UNAVAILABLE\""
+        );
+        assert_eq!(
+            BusEvent::DEPLOY_CONTINUATION_SUGGESTED,
+            "deploy.continuation_suggested"
+        );
+
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert!(mcp_tools.len() >= 17);
+        for expected in [
+            "ade_task_list",
+            "ade_task_claim",
+            "ade_task_progress",
+            "ade_task_submit",
+            "deploy_recipe_submit",
+            "data_connection_list",
+        ] {
+            assert!(mcp_tools.contains(expected), "missing 2A MCP tool {expected}");
+        }
+        let l3_mcp_count = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+            .count();
+        assert_eq!(l3_mcp_count, 0);
+
+        let set_pw = CommandRequest::VaultSetMasterPassword {
+            current_passphrase: None,
+            new_passphrase: "strong-passphrase".into(),
+            idle_lock_secs: Some(900),
+        };
+        assert_eq!(set_pw.permission_level(), PermissionLevel::L3HumanOnly);
+        assert_eq!(set_pw.descriptor().supported_surfaces, SURFACES_UI_ONLY);
+        assert!(!set_pw.is_mcp_exposed());
+
+        let confirm_app = CommandRequest::DeployContinuationConfirmApp {
+            workspace_id: "personal".into(),
+            task_id: "tsk_1".into(),
+            app_name: "demo".into(),
+            target_host_id: "local".into(),
+            host_port: 18080,
+            worktree_path: None,
+            compose_yaml: None,
+        };
+        assert_eq!(confirm_app.permission_level(), PermissionLevel::L3HumanOnly);
+        assert_eq!(confirm_app.descriptor().supported_surfaces, SURFACES_UI_ONLY);
+        assert!(!confirm_app.is_mcp_exposed());
+
+        let ticket = DeployContinuationTicket {
+            task_id: "tsk_1".into(),
+            completed_steps: vec!["clone".into()],
+            stuck_step: "compose_up".into(),
+            redacted_log_summary: "missing DATABASE_URL".into(),
+            acceptance_criteria: vec!["SEC-001~006".into(), "HTTP 200".into()],
+            repo_url: "https://github.com/example/demo".into(),
+            target_host_id: "local".into(),
+            worktree_path: Some("/tmp/wt".into()),
+            assignment_id: Some("ade_1".into()),
+            app_name: Some("demo".into()),
+            host_port: Some(18080),
+        };
+        let ticket_round: DeployContinuationTicket =
+            serde_json::from_str(&serde_json::to_string(&ticket).unwrap()).unwrap();
+        assert_eq!(ticket, ticket_round);
     }
 }

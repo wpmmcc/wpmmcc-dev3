@@ -118,6 +118,68 @@ export type AgentRunRecord_Serialize = {
 /**  Lifecycle status of an observed external-agent run (`agent_runs` table). */
 export type AgentRunStatus = "active" | "completed" | "abandoned" | "unknown";
 
+/**  Data connection / MCP connector specification (`FadeAppType::DataConnection`). */
+export type AppDataConnectionSpec = AppDataConnectionSpec_Serialize | AppDataConnectionSpec_Deserialize;
+
+/**  Data connection / MCP connector specification (`FadeAppType::DataConnection`). */
+export type AppDataConnectionSpec_Deserialize = {
+	platform_id: string,
+	/**  `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"` */
+	transport_kind: string,
+	credential_ref?: string | null,
+	/**  `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"` */
+	auth_mode: string,
+	/**  `"read_only"` | `"read_write"` */
+	granted_scopes: string,
+	/**  `"personal"` | `"org_gateway"` */
+	source_scope: string,
+	endpoint_url?: string | null,
+	container_id?: string | null,
+	org_connection_id?: string | null,
+};
+
+/**  Data connection / MCP connector specification (`FadeAppType::DataConnection`). */
+export type AppDataConnectionSpec_Serialize = {
+	platform_id: string,
+	/**  `"official_remote_http"` | `"self_hosted_container"` | `"org_mcp_gateway"` */
+	transport_kind: string,
+	credential_ref: string | null,
+	/**  `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"org_gateway"` */
+	auth_mode: string,
+	/**  `"read_only"` | `"read_write"` */
+	granted_scopes: string,
+	/**  `"personal"` | `"org_gateway"` */
+	source_scope: string,
+	endpoint_url: string | null,
+	container_id: string | null,
+	org_connection_id: string | null,
+};
+
+/**  Shortcut application launch specification (`FadeAppType::Shortcut`). */
+export type AppShortcutSpec = AppShortcutSpec_Serialize | AppShortcutSpec_Deserialize;
+
+/**  Shortcut application launch specification (`FadeAppType::Shortcut`). */
+export type AppShortcutSpec_Deserialize = {
+	/**  `"local_binary"` | `"external_url"` | `"system_app"` */
+	target_kind: string,
+	target: string,
+	args?: string[],
+	working_dir?: string | null,
+	open_in_browser?: boolean,
+	icon?: string | null,
+};
+
+/**  Shortcut application launch specification (`FadeAppType::Shortcut`). */
+export type AppShortcutSpec_Serialize = {
+	/**  `"local_binary"` | `"external_url"` | `"system_app"` */
+	target_kind: string,
+	target: string,
+	args: string[],
+	working_dir: string | null,
+	open_in_browser: boolean,
+	icon: string | null,
+};
+
 /**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
 export type ArchetypePresetDto = ArchetypePresetDto_Serialize | ArchetypePresetDto_Deserialize;
 
@@ -1176,6 +1238,63 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id: string,
 	project_id: string,
 	output_path: string,
+} } | { command: "fade_app_register_typed"; params: {
+	workspace_id: string,
+	app_name: string,
+	app_type: FadeAppType,
+	shortcut_spec?: AppShortcutSpec_Deserialize | null,
+	data_connection_spec?: AppDataConnectionSpec_Deserialize | null,
+	target_host_id?: string | null,
+	host_port?: number | null,
+	source_template_id?: string | null,
+	source_project_id?: string | null,
+	workflow_node_descriptor?: WorkflowNodeDescriptor_Deserialize | null,
+} } | { command: "vault_status" } | { command: "vault_unlock"; params: {
+	passphrase: string,
+	idle_lock_secs?: number | null,
+} } | { command: "vault_lock" } | { command: "vault_set_master_password"; params: {
+	current_passphrase?: string | null,
+	new_passphrase: string,
+	idle_lock_secs?: number | null,
+} } | { command: "fade_task_project_kanban_summary"; params: {
+	workspace_id?: string | null,
+} } | { command: "task_agent_launch"; params: {
+	task_id?: string | null,
+	assignment_id?: string | null,
+	agent_id: string,
+	worktree_path?: string | null,
+	prompt?: string | null,
+	bound_skill_ids?: string[],
+} } | { command: "deploy_continuation_confirm_app"; params: {
+	workspace_id: string,
+	task_id: string,
+	app_name: string,
+	target_host_id: string,
+	host_port: number,
+	worktree_path?: string | null,
+	compose_yaml?: string | null,
+} } | { command: "ade_task_claim"; params: {
+	assignment_id: string,
+	agent_id: string,
+	note?: string | null,
+} } | { command: "ade_task_progress"; params: {
+	assignment_id: string,
+	progress_note: string,
+	progress_pct?: number | null,
+} } | { command: "ade_task_submit"; params: {
+	assignment_id: string,
+	summary: string,
+	changed_files?: string[],
+	worktree_path?: string | null,
+} } | { command: "deploy_recipe_submit"; params: {
+	task_id: string,
+	worktree_path?: string | null,
+	compose_yaml?: string | null,
+	dockerfile?: string | null,
+	run_json?: string | null,
+	summary?: string | null,
+} } | { command: "data_connection_list"; params: {
+	workspace_id?: string | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -1985,6 +2104,63 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string,
 	project_id: string,
 	output_path: string,
+} } | { command: "fade_app_register_typed"; params: {
+	workspace_id: string,
+	app_name: string,
+	app_type: FadeAppType,
+	shortcut_spec: AppShortcutSpec_Serialize | null,
+	data_connection_spec: AppDataConnectionSpec_Serialize | null,
+	target_host_id: string | null,
+	host_port: number | null,
+	source_template_id: string | null,
+	source_project_id: string | null,
+	workflow_node_descriptor: WorkflowNodeDescriptor_Serialize | null,
+} } | { command: "vault_status" } | { command: "vault_unlock"; params: {
+	passphrase: string,
+	idle_lock_secs: number | null,
+} } | { command: "vault_lock" } | { command: "vault_set_master_password"; params: {
+	current_passphrase: string | null,
+	new_passphrase: string,
+	idle_lock_secs: number | null,
+} } | { command: "fade_task_project_kanban_summary"; params: {
+	workspace_id: string | null,
+} } | { command: "task_agent_launch"; params: {
+	task_id: string | null,
+	assignment_id: string | null,
+	agent_id: string,
+	worktree_path: string | null,
+	prompt: string | null,
+	bound_skill_ids: string[],
+} } | { command: "deploy_continuation_confirm_app"; params: {
+	workspace_id: string,
+	task_id: string,
+	app_name: string,
+	target_host_id: string,
+	host_port: number,
+	worktree_path: string | null,
+	compose_yaml: string | null,
+} } | { command: "ade_task_claim"; params: {
+	assignment_id: string,
+	agent_id: string,
+	note: string | null,
+} } | { command: "ade_task_progress"; params: {
+	assignment_id: string,
+	progress_note: string,
+	progress_pct: number | null,
+} } | { command: "ade_task_submit"; params: {
+	assignment_id: string,
+	summary: string,
+	changed_files: string[],
+	worktree_path: string | null,
+} } | { command: "deploy_recipe_submit"; params: {
+	task_id: string,
+	worktree_path: string | null,
+	compose_yaml: string | null,
+	dockerfile: string | null,
+	run_json: string | null,
+	summary: string | null,
+} } | { command: "data_connection_list"; params: {
+	workspace_id: string | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -2292,7 +2468,7 @@ export type EnvContrastSideInput_Serialize = {
 };
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
-export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE" | "REMOTE_HOST_KEY_MISMATCH" | "REMOTE_AUTH_FAILED" | "REMOTE_DOCKER_MISSING" | "PANEL_IP_WHITELIST_BLOCKED" | "TOPOLOGY_CYCLE_DETECTED";
+export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE" | "VAULT_LOCKED" | "REMOTE_HOST_KEY_MISMATCH" | "REMOTE_AUTH_FAILED" | "REMOTE_DOCKER_MISSING" | "PANEL_IP_WHITELIST_BLOCKED" | "TOPOLOGY_CYCLE_DETECTED";
 
 /**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
 export type EventsPollResponse = EventsPollResponse_Serialize | EventsPollResponse_Deserialize;
@@ -2345,6 +2521,9 @@ export type ExecutionRecord_Serialize = {
 	started_at_ms: number | null,
 	ended_at_ms: number | null,
 };
+
+/**  Unified 4-Type Application taxonomy (Phase 2A Decision #19). */
+export type FadeAppType = "container_service" | "shortcut" | "data_connection" | "project_output";
 
 /**  Fit / capacity action being gated (`host.fit.evaluate`). */
 export type FitIntent = "env_up" | "demo_run" | "template_instantiate" | "skill_import" | "agent_install" | "browse";
@@ -2415,6 +2594,8 @@ export type GlobalIntegrationsSaveInput_Deserialize = {
 	git_base_url?: string | null,
 	git_username?: string | null,
 	git_token?: string | null,
+	auto_handoff_deploy_failure?: boolean | null,
+	default_handoff_agent_id?: string | null,
 };
 
 export type GlobalIntegrationsSaveInput_Serialize = {
@@ -2439,6 +2620,8 @@ export type GlobalIntegrationsSaveInput_Serialize = {
 	git_base_url: string | null,
 	git_username: string | null,
 	git_token: string | null,
+	auto_handoff_deploy_failure: boolean | null,
+	default_handoff_agent_id: string | null,
 };
 
 /**  Detected local GPU or unified-memory compute accelerator (`hw-advisor`). */
@@ -3804,6 +3987,31 @@ export type Value = unknown;
 export type WizardVisibleWhen = {
 	key: string,
 	equals: string,
+};
+
+/**  Uniform workflow node projection across all 4 application types (Phase 2A/2C). */
+export type WorkflowNodeDescriptor = WorkflowNodeDescriptor_Serialize | WorkflowNodeDescriptor_Deserialize;
+
+/**  Uniform workflow node projection across all 4 application types (Phase 2A/2C). */
+export type WorkflowNodeDescriptor_Deserialize = {
+	app_id: string,
+	app_type: FadeAppType,
+	input_schema?: unknown,
+	output_schema?: unknown,
+	/**  `"http_endpoint"` | `"mcp_tool_call"` | `"local_exec"` | `"container_exec"` */
+	invocation_kind: string,
+	entrypoint?: string | null,
+};
+
+/**  Uniform workflow node projection across all 4 application types (Phase 2A/2C). */
+export type WorkflowNodeDescriptor_Serialize = {
+	app_id: string,
+	app_type: FadeAppType,
+	input_schema: unknown,
+	output_schema: unknown,
+	/**  `"http_endpoint"` | `"mcp_tool_call"` | `"local_exec"` | `"container_exec"` */
+	invocation_kind: string,
+	entrypoint: string | null,
 };
 
 export type WorkspaceServiceBrief = WorkspaceServiceBrief_Serialize | WorkspaceServiceBrief_Deserialize;

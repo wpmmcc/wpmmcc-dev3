@@ -258,7 +258,7 @@ impl CommandBus {
 
     fn remote_target(&self, target_id: &str) -> Result<RemoteTarget, CommandError> {
         let record = self.registered_remote_target(target_id)?;
-        let auth = load_target_auth(&self.secrets, &record.target_id).map_err(remote_error)?;
+        let auth = load_target_auth(&self.effective_secrets(), &record.target_id).map_err(remote_error)?;
         Ok(RemoteTarget { record, auth })
     }
 

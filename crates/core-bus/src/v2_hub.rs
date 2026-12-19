@@ -80,13 +80,13 @@ pub fn canonical_official_catalog_signing_bytes(
 pub(crate) struct PersistedIntegrationsStore {
     #[serde(default)]
     pub view: GlobalIntegrationsView,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub oss_secret_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub r2_secret_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub cf_tunnel_token: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub git_tokens: HashMap<String, String>,
 }
 
@@ -451,7 +451,7 @@ fn valid_engine_container_id(raw: &str) -> bool {
     (12..=64).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-async fn run_local_engine_cmd(
+pub(crate) async fn run_local_engine_cmd(
     bin: &str,
     args: &[&str],
     timeout_dur: Duration,
@@ -479,7 +479,7 @@ async fn run_local_engine_cmd(
         })
 }
 
-fn local_engine_bin_for_driver(driver: &str) -> Option<String> {
+pub(crate) fn local_engine_bin_for_driver(driver: &str) -> Option<String> {
     let preferred = if driver.starts_with("podman") {
         "podman"
     } else {
@@ -668,7 +668,7 @@ impl CommandBus {
                     ))
                 })?
         };
-        let auth = load_target_auth(&self.secrets, &target.target_id)
+        let auth = load_target_auth(&self.effective_secrets(), &target.target_id)
             .map_err(crate::remote_err_to_cmd_err)?;
         Ok((target, auth))
     }
@@ -924,6 +924,109 @@ impl CommandBus {
         container_port: Option<u16>,
         compose_yaml: Option<&str>,
     ) -> Result<Value, CommandError> {
+        match self
+            .handle_container_create_inner(
+                caller,
+                project_dir,
+                store,
+                servers_file,
+                containers_file,
+                name,
+                target_kind,
+                server_id,
+                base_preset,
+                binding_kind,
+                git_url,
+                project_id,
+                req_proj_dir,
+                env_stage,
+                host_port,
+                container_port,
+                compose_yaml,
+            )
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if binding_kind.trim() == "git_repo" && !err.message.contains("continuation_task=")
+                {
+                    let raw_log = format!(
+                        "{}: {} ({})",
+                        crate::error_code_str(err.code),
+                        err.message,
+                        err.hint
+                    );
+                    let slug: String = name
+                        .trim()
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    let wt_leaf = if slug.trim_matches('-').is_empty() {
+                        format!("git-deploy-{}", &Uuid::new_v4().simple().to_string()[..8])
+                    } else {
+                        format!("git-deploy-{slug}")
+                    };
+                    let worktree_hint = req_proj_dir
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| project_dir.map(Path::to_path_buf))
+                        .map(|p| p.join(".wpmmcc-dev").join("worktrees").join(&wt_leaf))
+                        .or_else(|| Some(store.join("worktrees").join(&wt_leaf)))
+                        .map(|p| p.to_string_lossy().into_owned());
+                    if let Ok(ticket) = self
+                        .capture_deploy_failure_continuation(
+                            git_url.unwrap_or("container_git_repo"),
+                            server_id.unwrap_or("local"),
+                            Some(name.trim()),
+                            host_port,
+                            vec![format!("container.create:validate:{base_preset}")],
+                            "container.create.git_repo",
+                            &raw_log,
+                            worktree_hint,
+                        )
+                        .await
+                    {
+                        return Err(CommandError {
+                            message: format!(
+                                "{} (continuation_task={})",
+                                err.message, ticket.task_id
+                            ),
+                            ..err
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_container_create_inner(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        store: &Path,
+        servers_file: &Path,
+        containers_file: &Path,
+        name: &str,
+        target_kind: &str,
+        server_id: Option<&str>,
+        base_preset: &str,
+        binding_kind: &str,
+        git_url: Option<&str>,
+        project_id: Option<&str>,
+        req_proj_dir: Option<&str>,
+        env_stage: Option<&str>,
+        host_port: Option<u16>,
+        container_port: Option<u16>,
+        compose_yaml: Option<&str>,
+    ) -> Result<Value, CommandError> {
         if name.trim().is_empty() {
             return Err(bad_req("容器名称不能为空"));
         }
@@ -1020,6 +1123,54 @@ impl CommandBus {
             let sid = server_id
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| bad_req("创建远程容器必须指定服务器 (server_id)"))?;
+            let bastion_compose_yaml = compose_trimmed.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "services:\n  {container_name}:\n    image: {}\n    ports:\n      - \"127.0.0.1:{chosen_host_port}:{target_container_port}\"\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n",
+                    preset.base_image
+                )
+            });
+            let bastion_proj = format!("wpmmcc-bastion-{container_name}");
+            let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                host_id: sid.to_string(),
+                action: "deploy".to_string(),
+                container_id: None,
+                compose_action: Some("compose_up".to_string()),
+                compose_yaml: Some(bastion_compose_yaml),
+                service_name: Some(container_name.clone()),
+                tail_lines: None,
+            };
+            if let Some(bastion_resp) = self
+                .call_org_bastion(caller, "deploy", &bastion_req)
+                .await?
+            {
+                if !bastion_resp.ok {
+                    return Err(CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: format!(
+                            "组织堡垒机远程容器创建失败: {}",
+                            bastion_resp.stderr_redacted.trim()
+                        ),
+                        hint: "请检查组织服务器授权或容器 Compose 配置。".into(),
+                        retryable: true,
+                    });
+                }
+                let entry = ContainerRuntimeSidecarEntry {
+                    container_id: cid.clone(),
+                    engine_container_id: bastion_proj.clone(),
+                    engine_driver: "org_bastion".to_string(),
+                    compose_project_dir: Some(format!("/opt/wpmmcc/bastion/{container_name}")),
+                    compose_project_name: Some(bastion_proj),
+                    target_kind: "remote".to_string(),
+                    server_id: Some(sid.to_string()),
+                    last_observed_state: "running".to_string(),
+                    updated_at: now.clone(),
+                };
+                (
+                    Some(format!("{sid} (bastion)")),
+                    "org_bastion (v2)".to_string(),
+                    entry,
+                )
+            } else {
             let (target, auth) = self.resolve_remote_container_target(servers_file, sid)?;
             let mirror_preset = self.profile.effective_mirror_preset();
             let mirrors_override = self.profile.mirrors_override_path();
@@ -1246,6 +1397,7 @@ impl CommandBus {
                 format!("remote:docker ({username}@{}:{ssh_port})", target.host),
                 entry,
             )
+            }
         } else {
             let Some((bin, ver)) = crate::fade_runtime::probe_live_container_engine() else {
                 return Err(CommandError {
@@ -1609,6 +1761,45 @@ impl CommandBus {
                         .as_deref()
                         .or(entry.server_id.as_deref())
                         .ok_or_else(|| bad_req("远程容器缺少 server_id"))?;
+                    let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                        host_id: sid.to_string(),
+                        action: "exec".to_string(),
+                        container_id: None,
+                        compose_action: Some("compose_down".to_string()),
+                        compose_yaml: None,
+                        service_name: entry
+                            .compose_project_name
+                            .clone()
+                            .or_else(|| Some(entry.engine_container_id.clone())),
+                        tail_lines: None,
+                    };
+                    if let Some(bastion_resp) =
+                        self.call_org_bastion(caller, "exec", &bastion_req).await?
+                    {
+                        if !bastion_resp.ok {
+                            let err = CommandError {
+                                code: ErrorCode::EnvUnavailable,
+                                message: format!(
+                                    "组织堡垒机删除远程容器 `{cid_trim}` 失败: {}",
+                                    bastion_resp.stderr_redacted.trim()
+                                ),
+                                hint: "未移除本地台账记录，请检查组织堡垒机状态。".into(),
+                                retryable: true,
+                            };
+                            let _ = self.record_fade_operational_task(
+                                "container_ops",
+                                "deploy",
+                                &format!("远程容器移除失败 ({cid_trim})"),
+                                cid_trim,
+                                "failed",
+                                0,
+                                Some(crate::error_code_str(err.code)),
+                                Some(&err.message),
+                                None,
+                            );
+                            return Err(err);
+                        }
+                    } else {
                     let (target, auth) = self.resolve_remote_container_target(servers_file, sid)?;
                     let mut sess = SshClientSession::connect(&target, &auth)
                         .await
@@ -1634,12 +1825,25 @@ impl CommandBus {
                     sess.close().await;
                     let out = rm_res.map_err(crate::remote_err_to_cmd_err)?;
                     if out.exit_code != 0 || out.stdout.contains("STILL_EXISTS") {
-                        return Err(CommandError {
+                        let err = CommandError {
                             code: ErrorCode::EnvUnavailable,
                             message: format!("远程引擎删除容器 `{cid_trim}` 失败: {}", out.stderr.trim()),
                             hint: "未移除本地台账记录，请检查远程 Docker 状态后重试。".into(),
                             retryable: true,
-                        });
+                        };
+                        let _ = self.record_fade_operational_task(
+                            "container_ops",
+                            "deploy",
+                            &format!("远程容器移除失败 ({cid_trim})"),
+                            cid_trim,
+                            "failed",
+                            0,
+                            Some(crate::error_code_str(err.code)),
+                            Some(&err.message),
+                            None,
+                        );
+                        return Err(err);
+                    }
                     }
                 } else {
                     let bin = local_engine_bin_for_driver(&entry.engine_driver).ok_or_else(|| {
@@ -1713,6 +1917,45 @@ impl CommandBus {
                         .as_deref()
                         .or(entry.server_id.as_deref())
                         .ok_or_else(|| bad_req("远程容器缺少 server_id"))?;
+                    let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                        host_id: sid.to_string(),
+                        action: "exec".to_string(),
+                        container_id: None,
+                        compose_action: Some(act.to_string()),
+                        compose_yaml: None,
+                        service_name: entry
+                            .compose_project_name
+                            .clone()
+                            .or_else(|| Some(entry.engine_container_id.clone())),
+                        tail_lines: None,
+                    };
+                    if let Some(bastion_resp) =
+                        self.call_org_bastion(caller, "exec", &bastion_req).await?
+                    {
+                        if !bastion_resp.ok {
+                            let err = CommandError {
+                                code: ErrorCode::EnvUnavailable,
+                                message: format!(
+                                    "组织堡垒机远程容器 `{act}` 操作失败: {}",
+                                    bastion_resp.stderr_redacted.trim()
+                                ),
+                                hint: "请检查组织堡垒机与主机 Docker 状态。".into(),
+                                retryable: true,
+                            };
+                            let _ = self.record_fade_operational_task(
+                                "container_ops",
+                                "deploy",
+                                &format!("远程容器 `{act}` 失败 ({cid_trim})"),
+                                cid_trim,
+                                "failed",
+                                0,
+                                Some(crate::error_code_str(err.code)),
+                                Some(&err.message),
+                                None,
+                            );
+                            return Err(err);
+                        }
+                    } else {
                     let (target, auth) = self.resolve_remote_container_target(servers_file, sid)?;
                     let mut sess = SshClientSession::connect(&target, &auth)
                         .await
@@ -1740,12 +1983,24 @@ impl CommandBus {
                         .map_err(crate::remote_err_to_cmd_err)?;
                     if act_out.exit_code != 0 {
                         sess.close().await;
-                        return Err(CommandError {
+                        let err = CommandError {
                             code: ErrorCode::EnvUnavailable,
                             message: format!("远程容器 `{act}` 操作失败: {}", act_out.stderr.trim()),
                             hint: "请检查远程 Docker 状态。".into(),
                             retryable: true,
-                        });
+                        };
+                        let _ = self.record_fade_operational_task(
+                            "container_ops",
+                            "deploy",
+                            &format!("远程容器 `{act}` 失败 ({cid_trim})"),
+                            cid_trim,
+                            "failed",
+                            0,
+                            Some(crate::error_code_str(err.code)),
+                            Some(&err.message),
+                            None,
+                        );
+                        return Err(err);
                     }
                     let insp = sess
                         .exec_redacted(
@@ -1760,12 +2015,25 @@ impl CommandBus {
                     sess.close().await;
                     let is_running = insp.stdout.trim() == "true";
                     if insp.exit_code != 0 || is_running != expected_running {
-                        return Err(CommandError {
+                        let err = CommandError {
                             code: ErrorCode::EnvUnavailable,
                             message: format!("远程容器 `{act}` 后状态校验未达预期 (running={is_running})"),
                             hint: "请查看远程容器日志。".into(),
                             retryable: true,
-                        });
+                        };
+                        let _ = self.record_fade_operational_task(
+                            "container_ops",
+                            "deploy",
+                            &format!("远程容器 `{act}` 状态校验失败 ({cid_trim})"),
+                            cid_trim,
+                            "failed",
+                            0,
+                            Some(crate::error_code_str(err.code)),
+                            Some(&err.message),
+                            None,
+                        );
+                        return Err(err);
+                    }
                     }
                 } else {
                     let bin = local_engine_bin_for_driver(&entry.engine_driver).ok_or_else(|| {
@@ -2152,6 +2420,12 @@ impl CommandBus {
                 | CommandRequest::TemplateTaskExecute { .. }
                 | CommandRequest::AdeTaskExecute { .. }
                 | CommandRequest::AdeTaskReview { .. }
+                | CommandRequest::TaskAgentLaunch { .. }
+                | CommandRequest::AdeTaskClaim { .. }
+                | CommandRequest::AdeTaskProgress { .. }
+                | CommandRequest::AdeTaskSubmit { .. }
+                | CommandRequest::DeployRecipeSubmit { .. }
+                | CommandRequest::DeployContinuationConfirmApp { .. }
                 | CommandRequest::MockServicesControl { .. }
                 | CommandRequest::IntegrationVerify { .. }
                 | CommandRequest::BackupRestore { .. }
@@ -2304,6 +2578,38 @@ impl CommandBus {
                     .iter_mut()
                     .find(|s| s.server_id == server_id.trim())
                     .ok_or_else(|| bad_req(format!("未找到服务器: {server_id}")))?;
+                let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                    host_id: srv.server_id.clone(),
+                    action: "probe".to_string(),
+                    container_id: None,
+                    compose_action: None,
+                    compose_yaml: None,
+                    service_name: None,
+                    tail_lines: None,
+                };
+                if let Some(bastion_resp) =
+                    self.call_org_bastion(caller, "probe", &bastion_req).await?
+                {
+                    srv.last_probed_at = Some(Utc::now().to_rfc3339());
+                    srv.status = if bastion_resp.ok {
+                        "ready".to_string()
+                    } else {
+                        "unreachable".to_string()
+                    };
+                    srv.os_arch = Some("linux/x86_64".to_string());
+                    srv.probe_note = Some(format!(
+                        "[org-bastion] {}",
+                        if bastion_resp.ok {
+                            bastion_resp.stdout_redacted.trim()
+                        } else {
+                            bastion_resp.stderr_redacted.trim()
+                        }
+                    ));
+                    let updated = srv.clone();
+                    atomic_write_json(&servers_file, &servers)
+                        .map_err(|e| io_err(format!("更新服务器探测状态失败: {e}")))?;
+                    return Ok(json!({ "server": updated, "bastion": bastion_resp }));
+                }
                 let addr_str = format!("{}:{}", srv.host, srv.port);
                 let reachable = addr_str
                     .to_socket_addrs()
@@ -2677,8 +2983,40 @@ impl CommandBus {
                         compose_yaml: None,
                     };
                     let created_val =
-                        Box::pin(self.handle_v2_hub_command(caller, project_dir, &create_req))
-                            .await?;
+                        match Box::pin(self.handle_v2_hub_command(caller, project_dir, &create_req))
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if err.message.contains("continuation_task=") {
+                                    return Err(err);
+                                }
+                                let ticket = self
+                                    .capture_deploy_failure_continuation(
+                                        git_url.trim(),
+                                        server_id.as_deref().unwrap_or("local"),
+                                        Some(&effective_name),
+                                        None,
+                                        vec!["oss_repo_probe".into()],
+                                        "container_create_git_deploy",
+                                        &err.message,
+                                        None,
+                                    )
+                                    .await
+                                    .ok();
+                                let detail = if let Some(ref tk) = ticket {
+                                    format!("{} (continuation_task={})", err.message, tk.task_id)
+                                } else {
+                                    err.message
+                                };
+                                return Err(CommandError {
+                                    code: err.code,
+                                    message: detail,
+                                    hint: err.hint,
+                                    retryable: err.retryable,
+                                });
+                            }
+                        };
                     active_cid = created_val["container"]["container_id"]
                         .as_str()
                         .map(str::to_string);
@@ -2797,6 +3135,7 @@ impl CommandBus {
                 let prev_ws = existing_idx.and_then(|idx| tasks[idx].workspace_path.clone());
                 let prev_comp = existing_idx.and_then(|idx| tasks[idx].synthesized_compose_path.clone());
                 let prev_acct = existing_idx.and_then(|idx| tasks[idx].active_account_used.clone());
+                let prev_ticket = existing_idx.and_then(|idx| tasks[idx].continuation_ticket.clone());
                 let task = TemplateInstallTask {
                     task_id: tid.clone(),
                     repo_name: repo_name.trim().to_string(),
@@ -2815,6 +3154,7 @@ impl CommandBus {
                     workspace_path: prev_ws,
                     synthesized_compose_path: prev_comp,
                     active_account_used: prev_acct,
+                    continuation_ticket: prev_ticket,
                     created_at,
                     updated_at: now,
                 };
@@ -3404,6 +3744,14 @@ impl CommandBus {
                     .unwrap_or("assigned")
                     .to_string();
 
+                let resolved_cat = prev.as_ref().and_then(|p| p.task_category.clone()).or_else(|| {
+                    Some(match key_kind {
+                        "deploy_continuation" => "deploy_continuation".to_string(),
+                        "container_ops" => "container_ops".to_string(),
+                        "app_business_ops" | "app_business_monitor" => "app_ops".to_string(),
+                        _ => "agent_probe".to_string(),
+                    })
+                });
                 let mut record = AdeTaskAssignment {
                     assignment_id: aid.clone(),
                     scope_kind: resolved_scope.to_string(),
@@ -3418,6 +3766,7 @@ impl CommandBus {
                         .or_else(|| prev.as_ref().and_then(|p| p.deployment_id.clone())),
                     lifecycle_mode: resolved_lifecycle.clone(),
                     item_kind: key_kind.to_string(),
+                    task_category: resolved_cat,
                     item_id: item_id.trim().to_string(),
                     title: title.trim().to_string(),
                     assigned_agent_id: assigned_agent_id.trim().to_string(),
@@ -3444,6 +3793,7 @@ impl CommandBus {
                     followup_rounds: prev.as_ref().map(|p| p.followup_rounds).unwrap_or(0),
                     last_health_snapshot: prev.as_ref().and_then(|p| p.last_health_snapshot.clone()),
                     linked_fade_task_id: prev.as_ref().and_then(|p| p.linked_fade_task_id.clone()),
+                    continuation_ticket: prev.as_ref().and_then(|p| p.continuation_ticket.clone()),
                     updated_at: now.clone(),
                 };
 
@@ -3574,8 +3924,8 @@ impl CommandBus {
             }
 
             CommandRequest::IntegrationsGet => {
-                let persisted = self.load_integrations_store(&integrations_file)?;
-                Ok(serde_json::to_value(persisted.view).unwrap_or_default())
+                let view = self.load_integrations_view_only(&integrations_file)?;
+                Ok(serde_json::to_value(view).unwrap_or_default())
             }
             CommandRequest::IntegrationsSave { input } => {
                 let updated = self.save_integrations_store(&integrations_file, input)?;
@@ -3751,9 +4101,26 @@ impl CommandBus {
                 let (remote_key, remote_etag, sync_status) = match st {
                     "r2" | "oss" => {
                         let key = format!("wpmmcc-backups/{sc}/{bid}.tar.zst");
-                        let (etag, status) = self
+                        let (etag, status) = match self
                             .upload_backup_via_sigv4(st, &key, &compressed)
-                            .await?;
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                let _ = self.record_fade_operational_task(
+                                    "backup_anomaly",
+                                    "backup",
+                                    &format!("备份上传失败 ({st}/{bid})"),
+                                    &bid,
+                                    "failed",
+                                    0,
+                                    Some(crate::error_code_str(err.code)),
+                                    Some(&err.message),
+                                    None,
+                                );
+                                return Err(err);
+                            }
+                        };
                         (Some(key), etag, status)
                     }
                     _ => (None, None, "saved_local".to_string()),
@@ -3820,6 +4187,94 @@ impl CommandBus {
                 )
                 .await
             }
+            CommandRequest::TaskAgentLaunch {
+                task_id,
+                assignment_id,
+                agent_id,
+                worktree_path,
+                prompt,
+                bound_skill_ids,
+            } => {
+                self.handle_task_agent_launch(
+                    project_dir,
+                    task_id.as_deref(),
+                    assignment_id.as_deref(),
+                    agent_id,
+                    worktree_path.as_deref(),
+                    prompt.as_deref(),
+                    bound_skill_ids,
+                )
+                .await
+            }
+            CommandRequest::AdeTaskClaim {
+                assignment_id,
+                agent_id,
+                note,
+            } => {
+                self.handle_ade_task_claim(assignment_id, agent_id, note.as_deref())
+                    .await
+            }
+            CommandRequest::AdeTaskProgress {
+                assignment_id,
+                progress_note,
+                progress_pct,
+            } => {
+                self.handle_ade_task_progress(assignment_id, progress_note, *progress_pct)
+                    .await
+            }
+            CommandRequest::AdeTaskSubmit {
+                assignment_id,
+                summary,
+                changed_files,
+                worktree_path,
+            } => {
+                self.handle_ade_task_submit(
+                    assignment_id,
+                    summary,
+                    changed_files,
+                    worktree_path.as_deref(),
+                )
+                .await
+            }
+            CommandRequest::DeployRecipeSubmit {
+                task_id,
+                worktree_path,
+                compose_yaml,
+                dockerfile,
+                run_json,
+                summary,
+            } => {
+                self.handle_deploy_recipe_submit(
+                    task_id,
+                    worktree_path.as_deref(),
+                    compose_yaml.as_deref(),
+                    dockerfile.as_deref(),
+                    run_json.as_deref(),
+                    summary.as_deref(),
+                )
+                .await
+            }
+            CommandRequest::DeployContinuationConfirmApp {
+                workspace_id,
+                task_id,
+                app_name,
+                target_host_id,
+                host_port,
+                worktree_path,
+                compose_yaml,
+            } => {
+                self.handle_deploy_continuation_confirm_app(
+                    caller,
+                    workspace_id,
+                    task_id,
+                    app_name,
+                    target_host_id,
+                    *host_port,
+                    worktree_path.as_deref(),
+                    compose_yaml.as_deref(),
+                )
+                .await
+            }
             CommandRequest::MockServicesControl {
                 action,
                 port,
@@ -3857,6 +4312,27 @@ impl CommandBus {
         }
     }
 
+    pub(crate) fn integrations_scope_from_path(path: &Path) -> String {
+        if let Some(parent) = path.parent()
+            && let Some(grand) = parent.parent()
+        {
+            if let Some(great) = grand.parent()
+                && great.file_name().and_then(|s| s.to_str()) == Some("workspaces")
+                && let Some(ws_id) = grand.file_name().and_then(|s| s.to_str())
+                && !ws_id.trim().is_empty()
+            {
+                return ws_id.trim().to_string();
+            }
+            if grand.file_name().and_then(|s| s.to_str()) == Some("workspaces")
+                && let Some(ws_id) = parent.file_name().and_then(|s| s.to_str())
+                && !ws_id.trim().is_empty()
+            {
+                return ws_id.trim().to_string();
+            }
+        }
+        "default".to_string()
+    }
+
     pub(crate) fn load_integrations_store_pub(&self, path: &Path) -> Result<PersistedIntegrationsStore, CommandError> {
         self.load_integrations_store(path)
     }
@@ -3865,18 +4341,7 @@ impl CommandBus {
         self.save_integrations_store(path, input)
     }
 
-    fn load_integrations_store(
-        &self,
-        path: &Path,
-    ) -> Result<PersistedIntegrationsStore, CommandError> {
-        let mut store = if path.exists() {
-            let raw = fs::read_to_string(path)
-                .map_err(|e| io_err(format!("读取集成配置失败: {e}")))?;
-            serde_json::from_str::<PersistedIntegrationsStore>(&raw)
-                .map_err(|e| io_err(format!("集成配置损坏 (Fail-Closed): {e}")))?
-        } else {
-            PersistedIntegrationsStore::default()
-        };
+    fn normalize_integrations_view_defaults(store: &mut PersistedIntegrationsStore) {
         if store.view.oss.provider.is_empty() {
             store.view.oss.provider = "aliyun_oss".to_string();
         }
@@ -3896,6 +4361,157 @@ impl CommandBus {
                 });
             }
         }
+    }
+
+    fn write_scrubbed_integrations_file(
+        path: &Path,
+        store: &PersistedIntegrationsStore,
+    ) -> Result<(), CommandError> {
+        let encoded = serde_json::to_vec_pretty(store)
+            .map_err(|e| io_err(format!("序列化集成配置失败: {e}")))?;
+        atomic_write_bytes_with_options(
+            path,
+            &encoded,
+            &AtomicWriteOptions {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| io_err(format!("原子保存 0600 集成凭据失败: {e}")))
+    }
+
+    fn migrate_legacy_integration_secrets(
+        &self,
+        path: &Path,
+        store: &mut PersistedIntegrationsStore,
+        scope: &str,
+    ) -> Result<bool, CommandError> {
+        let secrets = self.effective_secrets();
+        let mut had_legacy = false;
+        if !store.oss_secret_key.trim().is_empty() {
+            secrets
+                .set_integration_secret(scope, "oss_secret_key", store.oss_secret_key.trim())
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.view.oss.secret_configured = true;
+            had_legacy = true;
+        }
+        if !store.r2_secret_key.trim().is_empty() {
+            secrets
+                .set_integration_secret(scope, "r2_secret_key", store.r2_secret_key.trim())
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.view.r2.secret_configured = true;
+            had_legacy = true;
+        }
+        if !store.cf_tunnel_token.trim().is_empty() {
+            secrets
+                .set_integration_secret(scope, "cf_tunnel_token", store.cf_tunnel_token.trim())
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.view.cf_tunnel.token_configured = true;
+            had_legacy = true;
+        }
+        if !store.git_tokens.is_empty() {
+            for (plat, tok) in &store.git_tokens {
+                if !tok.trim().is_empty() {
+                    let pkey = plat.trim().to_lowercase();
+                    secrets
+                        .set_integration_secret(scope, &format!("git_token_{pkey}"), tok.trim())
+                        .map_err(crate::pm_err_to_cmd_err)?;
+                    if let Some(entry) = store.view.git_platforms.iter_mut().find(|g| g.platform == pkey) {
+                        entry.token_configured = true;
+                    }
+                    had_legacy = true;
+                }
+            }
+        }
+        if had_legacy && path.exists() {
+            Self::write_scrubbed_integrations_file(path, store)?;
+        }
+        Ok(had_legacy)
+    }
+
+    fn load_integrations_view_only(&self, path: &Path) -> Result<GlobalIntegrationsView, CommandError> {
+        let mut store = if path.exists() {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| io_err(format!("读取集成配置失败: {e}")))?;
+            serde_json::from_str::<PersistedIntegrationsStore>(&raw)
+                .map_err(|e| io_err(format!("集成配置损坏 (Fail-Closed): {e}")))?
+        } else {
+            PersistedIntegrationsStore::default()
+        };
+        Self::normalize_integrations_view_defaults(&mut store);
+        let scope = Self::integrations_scope_from_path(path);
+        // Best-effort auto-migration of legacy plaintext secrets when vault is unlocked.
+        let _ = self.migrate_legacy_integration_secrets(path, &mut store, &scope);
+        // Refresh configured flags from vault when unlocked without failing read if locked.
+        let secrets = self.effective_secrets();
+        if let Ok(Some(_)) = secrets.get_integration_secret(&scope, "oss_secret_key") {
+            store.view.oss.secret_configured = true;
+        }
+        if let Ok(Some(_)) = secrets.get_integration_secret(&scope, "r2_secret_key") {
+            store.view.r2.secret_configured = true;
+        }
+        if let Ok(Some(_)) = secrets.get_integration_secret(&scope, "cf_tunnel_token") {
+            store.view.cf_tunnel.token_configured = true;
+        }
+        for entry in &mut store.view.git_platforms {
+            let key = format!("git_token_{}", entry.platform.to_lowercase());
+            if let Ok(Some(_)) = secrets.get_integration_secret(&scope, &key) {
+                entry.token_configured = true;
+            }
+        }
+        Ok(store.view)
+    }
+
+    fn load_integrations_store(
+        &self,
+        path: &Path,
+    ) -> Result<PersistedIntegrationsStore, CommandError> {
+        let mut store = if path.exists() {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| io_err(format!("读取集成配置失败: {e}")))?;
+            serde_json::from_str::<PersistedIntegrationsStore>(&raw)
+                .map_err(|e| io_err(format!("集成配置损坏 (Fail-Closed): {e}")))?
+        } else {
+            PersistedIntegrationsStore::default()
+        };
+        Self::normalize_integrations_view_defaults(&mut store);
+        let scope = Self::integrations_scope_from_path(path);
+        self.migrate_legacy_integration_secrets(path, &mut store, &scope)?;
+
+        let secrets = self.effective_secrets();
+        if (store.view.oss.secret_configured || store.oss_secret_key.is_empty())
+            && let Some(v) = secrets
+                .get_integration_secret(&scope, "oss_secret_key")
+                .map_err(crate::pm_err_to_cmd_err)?
+        {
+            store.oss_secret_key = v;
+        }
+        if (store.view.r2.secret_configured || store.r2_secret_key.is_empty())
+            && let Some(v) = secrets
+                .get_integration_secret(&scope, "r2_secret_key")
+                .map_err(crate::pm_err_to_cmd_err)?
+        {
+            store.r2_secret_key = v;
+        }
+        if (store.view.cf_tunnel.token_configured || store.cf_tunnel_token.is_empty())
+            && let Some(v) = secrets
+                .get_integration_secret(&scope, "cf_tunnel_token")
+                .map_err(crate::pm_err_to_cmd_err)?
+        {
+            store.cf_tunnel_token = v;
+        }
+        for entry in &mut store.view.git_platforms {
+            let pkey = entry.platform.to_lowercase();
+            let k = format!("git_token_{pkey}");
+            if let Some(v) = secrets
+                .get_integration_secret(&scope, &k)
+                .map_err(crate::pm_err_to_cmd_err)?
+            {
+                store.git_tokens.insert(pkey, v);
+                entry.token_configured = true;
+            }
+        }
+
         store.view.oss.secret_configured = !store.oss_secret_key.is_empty();
         store.view.r2.secret_configured = !store.r2_secret_key.is_empty();
         store.view.cf_tunnel.token_configured = !store.cf_tunnel_token.is_empty();
@@ -3907,7 +4523,19 @@ impl CommandBus {
         path: &Path,
         input: &GlobalIntegrationsSaveInput,
     ) -> Result<GlobalIntegrationsView, CommandError> {
-        let mut store = self.load_integrations_store(path)?;
+        let mut store = if path.exists() {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| io_err(format!("读取集成配置失败: {e}")))?;
+            serde_json::from_str::<PersistedIntegrationsStore>(&raw)
+                .map_err(|e| io_err(format!("集成配置损坏 (Fail-Closed): {e}")))?
+        } else {
+            PersistedIntegrationsStore::default()
+        };
+        Self::normalize_integrations_view_defaults(&mut store);
+        let scope = Self::integrations_scope_from_path(path);
+        let secrets = self.effective_secrets();
+        let _ = self.migrate_legacy_integration_secrets(path, &mut store, &scope)?;
+
         if let Some(v) = &input.oss_provider {
             store.view.oss.provider = v.trim().to_string();
         }
@@ -3926,7 +4554,18 @@ impl CommandBus {
         if let Some(v) = &input.oss_secret_key
             && !v.trim().is_empty()
         {
-            store.oss_secret_key = v.trim().to_string();
+            let clean = v.trim();
+            secrets
+                .set_integration_secret(&scope, "oss_secret_key", clean)
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.oss_secret_key = clean.to_string();
+            store.view.oss.secret_configured = true;
+        } else if !store.view.oss.secret_configured {
+            store.view.oss.secret_configured = secrets
+                .get_integration_secret(&scope, "oss_secret_key")
+                .ok()
+                .flatten()
+                .is_some();
         }
         if let Some(v) = &input.r2_account_id {
             store.view.r2.account_id = v.trim().to_string();
@@ -3943,7 +4582,18 @@ impl CommandBus {
         if let Some(v) = &input.r2_secret_key
             && !v.trim().is_empty()
         {
-            store.r2_secret_key = v.trim().to_string();
+            let clean = v.trim();
+            secrets
+                .set_integration_secret(&scope, "r2_secret_key", clean)
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.r2_secret_key = clean.to_string();
+            store.view.r2.secret_configured = true;
+        } else if !store.view.r2.secret_configured {
+            store.view.r2.secret_configured = secrets
+                .get_integration_secret(&scope, "r2_secret_key")
+                .ok()
+                .flatten()
+                .is_some();
         }
         if let Some(v) = input.cf_tunnel_enabled {
             store.view.cf_tunnel.enabled = v;
@@ -3960,15 +4610,36 @@ impl CommandBus {
         if let Some(v) = &input.cf_tunnel_token
             && !v.trim().is_empty()
         {
-            store.cf_tunnel_token = v.trim().to_string();
+            let clean = v.trim();
+            secrets
+                .set_integration_secret(&scope, "cf_tunnel_token", clean)
+                .map_err(crate::pm_err_to_cmd_err)?;
+            store.cf_tunnel_token = clean.to_string();
+            store.view.cf_tunnel.token_configured = true;
+        } else if !store.view.cf_tunnel.token_configured {
+            store.view.cf_tunnel.token_configured = secrets
+                .get_integration_secret(&scope, "cf_tunnel_token")
+                .ok()
+                .flatten()
+                .is_some();
         }
         if let Some(v) = &input.cf_tunnel_api_base_url {
             store.view.cf_tunnel.api_base_url = v.trim().to_string();
         }
         if let Some(plat) = input.git_platform.as_deref().filter(|s| !s.trim().is_empty()) {
             let pkey = plat.trim().to_lowercase();
+            let mut has_tok = secrets
+                .get_integration_secret(&scope, &format!("git_token_{pkey}"))
+                .ok()
+                .flatten()
+                .is_some();
             if let Some(tok) = input.git_token.as_deref().filter(|s| !s.trim().is_empty()) {
-                store.git_tokens.insert(pkey.clone(), tok.trim().to_string());
+                let clean = tok.trim();
+                secrets
+                    .set_integration_secret(&scope, &format!("git_token_{pkey}"), clean)
+                    .map_err(crate::pm_err_to_cmd_err)?;
+                store.git_tokens.insert(pkey.clone(), clean.to_string());
+                has_tok = true;
             }
             if let Some(entry) = store.view.git_platforms.iter_mut().find(|g| g.platform == pkey) {
                 if let Some(u) = &input.git_base_url
@@ -3979,31 +4650,29 @@ impl CommandBus {
                 if let Some(un) = &input.git_username {
                     entry.username = un.trim().to_string();
                 }
-                entry.token_configured = store.git_tokens.get(&pkey).is_some_and(|t| !t.is_empty());
+                entry.token_configured = entry.token_configured || has_tok;
             } else {
                 store.view.git_platforms.push(GitPlatformAuth {
                     platform: pkey.clone(),
                     base_url: input.git_base_url.clone().unwrap_or_default(),
                     username: input.git_username.clone().unwrap_or_default(),
-                    token_configured: store.git_tokens.get(&pkey).is_some_and(|t| !t.is_empty()),
+                    token_configured: has_tok,
                 });
             }
         }
-        store.view.oss.secret_configured = !store.oss_secret_key.is_empty();
-        store.view.r2.secret_configured = !store.r2_secret_key.is_empty();
-        store.view.cf_tunnel.token_configured = !store.cf_tunnel_token.is_empty();
+        if let Some(auto_handoff) = input.auto_handoff_deploy_failure {
+            store.view.auto_handoff_deploy_failure = auto_handoff;
+        }
+        if let Some(agent_id) = &input.default_handoff_agent_id {
+            let clean = agent_id.trim();
+            store.view.default_handoff_agent_id = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+        }
 
-        let encoded = serde_json::to_vec_pretty(&store)
-            .map_err(|e| io_err(format!("序列化集成配置失败: {e}")))?;
-        atomic_write_bytes_with_options(
-            path,
-            &encoded,
-            &AtomicWriteOptions {
-                mode: Some(0o600),
-                ..Default::default()
-            },
-        )
-            .map_err(|e| io_err(format!("原子保存 0600 集成凭据失败: {e}")))?;
+        Self::write_scrubbed_integrations_file(path, &store)?;
         Ok(store.view)
     }
 }
@@ -4535,7 +5204,7 @@ mod tests {
     async fn tunnel_route_bind_propagates_sync_failure_and_preserves_route() {
         let tmp = std::env::temp_dir().join(format!("wpmmcc-tun-err-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&tmp, Some("tunerr")));
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("tunerr")));
 
         // Configure token without account_id so remote CF sync fails closed
         let save_res = bus
@@ -4565,6 +5234,8 @@ mod tests {
                         git_base_url: None,
                         git_username: None,
                         git_token: None,
+                        auto_handoff_deploy_failure: None,
+                        default_handoff_agent_id: None,
                     },
                 },
             )
@@ -4969,6 +5640,651 @@ exit 1
         assert!(listed_after.ok);
         assert!(listed_after.data.unwrap()["containers"].as_array().unwrap().is_empty());
         println!("S5_CONTAINER_LIFECYCLE_OK");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn integrations_vault_migrates_legacy_plaintext_and_never_writes_secrets_to_disk() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-int-mig-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("intmig")));
+        let int_path = bus.v2_store_dir_pub().unwrap().join("integrations-vault.json");
+
+        // Seed legacy plaintext JSON file directly.
+        let legacy_json = serde_json::json!({
+            "view": {
+                "oss": { "provider": "aliyun_oss", "endpoint": "https://oss.example.com", "bucket": "b", "region": "cn", "access_key_id": "ak1", "secret_configured": false },
+                "r2": { "account_id": "", "endpoint": "", "bucket": "", "access_key_id": "", "secret_configured": false },
+                "cf_tunnel": { "enabled": true, "account_id": "cf1", "zone_domain": "ex.com", "tunnel_name": "tun", "api_base_url": "", "token_configured": false },
+                "git_platforms": []
+            },
+            "oss_secret_key": "legacy-oss-secret-value",
+            "r2_secret_key": "legacy-r2-secret-value",
+            "cf_tunnel_token": "legacy-cf-token-value",
+            "git_tokens": { "github": "ghp_legacy_tok_123" }
+        });
+        fs::write(&int_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let loaded = bus.load_integrations_store_pub(&int_path).unwrap();
+        assert_eq!(loaded.oss_secret_key, "legacy-oss-secret-value");
+        assert_eq!(loaded.r2_secret_key, "legacy-r2-secret-value");
+        assert_eq!(loaded.cf_tunnel_token, "legacy-cf-token-value");
+        assert_eq!(loaded.git_tokens.get("github").map(String::as_str), Some("ghp_legacy_tok_123"));
+        assert!(loaded.view.oss.secret_configured);
+        assert!(loaded.view.r2.secret_configured);
+        assert!(loaded.view.cf_tunnel.token_configured);
+
+        let disk_after = fs::read_to_string(&int_path).unwrap();
+        assert!(!disk_after.contains("legacy-oss-secret-value"), "plaintext oss secret must be scrubbed from disk");
+        assert!(!disk_after.contains("legacy-r2-secret-value"), "plaintext r2 secret must be scrubbed from disk");
+        assert!(!disk_after.contains("legacy-cf-token-value"), "plaintext cf token must be scrubbed from disk");
+        assert!(!disk_after.contains("ghp_legacy_tok_123"), "plaintext git token must be scrubbed from disk");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2a_vault_commands_and_org_bastion_routing_work_end_to_end() {
+        use axum::{Router, extract::State, http::HeaderMap, routing::post, Json as AxumJson};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-bastion-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&tmp, Some("bastion")));
+
+        // 1. Vault SetMasterPassword / Lock / VaultLocked / Unlock lifecycle through CommandBus::dispatch
+        let st0 = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::VaultStatus)
+            .await;
+        assert!(st0.ok);
+        assert_eq!(st0.data.unwrap()["backend"], "profile_file_vault");
+
+        let set_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultSetMasterPassword {
+                    current_passphrase: None,
+                    new_passphrase: "bus-master-password".into(),
+                    idle_lock_secs: Some(900),
+                },
+            )
+            .await;
+        assert!(set_res.ok, "{:?}", set_res.error);
+        assert_eq!(set_res.data.unwrap()["unlocked"], true);
+
+        let save_ok = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        oss_provider: None,
+                        oss_endpoint: None,
+                        oss_bucket: None,
+                        oss_region: None,
+                        oss_access_key_id: None,
+                        oss_secret_key: Some("bus-oss-secret-val".into()),
+                        r2_account_id: None,
+                        r2_endpoint: None,
+                        r2_bucket: None,
+                        r2_access_key_id: None,
+                        r2_secret_key: None,
+                        cf_tunnel_enabled: None,
+                        cf_tunnel_account_id: None,
+                        cf_tunnel_zone_domain: None,
+                        cf_tunnel_name: None,
+                        cf_tunnel_token: None,
+                        cf_tunnel_api_base_url: None,
+                        git_platform: None,
+                        git_base_url: None,
+                        git_username: None,
+                        git_token: None,
+                        auto_handoff_deploy_failure: Some(true),
+                        default_handoff_agent_id: Some("codex".into()),
+                    },
+                },
+            )
+            .await;
+        assert!(save_ok.ok, "{:?}", save_ok.error);
+
+        let lock_res = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::VaultLock)
+            .await;
+        assert!(lock_res.ok);
+        assert_eq!(lock_res.data.unwrap()["unlocked"], false);
+
+        // Save while locked MUST fail closed with ErrorCode::VaultLocked!
+        let locked_save = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::IntegrationsSave {
+                    input: GlobalIntegrationsSaveInput {
+                        oss_provider: None,
+                        oss_endpoint: None,
+                        oss_bucket: None,
+                        oss_region: None,
+                        oss_access_key_id: None,
+                        oss_secret_key: Some("should-fail".into()),
+                        r2_account_id: None,
+                        r2_endpoint: None,
+                        r2_bucket: None,
+                        r2_access_key_id: None,
+                        r2_secret_key: None,
+                        cf_tunnel_enabled: None,
+                        cf_tunnel_account_id: None,
+                        cf_tunnel_zone_domain: None,
+                        cf_tunnel_name: None,
+                        cf_tunnel_token: None,
+                        cf_tunnel_api_base_url: None,
+                        git_platform: None,
+                        git_base_url: None,
+                        git_username: None,
+                        git_token: None,
+                        auto_handoff_deploy_failure: None,
+                        default_handoff_agent_id: None,
+                    },
+                },
+            )
+            .await;
+        assert!(!locked_save.ok);
+        assert_eq!(locked_save.error.unwrap().code, ErrorCode::VaultLocked);
+
+        let unlock_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultUnlock {
+                    passphrase: "bus-master-password".into(),
+                    idle_lock_secs: Some(900),
+                },
+            )
+            .await;
+        assert!(unlock_res.ok);
+        assert_eq!(unlock_res.data.unwrap()["unlocked"], true);
+
+        // 2. Organization workspace routes ServerProbe & ContainerCreate(remote) through org-server Bastion endpoints!
+        let calls: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/v1/org/bastion/probe",
+                post(
+                    |State(c): State<Arc<StdMutex<Vec<String>>>>,
+                     headers: HeaderMap,
+                     AxumJson(req): AxumJson<wpmmcc_protocol::OrgBastionExecRequest>| async move {
+                        let auth_ok = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer org_tok_bastion");
+                        c.lock().unwrap().push(format!("probe:{}:{auth_ok}", req.host_id));
+                        AxumJson(wpmmcc_protocol::OrgBastionExecResponse {
+                            ok: auth_ok,
+                            host_id: req.host_id,
+                            action: req.action,
+                            exit_code: Some(0),
+                            stdout_redacted: "bastion probe ok".into(),
+                            stderr_redacted: String::new(),
+                            audit_log_id: Some("aud_1".into()),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/v1/org/bastion/deploy",
+                post(
+                    |State(c): State<Arc<StdMutex<Vec<String>>>>,
+                     headers: HeaderMap,
+                     AxumJson(req): AxumJson<wpmmcc_protocol::OrgBastionExecRequest>| async move {
+                        let auth_ok = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer org_tok_bastion");
+                        let yaml_ok = req
+                            .compose_yaml
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let svc = req.service_name.clone().unwrap_or_default();
+                        c.lock().unwrap().push(format!(
+                            "deploy:{}:{auth_ok}:{yaml_ok}:{svc}",
+                            req.host_id
+                        ));
+                        AxumJson(wpmmcc_protocol::OrgBastionExecResponse {
+                            ok: auth_ok && yaml_ok,
+                            host_id: req.host_id,
+                            action: req.action,
+                            exit_code: Some(0),
+                            stdout_redacted: "bastion deploy ok".into(),
+                            stderr_redacted: String::new(),
+                            audit_log_id: Some("aud_2".into()),
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/v1/org/bastion/exec",
+                post(
+                    |State(c): State<Arc<StdMutex<Vec<String>>>>,
+                     headers: HeaderMap,
+                     AxumJson(req): AxumJson<wpmmcc_protocol::OrgBastionExecRequest>| async move {
+                        let auth_ok = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer org_tok_bastion");
+                        let op = req.compose_action.clone().unwrap_or_default();
+                        let svc = req.service_name.clone().unwrap_or_default();
+                        let cid_none = req.container_id.is_none();
+                        c.lock().unwrap().push(format!(
+                            "exec:{}:{auth_ok}:{op}:{svc}:{cid_none}",
+                            req.host_id
+                        ));
+                        AxumJson(wpmmcc_protocol::OrgBastionExecResponse {
+                            ok: auth_ok && !svc.is_empty() && cid_none,
+                            host_id: req.host_id,
+                            action: req.action,
+                            exit_code: Some(0),
+                            stdout_redacted: "bastion exec ok".into(),
+                            stderr_redacted: String::new(),
+                            audit_log_id: Some("aud_3".into()),
+                        })
+                    },
+                ),
+            )
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ws_id = wpmmcc_protocol::FadeWorkspace::canonical_org_workspace_id("inst1", "org1");
+        let mut reg = bus.load_fade_registry().unwrap();
+        let now = Utc::now().to_rfc3339();
+        reg.workspaces.push(wpmmcc_protocol::FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: wpmmcc_protocol::FadeWorkspaceType::Organization,
+            display_name: "Org Bastion".into(),
+            organization_id: Some("org1".into()),
+            org_instance_id: Some("inst1".into()),
+            org_server_url: Some(format!("http://{addr}")),
+            department_id: None,
+            active_member_id: Some("mem1".into()),
+            active_member_login: Some("mem1".into()),
+            active_role: Some(wpmmcc_protocol::FadeOrgRole::Operator),
+            device_id: reg.device_id.clone(),
+            connection_state: wpmmcc_protocol::FadeConnectionState::ActiveOnline,
+            license_state: wpmmcc_protocol::FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: now.clone(),
+        });
+        reg.org_tokens.insert(ws_id.clone(), "org_tok_bastion".into());
+        reg.member_grants.insert(
+            ws_id.clone(),
+            wpmmcc_protocol::FadeOrgMemberGrant {
+                member_id: "mem1".into(),
+                org_instance_id: "inst1".into(),
+                organization_id: "org1".into(),
+                login_handle: "mem1".into(),
+                display_name: "Member 1".into(),
+                department_id: None,
+                role: wpmmcc_protocol::FadeOrgRole::Operator,
+                status: "active".into(),
+                extra_actions: vec![wpmmcc_protocol::FadeAction::BastionUse],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec!["srv_bastion".into()],
+                granted_app_ids: vec![],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: now.clone(),
+            },
+        );
+        reg.device_records.insert(
+            ws_id.clone(),
+            wpmmcc_protocol::FadeDeviceRecord {
+                device_id: reg.device_id.clone(),
+                organization_id: "org1".into(),
+                member_id: "mem1".into(),
+                device_label: "test-device".into(),
+                platform_os: "macos".into(),
+                status: "active".into(),
+                local_exec_authorized: true,
+                offline_lease_allowed: false,
+                offline_lease_ttl_hours: 24,
+                last_seen_at: now,
+            },
+        );
+        reg.active_workspace_id = ws_id.clone();
+        bus.save_fade_registry(&reg).unwrap();
+
+        // Register server metadata without any local SSH keys (org stores zero local SSH creds).
+        let srv_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ServerUpsert {
+                    server_id: Some("srv_bastion".into()),
+                    name: "Org Bastion Node".into(),
+                    host: "10.99.99.1".into(),
+                    port: 22,
+                    ssh_user: "root".into(),
+                    auth_mode: "org_bastion".into(),
+                    credential_ref: None,
+                    runtime_kind: "docker".into(),
+                    workspace_dir: None,
+                },
+            )
+            .await;
+        assert!(srv_res.ok, "{:?}", srv_res.error);
+
+        // Local SSH key storage via RemoteTargetUpsert MUST be rejected in Organization workspace!
+        let local_key_blocked = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::RemoteTargetUpsert {
+                    target_id: "srv_bastion".into(),
+                    display_name: "Org".into(),
+                    env_tier: "staging".into(),
+                    connection_kind: "ssh".into(),
+                    host: "10.99.99.1".into(),
+                    mesh_ip: None,
+                    port: 22,
+                    os: None,
+                    arch: None,
+                    ssh_username: Some("root".into()),
+                    host_key_sha256: Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+                    ssh_privkey: Some("-----BEGIN OPENSSH PRIVATE KEY-----\nfake".into()),
+                    ssh_passphrase: None,
+                    ssh_password: None,
+                    panel_api_base: None,
+                    panel_tls_insecure: false,
+                    panel_endpoint_id: None,
+                    panel_api_token: None,
+                    capabilities: vec![],
+                    labels: vec![],
+                    public_port_map: None,
+                },
+            )
+            .await;
+        assert!(!local_key_blocked.ok);
+        assert_eq!(local_key_blocked.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // ServerProbe routes via Bastion proxy!
+        let probe_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ServerProbe {
+                    server_id: "srv_bastion".into(),
+                },
+            )
+            .await;
+        assert!(probe_res.ok, "{:?}", probe_res.error);
+        assert_eq!(probe_res.data.unwrap()["server"]["status"], "ready");
+
+        // ContainerCreate(remote) routes via Bastion deploy!
+        let ctr_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerCreate {
+                    name: "org-api".into(),
+                    target_kind: "remote".into(),
+                    server_id: Some("srv_bastion".into()),
+                    base_preset: "node-ts".into(),
+                    binding_kind: "project_env".into(),
+                    git_url: None,
+                    project_id: None,
+                    project_dir: None,
+                    env_stage: Some("staging".into()),
+                    host_port: Some(18088),
+                    container_port: Some(3000),
+                    compose_yaml: Some(
+                        "services:\n  api:\n    image: node:20-alpine\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n"
+                            .into(),
+                    ),
+                },
+            )
+            .await;
+        assert!(ctr_res.ok, "{:?}", ctr_res.error);
+        let ctr_val = ctr_res.data.unwrap();
+        assert_eq!(ctr_val["container"]["runtime_driver"], "org_bastion (v2)");
+        let created_cid = ctr_val["container"]["container_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_bastion_proj = ctr_val["engine_container_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            expected_bastion_proj.starts_with("wpmmcc-bastion-wpmmcc-"),
+            "unexpected bastion project id: {expected_bastion_proj}"
+        );
+
+        // Stop and remove must route to /v1/org/bastion/exec with aligned service_name and compose_down
+        let stop_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerAction {
+                    container_id: created_cid.clone(),
+                    action: "stop".into(),
+                    project_id: None,
+                    env_stage: None,
+                    tunnel_domain: None,
+                },
+            )
+            .await;
+        assert!(stop_res.ok, "{:?}", stop_res.error);
+
+        let rm_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerAction {
+                    container_id: created_cid,
+                    action: "remove".into(),
+                    project_id: None,
+                    env_stage: None,
+                    tunnel_domain: None,
+                },
+            )
+            .await;
+        assert!(rm_res.ok, "{:?}", rm_res.error);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4, "recorded={recorded:?}");
+        assert_eq!(recorded[0], "probe:srv_bastion:true");
+        assert!(recorded[1].starts_with("deploy:srv_bastion:true:true:"));
+        assert_eq!(
+            recorded[2],
+            format!("exec:srv_bastion:true:stop:{expected_bastion_proj}:true")
+        );
+        assert_eq!(
+            recorded[3],
+            format!("exec:srv_bastion:true:compose_down:{expected_bastion_proj}:true")
+        );
+
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn org_workspace_integration_secrets_are_isolated_and_revocation_purges_only_target_org() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-org-secrets-iso-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&tmp, Some("orgiso")));
+
+        let set_pw = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultSetMasterPassword {
+                    new_passphrase: "Org-Iso-Vault-Pass!2026".into(),
+                    current_passphrase: None,
+                    idle_lock_secs: Some(900),
+                },
+            )
+            .await;
+        assert!(set_pw.ok, "{:?}", set_pw.error);
+
+        let ws1 = wpmmcc_protocol::FadeWorkspace::canonical_org_workspace_id("inst_a", "org_a");
+        let ws2 = wpmmcc_protocol::FadeWorkspace::canonical_org_workspace_id("inst_b", "org_b");
+        let mut reg = bus.load_fade_registry().unwrap();
+        let now = Utc::now().to_rfc3339();
+        for (ws_id, org_id, inst_id) in [(&ws1, "org_a", "inst_a"), (&ws2, "org_b", "inst_b")] {
+            reg.workspaces.push(wpmmcc_protocol::FadeWorkspace {
+                workspace_id: ws_id.clone(),
+                workspace_type: wpmmcc_protocol::FadeWorkspaceType::Organization,
+                display_name: org_id.to_string(),
+                organization_id: Some(org_id.to_string()),
+                org_instance_id: Some(inst_id.to_string()),
+                org_server_url: Some("http://127.0.0.1:1".into()),
+                department_id: None,
+                active_member_id: Some("mem1".into()),
+                active_member_login: Some("mem1".into()),
+                active_role: Some(wpmmcc_protocol::FadeOrgRole::Admin),
+                device_id: reg.device_id.clone(),
+                connection_state: wpmmcc_protocol::FadeConnectionState::ActiveOnline,
+                license_state: wpmmcc_protocol::FadeLicenseState::Active,
+                offline_allowed: false,
+                offline_lease_expires_at: None,
+                policy_version: 1,
+                updated_at: now.clone(),
+            });
+            reg.org_tokens.insert(ws_id.clone(), format!("tok_{org_id}"));
+            reg.member_grants.insert(
+                ws_id.clone(),
+                wpmmcc_protocol::FadeOrgMemberGrant {
+                    member_id: "mem1".into(),
+                    org_instance_id: inst_id.to_string(),
+                    organization_id: org_id.to_string(),
+                    login_handle: "mem1".into(),
+                    display_name: "Member 1".into(),
+                    department_id: None,
+                    role: wpmmcc_protocol::FadeOrgRole::Admin,
+                    status: "active".into(),
+                    extra_actions: vec![],
+                    denied_actions: vec![],
+                    granted_project_ids: vec![],
+                    export_authorized_project_ids: vec![],
+                    granted_host_ids: vec![],
+                    granted_app_ids: vec![],
+                    authorized_device_ids: vec![reg.device_id.clone()],
+                    policy_version: 1,
+                    updated_at: now.clone(),
+                },
+            );
+            reg.device_records.insert(
+                ws_id.clone(),
+                wpmmcc_protocol::FadeDeviceRecord {
+                    device_id: reg.device_id.clone(),
+                    organization_id: org_id.to_string(),
+                    member_id: "mem1".into(),
+                    device_label: "test-device".into(),
+                    platform_os: "macos".into(),
+                    status: "active".into(),
+                    local_exec_authorized: true,
+                    offline_lease_allowed: false,
+                    offline_lease_ttl_hours: 24,
+                    last_seen_at: now.clone(),
+                },
+            );
+        }
+        reg.active_workspace_id = ws1.clone();
+        bus.save_fade_registry(&reg).unwrap();
+
+        let p1 = bus.v2_store_dir_pub().unwrap().join("integrations-vault.json");
+        assert_eq!(CommandBus::integrations_scope_from_path(&p1), ws1);
+        bus.save_integrations_store_pub(
+            &p1,
+            &GlobalIntegrationsSaveInput {
+                oss_provider: Some("aliyun_oss".into()),
+                oss_endpoint: None,
+                oss_bucket: None,
+                oss_region: None,
+                oss_access_key_id: Some("AK1".into()),
+                oss_secret_key: Some("org1_secret_value".into()),
+                r2_account_id: None,
+                r2_endpoint: None,
+                r2_bucket: None,
+                r2_access_key_id: None,
+                r2_secret_key: None,
+                cf_tunnel_enabled: None,
+                cf_tunnel_account_id: None,
+                cf_tunnel_zone_domain: None,
+                cf_tunnel_name: None,
+                cf_tunnel_token: None,
+                cf_tunnel_api_base_url: None,
+                git_platform: None,
+                git_base_url: None,
+                git_username: None,
+                git_token: None,
+                auto_handoff_deploy_failure: None,
+                default_handoff_agent_id: None,
+            },
+        )
+        .unwrap();
+
+        let mut reg2 = bus.load_fade_registry().unwrap();
+        reg2.active_workspace_id = ws2.clone();
+        bus.save_fade_registry(&reg2).unwrap();
+        let p2 = bus.v2_store_dir_pub().unwrap().join("integrations-vault.json");
+        assert_eq!(CommandBus::integrations_scope_from_path(&p2), ws2);
+        bus.save_integrations_store_pub(
+            &p2,
+            &GlobalIntegrationsSaveInput {
+                oss_provider: Some("aliyun_oss".into()),
+                oss_endpoint: None,
+                oss_bucket: None,
+                oss_region: None,
+                oss_access_key_id: Some("AK2".into()),
+                oss_secret_key: Some("org2_secret_value".into()),
+                r2_account_id: None,
+                r2_endpoint: None,
+                r2_bucket: None,
+                r2_access_key_id: None,
+                r2_secret_key: None,
+                cf_tunnel_enabled: None,
+                cf_tunnel_account_id: None,
+                cf_tunnel_zone_domain: None,
+                cf_tunnel_name: None,
+                cf_tunnel_token: None,
+                cf_tunnel_api_base_url: None,
+                git_platform: None,
+                git_base_url: None,
+                git_username: None,
+                git_token: None,
+                auto_handoff_deploy_failure: None,
+                default_handoff_agent_id: None,
+            },
+        )
+        .unwrap();
+
+        let s1 = bus.load_integrations_store_pub(&p1).unwrap();
+        let s2 = bus.load_integrations_store_pub(&p2).unwrap();
+        assert_eq!(s1.oss_secret_key, "org1_secret_value");
+        assert_eq!(s2.oss_secret_key, "org2_secret_value");
+
+        // Purge ws1 vault scope and verify ws2 remains intact!
+        let removed = bus
+            .effective_secrets()
+            .purge_scope_entries("__integrations__", Some(&ws1))
+            .unwrap();
+        assert!(removed >= 1);
+        let s1_after = bus.load_integrations_store_pub(&p1).unwrap();
+        let s2_after = bus.load_integrations_store_pub(&p2).unwrap();
+        assert!(s1_after.oss_secret_key.is_empty());
+        assert_eq!(s2_after.oss_secret_key, "org2_secret_value");
 
         let _ = fs::remove_dir_all(&tmp);
     }

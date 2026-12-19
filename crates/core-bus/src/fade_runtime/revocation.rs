@@ -2010,6 +2010,43 @@ impl CommandBus {
                     key.as_deref(), simulate_failure,
                 );
             }
+            if failed.is_empty() {
+                let secrets = self.effective_secrets();
+                let mut vault_purge_failed = false;
+                if let Err(e) = secrets.purge_scope_entries("__integrations__", Some(&id))
+                    && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                {
+                    vault_purge_failed = true;
+                }
+                if let Err(e) = secrets.purge_scope_entries("__mcp_platform__", Some(&id))
+                    && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                {
+                    vault_purge_failed = true;
+                }
+                for key_name in [
+                    "oss_secret_key",
+                    "r2_secret_key",
+                    "cf_tunnel_token",
+                    "byo_model_api_key",
+                    "webdav_password",
+                    "backup_passphrase",
+                    "mcp_tokens",
+                    "git_token_github",
+                    "git_token_gitlab",
+                    "git_token_gitee",
+                    "git_token_forgejo",
+                ] {
+                    if let Err(e) = secrets.delete_integration_secret(&id, key_name)
+                        && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                    {
+                        vault_purge_failed = true;
+                    }
+                }
+                let _ = secrets.delete_membership_secret(&id, "org_bearer_token");
+                if vault_purge_failed {
+                    failed.push("org_vault_secrets".to_string());
+                }
+            }
             order.state = if failed.is_empty() {
                 FadeRevocationState::UnsyncedQuarantined
             } else {
@@ -2400,6 +2437,7 @@ mod tests {
             envelope: env(FadeAssetType::Application, app_id, None),
             app_id: app_id.into(),
             name: "Org n8n".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
@@ -2408,6 +2446,10 @@ mod tests {
             license_spdx: "Apache-2.0".into(),
             license_allows_modification: true,
             active_release_id: Some(release_id.into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
         };
         let release = FadeRelease {
             envelope: env(FadeAssetType::Release, release_id, None),
@@ -2877,6 +2919,7 @@ mod tests {
             envelope: env_app,
             app_id: "fapp_v2".into(),
             name: "V2 App".into(),
+            app_type: wpmmcc_protocol::FadeAppType::ContainerService,
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
@@ -2885,6 +2928,10 @@ mod tests {
             license_spdx: "Apache-2.0".into(),
             license_allows_modification: true,
             active_release_id: None,
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
         });
         store.installed_extensions.push(json!({
             "slug": "ext-a",

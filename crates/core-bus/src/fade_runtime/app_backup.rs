@@ -1268,10 +1268,11 @@ impl CommandBus {
         };
         let mut application = FadeApplication {
             envelope: envelope(FadeAssetType::Application, &new_app_id, new_name.clone(), None),
-            app_id: new_app_id.clone(), name: new_name, origin_kind: "direct_template".into(),
+            app_id: new_app_id.clone(), name: new_name, app_type: wpmmcc_protocol::FadeAppType::ContainerService, origin_kind: "direct_template".into(),
             source_template_id: Some(extracted.manifest.template_id.clone()), source_project_id: None, source_archive_path: None,
             has_source_code: false, license_spdx,
             license_allows_modification: false, active_release_id: Some(new_release_id.clone()),
+            shortcut_spec: None, data_connection_spec: None, workflow_node_capable: true, workflow_node_descriptor: None,
         };
         let release = FadeRelease {
             envelope: envelope(FadeAssetType::Release, &new_release_id, format!("{}@{}", application.name, release_version(&extracted.manifest)), None),
@@ -1375,25 +1376,26 @@ impl CommandBus {
         target_root: &Path,
         target_project_id: &str,
     ) -> Result<Vec<String>, CommandError> {
-        let statuses = list_secret_keys(&self.secrets, source_root, source_project_id, Some("dev")).map_err(pm_err_to_backup)?;
+        let secrets = self.effective_secrets();
+        let statuses = list_secret_keys(&secrets, source_root, source_project_id, Some("dev")).map_err(pm_err_to_backup)?;
         if statuses.iter().any(|status| !status.configured) {
             return Err(backup_error("原项目的密钥托管项不完整，无法独立恢复"));
         }
-        let values = resolve_runtime_secrets(&self.secrets, source_root, source_project_id, "dev");
+        let values = resolve_runtime_secrets(&secrets, source_root, source_project_id, "dev");
         if statuses.iter().any(|status| !values.contains_key(&status.key)) {
             return Err(backup_error("原项目密钥无法读取"));
         }
         let mut copied = Vec::new();
         for status in statuses {
             let value = values.get(&status.key).ok_or_else(|| backup_error("原项目密钥无法读取"))?;
-            if let Err(err) = set_secret(&self.secrets, target_root, target_project_id, "dev", &status.key, value) {
+            if let Err(err) = set_secret(&secrets, target_root, target_project_id, "dev", &status.key, value) {
                 let mut cleanup_errors = Vec::new();
                 let mut cleanup_keys = copied;
                 cleanup_keys.push(status.key.clone());
                 cleanup_keys.sort();
                 cleanup_keys.dedup();
                 for key in cleanup_keys {
-                    if let Err(cleanup) = self.secrets.delete(target_project_id, "dev", &key) {
+                    if let Err(cleanup) = secrets.delete(target_project_id, "dev", &key) {
                         cleanup_errors.push(cleanup.to_string());
                     }
                 }
@@ -1421,8 +1423,9 @@ impl CommandBus {
                 errors.push(err.message);
             }
         }
+        let secrets = self.effective_secrets();
         for key in secret_keys {
-            if let Err(err) = self.secrets.delete(project_id, "dev", key) {
+            if let Err(err) = secrets.delete(project_id, "dev", key) {
                 errors.push(err.to_string());
             }
         }
@@ -1478,9 +1481,10 @@ mod tests {
                 created_by: "local".into(), policy_version: 1, host_id: None, remote_only: false, export_allowed: true,
                 created_at: "now".into(), updated_at: "now".into(),
             },
-            app_id: "fapp_a".into(), name: "source".into(), origin_kind: "direct_template".into(), source_template_id: None,
+            app_id: "fapp_a".into(), name: "source".into(), app_type: wpmmcc_protocol::FadeAppType::ContainerService, origin_kind: "direct_template".into(), source_template_id: None,
             source_project_id: None, source_archive_path: None, has_source_code: false, license_spdx: "unknown".into(),
             license_allows_modification: false, active_release_id: None,
+            shortcut_spec: None, data_connection_spec: None, workflow_node_capable: true, workflow_node_descriptor: None,
         };
         assert!(validate_manifest(&manifest, &record, "ws_a", Some(&app)).is_err());
         let mut record_ws_b = record.clone();

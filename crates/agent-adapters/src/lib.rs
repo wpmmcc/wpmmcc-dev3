@@ -2664,16 +2664,26 @@ fn cursor_ide_present(entry: &AdapterEntry, home_dir: &Path) -> bool {
     desktop_hit || mac_default
 }
 
+/// Canonicalize legacy/short CLI adapter aliases (e.g. `claude` -> `claude-code`, `gemini` -> `gemini-cli`).
+pub fn canonical_agent_id(raw: &str) -> &str {
+    match raw.trim() {
+        "claude" => "claude-code",
+        "gemini" => "gemini-cli",
+        other => other,
+    }
+}
+
 /// Probe whether `agent_id` is installed, authenticated, and supports non-interactive task execution.
 pub fn probe_agent_execution_preflight(
     agent_id: &str,
     home_dir: &Path,
     override_path: Option<&Path>,
 ) -> AgentExecutionPreflight {
+    let canonical_id = canonical_agent_id(agent_id);
     let registry = load_registry(override_path);
-    let Some(entry) = registry.into_iter().find(|a| a.id == agent_id) else {
+    let Some(entry) = registry.into_iter().find(|a| a.id == canonical_id) else {
         return AgentExecutionPreflight {
-            agent_id: agent_id.to_string(),
+            agent_id: canonical_id.to_string(),
             installed: false,
             resolved_cli_name: None,
             cli_path: None,
@@ -2869,6 +2879,21 @@ pub fn probe_agent_execution_preflight(
                 (
                     false,
                     Some("OpenCode 未配置 provider (~/.config/opencode/opencode.jsonc|json)、~/.local/share/opencode/auth.json 或 API Key".to_string()),
+                )
+            }
+        }
+        "gemini-cli" => {
+            let has_auth = std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || std::env::var("GOOGLE_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+                || home_dir.join(".gemini/oauth_creds.json").is_file()
+                || home_dir.join(".gemini/google_accounts.json").is_file()
+                || home_dir.join(".gemini/settings.json").is_file();
+            if has_auth {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("Gemini CLI 未配置 GEMINI_API_KEY / GOOGLE_API_KEY 或 ~/.gemini/(oauth_creds|google_accounts|settings).json".to_string()),
                 )
             }
         }
@@ -5707,6 +5732,50 @@ args = ["keep"]
         .unwrap();
         assert_eq!(opencode_after["provider"], opencode_before["provider"]);
         assert!(opencode_after["mcp"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn canonical_agent_id_and_gemini_cli_preflight_work() {
+        assert_eq!(canonical_agent_id("claude"), "claude-code");
+        assert_eq!(canonical_agent_id("claude-code"), "claude-code");
+        assert_eq!(canonical_agent_id("gemini"), "gemini-cli");
+        assert_eq!(canonical_agent_id("gemini-cli"), "gemini-cli");
+        assert_eq!(canonical_agent_id("codex"), "codex");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-gemini-pf-{}-{nanos}", std::process::id()));
+        let bin_dir = tmp.join(".local/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let gemini_bin = bin_dir.join("gemini");
+        fs::write(&gemini_bin, "#!/bin/sh\necho '0.5.0'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&gemini_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&gemini_bin, perms).unwrap();
+        }
+        // Without auth files, status is blocked with Gemini auth reason
+        let pf_no_auth = probe_agent_execution_preflight("gemini", &tmp, None);
+        assert_eq!(pf_no_auth.agent_id, "gemini-cli");
+        assert!(pf_no_auth.installed);
+        assert!(!pf_no_auth.auth_ok);
+        assert_eq!(pf_no_auth.status, "blocked");
+
+        // With ~/.gemini/oauth_creds.json, alias `gemini` resolves to `gemini-cli` ready
+        fs::create_dir_all(tmp.join(".gemini")).unwrap();
+        fs::write(tmp.join(".gemini/oauth_creds.json"), "{}").unwrap();
+        let pf_ready = probe_agent_execution_preflight("gemini", &tmp, None);
+        assert_eq!(pf_ready.agent_id, "gemini-cli");
+        assert!(pf_ready.installed);
+        assert!(pf_ready.auth_ok);
+        assert!(pf_ready.task_execution_supported);
+        assert_eq!(pf_ready.status, "ready");
 
         let _ = fs::remove_dir_all(tmp);
     }

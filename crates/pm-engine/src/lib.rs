@@ -65,6 +65,8 @@ pub enum PmError {
     KeyringUnavailable(String),
     #[error("工作区处于待恢复状态: {0}")]
     RecoveryRequired(String),
+    #[error("密钥保险箱已锁定: {0}")]
+    VaultLocked(String),
 }
 
 /// Compute lowercase hex SHA-256 digest of a byte slice.

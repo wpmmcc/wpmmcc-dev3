@@ -25,10 +25,10 @@ Violating any rule below is an automatic release blocker:
    - **Offline delivery remains permanent**: `release.preflight` / `prepare` / `export` (`.tar.gz` + `DEPLOY.md` + `deploy/init-env.sh`) must always work without any remote connection.
    - **Secret-Brokered remote deploy is allowed only inside this app**: SSH/panel credentials may be stored in `SecretBackend::OsKeyring` and used in-memory by `crates/remote-deploy` via `remote.*` commands. Prefer Apache-2.0 `russh` + `russh-sftp` (no OpenSSL).
    - **NEVER** put production hostnames, SSH private keys/passwords, or panel API tokens into project files, `.tplpkg`, MCP tool results, Agent context, or unsanitized logs. Agents must call `wpmmcc-dev remote …` — never shell `ssh`/`curl` with plaintext secrets.
-   - **`release.trigger` remains forbidden.** MCP stays **11 L0–L2 tools / 0 L3**; all remote write/deploy paths are L3 human-approved (`--ui-ticket`).
+   - **`release.trigger` remains forbidden.** MCP exposes **L0–L2 tools only / strictly 0 L3**; all remote write/deploy paths are L3 human-approved (`--ui-ticket`).
 3. **MCP Zero-L3 Firewall & Single-Project `cwd` Jail**:
-   - `crates/app-mcp` (`wpmmcc-dev-mcp`) is **stdio-first** (`rmcp` `transport-io`, `MCP_CONTRACT_VERSION = "2.1"`). **NEVER** expose a fixed-port static-token HTTP (`Streamable HTTP`) MCP listener.
-   - Exposes strictly **11 L0–L2 tools** (the 10 domain tools + orthogonal `manage_operation`), with **0 L3 tools**.
+   - `crates/app-mcp` (`wpmmcc-dev-mcp`) is **stdio-first** (`rmcp` `transport-io`, `MCP_CONTRACT_VERSION = "2.2"`). **NEVER** expose a fixed-port static-token HTTP (`Streamable HTTP`) MCP listener.
+   - Removes the fixed 11-tool cap while **strictly maintaining 0 L3 tools** (`>= 11` L0–L2 tools including the core domain tools, orthogonal `manage_operation`, and Phase 2A ADE/continuation/data-connection tools; `PermissionLevel::L3HumanOnly` commands never set `mcp_tool_name`).
    - Startup resolves `wpmmcc.json` strictly upward from `cwd` (or `--project-dir`) and binds a single-project Scoped Session Token; never follow Desktop GUI focus.
    - Untrusted external projects (`opened_existing`, third-party `.tplpkg`, `p2p_sync`) are gated by the `B3` hybrid execution trust check (`exec_trusted_by_human` in `index.sqlite`, never stored in project files) before MCP may execute `env_control(prepare|up|exec)` or `test.run`.
 4. **Single-Writer Runtime Owner (`Fail-Closed`)**:
@@ -95,7 +95,7 @@ All persisted SQLite databases, flat JSON/TOML files, checkpoint formats, and wi
 
 - **Subsystem Map (`Code -> Doc -> Test`)**: See [docs/README.md](./docs/README.md).
 - **Compatibility Spec**: See [docs/compatibility.md](./docs/compatibility.md).
-- **Modular workspace evolution (prior plan and evidence)**: See [docs/modular-workspace-evolution/11-active-execution-plan.md](./docs/modular-workspace-evolution/11-active-execution-plan.md). Evidence JSON lives under `docs/modular-workspace-evolution/evidence/` (validate with `python3 scripts/evidence_manifest.py check-dir …`). **Never** write under `iss/`. A07/M2 non-dev walkthrough template: `evidence/a07-human-walkthrough-checklist.md` (JSON stub `blocked` until a real human run). T10 Claude Code/Codex real-workspace session template: `evidence/t10-adapter-session-checklist.md` (R0 JSON stub `t10-adapter-session.json` `blocked` until real dual-client sessions; **not** an R4 pass; MCP stays 11/0).
+- **Modular workspace evolution (prior plan and evidence)**: See [docs/modular-workspace-evolution/11-active-execution-plan.md](./docs/modular-workspace-evolution/11-active-execution-plan.md). Evidence JSON lives under `docs/modular-workspace-evolution/evidence/` (validate with `python3 scripts/evidence_manifest.py check-dir …`). **Never** write under `iss/`. A07/M2 non-dev walkthrough template: `evidence/a07-human-walkthrough-checklist.md` (JSON stub `blocked` until a real human run). T10 Claude Code/Codex real-workspace session template: `evidence/t10-adapter-session-checklist.md` (R0 JSON stub `t10-adapter-session.json` `blocked` until real dual-client sessions; **not** an R4 pass; MCP stays L0–L2 / 0 L3).
 
 ### Focused slice pointers (first cuts)
 
@@ -139,7 +139,7 @@ All persisted SQLite databases, flat JSON/TOML files, checkpoint formats, and wi
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 2. MCP contract self-check (11 L0-L2 tools, 0 L3, stdio-first)
+# 2. MCP contract self-check (>= 11 L0-L2 tools, 0 L3, stdio-first)
 cargo run -p wpmmcc-app-mcp -- --self-check
 
 # 3. Desktop TS bindings, unit tests & production build

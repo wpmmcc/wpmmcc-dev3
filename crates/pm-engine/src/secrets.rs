@@ -2,16 +2,71 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
+use std::num::NonZeroU32;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::Utc;
 use fs2::FileExt;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use wpmmcc_protocol::SecretKeyStatus;
+use wpmmcc_protocol::{SecretKeyStatus, VaultStatusDto};
 
 use crate::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use crate::{PmError, atomic_write_json, validate_safe_id};
+
+pub const DEFAULT_VAULT_IDLE_LOCK_SECS: u32 = 900;
+pub const VAULT_PBKDF2_MIN_ITERATIONS: u32 = 210_000;
+const VAULT_SCHEMA_VERSION_V2: u32 = 2;
+const VAULT_ENV_PASSPHRASE: &str = "WPMMCC_VAULT_PASSPHRASE";
+
+pub trait ZeroizeSensitive {
+    fn zeroize_sensitive(&mut self);
+}
+
+impl ZeroizeSensitive for [u8; 32] {
+    fn zeroize_sensitive(&mut self) {
+        self.fill(0);
+        std::hint::black_box(self);
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Zero-unsafe memory-zeroizing wrapper matching `Zeroizing<[u8; 32]>` semantics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Zeroizing<T: ZeroizeSensitive>(T);
+
+impl<T: ZeroizeSensitive> Zeroizing<T> {
+    pub fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T: ZeroizeSensitive> Deref for Zeroizing<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: ZeroizeSensitive> Drop for Zeroizing<T> {
+    fn drop(&mut self) {
+        self.0.zeroize_sensitive();
+    }
+}
+
+impl<T: ZeroizeSensitive> std::fmt::Debug for Zeroizing<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Zeroizing([REDACTED])")
+    }
+}
 
 const ENV_SCHEMA_REL_PATH: &str = ".wpmmcc-dev/env-schema.json";
 
@@ -263,16 +318,133 @@ fn keyring_delete_with_driver<D: KeyringDriver>(
 impl SecretBackend {
     /// Select OS Keyring for default production profiles and isolated profile vault for test/dev profiles.
     pub fn for_profile(profile_name: &str, data_dir: &Path) -> Self {
-        if std::env::var("WPMMCC_SECRET_BACKEND").ok().as_deref() == Some("file")
+        let env_backend = std::env::var("WPMMCC_SECRET_BACKEND").ok();
+        let vault_path = data_dir.join("secrets-vault.json");
+        if env_backend.as_deref() == Some("file")
             || profile_name != "default"
+            || (env_backend.as_deref() != Some("keyring")
+                && (vault_path.exists() || fs::symlink_metadata(&vault_path).is_ok()))
         {
-            return Self::ProfileFileVault {
-                vault_path: data_dir.join("secrets-vault.json"),
-            };
+            return Self::ProfileFileVault { vault_path };
         }
         Self::OsKeyring {
             service_prefix: "dev.wpmmcc.app".to_string(),
             fallback_vault: data_dir.join("secrets-fallback.json"),
+        }
+    }
+
+    /// Inspect current vault lock/backend status (`vault.status`).
+    pub fn vault_status(&self) -> Result<VaultStatusDto, PmError> {
+        match self {
+            Self::OsKeyring { .. } => Ok(VaultStatusDto {
+                backend: "os_keyring".to_string(),
+                schema_version: 1,
+                master_password_configured: false,
+                unlocked: true,
+                idle_lock_secs: DEFAULT_VAULT_IDLE_LOCK_SECS,
+                legacy_v1_pending_migration: false,
+            }),
+            Self::ProfileFileVault { vault_path } => profile_vault_status(vault_path),
+        }
+    }
+
+    /// Unlock a `ProfileFileVault` into the Owner/process RAM key cache.
+    pub fn vault_unlock(
+        &self,
+        passphrase: &str,
+        idle_lock_secs: Option<u32>,
+    ) -> Result<VaultStatusDto, PmError> {
+        if passphrase.is_empty() {
+            return Err(PmError::InvalidParam("解锁密码不能为空".to_string()));
+        }
+        match self {
+            Self::OsKeyring { .. } => self.vault_status(),
+            Self::ProfileFileVault { vault_path } => {
+                profile_vault_unlock(vault_path, passphrase, idle_lock_secs)?;
+                profile_vault_status(vault_path)
+            }
+        }
+    }
+
+    /// Clear any cached 32-byte vault key from RAM immediately (`vault.lock`).
+    pub fn vault_lock(&self) -> Result<VaultStatusDto, PmError> {
+        match self {
+            Self::OsKeyring { .. } => self.vault_status(),
+            Self::ProfileFileVault { vault_path } => {
+                profile_vault_lock(vault_path);
+                profile_vault_status(vault_path)
+            }
+        }
+    }
+
+    /// Configure or rotate the master password and atomically re-encrypt `secrets-vault.json` to `v2`.
+    /// If currently `OsKeyring`, switches this backend instance to `ProfileFileVault`.
+    pub fn vault_set_master_password(
+        &mut self,
+        current_passphrase: Option<&str>,
+        new_passphrase: &str,
+        idle_lock_secs: Option<u32>,
+    ) -> Result<VaultStatusDto, PmError> {
+        if new_passphrase.trim().len() < 4 {
+            return Err(PmError::InvalidParam(
+                "主密码长度至少需要 4 个字符".to_string(),
+            ));
+        }
+        match self {
+            Self::OsKeyring { fallback_vault, .. } => {
+                let vault_path = fallback_vault
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("secrets-vault.json");
+                profile_vault_set_master_password(
+                    &vault_path,
+                    current_passphrase,
+                    new_passphrase,
+                    idle_lock_secs,
+                )?;
+                let status = profile_vault_status(&vault_path)?;
+                *self = Self::ProfileFileVault { vault_path };
+                Ok(status)
+            }
+            Self::ProfileFileVault { vault_path } => {
+                profile_vault_set_master_password(
+                    vault_path,
+                    current_passphrase,
+                    new_passphrase,
+                    idle_lock_secs,
+                )?;
+                profile_vault_status(vault_path)
+            }
+        }
+    }
+
+    /// Purge all entries belonging to `(project_id, env_prefix*)` from `ProfileFileVault`.
+    /// Returns number of deleted entries.
+    pub fn purge_scope_entries(
+        &self,
+        project_id: &str,
+        env_prefix: Option<&str>,
+    ) -> Result<usize, PmError> {
+        let prefix = match env_prefix {
+            Some(ep) => format!("{project_id}:{ep}"),
+            None => format!("{project_id}:"),
+        };
+        match self {
+            Self::ProfileFileVault { vault_path } => {
+                let _guard = acquire_vault_lock(vault_path)?;
+                if !vault_path.exists() {
+                    return Ok(0);
+                }
+                let mut map = read_vault_map_unlocked(vault_path)?;
+                let before = map.len();
+                map.retain(|k, _| !k.starts_with(&prefix));
+                let removed = before.saturating_sub(map.len());
+                if removed > 0 {
+                    write_vault_map_unlocked_with_policy(vault_path, &map, !cfg!(test))?;
+                }
+                Ok(removed)
+            }
+            Self::OsKeyring { .. } => Ok(0),
         }
     }
 
@@ -371,6 +543,39 @@ impl SecretBackend {
         self.delete("__remote_target__", &safe_target, &safe_key)
     }
 
+    /// Store a workspace-scoped global integration secret under `__integrations__`.
+    pub fn set_integration_secret(
+        &self,
+        workspace_scope: &str,
+        secret_key: &str,
+        value: &str,
+    ) -> Result<(), PmError> {
+        let scope = sanitize_membership_scope(workspace_scope);
+        self.set("__integrations__", &scope, secret_key, value)
+    }
+
+    /// Read a workspace-scoped global integration secret under `__integrations__`.
+    pub fn get_integration_secret(
+        &self,
+        workspace_scope: &str,
+        secret_key: &str,
+    ) -> Result<Option<String>, PmError> {
+        let scope = sanitize_membership_scope(workspace_scope);
+        Ok(self
+            .get("__integrations__", &scope, secret_key)?
+            .filter(|v| !v.trim().is_empty()))
+    }
+
+    /// Delete a workspace-scoped global integration secret under `__integrations__`.
+    pub fn delete_integration_secret(
+        &self,
+        workspace_scope: &str,
+        secret_key: &str,
+    ) -> Result<(), PmError> {
+        let scope = sanitize_membership_scope(workspace_scope);
+        self.delete("__integrations__", &scope, secret_key)
+    }
+
     /// Truly delete a project/profile secret entry from OS Keyring or profile file vault (`K16`/`K28`).
     pub fn delete(&self, project_id: &str, env_profile: &str, key: &str) -> Result<(), PmError> {
         let compound = compound_key(project_id, env_profile, key);
@@ -390,7 +595,7 @@ impl SecretBackend {
         }
     }
 
-    fn set(&self, project_id: &str, env_profile: &str, key: &str, value: &str) -> Result<(), PmError> {
+    pub fn set(&self, project_id: &str, env_profile: &str, key: &str, value: &str) -> Result<(), PmError> {
         let compound = compound_key(project_id, env_profile, key);
         match self {
             Self::ProfileFileVault { vault_path } => write_vault_entry(vault_path, &compound, value),
@@ -409,7 +614,7 @@ impl SecretBackend {
         }
     }
 
-    fn get(&self, project_id: &str, env_profile: &str, key: &str) -> Result<Option<String>, PmError> {
+    pub fn get(&self, project_id: &str, env_profile: &str, key: &str) -> Result<Option<String>, PmError> {
         let compound = compound_key(project_id, env_profile, key);
         match self {
             Self::ProfileFileVault { vault_path } => {
@@ -568,32 +773,464 @@ fn read_env_schema_strict(path: &Path) -> Result<ProjectEnvSchema, PmError> {
     }
 }
 
-fn read_vault_map_unlocked(path: &Path) -> Result<BTreeMap<String, String>, PmError> {
-    match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str::<BTreeMap<String, String>>(&raw).map_err(|e| {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedVaultEnvelopeV2 {
+    schema_version: u32,
+    kdf: String,
+    iterations: u32,
+    salt_b64: String,
+    cipher: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    #[serde(default)]
+    profile_name: String,
+}
+
+enum DiskVaultPayload {
+    Missing,
+    LegacyV1(BTreeMap<String, String>),
+    EncryptedV2(EncryptedVaultEnvelopeV2),
+}
+
+struct VaultSessionEntry {
+    key: Option<Zeroizing<[u8; 32]>>,
+    salt: Option<[u8; 16]>,
+    iterations: u32,
+    idle_lock_secs: u32,
+    last_activity: Instant,
+    explicitly_locked: bool,
+}
+
+fn vault_session_registry() -> &'static Mutex<HashMap<PathBuf, VaultSessionEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, VaultSessionEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_vault_path(path: &Path) -> PathBuf {
+    if let Some(parent) = path.parent()
+        && let Some(file_name) = path.file_name()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(file_name);
+    }
+    path.to_path_buf()
+}
+
+fn infer_vault_profile_name(vault_path: &Path) -> String {
+    if let Some(dir_name) = vault_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        && let Some(suffix) = dir_name.strip_prefix(".wpmmcc-dev-")
+        && !suffix.trim().is_empty()
+    {
+        return suffix.trim().to_string();
+    }
+    "default".to_string()
+}
+
+fn vault_v2_aad(profile_name: &str, schema_version: u32) -> Result<Vec<u8>, PmError> {
+    serde_json::to_vec(&("wpmmcc-vault-v2", profile_name, schema_version)).map_err(PmError::Json)
+}
+
+fn env_vault_passphrase() -> Option<String> {
+    std::env::var(VAULT_ENV_PASSPHRASE)
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn derive_vault_key(passphrase: &str, salt: &[u8; 16], iterations: u32) -> Result<Zeroizing<[u8; 32]>, PmError> {
+    let iters = NonZeroU32::new(iterations.max(VAULT_PBKDF2_MIN_ITERATIONS)).ok_or_else(|| {
+        PmError::InvalidParam("PBKDF2 迭代次数无效".to_string())
+    })?;
+    let mut key = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        passphrase.as_bytes(),
+        &mut key,
+    );
+    Ok(Zeroizing::new(key))
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], PmError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let _ = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; N];
+    rng.fill(&mut buf)
+        .map_err(|_| PmError::Storage("系统随机数生成器不可用".to_string()))?;
+    Ok(buf)
+}
+
+fn encrypt_vault_map_v2(
+    map: &BTreeMap<String, String>,
+    key: &Zeroizing<[u8; 32]>,
+    salt: &[u8; 16],
+    iterations: u32,
+    profile_name: &str,
+) -> Result<EncryptedVaultEnvelopeV2, PmError> {
+    let plaintext = serde_json::to_vec(map)?;
+    let nonce_bytes: [u8; 12] = random_bytes::<12>()?;
+    let aad_bytes = vault_v2_aad(profile_name, VAULT_SCHEMA_VERSION_V2)?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &**key)
+        .map_err(|_| PmError::Storage("初始化 ChaCha20-Poly1305 密钥失败".to_string()))?;
+    let sealing_key = LessSafeKey::new(unbound);
+    let mut in_out = plaintext;
+    sealing_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad_bytes.as_slice()),
+            &mut in_out,
+        )
+        .map_err(|_| PmError::Storage("加密密钥保险箱失败".to_string()))?;
+    Ok(EncryptedVaultEnvelopeV2 {
+        schema_version: VAULT_SCHEMA_VERSION_V2,
+        kdf: "pbkdf2_hmac_sha256".to_string(),
+        iterations: iterations.max(VAULT_PBKDF2_MIN_ITERATIONS),
+        salt_b64: BASE64_STANDARD.encode(salt),
+        cipher: "chacha20_poly1305".to_string(),
+        nonce_b64: BASE64_STANDARD.encode(nonce_bytes),
+        ciphertext_b64: BASE64_STANDARD.encode(&in_out),
+        profile_name: profile_name.to_string(),
+    })
+}
+
+fn decrypt_vault_envelope_v2(
+    env: &EncryptedVaultEnvelopeV2,
+    key: &Zeroizing<[u8; 32]>,
+    expected_profile: &str,
+) -> Result<BTreeMap<String, String>, PmError> {
+    if env.schema_version != VAULT_SCHEMA_VERSION_V2 {
+        return Err(PmError::Storage(format!(
+            "不支持的密钥保险箱 schema_version={}",
+            env.schema_version
+        )));
+    }
+    if env.kdf != "pbkdf2_hmac_sha256" || env.cipher != "chacha20_poly1305" {
+        return Err(PmError::Storage(format!(
+            "不支持的密钥保险箱算法 kdf={} cipher={}",
+            env.kdf, env.cipher
+        )));
+    }
+    if env.iterations < VAULT_PBKDF2_MIN_ITERATIONS {
+        return Err(PmError::Storage(format!(
+            "密钥保险箱 PBKDF2 迭代次数 {} 低于安全下限 {}",
+            env.iterations, VAULT_PBKDF2_MIN_ITERATIONS
+        )));
+    }
+    let profile_for_aad = if env.profile_name.is_empty() {
+        expected_profile
+    } else {
+        if env.profile_name != expected_profile {
+            return Err(PmError::VaultLocked(
+                "密钥保险箱 profile AAD 不匹配，拒绝解密".to_string(),
+            ));
+        }
+        env.profile_name.as_str()
+    };
+    let nonce_vec = BASE64_STANDARD
+        .decode(env.nonce_b64.trim())
+        .map_err(|e| PmError::Storage(format!("密钥保险箱 nonce 解码失败: {e}")))?;
+    let nonce_arr: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| PmError::Storage("密钥保险箱 nonce 长度必须为 12 字节".to_string()))?;
+    let mut ciphertext = BASE64_STANDARD
+        .decode(env.ciphertext_b64.trim())
+        .map_err(|e| PmError::Storage(format!("密钥保险箱密文解码失败: {e}")))?;
+    let aad_bytes = vault_v2_aad(profile_for_aad, env.schema_version)?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &**key)
+        .map_err(|_| PmError::Storage("初始化 ChaCha20-Poly1305 密钥失败".to_string()))?;
+    let opening_key = LessSafeKey::new(unbound);
+    let plaintext = opening_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(aad_bytes.as_slice()),
+            &mut ciphertext,
+        )
+        .map_err(|_| PmError::VaultLocked("主密码错误或密钥保险箱校验失败".to_string()))?;
+    serde_json::from_slice::<BTreeMap<String, String>>(plaintext)
+        .map_err(|e| PmError::Storage(format!("解密后的密钥保险箱内容损坏: {e}")))
+}
+
+fn read_disk_vault_payload(path: &Path) -> Result<DiskVaultPayload, PmError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DiskVaultPayload::Missing),
+        Err(e) => {
+            return Err(PmError::Storage(format!(
+                "读取密钥保险箱文件 {} 失败: {e}",
+                path.display()
+            )));
+        }
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        PmError::Storage(format!(
+            "密钥保险箱文件 {} 已损坏或格式非法，拒绝覆盖以防密钥丢失: {e}",
+            path.display()
+        ))
+    })?;
+    if let Some(sv) = val.get("schema_version") {
+        let ver = sv.as_u64().ok_or_else(|| {
             PmError::Storage(format!(
-                "密钥保险箱文件 {} 已损坏或格式非法，拒绝覆盖以防密钥丢失: {e}",
+                "密钥保险箱文件 {} 的 schema_version 字段无效",
                 path.display()
             ))
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(PmError::Storage(format!(
-            "读取密钥保险箱文件 {} 失败: {e}",
+        })?;
+        if ver == u64::from(VAULT_SCHEMA_VERSION_V2) {
+            let env = serde_json::from_value::<EncryptedVaultEnvelopeV2>(val).map_err(|e| {
+                PmError::Storage(format!(
+                    "密钥保险箱 v2 文件 {} 结构损坏: {e}",
+                    path.display()
+                ))
+            })?;
+            return Ok(DiskVaultPayload::EncryptedV2(env));
+        }
+        return Err(PmError::Storage(format!(
+            "密钥保险箱文件 {} schema_version={ver} 不受支持或高于当前版本，拒绝覆盖",
             path.display()
-        ))),
+        )));
+    }
+    // compat: since 2026-12-19, remove from v1.0-ga (legacy v1 flat BTreeMap<String, String>)
+    let legacy = serde_json::from_value::<BTreeMap<String, String>>(val).map_err(|e| {
+        PmError::Storage(format!(
+            "密钥保险箱文件 {} 已损坏或格式非法，拒绝覆盖以防密钥丢失: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(DiskVaultPayload::LegacyV1(legacy))
+}
+
+type CachedVaultMaterial = (Zeroizing<[u8; 32]>, [u8; 16], u32);
+type CachedSessionLookup = (Option<CachedVaultMaterial>, bool, u32);
+
+fn get_cached_session_key(vault_path: &Path) -> CachedSessionLookup {
+    let canon = canonical_vault_path(vault_path);
+    let mut guard = vault_session_registry()
+        .lock()
+        .expect("vault session registry mutex poisoned");
+    if let Some(entry) = guard.get_mut(&canon) {
+        if entry.key.is_some()
+            && entry.idle_lock_secs > 0
+            && entry.last_activity.elapsed() >= Duration::from_secs(u64::from(entry.idle_lock_secs))
+        {
+            entry.key = None;
+            entry.explicitly_locked = true;
+        }
+        if let Some(ref key) = entry.key {
+            entry.last_activity = Instant::now();
+            let salt = entry.salt.unwrap_or([0u8; 16]);
+            return (
+                Some((key.clone(), salt, entry.iterations)),
+                false,
+                entry.idle_lock_secs,
+            );
+        }
+        return (None, entry.explicitly_locked, entry.idle_lock_secs);
+    }
+    (None, false, DEFAULT_VAULT_IDLE_LOCK_SECS)
+}
+
+fn store_session_key(
+    vault_path: &Path,
+    key: Zeroizing<[u8; 32]>,
+    salt: [u8; 16],
+    iterations: u32,
+    idle_lock_secs: Option<u32>,
+) {
+    let canon = canonical_vault_path(vault_path);
+    let mut guard = vault_session_registry()
+        .lock()
+        .expect("vault session registry mutex poisoned");
+    let prev_idle = guard
+        .get(&canon)
+        .map(|e| e.idle_lock_secs)
+        .unwrap_or(DEFAULT_VAULT_IDLE_LOCK_SECS);
+    guard.insert(
+        canon,
+        VaultSessionEntry {
+            key: Some(key),
+            salt: Some(salt),
+            iterations: iterations.max(VAULT_PBKDF2_MIN_ITERATIONS),
+            idle_lock_secs: idle_lock_secs.unwrap_or(prev_idle),
+            last_activity: Instant::now(),
+            explicitly_locked: false,
+        },
+    );
+}
+
+fn profile_vault_lock(vault_path: &Path) {
+    let canon = canonical_vault_path(vault_path);
+    let mut guard = vault_session_registry()
+        .lock()
+        .expect("vault session registry mutex poisoned");
+    let idle = guard
+        .get(&canon)
+        .map(|e| e.idle_lock_secs)
+        .unwrap_or(DEFAULT_VAULT_IDLE_LOCK_SECS);
+    guard.insert(
+        canon,
+        VaultSessionEntry {
+            key: None,
+            salt: None,
+            iterations: VAULT_PBKDF2_MIN_ITERATIONS,
+            idle_lock_secs: idle,
+            last_activity: Instant::now(),
+            explicitly_locked: true,
+        },
+    );
+}
+
+fn profile_vault_unlock(
+    vault_path: &Path,
+    passphrase: &str,
+    idle_lock_secs: Option<u32>,
+) -> Result<(), PmError> {
+    let _guard = acquire_vault_lock(vault_path)?;
+    match read_disk_vault_payload(vault_path)? {
+        DiskVaultPayload::EncryptedV2(env) => {
+            let salt_vec = BASE64_STANDARD
+                .decode(env.salt_b64.trim())
+                .map_err(|e| PmError::Storage(format!("密钥保险箱 salt 解码失败: {e}")))?;
+            let salt: [u8; 16] = salt_vec
+                .try_into()
+                .map_err(|_| PmError::Storage("密钥保险箱 salt 长度必须为 16 字节".to_string()))?;
+            let key = derive_vault_key(passphrase, &salt, env.iterations)?;
+            let profile = infer_vault_profile_name(vault_path);
+            let _ = decrypt_vault_envelope_v2(&env, &key, &profile)?;
+            store_session_key(vault_path, key, salt, env.iterations, idle_lock_secs);
+            Ok(())
+        }
+        DiskVaultPayload::LegacyV1(_) | DiskVaultPayload::Missing => Err(PmError::InvalidParam(
+            "尚未设置主密码，请先调用 vault.set_master_password 初始化加密密钥保险箱".to_string(),
+        )),
     }
 }
 
-fn read_vault_map(path: &Path) -> Result<BTreeMap<String, String>, PmError> {
-    let _guard = acquire_vault_lock(path)?;
-    read_vault_map_unlocked(path)
+fn profile_vault_set_master_password(
+    vault_path: &Path,
+    current_passphrase: Option<&str>,
+    new_passphrase: &str,
+    idle_lock_secs: Option<u32>,
+) -> Result<(), PmError> {
+    let _guard = acquire_vault_lock(vault_path)?;
+    let profile = infer_vault_profile_name(vault_path);
+    let existing_map = match read_disk_vault_payload(vault_path)? {
+        DiskVaultPayload::Missing => BTreeMap::new(),
+        DiskVaultPayload::LegacyV1(map) => map,
+        DiskVaultPayload::EncryptedV2(env) => {
+            let cur = current_passphrase
+                .map(str::to_string)
+                .or_else(env_vault_passphrase);
+            if let Some(pw) = cur {
+                let salt_vec = BASE64_STANDARD
+                    .decode(env.salt_b64.trim())
+                    .map_err(|e| PmError::Storage(format!("密钥保险箱 salt 解码失败: {e}")))?;
+                let salt: [u8; 16] = salt_vec
+                    .try_into()
+                    .map_err(|_| PmError::Storage("密钥保险箱 salt 长度必须为 16 字节".to_string()))?;
+                let cur_key = derive_vault_key(&pw, &salt, env.iterations)?;
+                decrypt_vault_envelope_v2(&env, &cur_key, &profile)?
+            } else if let (Some((cached_key, _, _)), false, _) = get_cached_session_key(vault_path) {
+                decrypt_vault_envelope_v2(&env, &cached_key, &profile)?
+            } else {
+                return Err(PmError::VaultLocked(
+                    "修改主密码需要先解锁当前保险箱或提供 current_passphrase".to_string(),
+                ));
+            }
+        }
+    };
+    let new_salt: [u8; 16] = random_bytes::<16>()?;
+    let new_key = derive_vault_key(new_passphrase, &new_salt, VAULT_PBKDF2_MIN_ITERATIONS)?;
+    let envelope = encrypt_vault_map_v2(
+        &existing_map,
+        &new_key,
+        &new_salt,
+        VAULT_PBKDF2_MIN_ITERATIONS,
+        &profile,
+    )?;
+    write_vault_json_bytes_atomic(vault_path, &envelope)?;
+    store_session_key(
+        vault_path,
+        new_key,
+        new_salt,
+        VAULT_PBKDF2_MIN_ITERATIONS,
+        idle_lock_secs,
+    );
+    Ok(())
 }
 
-fn write_vault_map_unlocked(
+fn profile_vault_status(vault_path: &Path) -> Result<VaultStatusDto, PmError> {
+    let payload = read_disk_vault_payload(vault_path)?;
+    let (cached, explicitly_locked, idle_lock_secs) = get_cached_session_key(vault_path);
+    let env_pw = env_vault_passphrase();
+    match payload {
+        DiskVaultPayload::Missing => Ok(VaultStatusDto {
+            backend: "profile_file_vault".to_string(),
+            schema_version: VAULT_SCHEMA_VERSION_V2,
+            master_password_configured: env_pw.is_some() || cached.is_some(),
+            unlocked: cached.is_some() || (!explicitly_locked && env_pw.is_some()),
+            idle_lock_secs,
+            legacy_v1_pending_migration: false,
+        }),
+        DiskVaultPayload::LegacyV1(_) => Ok(VaultStatusDto {
+            backend: "profile_file_vault".to_string(),
+            schema_version: 1,
+            master_password_configured: false,
+            unlocked: cfg!(test) && !explicitly_locked,
+            idle_lock_secs,
+            legacy_v1_pending_migration: true,
+        }),
+        DiskVaultPayload::EncryptedV2(env) => {
+            let unlocked = if cached.is_some() {
+                true
+            } else if !explicitly_locked && let Some(pw) = env_pw {
+                profile_vault_unlock(vault_path, &pw, Some(idle_lock_secs)).is_ok()
+            } else {
+                false
+            };
+            Ok(VaultStatusDto {
+                backend: "profile_file_vault".to_string(),
+                schema_version: env.schema_version,
+                master_password_configured: true,
+                unlocked,
+                idle_lock_secs,
+                legacy_v1_pending_migration: false,
+            })
+        }
+    }
+}
+
+fn resolve_v2_key_for_envelope(
     vault_path: &Path,
-    map: &BTreeMap<String, String>,
-) -> Result<(), PmError> {
-    let mut bytes = serde_json::to_vec_pretty(map)?;
+    env: &EncryptedVaultEnvelopeV2,
+) -> Result<Zeroizing<[u8; 32]>, PmError> {
+    let (cached, explicitly_locked, idle_lock_secs) = get_cached_session_key(vault_path);
+    if let Some((key, _, _)) = cached {
+        return Ok(key);
+    }
+    if !explicitly_locked && let Some(pw) = env_vault_passphrase() {
+        let salt_vec = BASE64_STANDARD
+            .decode(env.salt_b64.trim())
+            .map_err(|e| PmError::Storage(format!("密钥保险箱 salt 解码失败: {e}")))?;
+        let salt: [u8; 16] = salt_vec
+            .try_into()
+            .map_err(|_| PmError::Storage("密钥保险箱 salt 长度必须为 16 字节".to_string()))?;
+        let key = derive_vault_key(&pw, &salt, env.iterations)?;
+        let profile = infer_vault_profile_name(vault_path);
+        // Validate passphrase before caching.
+        let _ = decrypt_vault_envelope_v2(env, &key, &profile)?;
+        store_session_key(vault_path, key.clone(), salt, env.iterations, Some(idle_lock_secs));
+        return Ok(key);
+    }
+    Err(PmError::VaultLocked(
+        "密钥保险箱已锁定，请先解锁 (vault.unlock) 或设置 WPMMCC_VAULT_PASSPHRASE".to_string(),
+    ))
+}
+
+fn write_vault_json_bytes_atomic<T: Serialize>(vault_path: &Path, value: &T) -> Result<(), PmError> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     let opts = AtomicWriteOptions {
         mode: Some(0o600),
@@ -604,11 +1241,108 @@ fn write_vault_map_unlocked(
     atomic_write_bytes_with_options(vault_path, &bytes, &opts)
 }
 
+fn read_vault_map_unlocked(path: &Path) -> Result<BTreeMap<String, String>, PmError> {
+    match read_disk_vault_payload(path)? {
+        DiskVaultPayload::Missing => Ok(BTreeMap::new()),
+        DiskVaultPayload::LegacyV1(map) => Ok(map),
+        DiskVaultPayload::EncryptedV2(env) => {
+            let key = resolve_v2_key_for_envelope(path, &env)?;
+            let profile = infer_vault_profile_name(path);
+            decrypt_vault_envelope_v2(&env, &key, &profile)
+        }
+    }
+}
+
+fn read_vault_map(path: &Path) -> Result<BTreeMap<String, String>, PmError> {
+    let _guard = acquire_vault_lock(path)?;
+    read_vault_map_unlocked(path)
+}
+
+fn write_vault_map_unlocked_with_policy(
+    vault_path: &Path,
+    map: &BTreeMap<String, String>,
+    strict_require_passphrase: bool,
+) -> Result<(), PmError> {
+    let profile = infer_vault_profile_name(vault_path);
+    let existing = read_disk_vault_payload(vault_path)?;
+    let (cached, explicitly_locked, idle_lock_secs) = get_cached_session_key(vault_path);
+
+    if let DiskVaultPayload::EncryptedV2(env) = existing {
+        let key = if let Some((k, _, _)) = cached {
+            k
+        } else {
+            resolve_v2_key_for_envelope(vault_path, &env)?
+        };
+        let salt_vec = BASE64_STANDARD
+            .decode(env.salt_b64.trim())
+            .map_err(|e| PmError::Storage(format!("密钥保险箱 salt 解码失败: {e}")))?;
+        let salt: [u8; 16] = salt_vec
+            .try_into()
+            .map_err(|_| PmError::Storage("密钥保险箱 salt 长度必须为 16 字节".to_string()))?;
+        let updated = encrypt_vault_map_v2(map, &key, &salt, env.iterations, &profile)?;
+        return write_vault_json_bytes_atomic(vault_path, &updated);
+    }
+
+    if let Some((key, salt, iters)) = cached {
+        let updated = encrypt_vault_map_v2(map, &key, &salt, iters, &profile)?;
+        return write_vault_json_bytes_atomic(vault_path, &updated);
+    }
+
+    if !explicitly_locked && let Some(pw) = env_vault_passphrase() {
+        let salt = random_bytes::<16>()?;
+        let key = derive_vault_key(&pw, &salt, VAULT_PBKDF2_MIN_ITERATIONS)?;
+        let updated = encrypt_vault_map_v2(
+            map,
+            &key,
+            &salt,
+            VAULT_PBKDF2_MIN_ITERATIONS,
+            &profile,
+        )?;
+        write_vault_json_bytes_atomic(vault_path, &updated)?;
+        store_session_key(
+            vault_path,
+            key,
+            salt,
+            VAULT_PBKDF2_MIN_ITERATIONS,
+            Some(idle_lock_secs),
+        );
+        return Ok(());
+    }
+
+    if strict_require_passphrase || explicitly_locked {
+        return Err(PmError::VaultLocked(
+            "密钥保险箱未解锁：写入加密文件保险箱前请先设置主密码或配置 WPMMCC_VAULT_PASSPHRASE"
+                .to_string(),
+        ));
+    }
+
+    // Legacy v1 compatibility for cfg!(test) fixtures that do not configure a master password.
+    // compat: since 2026-12-19, remove from v1.0-ga
+    write_vault_json_bytes_atomic(vault_path, map)
+}
+
+#[cfg(test)]
+fn write_vault_map_unlocked(
+    vault_path: &Path,
+    map: &BTreeMap<String, String>,
+) -> Result<(), PmError> {
+    write_vault_map_unlocked_with_policy(vault_path, map, !cfg!(test))
+}
+
 fn write_vault_entry(vault_path: &Path, key: &str, value: &str) -> Result<(), PmError> {
+    write_vault_entry_with_policy(vault_path, key, value, !cfg!(test))
+}
+
+fn write_vault_entry_with_policy(
+    vault_path: &Path,
+    key: &str,
+    value: &str,
+    strict_require_passphrase: bool,
+) -> Result<(), PmError> {
     let _guard = acquire_vault_lock(vault_path)?;
     let mut map = read_vault_map_unlocked(vault_path)?;
     map.insert(key.to_string(), value.to_string());
-    write_vault_map_unlocked(vault_path, &map)
+    write_vault_map_unlocked_with_policy(vault_path, &map, strict_require_passphrase)
 }
 
 fn delete_vault_entry(vault_path: &Path, key: &str) -> Result<(), PmError> {
@@ -618,7 +1352,7 @@ fn delete_vault_entry(vault_path: &Path, key: &str) -> Result<(), PmError> {
     }
     let mut map = read_vault_map_unlocked(vault_path)?;
     if map.remove(key).is_some() {
-        write_vault_map_unlocked(vault_path, &map)?;
+        write_vault_map_unlocked_with_policy(vault_path, &map, !cfg!(test))?;
     }
     Ok(())
 }
@@ -977,5 +1711,138 @@ mod tests {
         backend
             .delete_account_secret(&account_key)
             .expect("q04 idempotent delete");
+    }
+
+    #[test]
+    fn phase2a_v2_vault_encrypts_migrates_v1_and_enforces_lock() {
+        let dir = DirGuard::new("vault-v2-mig");
+        let vault_path = dir.0.join("secrets-vault.json");
+
+        // 1. Legacy v1 plaintext map readable read-only, then re-encrypted to v2.
+        let mut legacy = BTreeMap::new();
+        legacy.insert("__integrations__:default:oss_secret_key".to_string(), "super-oss-key".to_string());
+        write_vault_map_unlocked(&vault_path, &legacy).unwrap();
+
+        let mut backend = SecretBackend::ProfileFileVault {
+            vault_path: vault_path.clone(),
+        };
+        let status_v1 = backend.vault_status().unwrap();
+        assert_eq!(status_v1.schema_version, 1);
+        assert!(status_v1.legacy_v1_pending_migration);
+        assert!(!status_v1.master_password_configured);
+
+        assert_eq!(
+            backend
+                .get("__integrations__", "default", "oss_secret_key")
+                .unwrap()
+                .as_deref(),
+            Some("super-oss-key")
+        );
+
+        // Fail-closed strict write without master password/env when policy enforced.
+        let err_strict = write_vault_entry_with_policy(&vault_path, "k", "v", true).unwrap_err();
+        assert!(matches!(err_strict, PmError::VaultLocked(_)));
+
+        // Set master password migrates v1 -> v2 atomically and unlocks RAM cache.
+        let status_v2 = backend
+            .vault_set_master_password(None, "correct horse battery", Some(900))
+            .unwrap();
+        assert_eq!(status_v2.schema_version, 2);
+        assert!(!status_v2.legacy_v1_pending_migration);
+        assert!(status_v2.master_password_configured);
+        assert!(status_v2.unlocked);
+
+        let disk_raw = fs::read_to_string(&vault_path).unwrap();
+        assert!(!disk_raw.contains("super-oss-key"), "v2 envelope must not leak plaintext");
+        assert!(disk_raw.contains("pbkdf2_hmac_sha256"));
+        assert!(disk_raw.contains("chacha20_poly1305"));
+
+        // Lock clears RAM cache -> read and write fail closed with VaultLocked.
+        let locked_status = backend.vault_lock().unwrap();
+        assert!(!locked_status.unlocked);
+        assert!(matches!(
+            backend.get("__integrations__", "default", "oss_secret_key"),
+            Err(PmError::VaultLocked(_))
+        ));
+        assert!(matches!(
+            backend.set("__integrations__", "default", "new_k", "val"),
+            Err(PmError::VaultLocked(_))
+        ));
+
+        // Wrong password fails closed.
+        assert!(matches!(
+            backend.vault_unlock("wrong-passphrase", None),
+            Err(PmError::VaultLocked(_))
+        ));
+
+        // Correct password unlocks & restores secret.
+        let unlocked_status = backend.vault_unlock("correct horse battery", Some(900)).unwrap();
+        assert!(unlocked_status.unlocked);
+        assert_eq!(
+            backend
+                .get("__integrations__", "default", "oss_secret_key")
+                .unwrap()
+                .as_deref(),
+            Some("super-oss-key")
+        );
+
+        // Corrupt / schema_version > 2 rejected fail-closed without overwriting.
+        let future_path = dir.0.join("future-vault.json");
+        fs::write(&future_path, r#"{"schema_version": 99}"#).unwrap();
+        let future_backend = SecretBackend::ProfileFileVault {
+            vault_path: future_path,
+        };
+        assert!(matches!(
+            future_backend.vault_status(),
+            Err(PmError::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn phase2a_v2_vault_idle_lock_expires_ram_key() {
+        let dir = DirGuard::new("vault-v2-idle");
+        let vault_path = dir.0.join("secrets-vault.json");
+        let mut backend = SecretBackend::ProfileFileVault {
+            vault_path: vault_path.clone(),
+        };
+        backend
+            .vault_set_master_password(None, "idle-test-pass", Some(10))
+            .unwrap();
+        backend
+            .set("__integrations__", "default", "r2_secret_key", "r2-secret-val")
+            .unwrap();
+
+        // Simulate elapsed idle time exceeding 10 seconds.
+        {
+            let canon = canonical_vault_path(&vault_path);
+            let mut guard = vault_session_registry().lock().unwrap();
+            let entry = guard.get_mut(&canon).unwrap();
+            entry.last_activity = Instant::now() - Duration::from_secs(15);
+        }
+
+        let st = backend.vault_status().unwrap();
+        assert!(!st.unlocked, "expired idle timeout must auto-lock vault");
+        assert!(matches!(
+            backend.get("__integrations__", "default", "r2_secret_key"),
+            Err(PmError::VaultLocked(_))
+        ));
+    }
+
+    #[test]
+    fn for_profile_default_with_corrupt_vault_file_fails_closed() {
+        let dir = DirGuard::new("vault-default-corrupt");
+        let vault_path = dir.0.join("secrets-vault.json");
+        fs::write(&vault_path, "{not-valid-json").unwrap();
+        let backend = SecretBackend::for_profile("default", &dir.0);
+        assert_eq!(backend.backend_kind(), "profile_file_vault");
+        assert!(matches!(backend.vault_status(), Err(PmError::Storage(_))));
+        assert!(matches!(
+            backend.get("proj", "dev", "KEY"),
+            Err(PmError::Storage(_))
+        ));
+        assert!(matches!(
+            backend.set("proj", "dev", "KEY", "VAL"),
+            Err(PmError::Storage(_))
+        ));
     }
 }

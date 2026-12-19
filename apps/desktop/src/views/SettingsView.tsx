@@ -2,11 +2,14 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   Activity,
   Archive,
+  Bot,
   Cloud,
   Cpu,
   Download,
   GitBranch,
   Globe,
+  KeyRound,
+  Lock,
   Play,
   RefreshCw,
   RotateCcw,
@@ -14,12 +17,18 @@ import {
   Settings,
   Square,
   Terminal,
+  Unlock,
 } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
+import VaultUnlockModal, {
+  type VaultModalMode,
+  type VaultStatusDto,
+} from "../components/VaultUnlockModal";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n } from "../i18n";
 import {
   dispatch,
+  type AgentAdapterDto,
   type DiagnosticBundleReportDto,
   type OwnerStatusDto,
   type ProfileRuntimeInfo,
@@ -106,6 +115,8 @@ interface Props {
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   renderDiagSummary?: (report: DiagnosticBundleReportDto) => ReactNode;
+  vaultStatus?: VaultStatusDto | null;
+  onVaultStatusChanged?: (next: VaultStatusDto) => void;
 }
 
 export default function SettingsView({
@@ -138,6 +149,8 @@ export default function SettingsView({
   onSelectProjectDir,
   onProjectsChanged,
   renderDiagSummary,
+  vaultStatus: externalVaultStatus,
+  onVaultStatusChanged,
 }: Props) {
   const { locale, setLocale, t } = useI18n();
   const [internalTab, setInternalTab] = useState<SettingsTab>("localEnv");
@@ -188,8 +201,32 @@ export default function SettingsView({
   const [gitUsername, setGitUsername] = useState("");
   const [gitToken, setGitToken] = useState("");
 
+  // Phase 2A: Deploy Failure Auto-Handoff & Personal Vault state
+  const [autoHandoffDeployFailure, setAutoHandoffDeployFailure] = useState(false);
+  const [defaultHandoffAgentId, setDefaultHandoffAgentId] = useState("claude");
+  const [agentAdapters, setAgentAdapters] = useState<AgentAdapterDto[]>([]);
+  const [internalVaultStatus, setInternalVaultStatus] = useState<VaultStatusDto | null>(null);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
+  const [vaultModalMode, setVaultModalMode] = useState<VaultModalMode>("unlock");
+  const [vaultErrorCode, setVaultErrorCode] = useState<string | null>(null);
+
+  const effectiveVaultStatus = externalVaultStatus ?? internalVaultStatus;
+
+  const maybeOpenVaultModal = (code?: string | null) => {
+    if (code === "VAULT_LOCKED" || code === "KEYRING_UNAVAILABLE") {
+      setVaultErrorCode(code);
+      setVaultModalMode(code === "KEYRING_UNAVAILABLE" ? "set_password" : "unlock");
+      setVaultModalOpen(true);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("wpmmcc:vault-action-required", { detail: { code } }));
+      }
+      return true;
+    }
+    return false;
+  };
+
   const loadIntegrations = useCallback(async () => {
-    const [iRes, bRes, rRes, mRes] = await Promise.all([
+    const [iRes, bRes, rRes, mRes, vRes, aRes] = await Promise.all([
       dispatch(null, { command: "integrations_get" }),
       dispatch(null, { command: "backup_list" }),
       dispatch(null, { command: "tunnel_route_list" }),
@@ -197,6 +234,8 @@ export default function SettingsView({
         command: "mock_services_control",
         params: { action: "status", port: null, auto_bind_integrations: false },
       }),
+      dispatch(null, { command: "vault_status" }).catch(() => null),
+      dispatch(null, { command: "agent_scan" }).catch(() => null),
     ]);
     if (iRes.ok && iRes.data) {
       const d = iRes.data as {
@@ -204,6 +243,8 @@ export default function SettingsView({
         r2?: { account_id: string; endpoint: string; bucket: string; access_key_id: string };
         cf_tunnel?: { zone_domain: string; tunnel_name: string };
         git_platforms?: Array<{ platform: string; base_url: string; username: string }>;
+        auto_handoff_deploy_failure?: boolean;
+        default_handoff_agent_id?: string | null;
       };
       if (d.oss) {
         setOssProvider(d.oss.provider || "aliyun_oss");
@@ -226,6 +267,10 @@ export default function SettingsView({
         if (gh.base_url) setGitBaseUrl(gh.base_url);
         if (gh.username) setGitUsername(gh.username);
       }
+      setAutoHandoffDeployFailure(Boolean(d.auto_handoff_deploy_failure));
+      if (typeof d.default_handoff_agent_id === "string" && d.default_handoff_agent_id.trim()) {
+        setDefaultHandoffAgentId(d.default_handoff_agent_id.trim());
+      }
     }
     if (bRes.ok && bRes.data) {
       setBackups(((bRes.data as { backups?: BackupRecordDto[] }).backups) ?? []);
@@ -236,7 +281,17 @@ export default function SettingsView({
     if (mRes.ok && mRes.data) {
       setMockStatus(mRes.data as MockSuiteStatusDto);
     }
-  }, [gitPlatform]);
+    if (vRes?.ok && vRes.data && typeof vRes.data === "object") {
+      const vst = vRes.data as VaultStatusDto;
+      setInternalVaultStatus(vst);
+      onVaultStatusChanged?.(vst);
+    }
+    if (aRes?.ok && Array.isArray(aRes.data)) {
+      setAgentAdapters(
+        (aRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
+      );
+    }
+  }, [gitPlatform, onVaultStatusChanged]);
 
   useEffect(() => {
     void loadIntegrations();
@@ -321,6 +376,9 @@ export default function SettingsView({
           },
         },
       });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+      }
       setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
       setOssSk("");
       setR2Sk("");
@@ -392,7 +450,7 @@ export default function SettingsView({
     setBusy(true);
     setNotice(null);
     try {
-      await dispatch(null, {
+      const saveCfRes = await dispatch(null, {
         command: "integrations_save",
         params: {
           input: {
@@ -403,6 +461,11 @@ export default function SettingsView({
           },
         },
       });
+      if (!saveCfRes.ok) {
+        maybeOpenVaultModal(saveCfRes.error?.code);
+        setNotice(saveCfRes.error?.message ?? t("v2OpFailed"));
+        return;
+      }
       const res = await dispatch(null, {
         command: "tunnel_route_bind",
         params: {
@@ -438,9 +501,71 @@ export default function SettingsView({
           },
         },
       });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+      }
       setGitToken("");
       setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
       await loadIntegrations();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveAutoHandoff = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "integrations_save",
+        params: {
+          input: {
+            auto_handoff_deploy_failure: autoHandoffDeployFailure,
+            default_handoff_agent_id: defaultHandoffAgentId.trim() || "",
+          },
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+      } else if (typeof window !== "undefined") {
+        const d =
+          res.data && typeof res.data === "object"
+            ? (res.data as {
+                auto_handoff_deploy_failure?: boolean;
+                default_handoff_agent_id?: string | null;
+              })
+            : null;
+        window.dispatchEvent(
+          new CustomEvent("wpmmcc:integrations-updated", {
+            detail: {
+              auto_handoff_deploy_failure:
+                d?.auto_handoff_deploy_failure ?? autoHandoffDeployFailure,
+              default_handoff_agent_id:
+                d?.default_handoff_agent_id ?? (defaultHandoffAgentId.trim() || null),
+            },
+          })
+        );
+      }
+      setNotice(res.ok ? t("v2SettingsSavedMsg") : (res.error?.message ?? t("v2OpFailed")));
+      await loadIntegrations();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVaultLock = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, { command: "vault_lock" });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const vst = res.data as VaultStatusDto;
+        setInternalVaultStatus(vst);
+        onVaultStatusChanged?.(vst);
+        setNotice(`${t("vaultStatusLabel")}: ${t("vaultStatusLocked")}`);
+      } else {
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -1015,6 +1140,125 @@ export default function SettingsView({
             </div>
           </Panel>
 
+          <Panel data-testid="settings-vault-panel">
+            <PanelHeader
+              title={t("vaultStatusLabel")}
+              desc={t("vaultSetPasswordDesc")}
+              action={
+                <div className="flex flex-wrap gap-2">
+                  {effectiveVaultStatus && !effectiveVaultStatus.unlocked && (
+                    <Button
+                      size="sm"
+                      data-testid="settings-vault-unlock-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setVaultErrorCode(null);
+                        setVaultModalMode("unlock");
+                        setVaultModalOpen(true);
+                      }}
+                    >
+                      <Unlock className="h-3.5 w-3.5" />
+                      <span>{t("vaultUnlockBtn")}</span>
+                    </Button>
+                  )}
+                  {effectiveVaultStatus?.unlocked &&
+                    effectiveVaultStatus.backend === "profile_file_vault" && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="settings-vault-lock-btn"
+                        disabled={busy}
+                        onClick={() => void handleVaultLock()}
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>{t("vaultLockBtn")}</span>
+                      </Button>
+                    )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="settings-vault-set-password-btn"
+                    disabled={busy}
+                    onClick={() => {
+                      setVaultErrorCode(null);
+                      setVaultModalMode("set_password");
+                      setVaultModalOpen(true);
+                    }}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>{t("vaultSetPasswordBtn")}</span>
+                  </Button>
+                </div>
+              }
+            />
+            <div className="flex flex-wrap items-center gap-3 px-4 py-4 text-xs text-ink-700">
+              <Badge tone={effectiveVaultStatus?.unlocked ? "good" : "warn"}>
+                {effectiveVaultStatus?.unlocked
+                  ? t("vaultStatusUnlocked")
+                  : t("vaultStatusLocked")}
+              </Badge>
+              <span className="font-mono text-[11px] text-ink-600">
+                {`backend=${effectiveVaultStatus?.backend ?? "os_keyring"} · schema=v${effectiveVaultStatus?.schema_version ?? 1} · idle_lock=${effectiveVaultStatus?.idle_lock_secs ?? 900}s`}
+              </span>
+            </div>
+          </Panel>
+
+          <Panel data-testid="settings-auto-handoff-panel">
+            <PanelHeader
+              title={t("settingsAutoHandoffLabel")}
+              desc={t("settingsAutoHandoffDesc")}
+              action={
+                <Button
+                  size="sm"
+                  data-testid="settings-auto-handoff-save-btn"
+                  disabled={busy}
+                  onClick={() => void handleSaveAutoHandoff()}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{t("v2SaveConfigBtn")}</span>
+                </Button>
+              }
+            />
+            <div className="grid gap-3 px-4 py-4 md:grid-cols-2 text-xs">
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2.5">
+                <input
+                  data-testid="settings-auto-handoff-checkbox"
+                  type="checkbox"
+                  checked={autoHandoffDeployFailure}
+                  onChange={(e) => setAutoHandoffDeployFailure(e.target.checked)}
+                />
+                <span className="font-medium text-ink-900">{t("settingsAutoHandoffLabel")}</span>
+              </label>
+              <Field label={t("settingsDefaultHandoffAgentLabel")}>
+                <div className="flex items-center gap-2">
+                  <Bot className="h-4 w-4 shrink-0 text-ink-500" />
+                  <select
+                    data-testid="settings-default-handoff-agent-select"
+                    value={defaultHandoffAgentId}
+                    onChange={(e) => setDefaultHandoffAgentId(e.target.value)}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    {(agentAdapters.length > 0
+                      ? agentAdapters
+                      : [
+                          { id: "claude", name: "Claude Code" },
+                          { id: "codex", name: "Codex CLI" },
+                          { id: "gemini", name: "Gemini CLI" },
+                          { id: "opencode", name: "OpenCode" },
+                          { id: "factory-droid", name: "Factory Droid" },
+                          { id: "antigravity", name: "Antigravity" },
+                        ]
+                    ).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({a.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </Field>
+            </div>
+          </Panel>
+
           <Panel>
             <PanelHeader
               title={t("shellSettingsOwnerTitle")}
@@ -1064,6 +1308,20 @@ export default function SettingsView({
         </>
       )}
       {tab === "advancedCli" && <CliView projectDir={projectDir} />}
+
+      <VaultUnlockModal
+        open={vaultModalOpen}
+        initialMode={vaultModalMode}
+        vaultStatus={effectiveVaultStatus}
+        errorCode={vaultErrorCode}
+        onClose={() => setVaultModalOpen(false)}
+        onSuccess={(nextStatus) => {
+          setInternalVaultStatus(nextStatus);
+          onVaultStatusChanged?.(nextStatus);
+          setNotice(`${t("vaultStatusLabel")}: ${nextStatus.unlocked ? t("vaultStatusUnlocked") : t("vaultStatusLocked")}`);
+          void loadIntegrations();
+        }}
+      />
     </div>
   );
 }

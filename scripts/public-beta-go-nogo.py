@@ -616,55 +616,95 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
     )
 
 
+def _matches_forbidden_l3_tool(tool_name: str, patterns: tuple[str, ...]) -> str | None:
+    lower = tool_name.lower()
+    for pat in patterns:
+        if pat in lower or (pat.endswith("_") and lower.endswith(f"_{pat[:-1]}")):
+            return pat
+    return None
+
+
+def _parse_semver_pair(raw: str | None) -> tuple[int, int] | None:
+    if not raw:
+        return None
+    m = re.fullmatch(r"\s*(\d+)\.(\d+)(?:\.\d+)?\s*", raw)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
 def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
     checks: list[CheckItem] = []
 
     proto_path = root / "crates" / "protocol" / "src" / "lib.rs"
     mcp_path = root / "crates" / "app-mcp" / "src" / "main.rs"
+    bridge_path = root / "apps" / "desktop" / "src" / "services" / "bridge.ts"
 
-    expected_tools = {
-        "get_project_brief",
-        "manage_spec",
-        "request_user_decision",
-        "env_control",
-        "update_board_card",
-        "submit_for_testing",
-        "manage_issues",
-        "sync_project_assets",
-        "vcs_checkpoint",
-        "prepare_release_artifacts",
-        "manage_operation",
-    }
-    forbidden_keywords = (
-        "freeze",
-        "secret",
-        "trigger",
-        "export",
-        "delete",
-        "restore",
-        "verify",
-        "complete",
-        "install",
-        "uninstall",
+    forbidden_l3_patterns = (
+        "delete_",
+        "destroy_",
+        "publish_",
+        "billing_",
+        "refund_",
+        "revoke_",
+        "freeze_",
+        "secret_set",
+        "release_export",
+        "release_trigger",
+        "approve_merge",
+        "deploy_prod",
+        "vault_set_master_password",
     )
+    allowed_mcp_permissions = {"L0Read", "L1LocalSoftWrite", "L2ControlledEnv"}
+
+    proto_allowed_mcp_tools: set[str] = set()
+    desc_defs: dict[str, tuple[str, str, str | None, str, str]] = {}
+    surface_has_ui: dict[str, bool] = {}
+    surface_has_mcp: dict[str, bool] = {}
+    proto_text = ""
 
     if proto_path.is_file():
         proto_text = _read_text(proto_path)
+        surface_has_ui = {
+            name: ("CommandSurface::Ui" in body)
+            for name, body in re.findall(
+                r"pub\s+const\s+(SURFACES_[A-Z0-9_]+)\s*:\s*&\[CommandSurface\]\s*=\s*&\[([^\]]+)\];",
+                proto_text,
+            )
+        }
+        surface_has_mcp = {
+            name: ("CommandSurface::Mcp" in body)
+            for name, body in re.findall(
+                r"pub\s+const\s+(SURFACES_[A-Z0-9_]+)\s*:\s*&\[CommandSurface\]\s*=\s*&\[([^\]]+)\];",
+                proto_text,
+            )
+        }
+        for name, body in re.findall(
+            r"const\s+(DESC_[A-Z0-9_]+)\s*:\s*CommandDescriptor\s*=\s*desc\(([^;]+)\);",
+            proto_text,
+        ):
+            cid_m = re.search(r'"([^"]+)"', body)
+            perm_m = re.search(r"PermissionLevel::(\w+)", body)
+            mcp_m = re.search(r'(None|Some\("([^"]+)"\))', body)
+            idem_m = re.search(r"IdempotencyMode::(\w+)", body)
+            surf_m = re.search(r"\b(SURFACES_[A-Z0-9_]+)\b", body)
+            if cid_m and perm_m and mcp_m and idem_m and surf_m:
+                desc_defs[name] = (
+                    cid_m.group(1),
+                    perm_m.group(1),
+                    mcp_m.group(2) if mcp_m.group(2) else None,
+                    idem_m.group(1),
+                    surf_m.group(1),
+                )
+
         block_m = re.search(
             r"pub const ALL_COMMAND_DESCRIPTORS:\s*&\[CommandDescriptor\]\s*=\s*&\[(.*?)\];",
             proto_text,
             re.S,
         )
         if block_m:
-            desc_defs = {
-                name: (cid, perm, mcp)
-                for name, cid, perm, _, mcp in re.findall(
-                    r'const\s+(DESC_[A-Z0-9_]+)\s*:\s*CommandDescriptor\s*=\s*desc\(\s*"([^"]+)",\s*PermissionLevel::(\w+),\s*(None|Some\("([^"]+)"\))',
-                    proto_text,
-                )
-            }
             inline_entries = [
-                (cid, perm, mcp)
+                (cid, perm, mcp or None, "IdempotentWithKey", "")
                 for cid, perm, _, mcp in re.findall(
                     r'CommandDescriptor\s*\{\s*command_id:\s*"([^"]+)",\s*permission:\s*PermissionLevel::(\w+),\s*mcp_tool_name:\s*(None|Some\("([^"]+)"\))',
                     block_m.group(1),
@@ -676,27 +716,45 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
                 + inline_entries
             )
             missing_refs = [ref for ref in const_refs if ref not in desc_defs]
-            l3_with_mcp = [cid for cid, perm, mcp in entries if perm == "L3HumanOnly" and mcp]
-            proto_tools = {mcp for _, _, mcp in entries if mcp}
+            l3_with_mcp = [
+                cid
+                for cid, perm, mcp, _, surf in entries
+                if perm == "L3HumanOnly" and (mcp or surface_has_mcp.get(surf, False))
+            ]
+            proto_tools = {mcp for _, _, mcp, _, _ in entries if mcp}
+            proto_allowed_mcp_tools = {
+                mcp
+                for _, perm, mcp, _, _ in entries
+                if mcp and perm in allowed_mcp_permissions
+            }
+            proto_bad_kw = [
+                f"{t}:{pat}"
+                for t in sorted(proto_tools)
+                if (pat := _matches_forbidden_l3_tool(t, forbidden_l3_patterns))
+            ]
             checklist_l3 = any(
                 cid == "board.checklist.toggle" and perm == "L3HumanOnly" and not mcp
-                for cid, perm, mcp in entries
+                for cid, perm, mcp, _, _ in entries
             )
             mcp_contract_m = re.search(
                 r'pub const MCP_CONTRACT_VERSION:\s*&str\s*=\s*"([^"]+)";',
                 proto_text,
             )
             mcp_contract_ver = mcp_contract_m.group(1) if mcp_contract_m else None
+            ver_pair = _parse_semver_pair(mcp_contract_ver)
+            ver_ok = ver_pair is not None and ver_pair >= (2, 2)
             checks.append(
                 CheckItem(
-                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure, contract v2.1 & P4 L3 checklist toggle",
+                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure, contract >= v2.2 & P4 L3 checklist toggle",
                     len(entries) >= 30
                     and not missing_refs
                     and len(l3_with_mcp) == 0
-                    and proto_tools == expected_tools
-                    and mcp_contract_ver == "2.1"
+                    and len(proto_tools) >= 11
+                    and proto_tools == proto_allowed_mcp_tools
+                    and not proto_bad_kw
+                    and ver_ok
                     and checklist_l3,
-                    f"descriptors={len(entries)}, missing_refs={len(missing_refs)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, mcp_contract_version={mcp_contract_ver}, checklist_l3={checklist_l3}",
+                    f"descriptors={len(entries)}, missing_refs={len(missing_refs)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, mcp_contract_version={mcp_contract_ver}, bad_l3_patterns={proto_bad_kw}, checklist_l3={checklist_l3}",
                 )
             )
         else:
@@ -712,16 +770,68 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
             re.S,
         )
         tool_set = set(tool_fns)
-        bad_kw = [t for t in tool_fns if any(kw in t for kw in forbidden_keywords)]
+        bad_kw = [
+            f"{t}:{pat}"
+            for t in tool_fns
+            if (pat := _matches_forbidden_l3_tool(t, forbidden_l3_patterns))
+        ]
+        unmapped_tools = sorted(tool_set - proto_allowed_mcp_tools)
+        missing_in_mcp = sorted(proto_allowed_mcp_tools - tool_set)
         checks.append(
             CheckItem(
-                "MCP server registers strictly 11 L0-L2 tools",
-                len(tool_fns) == 11 and tool_set == expected_tools and not bad_kw,
-                f"registered={len(tool_fns)}, bad_keywords={bad_kw}",
+                "MCP server registers >= 11 L0-L2 tools mapped to protocol (0 L3)",
+                len(tool_fns) >= 11
+                and not bad_kw
+                and not unmapped_tools
+                and not missing_in_mcp,
+                f"registered={len(tool_fns)}, proto_allowed={len(proto_allowed_mcp_tools)}, unmapped_or_l3={unmapped_tools}, missing_in_mcp={missing_in_mcp}, bad_l3_patterns={bad_kw}",
             )
         )
     else:
         checks.append(CheckItem("crates/app-mcp/src/main.rs exists", False, f"Missing {mcp_path}"))
+
+    if proto_text and bridge_path.is_file():
+        bridge_txt = _read_text(bridge_path)
+        impl_block = proto_text.split("pub fn descriptor(&self)", 1)[-1].split("pub fn command_id(&self)", 1)[0]
+        ui_l0_reads: set[str] = set()
+        mutating_cmds: set[str] = set()
+        for variant, desc_name in re.findall(
+            r"Self::([A-Za-z0-9_]+)(?:\s*\{[^}]*\})?\s*=>\s*&(DESC_[A-Z0-9_]+)",
+            impl_block,
+        ):
+            info = desc_defs.get(desc_name)
+            if not info:
+                continue
+            _, perm, _, _, surf = info
+            snake = re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
+            if perm == "L0Read" and surface_has_ui.get(surf, False):
+                ui_l0_reads.add(snake)
+            elif perm != "L0Read":
+                mutating_cmds.add(snake)
+
+        ts_match = re.search(
+            r"const\s+PURE_READ_REQUEST_COMMANDS\s*=\s*new\s+Set<string>\(\[(.*?)\]\);",
+            bridge_txt,
+            re.DOTALL,
+        )
+        ts_pure_reads = set(re.findall(r'"([a-z0-9_]+)"', ts_match.group(1))) if ts_match else set()
+        missing_ui_l0 = sorted(ui_l0_reads - ts_pure_reads)
+        mutating_in_ts = sorted(ts_pure_reads & mutating_cmds)
+        checks.append(
+            CheckItem(
+                "Desktop bridge.ts PURE_READ_REQUEST_COMMANDS covers all L0Read+UI commands without mutating commands",
+                bool(ui_l0_reads) and not missing_ui_l0 and not mutating_in_ts,
+                f"ui_l0_count={len(ui_l0_reads)}, missing_ui_l0={missing_ui_l0}, mutating_in_ts={mutating_in_ts}",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "Desktop bridge.ts PURE_READ_REQUEST_COMMANDS covers all L0Read+UI commands without mutating commands",
+                False,
+                "Missing protocol or bridge.ts",
+            )
+        )
 
     confirm_modal = root / "apps" / "desktop" / "src" / "components" / "ConfirmL3Modal.tsx"
     checks.append(
@@ -797,8 +907,8 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
 
     return _make_gate(
         3,
-        "mcp_11_tools_zero_l3_firewall",
-        "DOC-11 Gate 3: 11 MCP Tools (Contract v2.1), Zero L3 Exposure & Human Confirmation Guard",
+        "mcp_zero_l3_firewall",
+        "DOC-11 Gate 3: MCP L0-L2 Tools (Contract >= v2.2), Zero L3 Exposure & Human Confirmation Guard",
         checks,
     )
 
@@ -2431,7 +2541,7 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     ),
     (
         "scripts/run-mcp-full-e2e.py",
-        "Live MCP stdio (11 L0-L2 tools, contract v2.1, 0 L3) + Desktop UI Bridge L3 CLI E2E",
+        "Live MCP stdio (L0-L2 tools >= 11, contract >= v2.2, 0 L3) + Desktop UI Bridge L3 CLI E2E",
     ),
     (
         "scripts/run-native-window-e2e.py",

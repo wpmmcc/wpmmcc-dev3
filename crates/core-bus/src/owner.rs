@@ -367,6 +367,7 @@ pub(crate) fn is_zero_side_effect_error_code(code: ErrorCode) -> bool {
             | ErrorCode::AuthHumanApprovalRequired
             | ErrorCode::UntrustedProject
             | ErrorCode::KeyringUnavailable
+            | ErrorCode::VaultLocked
             | ErrorCode::InvalidParams
             | ErrorCode::ValidationFailed
             | ErrorCode::RemoteHostKeyMismatch
@@ -463,6 +464,7 @@ impl OwnerHandle {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
         self.bus.shutdown_managed_services().await;
+        self.bus.lock_vault_session();
         cleanup_daemon_file_matching(
             &self.daemon_file,
             self.info.pid,
@@ -486,6 +488,7 @@ impl OwnerHandle {
             map.clear();
         }
         self.bus.shutdown_managed_services().await;
+        self.bus.lock_vault_session();
         cleanup_daemon_file_matching(
             &self.daemon_file,
             self.info.pid,
@@ -512,6 +515,7 @@ impl Drop for OwnerHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.bus.lock_vault_session();
         cleanup_daemon_file_matching(
             &self.daemon_file,
             self.info.pid,

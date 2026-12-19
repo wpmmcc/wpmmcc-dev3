@@ -2,6 +2,8 @@
 //! Kanban ADE Agent Task Assignments (Worktree + Unified Diff + Line-Level Review),
 //! Agent CLI Utility Probes, MCP/ACP/Plugin Configs, Settings Integrations, SigV4 Cloud Backups & Mock Services.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -187,6 +189,8 @@ pub struct TemplateInstallTask {
     pub synthesized_compose_path: Option<String>,
     #[serde(default)]
     pub active_account_used: Option<String>,
+    #[serde(default)]
+    pub continuation_ticket: Option<DeployContinuationTicket>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -303,8 +307,11 @@ pub struct AdeTaskAssignment {
     /// `stateful_worktree` | `stateless_followup` | `one_shot_ops`
     #[serde(default = "default_ade_lifecycle_mode")]
     pub lifecycle_mode: String,
-    /// `board_task` | `test_bug` | `doc_spec` | `app_business_monitor` | `app_business_ops` | `container_ops`
+    /// `board_task` | `test_bug` | `doc_spec` | `app_business_monitor` | `app_business_ops` | `container_ops` | `deploy_continuation`
     pub item_kind: String,
+    /// `"deploy_continuation"` | `"container_ops"` | `"app_ops"` | `"workflow_trigger"` | `"backup_anomaly"` | `"revocation_cleanup"` | `"agent_probe"`
+    #[serde(default)]
+    pub task_category: Option<String>,
     pub item_id: String,
     pub title: String,
     pub assigned_agent_id: String,
@@ -339,6 +346,8 @@ pub struct AdeTaskAssignment {
     pub last_health_snapshot: Option<String>,
     #[serde(default)]
     pub linked_fade_task_id: Option<String>,
+    #[serde(default)]
+    pub continuation_ticket: Option<DeployContinuationTicket>,
     pub updated_at: String,
 }
 
@@ -371,50 +380,78 @@ pub struct AgentExtendedConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OssProviderAuth {
     /// `aliyun_oss` | `tencent_cos` | `aws_s3` | `minio`
+    #[serde(default)]
     pub provider: String,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub bucket: String,
+    #[serde(default)]
     pub region: String,
+    #[serde(default)]
     pub access_key_id: String,
     /// Masked on read (`***`), persisted in `0600` vault store
+    #[serde(default)]
     pub secret_configured: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct CloudflareR2Auth {
+    #[serde(default)]
     pub account_id: String,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub bucket: String,
+    #[serde(default)]
     pub access_key_id: String,
+    #[serde(default)]
     pub secret_configured: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct CloudflareTunnelConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub account_id: String,
+    #[serde(default)]
     pub zone_domain: String,
+    #[serde(default)]
     pub tunnel_name: String,
+    #[serde(default)]
     pub token_configured: bool,
     #[serde(default)]
     pub api_base_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct GitPlatformAuth {
     /// `github` | `gitlab` | `gitee` | `forgejo`
+    #[serde(default)]
     pub platform: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub token_configured: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct GlobalIntegrationsView {
+    #[serde(default)]
     pub oss: OssProviderAuth,
+    #[serde(default)]
     pub r2: CloudflareR2Auth,
+    #[serde(default)]
     pub cf_tunnel: CloudflareTunnelConfig,
+    #[serde(default)]
     pub git_platforms: Vec<GitPlatformAuth>,
+    #[serde(default)]
+    pub auto_handoff_deploy_failure: bool,
+    #[serde(default)]
+    pub default_handoff_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -461,6 +498,10 @@ pub struct GlobalIntegrationsSaveInput {
     pub git_username: Option<String>,
     #[serde(default)]
     pub git_token: Option<String>,
+    #[serde(default)]
+    pub auto_handoff_deploy_failure: Option<bool>,
+    #[serde(default)]
+    pub default_handoff_agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -534,4 +575,212 @@ pub struct IntegrationProbeItem {
     pub protocol: String,
     pub latency_ms: u64,
     pub detail: String,
+}
+
+/// Personal credential vault unlock/lock & backend state (`vault.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct VaultStatusDto {
+    /// `"os_keyring"` | `"profile_file_vault"`
+    pub backend: String,
+    pub schema_version: u32,
+    pub master_password_configured: bool,
+    pub unlocked: bool,
+    pub idle_lock_secs: u32,
+    #[serde(default)]
+    pub legacy_v1_pending_migration: bool,
+}
+
+/// Write-only metadata summary returned by `org-server` (`GET /v1/org/vault/secrets`). Never contains plaintext!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgVaultSecretSummary {
+    pub secret_id: String,
+    /// `"host_ssh"` | `"mcp_platform"` | `"git_platform"` | `"storage_s3"` | `"cf_tunnel"` | `"byo_model"`
+    pub scope_kind: String,
+    pub target_id: String,
+    pub created_by: String,
+    pub updated_at: String,
+    pub configured: bool,
+}
+
+/// Admin/Operator secret upload payload (`POST /v1/org/vault/secrets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgVaultSecretUpsertRequest {
+    /// `"host_ssh"` | `"mcp_platform"` | `"git_platform"` | `"storage_s3"` | `"cf_tunnel"` | `"byo_model"`
+    pub scope_kind: String,
+    pub target_id: String,
+    #[serde(default)]
+    pub secret_fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Organization per-host grant stored in `org-server.sqlite` v2 (`org_host_grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgHostGrantRecord {
+    #[serde(default)]
+    pub member_id: Option<String>,
+    #[serde(default)]
+    pub department_id: Option<String>,
+    pub host_id: String,
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub allowed_port_ranges: Vec<String>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+/// Bastion proxy execution request routed to `org-server` (`/v1/org/bastion/*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgBastionExecRequest {
+    pub host_id: String,
+    /// `"probe"` | `"exec"` | `"deploy"` | `"logs"`
+    pub action: String,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub compose_action: Option<String>,
+    #[serde(default)]
+    pub compose_yaml: Option<String>,
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub tail_lines: Option<u32>,
+}
+
+/// Redacted Bastion proxy response from `org-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgBastionExecResponse {
+    pub ok: bool,
+    pub host_id: String,
+    pub action: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout_redacted: String,
+    #[serde(default)]
+    pub stderr_redacted: String,
+    #[serde(default)]
+    pub audit_log_id: Option<String>,
+}
+
+/// Read-only project Kanban summary item returned by `fade.task.project_kanban_summary` (Phase 2A Decision #10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ProjectKanbanSummaryItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_dir: String,
+    pub card_id: String,
+    pub title: String,
+    pub column: String,
+    #[serde(default)]
+    pub assigned_agent_id: Option<String>,
+    pub updated_at: String,
+}
+
+/// Pre-filled Git deploy continuation ticket emitted on `OssRepoInstall` / `ContainerCreate` / Git deploy failure (Decision #20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DeployContinuationTicket {
+    pub task_id: String,
+    #[serde(default)]
+    pub completed_steps: Vec<String>,
+    pub stuck_step: String,
+    pub redacted_log_summary: String,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    pub repo_url: String,
+    pub target_host_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub assignment_id: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub host_port: Option<u16>,
+}
+
+/// Profile/settings DTO for deploy failure auto-handoff (Decision #20).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DeployContinuationSettingsDto {
+    #[serde(default)]
+    pub auto_handoff_deploy_failure: bool,
+    #[serde(default)]
+    pub default_handoff_agent_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pre_2a_integrations_vault_deserializes_without_configured_flags() {
+        let legacy_view_json = r#"{
+            "oss": {
+                "provider": "minio-s3",
+                "endpoint": "https://oss.example.invalid",
+                "bucket": "b1",
+                "region": "us-east-1",
+                "access_key_id": "ak1"
+            },
+            "r2": {
+                "account_id": "acct1",
+                "endpoint": "https://r2.example.invalid",
+                "bucket": "b2",
+                "access_key_id": "ak2"
+            },
+            "cf_tunnel": {
+                "enabled": true,
+                "account_id": "cf1",
+                "zone_domain": "example.invalid",
+                "tunnel_name": "t1"
+            },
+            "git_platforms": [
+                {
+                    "platform": "github",
+                    "base_url": "https://api.github.com",
+                    "username": "u1"
+                }
+            ]
+        }"#;
+
+        let view: GlobalIntegrationsView = serde_json::from_str(legacy_view_json)
+            .expect("legacy pre-2A integrations-vault view must deserialize cleanly");
+        assert_eq!(view.oss.provider, "minio-s3");
+        assert!(!view.oss.secret_configured);
+        assert_eq!(view.r2.account_id, "acct1");
+        assert!(!view.r2.secret_configured);
+        assert!(view.cf_tunnel.enabled);
+        assert!(!view.cf_tunnel.token_configured);
+        assert_eq!(view.cf_tunnel.api_base_url, "");
+        assert_eq!(view.git_platforms.len(), 1);
+        assert_eq!(view.git_platforms[0].platform, "github");
+        assert!(!view.git_platforms[0].token_configured);
+        assert!(!view.auto_handoff_deploy_failure);
+        assert_eq!(view.default_handoff_agent_id, None);
+    }
+
+    #[test]
+    fn legacy_pre_2a_ade_task_assignment_deserializes_without_phase2a_fields() {
+        let legacy_ade_json = r#"{
+            "assignment_id": "ade_1",
+            "project_id": "proj_1",
+            "project_dir": "/tmp/proj_1",
+            "item_kind": "board_task",
+            "item_id": "card_1",
+            "title": "Fix build",
+            "assigned_agent_id": "claude",
+            "execution_rules": "run tests",
+            "status": "assigned",
+            "task_doc_path": "/tmp/proj_1/.agents/ade-tasks/ade_1.md",
+            "interactions": [],
+            "updated_at": "2026-12-18T00:00:00Z"
+        }"#;
+        let ade: AdeTaskAssignment = serde_json::from_str(legacy_ade_json)
+            .expect("legacy pre-2A AdeTaskAssignment must deserialize cleanly");
+        assert_eq!(ade.task_category, None);
+        assert_eq!(ade.continuation_ticket, None);
+        assert_eq!(ade.scope_kind, "project");
+        assert_eq!(ade.lifecycle_mode, "stateful_worktree");
+    }
 }

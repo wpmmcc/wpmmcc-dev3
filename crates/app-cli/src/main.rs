@@ -290,6 +290,51 @@ enum Commands {
         #[command(subcommand)]
         action: IntegrationsSub,
     },
+    /// Inspect, unlock, lock, or configure Master Password on the encrypted profile vault.
+    Vault {
+        #[command(subcommand)]
+        action: VaultSub,
+    },
+    /// Launch an external Agent CLI headlessly for a task/worktree (`task.agent.launch`).
+    #[command(name = "task-agent-launch")]
+    TaskAgentLaunch {
+        #[arg(long = "task-id")]
+        task_id: Option<String>,
+        #[arg(long = "assignment-id")]
+        assignment_id: Option<String>,
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long = "worktree-path")]
+        worktree_path: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long = "skill")]
+        bound_skill_ids: Vec<String>,
+    },
+    /// Submit synthesized deploy recipe (`docker-compose.yml`) for SEC-001~006 audit & live verification.
+    #[command(name = "deploy-recipe-submit")]
+    DeployRecipeSubmit {
+        #[arg(long = "task-id")]
+        task_id: String,
+        #[arg(long = "worktree-path")]
+        worktree_path: Option<String>,
+        #[arg(long = "compose-file")]
+        compose_file: Option<PathBuf>,
+        #[arg(long)]
+        summary: Option<String>,
+    },
+    /// List granted DataConnection / MCP platform connectors (`data_connection.list`).
+    #[command(name = "data-connections")]
+    DataConnections {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Read-only Kanban summary across visible projects (`fade.task.project_kanban_summary`).
+    #[command(name = "kanban-summary")]
+    KanbanSummary {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
     /// Internal single runtime execution owner daemon (`A-01`).
     #[command(name = "__owner", hide = true)]
     Owner {
@@ -1741,6 +1786,52 @@ enum AdeSub {
         comment_line: u32,
         #[arg(long)]
         comment_text: Option<String>,
+    },
+    Claim {
+        #[arg(long)]
+        assignment_id: String,
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Progress {
+        #[arg(long)]
+        assignment_id: String,
+        #[arg(long)]
+        note: String,
+        #[arg(long)]
+        pct: Option<u8>,
+    },
+    Submit {
+        #[arg(long)]
+        assignment_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "changed-file")]
+        changed_files: Vec<String>,
+        #[arg(long = "worktree-path")]
+        worktree_path: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum VaultSub {
+    Status,
+    Unlock {
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long = "idle-lock-secs")]
+        idle_lock_secs: Option<u32>,
+    },
+    Lock,
+    SetMasterPassword {
+        #[arg(long = "current-passphrase")]
+        current_passphrase: Option<String>,
+        #[arg(long = "new-passphrase")]
+        new_passphrase: Option<String>,
+        #[arg(long = "idle-lock-secs")]
+        idle_lock_secs: Option<u32>,
     },
 }
 
@@ -3594,7 +3685,121 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     line_comments,
                 }
             }
+            AdeSub::Claim {
+                assignment_id,
+                agent_id,
+                note,
+            } => CommandRequest::AdeTaskClaim {
+                assignment_id,
+                agent_id,
+                note,
+            },
+            AdeSub::Progress {
+                assignment_id,
+                note,
+                pct,
+            } => CommandRequest::AdeTaskProgress {
+                assignment_id,
+                progress_note: note,
+                progress_pct: pct,
+            },
+            AdeSub::Submit {
+                assignment_id,
+                summary,
+                changed_files,
+                worktree_path,
+            } => CommandRequest::AdeTaskSubmit {
+                assignment_id,
+                summary,
+                changed_files,
+                worktree_path,
+            },
         },
+        Commands::Vault { action } => match action {
+            VaultSub::Status => CommandRequest::VaultStatus,
+            VaultSub::Lock => CommandRequest::VaultLock,
+            VaultSub::Unlock {
+                passphrase,
+                idle_lock_secs,
+            } => {
+                let pw = resolve_cli_vault_passphrase(
+                    passphrase.as_deref(),
+                    "Enter vault passphrase: ",
+                    "vault.unlock",
+                )?;
+                CommandRequest::VaultUnlock {
+                    passphrase: pw,
+                    idle_lock_secs,
+                }
+            }
+            VaultSub::SetMasterPassword {
+                current_passphrase,
+                new_passphrase,
+                idle_lock_secs,
+            } => {
+                let new_pw = resolve_cli_vault_passphrase(
+                    new_passphrase.as_deref(),
+                    "Enter new vault master passphrase: ",
+                    "vault.set_master_password",
+                )?;
+                CommandRequest::VaultSetMasterPassword {
+                    current_passphrase,
+                    new_passphrase: new_pw,
+                    idle_lock_secs,
+                }
+            }
+        },
+        Commands::TaskAgentLaunch {
+            task_id,
+            assignment_id,
+            agent_id,
+            worktree_path,
+            prompt,
+            bound_skill_ids,
+        } => CommandRequest::TaskAgentLaunch {
+            task_id,
+            assignment_id,
+            agent_id,
+            worktree_path,
+            prompt,
+            bound_skill_ids,
+        },
+        Commands::DeployRecipeSubmit {
+            task_id,
+            worktree_path,
+            compose_file,
+            summary,
+        } => {
+            let compose_yaml = if let Some(p) = compose_file {
+                Some(std::fs::read_to_string(&p).map_err(|e| {
+                    (
+                        "deploy.recipe_submit",
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!("读取 Compose 文件 `{}` 失败: {e}", p.display()),
+                            hint: "请检查文件路径与权限。".to_string(),
+                            retryable: false,
+                        },
+                    )
+                })?)
+            } else {
+                None
+            };
+            CommandRequest::DeployRecipeSubmit {
+                task_id,
+                worktree_path,
+                compose_yaml,
+                dockerfile: None,
+                run_json: None,
+                summary,
+            }
+        }
+        Commands::DataConnections { workspace_id } => {
+            CommandRequest::DataConnectionList { workspace_id }
+        }
+        Commands::KanbanSummary { workspace_id } => {
+            CommandRequest::FadeTaskProjectKanbanSummary { workspace_id }
+        }
         Commands::AgentTools => CommandRequest::AgentToolsProbe,
         Commands::Integrations { action } => match action {
             IntegrationsSub::Get => CommandRequest::IntegrationsGet,
@@ -3995,6 +4200,75 @@ fn print_brief_one_pager(env: &CommandEnvelope<serde_json::Value>) {
     println!("pending: open_issues={open_issues} · decisions={decisions} · board_cards={board}");
     println!("{resources}");
     println!("fit/alerts: docker={docker}");
+}
+
+fn resolve_cli_vault_passphrase(
+    explicit: Option<&str>,
+    prompt: &str,
+    command_id: &'static str,
+) -> Result<String, (&'static str, CommandError)> {
+    let env_pw = std::env::var("WPMMCC_VAULT_PASSPHRASE").ok();
+    resolve_cli_vault_passphrase_with(
+        explicit,
+        env_pw.as_deref(),
+        std::io::stdin().is_terminal(),
+        prompt,
+        command_id,
+    )
+}
+
+fn resolve_cli_vault_passphrase_with(
+    explicit: Option<&str>,
+    env_pw: Option<&str>,
+    is_tty: bool,
+    prompt: &str,
+    command_id: &'static str,
+) -> Result<String, (&'static str, CommandError)> {
+    if let Some(pw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(pw.to_string());
+    }
+    if let Some(pw) = env_pw.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(pw.to_string());
+    }
+    if !is_tty {
+        return Err((
+            command_id,
+            CommandError {
+                code: ErrorCode::VaultLocked,
+                message: "密钥保险箱已锁定且当前为非交互式无终端 (non-TTY) 环境，请设置 WPMMCC_VAULT_PASSPHRASE 后重试".to_string(),
+                hint: "交互式终端可直接运行后输入主密码，或导出 WPMMCC_VAULT_PASSPHRASE 环境变量。".to_string(),
+                retryable: true,
+            },
+        ));
+    }
+    use std::io::Write;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| {
+        (
+            command_id,
+            CommandError {
+                code: ErrorCode::VaultLocked,
+                message: format!("读取主密码输入失败: {e}"),
+                hint: "请设置 WPMMCC_VAULT_PASSPHRASE 环境变量后重试。".to_string(),
+                retryable: true,
+            },
+        )
+    })?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        return Err((
+            command_id,
+            CommandError {
+                code: ErrorCode::VaultLocked,
+                message: "主密码不能为空".to_string(),
+                hint: "请输入非空主密码。".to_string(),
+                retryable: true,
+            },
+        ));
+    }
+    Ok(trimmed)
 }
 
 #[cfg(test)]
@@ -6037,5 +6311,33 @@ mod tests {
         assert_eq!(parsed["command_id"], "template.validate");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_vault_passphrase_fails_closed_without_tty_or_env() {
+        let env_pw = std::env::var("WPMMCC_VAULT_PASSPHRASE").ok();
+        if env_pw.as_deref().is_some_and(|s| !s.is_empty()) {
+            return;
+        }
+        // Explicit arg always succeeds.
+        assert_eq!(
+            resolve_cli_vault_passphrase(Some("cli-secret"), "pw:", "vault.unlock").unwrap(),
+            "cli-secret"
+        );
+        // Without explicit arg, env, or TTY, resolve_cli_vault_passphrase_with fails closed with VaultLocked.
+        let err = resolve_cli_vault_passphrase_with(None, None, false, "pw:", "vault.unlock")
+            .unwrap_err();
+        assert_eq!(err.1.code, ErrorCode::VaultLocked);
+        assert_eq!(
+            resolve_cli_vault_passphrase_with(
+                None,
+                Some("env-secret"),
+                false,
+                "pw:",
+                "vault.unlock"
+            )
+            .unwrap(),
+            "env-secret"
+        );
     }
 }

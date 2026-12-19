@@ -27,7 +27,7 @@ flowchart TB
     subgraph Surfaces["四端薄壳入口 (Zero Business Logic)"]
         UI["Tauri 2 桌面端\n(tauri-specta 自动生成强类型客户端)"]
         CLI["wpmmcc-dev CLI\n(clap + --json + --profile)"]
-        MCP["wpmmcc-dev-mcp\n(官方 Rust SDK rmcp: stdio-first · 11 L0-L2 / 0 L3)"]
+        MCP["wpmmcc-dev-mcp\n(官方 Rust SDK rmcp: stdio-first · L0-L2 >=11 / 0 L3)"]
         P2PRPC["iroh P2P 远端受控协助 RPC"]
     end
 
@@ -56,15 +56,15 @@ flowchart TB
 
 ---
 
-## 二、统一控制面能力、11 个 MCP 工具（`MCP_CONTRACT_VERSION = "2.1"`）与 L0–L3 权限矩阵
+## 二、统一控制面能力、MCP 工具（`MCP_CONTRACT_VERSION = "2.2"`）与 L0–L3 权限矩阵
 
-系统全部核心能力统一收口为 **10 组领域能力 + 1 组正交异步操作管理能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.1"`**）严格注册 **11 个 L0–L2 工具**（10 个原领域工具 + 正交 `manage_operation`）、**0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`OwnerUnavailable`）。其中：
+系统全部核心能力统一收口为 **10 组领域能力 + 正交异步操作管理 + Phase 2A 扩展能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.2"`**）移除固定 11 个工具数量上限（Phase 2A 共暴露 **17 个 L0–L2 工具**：原 11 个核心工具 + 6 个 2A ADE/续作/数据连接工具），**严格保持 0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`VaultLocked`、`OwnerUnavailable`）。其中：
 * **L0（只读查询）**：MCP 默认免审批；锁定在当前会话 `project_id`，绝不吐出 `.env` 明文。
 * **L1（本地安全写）**：允许在项目沙箱内落盘业务单据与打快照；工作流走**软规范引导**（缺关联文档只加提示不死锁）。
 * **L2（受控环境与测试操作）**：操纵多引擎运行时与执行容器内命令；受项目互斥锁及 **`B3` 混合执行信任门禁**保护（未受人类信任的外部项目阻断 MCP 自动执行）。
 * **L3（人类独占高危红线）**：**`wpmmcc-dev-mcp` 协议层物理不注册（0 个 L3 工具）**；CLI 检测到非人工交互或无桌面 UI 一次性确认票据（Confirmation Nonce）立即返回 `AUTH_HUMAN_APPROVAL_REQUIRED`。
 
-| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（共 11 个） | 权限等级与治理规则 |
+| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（Phase 2A 共 17 个 L0–L2） | 权限等级与治理规则 |
 |---|---|---|---|---|
 | **1. 上下文与立项** | `brief.get` / `secret.list_keys` | `wpmmcc-dev brief --json` | `get_project_brief` | **L0** · 按项目类型自适应返回硬件、服务端口、模型或串口摘要、密钥键名（绝不返回明文值）以及 **`preview-proxy` 遥测摘要**（`PreviewTelemetrySummary`：`console_error` / `window_error` / `unhandled_rejection` / 失败 `fetch`，`B1`）；分级裁剪防上下文爆炸 |
 | **2. 需求与增量规范** | `spec.get` / `spec.propose` / `change.delta.list` / `change.delta.create` / `spec.freeze` | `wpmmcc-dev spec <get\|propose\|freeze> --json`<br/>`wpmmcc-dev change <list\|create> --json` | `manage_spec` *(仅 `spec.get` / `spec.propose` / `change.delta.*`；`spec.freeze` 仅限 UI/人类)* | **L0/L1 软规范**（读取/起草基线或 `CHG-xxx` Delta）；**`spec.freeze` 为 L3 人类独占** |
@@ -77,6 +77,8 @@ flowchart TB
 | **9. 时光机与模板/协同** | `vcs.checkpoint.*` / `template.*` / `p2p.*` | `wpmmcc-dev checkpoint <status\|create\|restore>`<br/>`wpmmcc-dev template <pack\|preview\|import\|upgrade>` *(支持 `--clean-skeleton`、`--include-docs-config`、`--include-task-data`、`--managed-path`、`--answer`、`--accept-conflict`、`--accept-new-path`)*<br/>`wpmmcc-dev p2p ...` | `vcs_checkpoint` *(仅 `vcs.checkpoint.status` / `vcs.checkpoint.create`；`template.*` 与 `p2p.*` 为 CLI/UI 独占)* | **L1 打快照**（Phase 2 默认 BLAKE3 CAS 存储于 `profile.data_dir/checkpoints/<project_id>/`，只读兼容旧 `.tar.zst`）；**还原、远程 Git Push、P2P 同意宿主机 exec、模板导入/升级/发布均为 L3** |
 | **10. 交付打包与导出** | `release.preflight` / `release.prepare` / `release.export` / `deploy.history.list` | `wpmmcc-dev release <preflight\|prepare\|export\|history> --json` | `prepare_release_artifacts` *(仅 prepare)* | **纯离线打包与部署文档生成，零服务器直连**（不连接生产服务器、不收集 SSH/面板凭据）；**`preflight` / `history` 为 L0，`prepare` 为 L2，`export`（生成碰撞免疫 `.tar.gz` 离线包）为 L3 人类独占** |
 | **11. 异步操作治理（正交）** | Owner Operations API (`/v1/operations/{id}`, `/wait`, `/cancel`, `/by-idempotency-key/{key}`) | `wpmmcc-dev operation <get\|wait\|cancel> --json` | **`manage_operation`** *(`action`: `get` / `wait` (`wait_ms <= 45000`) / `cancel`)* | **L0/L2 正交工具（`B2` / `A6`）** · 严格锁定当前会话 `project_id` 作用域，支持查询长耗时操作状态、有界等待（单次 `<= 45s`）及取消当前项目运行中任务；**0 个 L3 能力，禁止跨项目访问** |
+| **12. 任务中心、ADE 认领与续作（2A）** | `ade.task.list` / `ade.task.claim` / `ade.task.progress` / `ade.task.submit` / `deploy.recipe.submit` | `wpmmcc-dev ade <list\|claim\|progress\|submit> --json` | `ade_task_list` (`L0`) / `ade_task_claim` (`L1`) / `ade_task_progress` (`L1`) / `ade_task_submit` (`L1`) / `deploy_recipe_submit` (`L1`) | **L0/L1** · 外部 Agent 可拉取待办任务、认领、汇报进度、提交工作树 diff 或独立 worktree 修复后的部署配方（`docker-compose.yml` / `Dockerfile` / `run.json`）；**合并主分支、正式建应用（`deploy.continuation.confirm_app`）等关键动作均为 L3 人类独占，MCP 不注册** |
+| **13. 数据连接只读目录（2A）** | `data_connection.list` | `wpmmcc-dev fade --request-json ...` | `data_connection_list` (`L0`) | **L0** · 返回当前空间已授权的数据连接元数据与工具 Schema；**绝不返回密钥、Token 或组织凭据明文** |
 
 > **预览遥测与浏览器交互边界（`B1`）**：`wpmmcc-dev` 内置 `preview-proxy`（限定仅回环上游、流式透传非 HTML 响应、`connect_timeout` + 响应头超时）自动采集 `console_error`、`window_error`、`unhandled_rejection` 与失败 `fetch`，并通过 `get_project_brief` / `env_control(status)` 脱敏暴露给外部 Agent；若需交互式点击、表单联调或 DOM 巡检，项目生成的 `AGENTS.md` / `SKILL.md` 引导外部 Agent 调用其自身内置浏览器 MCP，`wpmmcc-dev` 不内置无头浏览器或 CDP 驱动。
 
@@ -84,7 +86,7 @@ flowchart TB
 
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[2026-12-18 控制面口径]**：`crates/protocol` 总命令描述符为 **202 条**（含 `host.profile.get` / `host.fit.policy.*` / `host.fit.evaluate`、`skill.catalog` / `skill.import` / `skill.verify_mount` (`L2`) / `skill.upgrade` (`L2`) / `skill.uninstall` (`L3`, 需 `--ui-ticket`)、以及既有 `template.demo.*`、`env.contrast.build`、`project.resources.list`、`env.managed.*`、`container.*`、`hw.setup_check`、远程部署族与 `fade.*` 控制面命令）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[Phase 2A 控制面口径]**：`crates/protocol` 总命令描述符为 **215 条**（在既有 202 条基础上新增 Phase 2A 的 `fade.app.register_typed`、`vault.status` / `vault.unlock` / `vault.lock` / `vault.set_master_password` (`L3`, UI-only)、`fade.task.project_kanban_summary` (`L0`)、`task.agent.launch` (`L2`)、`deploy.continuation.confirm_app` (`L3`, UI-only)、`ade.task.claim` / `ade.task.progress` / `ade.task.submit` (`L1`)、`deploy.recipe.submit` (`L1`)、`data_connection.list` (`L0`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 17 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -154,7 +156,7 @@ flowchart TB
 
 ### 4. 统一返回信封（`protocol_version: "2.0"`）、Owner 握手、有界等待与事件游标重同步
 
-* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.1"`**（11 个 L0–L2 工具、0 个 L3）。
+* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.2"`**（移除 11 个上限，Phase 2A 为 17 个 L0–L2 工具、0 个 L3）。
 
 #### 4.1 `CommandEnvelope` 返回信封
 
@@ -276,7 +278,7 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 
 ---
 
-## 六、FADE 多工作空间、应用中心与组织授权控制面扩展（仅 UI / CLI，MCP 保持 11 个 L0–L2 工具 / 0 个 L3 工具不变）
+## 六、FADE 多工作空间、应用中心与组织授权控制面扩展（仅 UI / CLI，MCP 保持 0 个 L3 工具不变）
 
 **R19 账本读取**：`GET /v1/billing/legacy-reconciliation` 按官网买方返回历史套餐 `legacy_seat_or_module_orders`、实例 `fade_org_instance_orders`、流量 `traffic_orders` 及未知 `unclassified_orders`，每笔订单只出现一次。各组按创建时间、订单 ID 降序。`GET /v1/billing/orders/{id}/invoice` 和对账项的 `net_cents` 均为订单原额减累计退款，不表示已付款；负金额或超额退款返回 409。订单、收据、发票、对账和实例列表使用同一配置的存储后端，PostgreSQL 查询失败不回退到 SQLite。实例列表仅分发与已付款订单、购买者、实例和签发公钥一致的签名证书，不授予组织成员身份。
 
@@ -294,7 +296,7 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 
 组织响应的 `org_public_key_b64` 和 `activation_signature_b64` 分别为实例公钥和实例对 UTF-8 `wpmmcc-activate-v1:{license_id}:{org_instance_id}` 的 Ed25519 签名（标准 Base64）。买方核对后连同这两个 ID 提交官网 `POST /v1/fade/org-instances/activate`。无会话 401，非本人授权 404，缺证明、验签失败或失效 403，已绑定其他公钥 409，同公钥重复确认返回原时间。通用支付回调与管理员退款不处理实例订单。退款后列表不再返回该证书；再购重新签发，保留原实例公钥限制，不继承已退时长。官网记录不等于组织已收到撤销通知。操作与限制见[实例授权说明](fade/instance-license.md)。
 
-依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面新增 16 项 `fade.*` 命令（仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 严格维持 `MCP_CONTRACT_VERSION = "2.1"` 的 11 个 L0–L2 工具与 0 个 L3 工具不变）：
+依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面提供以下 `fade.*` 与 Phase 2A 扩展命令（仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 维持 `MCP_CONTRACT_VERSION = "2.2"`、L0–L2 工具与 0 个 L3 工具不变）：
 
 | 命令 ID (`command_id`) | 权限等级与幂等类别 | 用途与不变量 |
 |---|---|---|
@@ -314,3 +316,8 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 | `fade.task.list` | `L0Read` (`PureRead`) | 按工作空间查询固定了 `(workspace_id, member_id, device_id, policy_version)` 的统一队列任务。 |
 | `fade.task.manage` | `L2ControlledExec` (`ScopedMutate`) | 正式模式 `formal` 与 `mock_test` 隔离。`dev_agent_probe` 要求 `AgentUse`，不指定项目，目标固定为 `workspace_root`。仅支持 `external_agent_bin=git`，执行 `git --version`，有效版本记 `tool_available`，不代表开发或验收成功。探测失败记 `FORMAL_TOOL_UNAVAILABLE`；正式开发已指定工具但尚无执行证据时记 `FORMAL_EXECUTION_UNVERIFIED`。终态任务不可取消。 |
 | `fade.project.export_guard` | `L3HighRiskApproval` (`L3Mutate`) | 执行 `Q05` 项目导出守卫：个人项目允许导出，组织项目默认拒绝导出（仅管理员显式按项目授权后放行）。 |
+| `fade.app.register_typed` | 本地 `L2`，远端 `L3` | 注册 4 类应用（`container_service` / `shortcut` / `data_connection` / `project_output`）并生成统一的 `WorkflowNodeDescriptor`。 |
+| `fade.task.project_kanban_summary` | `L0Read` (`PureRead`) | 只读聚合 `visible_projects(caller)` 下的 `board/*.json` 任务摘要供任务中心展示与一键跳转。 |
+| `vault.status` / `vault.unlock` / `vault.lock` / `vault.set_master_password` | `L0` / `L1` / `L1` / `L3` (UI-only) | 主密码加密文件保险库（PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305）状态查询、解/锁定与设置主密码（`VaultLocked` Fail-Closed）。 |
+| `task.agent.launch` | `L2ControlledEnv` | 通过 `crates/agent-adapters` 在隔离 worktree/上下文目录立即无头拉起真实外部 Agent CLI。 |
+| `deploy.continuation.confirm_app` | `L3HumanOnly` (UI-only) | Git 部署失败续作在完成配方提交与本机/远端重部署验证后，经人类 L3 确认创建正式 `FadeApplication`。 |

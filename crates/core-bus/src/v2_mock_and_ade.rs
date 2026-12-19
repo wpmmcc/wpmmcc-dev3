@@ -18,12 +18,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use wpmmcc_agent_adapters::{probe_agent_execution_preflight, resolve_cli_binary_path};
+use wpmmcc_agent_adapters::{
+    canonical_agent_id, probe_agent_execution_preflight, resolve_cli_binary_path,
+};
 use wpmmcc_env_providers::process_mgr::sanitize_child_env;
 use wpmmcc_env_providers::redact_secrets;
 
@@ -1138,15 +1140,26 @@ struct WorktreeTestOutcome {
 }
 
 fn is_read_only_ade_task(item_kind: &str, mode: &str, rules: &str) -> bool {
+    if mode == "deploy_continuation" || item_kind == "deploy_continuation" {
+        return false;
+    }
     if matches!(mode, "stateless_business" | "container_ops") {
         return true;
     }
     let lower = rules.to_ascii_lowercase();
-    lower.contains("read_only")
-        || lower.contains("read-only")
-        || lower.contains("只读")
-        || lower.contains("without mutating")
-        || (item_kind == "doc_spec" && lower.contains("audit only"))
+    let scrubbed = lower
+        .replace("read_only: true", "")
+        .replace("read_only:true", "")
+        .replace("read_only: false", "")
+        .replace("read_only:false", "")
+        .replace("--read-only", "");
+    scrubbed.contains("read_only_mode")
+        || scrubbed.contains("mode: read_only")
+        || scrubbed.contains("mode: read-only")
+        || scrubbed.contains("observation_only")
+        || scrubbed.contains("只读模式")
+        || scrubbed.contains("without mutating")
+        || (item_kind == "doc_spec" && scrubbed.contains("audit only"))
 }
 
 fn discover_worktree_test_command(dir: &Path) -> Option<(String, Vec<String>, String)> {
@@ -1716,6 +1729,8 @@ impl CommandBus {
                         git_base_url: Some(format!("{base_url}/mock-git/github")),
                         git_username: Some("wpmmcc-mock-user".into()),
                         git_token: Some(MOCK_GIT_TOKEN.into()),
+                        auto_handoff_deploy_failure: None,
+                        default_handoff_agent_id: None,
                     };
                     let _ = self.save_integrations_store_pub(&integrations_file, &save_in)?;
                 }
@@ -2153,6 +2168,35 @@ impl CommandBus {
         target_dir: Option<&str>,
         prefer_remote_download: bool,
     ) -> Result<BackupRestoreReport, CommandError> {
+        match self
+            .handle_backup_restore_inner(project_dir, backup_id, target_dir, prefer_remote_download)
+            .await
+        {
+            Ok(report) => Ok(report),
+            Err(err) => {
+                let _ = self.record_fade_operational_task(
+                    "backup_anomaly",
+                    "restore",
+                    &format!("备份恢复失败 ({})", backup_id.trim()),
+                    backup_id.trim(),
+                    "failed",
+                    0,
+                    Some(crate::error_code_str(err.code)),
+                    Some(&err.message),
+                    None,
+                );
+                Err(err)
+            }
+        }
+    }
+
+    async fn handle_backup_restore_inner(
+        &self,
+        project_dir: Option<&Path>,
+        backup_id: &str,
+        target_dir: Option<&str>,
+        prefer_remote_download: bool,
+    ) -> Result<BackupRestoreReport, CommandError> {
         let _ = self.ensure_mock_suite_hydrated().await;
         let store_dir = self.v2_store_dir_pub()?;
         let backups_file = store_dir.join("backups-ledger.json");
@@ -2432,12 +2476,13 @@ impl CommandBus {
         }
 
         // Real external Agent preflight & fail-closed gate (R11 / R12)
+        let canonical_agent = canonical_agent_id(agent_id);
         let home_dir = dirs::home_dir().unwrap_or_else(|| self.profile.data_dir.clone());
         let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let override_opt = adapters_override
             .is_file()
             .then_some(adapters_override.as_path());
-        let preflight = probe_agent_execution_preflight(agent_id, &home_dir, override_opt);
+        let preflight = probe_agent_execution_preflight(canonical_agent, &home_dir, override_opt);
         if !preflight.task_execution_supported {
             let reason = preflight
                 .blocked_reason
@@ -2483,6 +2528,9 @@ impl CommandBus {
             }
             "install" => {
                 "Synthesize a non-privileged compose.synthesized.yaml inside the working directory based on the requirements."
+            }
+            "deploy_continuation" => {
+                "Author or repair docker-compose.yml (hardened with security_opt: [no-new-privileges:true], cap_drop: [ALL], read_only: true), Dockerfile, and run.json strictly inside this writable isolated worktree directory, then submit via deploy_recipe_submit."
             }
             _ if read_only => {
                 "Read-only task: analyze the workspace and print your findings to stdout without modifying repository files."
@@ -2530,7 +2578,7 @@ impl CommandBus {
         let mut succeeded = false;
 
         for (idx, acct) in candidate_accounts.iter().enumerate() {
-            let mut cmd = tokio::process::Command::new(&bin_path);
+            let mut cmd = build_agent_command(&bin_path);
             sanitize_child_env(&mut cmd, &BTreeMap::new());
             Self::apply_private_no_proxy(&mut cmd);
             cmd.current_dir(&canonical_wt)
@@ -2541,7 +2589,7 @@ impl CommandBus {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
-            match agent_id {
+            match canonical_agent {
                 "antigravity" => {
                     let agy_mode = if read_only { "plan" } else { "auto" };
                     cmd.arg("--no-server")
@@ -2634,6 +2682,15 @@ impl CommandBus {
                         .arg(canonical_wt.as_os_str())
                         .arg("--prompt-file")
                         .arg(exec_prompt_file.as_os_str());
+                }
+                "gemini-cli" => {
+                    cmd.arg("-p").arg(&prompt_text);
+                    if !read_only {
+                        cmd.arg("--yolo");
+                    }
+                    if let Some(ref model) = model_override {
+                        cmd.arg("-m").arg(model);
+                    }
                 }
                 other => {
                     return Err(CommandError {
@@ -2733,6 +2790,200 @@ impl CommandBus {
             .iter()
             .position(|a| a.assignment_id == assignment_id.trim())
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
+
+        let is_deploy_continuation = assignments[idx].item_kind == "deploy_continuation"
+            || assignments[idx].task_category.as_deref() == Some("deploy_continuation")
+            || assignments[idx].continuation_ticket.is_some();
+
+        if is_deploy_continuation {
+            let agent_id = assignments[idx].assigned_agent_id.clone();
+            let agent_configs: Vec<AgentExtendedConfig> = if agent_cfg_file.is_file() {
+                serde_json::from_str(&fs::read_to_string(&agent_cfg_file).unwrap_or_default())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let agent_cfg = agent_configs.iter().find(|c| c.agent_id == agent_id);
+            let mut skills_to_mount: Vec<String> = bound_skill_ids
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| assignments[idx].bound_skills.clone());
+            if let Some(cfg) = agent_cfg {
+                for pl in &cfg.enabled_plugins {
+                    if !skills_to_mount.contains(pl) {
+                        skills_to_mount.push(pl.clone());
+                    }
+                }
+            }
+
+            let raw_wt = assignments[idx]
+                .worktree_path
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    store_dir
+                        .join("worktrees")
+                        .join(&assignments[idx].item_id)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            let env_ctrl_proj = if assignments[idx]
+                .continuation_ticket
+                .as_ref()
+                .is_some_and(|tk| tk.stuck_step == "env_control_up")
+            {
+                Some(assignments[idx].project_dir.as_str())
+            } else {
+                None
+            };
+            let wt_dir = self.confine_sandbox_worktree_path(
+                &raw_wt,
+                &store_dir,
+                Some(assignments[idx].project_dir.as_str()),
+                env_ctrl_proj,
+            )?;
+            fs::create_dir_all(wt_dir.join(".agents").join("skills"))
+                .map_err(|e| io_err(format!("创建部署续接可写工作区失败: {e}")))?;
+
+            let ws_reg = self.load_fade_registry()?;
+            let active_ws = ws_reg
+                .workspaces
+                .iter()
+                .find(|w| w.workspace_id == ws_reg.active_workspace_id);
+            let mounted_root = if active_ws
+                .is_some_and(|w| w.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization)
+            {
+                store_dir.join("mounted-skills")
+            } else {
+                self.membership_plugins_dir().join("mounted-skills")
+            };
+            for sk in &skills_to_mount {
+                let safe_sk: String = sk
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if safe_sk.is_empty() {
+                    continue;
+                }
+                let src_sk = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
+                let dst_sk = wt_dir
+                    .join(".agents")
+                    .join("skills")
+                    .join(&safe_sk)
+                    .join("SKILL.md");
+                if let Some(p) = dst_sk.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let content = if src_sk.is_file() {
+                    fs::read(&src_sk).unwrap_or_default()
+                } else {
+                    format!(
+                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nActive for deploy continuation `{}`.\n",
+                        assignments[idx].assignment_id
+                    )
+                    .into_bytes()
+                };
+                let _ = atomic_write_bytes(&dst_sk, &content);
+            }
+            let src_mcp = mounted_root.join(&agent_id).join("mcp_servers.json");
+            if src_mcp.is_file()
+                && let Ok(mcp_bytes) = fs::read(&src_mcp)
+            {
+                let _ = atomic_write_bytes(&wt_dir.join(".agents").join("mcp_servers.json"), &mcp_bytes);
+            }
+
+            let ticket_summary = assignments[idx]
+                .continuation_ticket
+                .as_ref()
+                .map(|tk| {
+                    format!(
+                        "- Repo: `{}`\n- Target Host: `{}`\n- Stuck Step: `{}`\n- Acceptance Criteria:\n  - {}\n\n### Redacted Failure Log\n```\n{}\n```\n",
+                        tk.repo_url,
+                        tk.target_host_id,
+                        tk.stuck_step,
+                        tk.acceptance_criteria.join("\n  - "),
+                        tk.redacted_log_summary
+                    )
+                })
+                .unwrap_or_default();
+            let prompt_md = format!(
+                "# Deploy Continuation Writable Execution Context\n- Assignment: `{}`\n- Item: `{}` — {}\n- Writable Worktree: `{}`\n- Rules: {}\n\n{}\n",
+                assignments[idx].assignment_id,
+                assignments[idx].item_id,
+                assignments[idx].title,
+                wt_dir.display(),
+                assignments[idx].execution_rules,
+                ticket_summary,
+            );
+            atomic_write_bytes(&wt_dir.join(".agents").join("TASK_PROMPT.md"), prompt_md.as_bytes())
+                .map_err(|e| io_err(format!("写入 deploy_continuation TASK_PROMPT.md 失败: {e}")))?;
+
+            let mut accounts: Vec<String> = agent_cfg
+                .map(|c| c.quota_failover_accounts.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec![format!("{agent_id}-primary"), format!("{agent_id}-backup-02")]);
+            if simulate_quota_failover && cfg!(test) {
+                accounts.insert(0, format!("{agent_id}-acct1-5h-quota-exhausted"));
+            }
+
+            let int_store = self.load_integrations_store_pub(&integrations_file)?;
+            let extra_secrets = vec![
+                int_store.oss_secret_key,
+                int_store.r2_secret_key,
+                int_store.cf_tunnel_token,
+            ];
+            let item_id = assignments[idx].item_id.clone();
+            let title = assignments[idx].title.clone();
+            let rules_copy = assignments[idx].execution_rules.clone();
+            let next_round = assignments[idx].followup_rounds + 1;
+
+            let (account_used, run_logs) = self
+                .run_agent_with_quota_failover(
+                    &agent_id,
+                    &accounts,
+                    &wt_dir,
+                    "deploy_continuation",
+                    &item_id,
+                    &title,
+                    &assignments[idx].task_doc_path,
+                    &rules_copy,
+                    &extra_secrets,
+                )
+                .await?;
+
+            let now = Utc::now().to_rfc3339();
+            assignments[idx].followup_rounds = next_round;
+            assignments[idx].active_account_used = Some(account_used.clone());
+            assignments[idx].bound_skills = skills_to_mount;
+            assignments[idx].last_run_logs = run_logs.clone();
+            assignments[idx].worktree_path = Some(wt_dir.to_string_lossy().into_owned());
+            assignments[idx].status = "running".to_string();
+            assignments[idx].interactions.push(format!(
+                "[{now}] [Round #{next_round}] 可写部署续接 Agent `{agent_id}` (`{account_used}`) 已在 `{}` 完成配方生成与测试",
+                wt_dir.display()
+            ));
+            for l in &run_logs {
+                if l.contains("[QUOTA-FAILOVER]") {
+                    assignments[idx].interactions.push(format!("[{now}] {l}"));
+                }
+            }
+            assignments[idx].updated_at = now;
+            if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+                assignments[idx].linked_fade_task_id = Some(ftid);
+            }
+            let updated = assignments[idx].clone();
+            self.rewrite_ade_task_markdown(&updated)?;
+            atomic_write_json(&ade_tasks_file, &assignments)
+                .map_err(|e| io_err(format!("保存可写部署续接 ADE 结果失败: {e}")))?;
+
+            return Ok(json!({
+                "assignment": updated,
+                "account_used": account_used,
+                "round": next_round,
+                "read_only": false,
+                "worktree_path": wt_dir.to_string_lossy(),
+                "logs": run_logs,
+            }));
+        }
 
         let is_stateless_or_runtime = assignments[idx].scope_kind != "project"
             || assignments[idx].lifecycle_mode == "stateless_followup"
@@ -3757,6 +4008,1246 @@ impl CommandBus {
             "logs": logs,
         }))
     }
+
+    // ========================================================================
+    // Phase 2A: Headless Agent Launch, ADE MCP Claim/Progress/Submit & Deploy Continuation
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_task_agent_launch(
+        &self,
+        project_dir: Option<&Path>,
+        task_id: Option<&str>,
+        assignment_id: Option<&str>,
+        agent_id: &str,
+        worktree_path: Option<&str>,
+        prompt: Option<&str>,
+        bound_skill_ids: &[String],
+    ) -> Result<Value, CommandError> {
+        let clean_agent = canonical_agent_id(agent_id);
+        if clean_agent.is_empty() {
+            return Err(bad_req("task.agent.launch 必须指定 agent_id"));
+        }
+        if clean_agent == "wpmmcc-mock-agent" && !cfg!(test) {
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: "[BLOCKED] 正式路径禁止使用 wpmmcc-mock-agent 模拟执行器".to_string(),
+                hint: "请指定真实的外部 Agent CLI。".to_string(),
+                retryable: false,
+            });
+        }
+
+        let store_dir = self.v2_store_dir_pub()?;
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
+
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let resolved_aid = assignment_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                task_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| {
+                        assignments
+                            .iter()
+                            .find(|a| {
+                                a.assignment_id == tid
+                                    || a.linked_fade_task_id.as_deref() == Some(tid)
+                                    || a.item_id == tid
+                            })
+                            .map(|a| a.assignment_id.clone())
+                    })
+            });
+
+        if let Some(aid) = resolved_aid {
+            if let Some(rec) = assignments.iter_mut().find(|a| a.assignment_id == aid) {
+                if !clean_agent.is_empty() {
+                    rec.assigned_agent_id = clean_agent.to_string();
+                }
+                if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+                    let pdir_str = project_dir
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| rec.project_dir.clone());
+                    let confined_wt = self.confine_sandbox_worktree_path(
+                        wt,
+                        &store_dir,
+                        Some(pdir_str.as_str()),
+                        None,
+                    )?;
+                    rec.worktree_path = Some(confined_wt.to_string_lossy().into_owned());
+                }
+                if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+                    rec.execution_rules = format!("{}\n\n[LAUNCH PROMPT]\n{p}", rec.execution_rules);
+                }
+                rec.updated_at = Utc::now().to_rfc3339();
+                atomic_write_json(&ade_tasks_file, &assignments)
+                    .map_err(|e| io_err(format!("更新 ADE 任务指派失败: {e}")))?;
+            }
+            let skills_opt = (!bound_skill_ids.is_empty()).then_some(bound_skill_ids);
+            return self.handle_ade_task_execute(&aid, false, skills_opt).await;
+        }
+
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut tasks: Vec<TemplateInstallTask> = if tpl_tasks_file.is_file() {
+                serde_json::from_str(&fs::read_to_string(&tpl_tasks_file).unwrap_or_default())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Some(tidx) = tasks.iter().position(|t| t.task_id == tid) {
+                let raw_target = worktree_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| tasks[tidx].workspace_path.clone())
+                    .unwrap_or_else(|| {
+                        store_dir
+                            .join("worktrees")
+                            .join(tid)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                let env_ctrl_proj = if tasks[tidx]
+                    .continuation_ticket
+                    .as_ref()
+                    .is_some_and(|tk| tk.stuck_step == "env_control_up")
+                    && worktree_path.is_none()
+                {
+                    tasks[tidx].workspace_path.as_deref()
+                } else {
+                    None
+                };
+                let proj_fallback = tasks[tidx]
+                    .continuation_ticket
+                    .as_ref()
+                    .and_then(|tk| {
+                        let r = tk.repo_url.trim();
+                        (!r.is_empty() && Path::new(r).is_dir()).then_some(r.to_string())
+                    })
+                    .or_else(|| {
+                        tasks[tidx].workspace_path.as_deref().and_then(|wt| {
+                            let p = Path::new(wt);
+                            let par = p.parent()?;
+                            if par.file_name().and_then(|s| s.to_str()) == Some("worktrees") {
+                                let gp = par.parent()?;
+                                if gp.file_name().and_then(|s| s.to_str()) == Some(".wpmmcc-dev") {
+                                    return gp.parent().map(|root| root.to_string_lossy().into_owned());
+                                }
+                            }
+                            None
+                        })
+                    });
+                let pdir_owned = project_dir
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(proj_fallback);
+                let target_dir = self.confine_sandbox_worktree_path(
+                    &raw_target,
+                    &store_dir,
+                    pdir_owned.as_deref(),
+                    env_ctrl_proj,
+                )?;
+                fs::create_dir_all(&target_dir)
+                    .map_err(|e| io_err(format!("创建部署续接可写工作区失败: {e}")))?;
+                let extra_secrets = self.collect_integration_extra_secrets(&store_dir);
+                let rules = prompt
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tasks[tidx].rules_text)
+                    .to_string();
+                let run_mode = if tasks[tidx].continuation_ticket.is_some() {
+                    "deploy_continuation"
+                } else {
+                    "ade"
+                };
+                let (acct, logs) = self
+                    .run_agent_with_quota_failover(
+                        clean_agent,
+                        &[],
+                        &target_dir,
+                        run_mode,
+                        tid,
+                        &tasks[tidx].repo_name,
+                        &tasks[tidx].task_doc_path,
+                        &rules,
+                        &extra_secrets,
+                    )
+                    .await?;
+                tasks[tidx].assigned_agent_id = clean_agent.to_string();
+                tasks[tidx].status = "in_progress".to_string();
+                tasks[tidx].active_account_used = Some(acct.clone());
+                tasks[tidx].workspace_path = Some(target_dir.to_string_lossy().to_string());
+                tasks[tidx].progress_logs.extend(logs.iter().cloned());
+                tasks[tidx].updated_at = Utc::now().to_rfc3339();
+                let updated = tasks[tidx].clone();
+                atomic_write_json(&tpl_tasks_file, &tasks)
+                    .map_err(|e| io_err(format!("保存部署续接任务失败: {e}")))?;
+                return Ok(json!({
+                    "launched": true,
+                    "task": updated,
+                    "account_used": acct,
+                    "logs": logs,
+                }));
+            }
+        }
+
+        if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let wt_path = PathBuf::from(wt);
+            if !wt_path.is_dir() {
+                return Err(bad_req(format!("指定的 worktree_path 不存在: {wt}")));
+            }
+            let ctx_doc = store_dir.join("launch-task.md");
+            let prompt_txt = prompt.unwrap_or("Execute assigned workspace task headlessly.").trim();
+            let _ = atomic_write_bytes(&ctx_doc, prompt_txt.as_bytes());
+            let extra_secrets = self.collect_integration_extra_secrets(&store_dir);
+            let launch_id = task_id.unwrap_or("standalone");
+            let (acct, logs) = self
+                .run_agent_with_quota_failover(
+                    clean_agent,
+                    &[],
+                    &wt_path,
+                    "ade",
+                    launch_id,
+                    "Task Launch",
+                    &ctx_doc.to_string_lossy(),
+                    prompt_txt,
+                    &extra_secrets,
+                )
+                .await?;
+            let _ = self.record_fade_operational_task(
+                "agent_probe",
+                "dev",
+                &format!("Headless Agent Launch ({clean_agent})"),
+                launch_id,
+                "succeeded",
+                100,
+                None,
+                None,
+                Some(&format!("account={acct} logs={}", logs.len())),
+            );
+            return Ok(json!({
+                "launched": true,
+                "agent_id": clean_agent,
+                "account_used": acct,
+                "worktree_path": wt,
+                "logs": logs,
+            }));
+        }
+
+        Err(bad_req(
+            "task.agent.launch 需要提供有效的 assignment_id、task_id 或 worktree_path",
+        ))
+    }
+
+    pub async fn handle_ade_task_claim(
+        &self,
+        assignment_id: &str,
+        agent_id: &str,
+        note: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let clean_aid = assignment_id.trim();
+        let clean_agent = agent_id.trim();
+        if clean_aid.is_empty() || clean_agent.is_empty() {
+            return Err(bad_req("assignment_id 和 agent_id 不能为空"));
+        }
+        let store_dir = self.v2_store_dir_pub()?;
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let idx = assignments
+            .iter()
+            .position(|a| a.assignment_id == clean_aid)
+            .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {clean_aid}")))?;
+        if assignments[idx].status == "resolved" {
+            return Err(bad_req("已验收完成的任务不可再次认领"));
+        }
+        let now = Utc::now().to_rfc3339();
+        assignments[idx].assigned_agent_id = clean_agent.to_string();
+        assignments[idx].status = "running".to_string();
+        assignments[idx].updated_at = now.clone();
+        let note_str = note.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("claimed via MCP");
+        assignments[idx].interactions.push(format!("[{now}] [MCP CLAIM] agent={clean_agent} {note_str}"));
+        if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+            assignments[idx].linked_fade_task_id = Some(ftid);
+        }
+        let updated = assignments[idx].clone();
+        self.rewrite_ade_task_markdown(&updated)?;
+        atomic_write_json(&ade_tasks_file, &assignments)
+            .map_err(|e| io_err(format!("保存 ADE 认领状态失败: {e}")))?;
+        Ok(json!({ "assignment": updated }))
+    }
+
+    pub async fn handle_ade_task_progress(
+        &self,
+        assignment_id: &str,
+        progress_note: &str,
+        progress_pct: Option<u8>,
+    ) -> Result<Value, CommandError> {
+        let clean_aid = assignment_id.trim();
+        let clean_note = progress_note.trim();
+        if clean_aid.is_empty() || clean_note.is_empty() {
+            return Err(bad_req("assignment_id 和 progress_note 不能为空"));
+        }
+        let store_dir = self.v2_store_dir_pub()?;
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let idx = assignments
+            .iter()
+            .position(|a| a.assignment_id == clean_aid)
+            .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {clean_aid}")))?;
+        let now = Utc::now().to_rfc3339();
+        let redacted_note = redact_sensitive_log(clean_note, &self.collect_integration_extra_secrets(&store_dir));
+        let pct_label = progress_pct.map(|p| format!(" ({}%)", p.min(99))).unwrap_or_default();
+        let line = format!("[{now}] [MCP PROGRESS{pct_label}] {redacted_note}");
+        assignments[idx].interactions.push(line.clone());
+        assignments[idx].last_run_logs.push(line);
+        if assignments[idx].status == "assigned" {
+            assignments[idx].status = "running".to_string();
+        }
+        assignments[idx].updated_at = now;
+        let _ = self.upsert_linked_fade_task_from_ade(&assignments[idx]);
+        let updated = assignments[idx].clone();
+        self.rewrite_ade_task_markdown(&updated)?;
+        atomic_write_json(&ade_tasks_file, &assignments)
+            .map_err(|e| io_err(format!("保存 ADE 进度失败: {e}")))?;
+        Ok(json!({ "assignment": updated }))
+    }
+
+    fn confine_sandbox_worktree_path(
+        &self,
+        raw_wt: &str,
+        store_dir: &Path,
+        project_dir: Option<&str>,
+        env_ctrl_project_root: Option<&str>,
+    ) -> Result<PathBuf, CommandError> {
+        let cand = PathBuf::from(raw_wt);
+        if !cand.is_absolute()
+            || cand
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!(
+                    "拒绝越界或非绝对 worktree_path `{raw_wt}`（禁止相对路径或 `..` 遍历）"
+                ),
+                hint: "请仅传入当前任务或工作区 worktrees 沙箱内的绝对路径。".to_string(),
+                retryable: false,
+            });
+        }
+        if fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!("拒绝符号链接 worktree_path `{raw_wt}`"),
+                hint: "请使用真实沙箱目录路径。".to_string(),
+                retryable: false,
+            });
+        }
+        let canon_cand = if cand.exists() {
+            fs::canonicalize(&cand).map_err(|e| CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!("无法解析 worktree_path `{raw_wt}`: {e}"),
+                hint: "请确认目标工作区 worktree 目录存在。".to_string(),
+                retryable: false,
+            })?
+        } else {
+            let mut cur = cand.as_path();
+            let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+            while !cur.exists() {
+                if fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(CommandError {
+                        code: ErrorCode::GuardrailPathOutOfSandbox,
+                        message: format!("拒绝符号链接路径 `{}`", cur.display()),
+                        hint: "请使用真实沙箱目录路径。".to_string(),
+                        retryable: false,
+                    });
+                }
+                let Some(name) = cur.file_name() else {
+                    return Err(CommandError {
+                        code: ErrorCode::GuardrailPathOutOfSandbox,
+                        message: format!("无效的 worktree_path `{raw_wt}`"),
+                        hint: "请确认父目录位于允许的沙箱内。".to_string(),
+                        retryable: false,
+                    });
+                };
+                tail.push(name);
+                cur = cur.parent().ok_or_else(|| CommandError {
+                    code: ErrorCode::GuardrailPathOutOfSandbox,
+                    message: format!("无效的 worktree_path `{raw_wt}`"),
+                    hint: "请确认父目录位于允许的沙箱内。".to_string(),
+                    retryable: false,
+                })?;
+            }
+            if fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CommandError {
+                    code: ErrorCode::GuardrailPathOutOfSandbox,
+                    message: format!("拒绝符号链接父目录 `{}`", cur.display()),
+                    hint: "请使用真实沙箱目录路径。".to_string(),
+                    retryable: false,
+                });
+            }
+            let mut resolved = fs::canonicalize(cur).map_err(|e| CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!("worktree_path 祖先目录不可解析 `{}`: {e}", cur.display()),
+                hint: "请确认目标 worktree 所在沙箱目录已就绪。".to_string(),
+                retryable: false,
+            })?;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            resolved
+        };
+
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        for sub in ["worktrees", "deploy-staging"] {
+            let p = store_dir.join(sub);
+            if p.exists() {
+                if let Ok(cp) = fs::canonicalize(&p) {
+                    allowed_roots.push(cp);
+                }
+            } else if let Ok(cs) = fs::canonicalize(store_dir) {
+                allowed_roots.push(cs.join(sub));
+            }
+        }
+        if let Some(ws_dir) = store_dir.parent() {
+            let apps_dir = ws_dir.join("apps");
+            if apps_dir.exists() {
+                if let Ok(cp) = fs::canonicalize(&apps_dir) {
+                    allowed_roots.push(cp);
+                }
+            } else if let Ok(cws) = fs::canonicalize(ws_dir) {
+                allowed_roots.push(cws.join("apps"));
+            }
+        }
+        let active_ws_id = self
+            .load_fade_registry()
+            .ok()
+            .map(|r| r.active_workspace_id)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "personal".to_string());
+        for fade_ws in [self.fade_workspace_dir(&active_ws_id), self.fade_workspace_dir("personal")] {
+            let fade_apps = fade_ws.join("apps");
+            if fade_apps.exists() {
+                if let Ok(cp) = fs::canonicalize(&fade_apps) {
+                    allowed_roots.push(cp);
+                }
+            } else if fade_ws.exists() {
+                if let Ok(cp) = fs::canonicalize(&fade_ws) {
+                    allowed_roots.push(cp.join("apps"));
+                }
+            } else if let Ok(cp) = fs::canonicalize(&self.profile.data_dir) {
+                let rel = fade_apps
+                    .strip_prefix(&self.profile.data_dir)
+                    .unwrap_or(Path::new("fade/workspaces/personal/apps"));
+                allowed_roots.push(cp.join(rel));
+            }
+        }
+        if let Some(pdir) = project_dir.map(str::trim).filter(|s| !s.is_empty())
+            && Path::new(pdir) != store_dir
+        {
+            let wt_root = Path::new(pdir).join(".wpmmcc-dev").join("worktrees");
+            if wt_root.exists() {
+                if let Ok(cp) = fs::canonicalize(&wt_root) {
+                    allowed_roots.push(cp);
+                }
+            } else if let Ok(cp) = fs::canonicalize(pdir) {
+                allowed_roots.push(cp.join(".wpmmcc-dev").join("worktrees"));
+            }
+        }
+        if let Some(env_proj) = env_ctrl_project_root.map(str::trim).filter(|s| !s.is_empty())
+            && Path::new(env_proj) != store_dir
+            && let Ok(cp) = fs::canonicalize(env_proj)
+        {
+            allowed_roots.push(cp);
+        }
+
+        if !allowed_roots
+            .iter()
+            .any(|root| canon_cand == *root || canon_cand.starts_with(root))
+        {
+            return Err(CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!(
+                    "拒绝沙箱外 worktree_path `{raw_wt}`（仅允许当前工作区 `.wpmmcc-dev/worktrees/`、`worktrees/`、`deploy-staging/` 或应用目录）"
+                ),
+                hint: "请勿传入宿主机任意目录路径。".to_string(),
+                retryable: false,
+            });
+        }
+        Ok(canon_cand)
+    }
+
+    pub async fn handle_ade_task_submit(
+        &self,
+        assignment_id: &str,
+        summary: &str,
+        changed_files: &[String],
+        worktree_path: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let clean_aid = assignment_id.trim();
+        let clean_summary = summary.trim();
+        if clean_aid.is_empty() || clean_summary.is_empty() {
+            return Err(bad_req("assignment_id 和 summary 不能为空"));
+        }
+        let store_dir = self.v2_store_dir_pub()?;
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let idx = assignments
+            .iter()
+            .position(|a| a.assignment_id == clean_aid)
+            .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {clean_aid}")))?;
+        let now = Utc::now().to_rfc3339();
+        if !changed_files.is_empty() {
+            assignments[idx].changed_files = changed_files.to_vec();
+        }
+        if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let confined_wt = self.confine_sandbox_worktree_path(
+                wt,
+                &store_dir,
+                Some(assignments[idx].project_dir.as_str()),
+                None,
+            )?;
+            assignments[idx].worktree_path = Some(confined_wt.to_string_lossy().into_owned());
+        }
+        // Strictly enter review_needed — MCP NEVER auto-merges or resolves critical mutations!
+        assignments[idx].status = "review_needed".to_string();
+        let safe_summary = redact_sensitive_log(clean_summary, &self.collect_integration_extra_secrets(&store_dir));
+        assignments[idx]
+            .interactions
+            .push(format!("[{now}] [MCP SUBMIT -> REVIEW_NEEDED] {safe_summary}"));
+        assignments[idx].updated_at = now;
+        if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&assignments[idx]) {
+            assignments[idx].linked_fade_task_id = Some(ftid);
+        }
+        let updated = assignments[idx].clone();
+        self.rewrite_ade_task_markdown(&updated)?;
+        atomic_write_json(&ade_tasks_file, &assignments)
+            .map_err(|e| io_err(format!("保存 ADE 提交状态失败: {e}")))?;
+
+        let req_id = self.enqueue_l3_human_confirmation(
+            "ade.task.review",
+            Some(&updated.project_dir),
+            &json!({
+                "assignment_id": updated.assignment_id,
+                "decision": "approve_merge",
+                "reviewer_note": safe_summary,
+                "line_comments": [],
+            }),
+        )?;
+
+        Ok(json!({
+            "assignment": updated,
+            "review_needed": true,
+            "l3_request_id": req_id,
+        }))
+    }
+
+    pub async fn handle_deploy_recipe_submit(
+        &self,
+        task_id: &str,
+        worktree_path: Option<&str>,
+        compose_yaml: Option<&str>,
+        dockerfile: Option<&str>,
+        run_json: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let clean_tid = task_id.trim();
+        if clean_tid.is_empty() {
+            return Err(bad_req("deploy_recipe_submit 必须提供 task_id"));
+        }
+        let store_dir = self.v2_store_dir_pub()?;
+        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+
+        let mut tasks: Vec<TemplateInstallTask> = if tpl_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&tpl_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let task_idx = tasks.iter().position(|t| t.task_id == clean_tid);
+        let ade_idx = assignments.iter().position(|a| {
+            a.assignment_id == clean_tid
+                || a.item_id == clean_tid
+                || a.continuation_ticket.as_ref().is_some_and(|t| t.task_id == clean_tid)
+        });
+        if task_idx.is_none() && ade_idx.is_none() {
+            return Err(bad_req(format!("未找到部署续接任务 `{clean_tid}`")));
+        }
+
+        let raw_staging = worktree_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| task_idx.and_then(|i| tasks[i].workspace_path.clone()))
+            .or_else(|| ade_idx.and_then(|i| assignments[i].worktree_path.clone()))
+            .unwrap_or_else(|| {
+                store_dir
+                    .join("deploy-staging")
+                    .join(clean_tid)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let pdir_opt = ade_idx.map(|i| assignments[i].project_dir.as_str());
+        let env_ctrl_proj = task_idx.and_then(|i| {
+            let t = &tasks[i];
+            if t.continuation_ticket
+                .as_ref()
+                .is_some_and(|tk| tk.stuck_step == "env_control_up")
+                && worktree_path.is_none()
+            {
+                t.workspace_path.as_deref()
+            } else {
+                None
+            }
+        });
+        let staging_dir = self.confine_sandbox_worktree_path(
+            &raw_staging,
+            &store_dir,
+            pdir_opt,
+            env_ctrl_proj,
+        )?;
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| io_err(format!("创建部署配方暂存目录失败: {e}")))?;
+
+        let resolved_compose = compose_yaml
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                for cand in ["docker-compose.yml", "docker-compose.yaml", "compose.yml"] {
+                    let p = staging_dir.join(cand);
+                    if p.is_file()
+                        && let Ok(txt) = fs::read_to_string(&p)
+                        && !txt.trim().is_empty()
+                    {
+                        return Some(txt);
+                    }
+                }
+                None
+            })
+            .ok_or_else(|| bad_req("未提供 compose_yaml 且 worktree 中不存在 docker-compose.yml"))?;
+
+        let (passed_sec, findings, _) =
+            crate::v2_hub::audit_container_blueprint(&resolved_compose, dockerfile);
+        if !passed_sec {
+            let msgs: Vec<String> = findings
+                .iter()
+                .map(|f| format!("[{}] {}", f.rule_id, f.title))
+                .collect();
+            return Err(CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: format!("部署配方未通过 Compose SEC-001~006 安全审计: {}", msgs.join("; ")),
+                hint: "请移除 privileged / root / host 网络或敏感挂载后重新提交。".to_string(),
+                retryable: false,
+            });
+        }
+        wpmmcc_env_providers::validate_compose_yaml_least_privilege(&resolved_compose).map_err(
+            |e| CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: format!("部署配方最小权限校验失败: {e}"),
+                hint: "请修复 Compose 配置后重试。".to_string(),
+                retryable: false,
+            },
+        )?;
+
+        let compose_path = staging_dir.join("docker-compose.yml");
+        atomic_write_bytes(&compose_path, resolved_compose.as_bytes())
+            .map_err(|e| io_err(format!("写入 docker-compose.yml 失败: {e}")))?;
+        if let Some(df) = dockerfile.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = atomic_write_bytes(&staging_dir.join("Dockerfile"), df.as_bytes());
+        }
+        if let Some(rj) = run_json.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = atomic_write_bytes(&staging_dir.join("run.json"), rj.as_bytes());
+        }
+
+        // Execute real redeploy verification (Docker/Podman compose up + container running + port probe).
+        let engine_bin = crate::v2_hub::local_engine_bin_for_driver("docker").ok_or_else(|| {
+            CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: "本机 Docker/Podman 引擎不可达，无法执行部署配方实机重建验证".to_string(),
+                hint: "请启动 Docker Engine 或 Colima 后重试。".to_string(),
+                retryable: true,
+            }
+        })?;
+        let verify_proj: String = format!(
+            "wpmmcc-verify-{}",
+            clean_tid
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .to_lowercase()
+        );
+        let cf_str = compose_path.to_string_lossy().to_string();
+        let up_out = crate::v2_hub::run_local_engine_cmd(
+            &engine_bin,
+            &["compose", "-p", &verify_proj, "-f", &cf_str, "up", "-d"],
+            Duration::from_secs(120),
+        )
+        .await?;
+        if !up_out.status.success() {
+            let err_log = redact_sensitive_log(
+                &String::from_utf8_lossy(&up_out.stderr),
+                &self.collect_integration_extra_secrets(&store_dir),
+            );
+            let _ = crate::v2_hub::run_local_engine_cmd(
+                &engine_bin,
+                &["compose", "-p", &verify_proj, "-f", &cf_str, "down"],
+                Duration::from_secs(30),
+            )
+            .await;
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!(
+                    "部署配方实机重建验证失败: {}",
+                    truncate_redacted_64k(&err_log)
+                ),
+                hint: "请根据构建/启动日志修复后重新提交。".to_string(),
+                retryable: true,
+            });
+        }
+        let ps_out = crate::v2_hub::run_local_engine_cmd(
+            &engine_bin,
+            &["compose", "-p", &verify_proj, "-f", &cf_str, "ps", "-q"],
+            Duration::from_secs(20),
+        )
+        .await?;
+        let container_eid = String::from_utf8_lossy(&ps_out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if container_eid.is_empty() {
+            let _ = crate::v2_hub::run_local_engine_cmd(
+                &engine_bin,
+                &["compose", "-p", &verify_proj, "-f", &cf_str, "down"],
+                Duration::from_secs(30),
+            )
+            .await;
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: "部署配方启动后未观测到运行中的容器实例".to_string(),
+                hint: "请检查服务入口命令与健康检查配置。".to_string(),
+                retryable: true,
+            });
+        }
+
+        let probe_port = task_idx
+            .and_then(|i| tasks[i].continuation_ticket.as_ref().and_then(|t| t.host_port))
+            .or_else(|| {
+                ade_idx.and_then(|i| {
+                    assignments[i]
+                        .continuation_ticket
+                        .as_ref()
+                        .and_then(|t| t.host_port)
+                })
+            });
+        if let Some(port) = probe_port
+            && port > 0
+        {
+            let (ok_http, detail) = crate::fade_runtime::probe_local_http_health_pub(port);
+            if !ok_http {
+                let _ = crate::v2_hub::run_local_engine_cmd(
+                    &engine_bin,
+                    &["compose", "-p", &verify_proj, "-f", &cf_str, "down"],
+                    Duration::from_secs(30),
+                )
+                .await;
+                return Err(CommandError {
+                    code: ErrorCode::EnvUnavailable,
+                    message: format!("部署配方端口 {port} 健康探活失败: {detail}"),
+                    hint: "请确认服务监听地址为 0.0.0.0 且健康路径可访问。".to_string(),
+                    retryable: true,
+                });
+            }
+        }
+        // Clean up ephemeral staging container so production confirm starts cleanly.
+        let _ = crate::v2_hub::run_local_engine_cmd(
+            &engine_bin,
+            &["compose", "-p", &verify_proj, "-f", &cf_str, "down"],
+            Duration::from_secs(30),
+        )
+        .await;
+
+        let now = Utc::now().to_rfc3339();
+        let app_name = task_idx
+            .and_then(|i| tasks[i].continuation_ticket.as_ref().and_then(|t| t.app_name.clone()))
+            .or_else(|| task_idx.map(|i| tasks[i].repo_name.clone()))
+            .or_else(|| ade_idx.map(|i| assignments[i].title.clone()))
+            .unwrap_or_else(|| clean_tid.to_string());
+        let host_id = task_idx
+            .and_then(|i| tasks[i].continuation_ticket.as_ref().map(|t| t.target_host_id.clone()))
+            .or_else(|| {
+                ade_idx.and_then(|i| {
+                    assignments[i]
+                        .continuation_ticket
+                        .as_ref()
+                        .map(|t| t.target_host_id.clone())
+                })
+            })
+            .unwrap_or_else(|| "local".to_string());
+        let host_port = probe_port.unwrap_or(8080);
+
+        if let Some(i) = task_idx {
+            tasks[i].status = "waiting_rules".to_string();
+            tasks[i].synthesized_compose_path = Some(cf_str.clone());
+            tasks[i].workspace_path = Some(staging_dir.to_string_lossy().to_string());
+            tasks[i].progress_logs.push(format!(
+                "[{now}] 部署配方已通过安全审计与实机探活，等待人类 L3 确认上线 ({})",
+                summary.unwrap_or("verified")
+            ));
+            tasks[i].updated_at = now.clone();
+            atomic_write_json(&tpl_tasks_file, &tasks)
+                .map_err(|e| io_err(format!("保存部署配方验证结果失败: {e}")))?;
+        }
+        if let Some(i) = ade_idx {
+            assignments[i].status = "review_needed".to_string();
+            assignments[i].worktree_path = Some(staging_dir.to_string_lossy().to_string());
+            assignments[i].interactions.push(format!(
+                "[{now}] [DEPLOY RECIPE VERIFIED -> L3 APPROVAL] {}",
+                summary.unwrap_or("Compose verified cleanly")
+            ));
+            assignments[i].updated_at = now.clone();
+            let _ = self.upsert_linked_fade_task_from_ade(&assignments[i]);
+            let _ = self.rewrite_ade_task_markdown(&assignments[i]);
+            atomic_write_json(&ade_tasks_file, &assignments)
+                .map_err(|e| io_err(format!("保存 ADE 续接状态失败: {e}")))?;
+        }
+
+        let reg = self.load_fade_registry()?;
+        let req_id = self.enqueue_l3_human_confirmation(
+            "deploy.continuation.confirm_app",
+            Some(&staging_dir.to_string_lossy()),
+            &json!({
+                "workspace_id": reg.active_workspace_id,
+                "task_id": clean_tid,
+                "app_name": app_name,
+                "target_host_id": host_id,
+                "host_port": host_port,
+                "worktree_path": staging_dir.to_string_lossy(),
+                "compose_yaml": resolved_compose,
+            }),
+        )?;
+
+        Ok(json!({
+            "verified": true,
+            "task_id": clean_tid,
+            "compose_path": cf_str,
+            "l3_request_id": req_id,
+            "review_needed": true,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_deploy_continuation_confirm_app(
+        &self,
+        caller: &CallerContext,
+        workspace_id: &str,
+        task_id: &str,
+        app_name: &str,
+        target_host_id: &str,
+        host_port: u16,
+        worktree_path: Option<&str>,
+        compose_yaml: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let clean_name = app_name.trim();
+        let clean_tid = task_id.trim();
+        if clean_name.is_empty() || clean_tid.is_empty() {
+            return Err(bad_req("app_name 和 task_id 不能为空"));
+        }
+        if let Some(yaml) = compose_yaml.map(str::trim).filter(|s| !s.is_empty()) {
+            let (passed_sec, findings, _) = crate::v2_hub::audit_container_blueprint(yaml, None);
+            if !passed_sec {
+                let msgs: Vec<String> = findings
+                    .iter()
+                    .map(|f| format!("[{}] {}", f.rule_id, f.title))
+                    .collect();
+                return Err(CommandError {
+                    code: ErrorCode::ValidationFailed,
+                    message: format!("Compose 安全预检未通过: {}", msgs.join("; ")),
+                    hint: "请修复 Compose 后再确认入库。".to_string(),
+                    retryable: false,
+                });
+            }
+        }
+        let reg = self.load_fade_registry()?;
+        let ws_id = if workspace_id.trim().is_empty() {
+            reg.active_workspace_id.clone()
+        } else {
+            workspace_id.trim().to_string()
+        };
+        let typed_res = self
+            .handle_fade_command(
+                caller,
+                CommandRequest::FadeAppRegisterTyped {
+                    workspace_id: ws_id.clone(),
+                    app_name: clean_name.to_string(),
+                    app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+                    shortcut_spec: None,
+                    data_connection_spec: None,
+                    target_host_id: Some(if target_host_id.trim().is_empty() {
+                        "local".to_string()
+                    } else {
+                        target_host_id.trim().to_string()
+                    }),
+                    host_port: Some(if host_port == 0 { 8080 } else { host_port }),
+                    source_template_id: None,
+                    source_project_id: None,
+                    workflow_node_descriptor: None,
+                },
+            )
+            .await?;
+
+        let store_dir = self.v2_store_dir_pub()?;
+        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let now = Utc::now().to_rfc3339();
+        if tpl_tasks_file.is_file()
+            && let Ok(mut tasks) = serde_json::from_str::<Vec<TemplateInstallTask>>(
+                &fs::read_to_string(&tpl_tasks_file).unwrap_or_default(),
+            )
+            && let Some(t) = tasks.iter_mut().find(|t| t.task_id == clean_tid)
+        {
+            t.status = "completed".to_string();
+            if let Some(wt) = worktree_path {
+                t.workspace_path = Some(wt.to_string());
+            }
+            t.progress_logs.push(format!("[{now}] 人类已 L3 确认并注册正式应用 `{clean_name}`"));
+            t.updated_at = now.clone();
+            let _ = atomic_write_json(&tpl_tasks_file, &tasks);
+        }
+        if ade_tasks_file.is_file()
+            && let Ok(mut assignments) = serde_json::from_str::<Vec<AdeTaskAssignment>>(
+                &fs::read_to_string(&ade_tasks_file).unwrap_or_default(),
+            )
+            && let Some(a) = assignments.iter_mut().find(|a| {
+                a.assignment_id == clean_tid
+                    || a.item_id == clean_tid
+                    || a.continuation_ticket
+                        .as_ref()
+                        .is_some_and(|tk| tk.task_id == clean_tid)
+            })
+        {
+            a.status = "resolved".to_string();
+            a.updated_at = now.clone();
+            let _ = self.upsert_linked_fade_task_from_ade(a);
+            let _ = self.rewrite_ade_task_markdown(a);
+            let _ = atomic_write_json(&ade_tasks_file, &assignments);
+        }
+
+        let _ = self.emit_scoped(
+            wpmmcc_protocol::BusEvent::L3_APPROVAL_GRANTED,
+            None,
+            None,
+            None,
+            json!({
+                "command_id": "deploy.continuation.confirm_app",
+                "task_id": clean_tid,
+                "app_name": clean_name,
+            }),
+        );
+
+        Ok(json!({
+            "confirmed": true,
+            "workspace_id": ws_id,
+            "task_id": clean_tid,
+            "application": typed_res["application"],
+            "workflow_node_descriptor": typed_res["workflow_node_descriptor"],
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn capture_deploy_failure_continuation(
+        &self,
+        repo_url: &str,
+        target_host_id: &str,
+        app_name: Option<&str>,
+        host_port: Option<u16>,
+        completed_steps: Vec<String>,
+        stuck_step: &str,
+        raw_log: &str,
+        worktree_path: Option<String>,
+    ) -> Result<wpmmcc_protocol::DeployContinuationTicket, CommandError> {
+        let store_dir = self.v2_store_dir_pub()?;
+        let extra_secrets = self.collect_integration_extra_secrets(&store_dir);
+        // MUST redact secrets BEFORE truncating to 64 KiB!
+        let redacted = redact_sensitive_log(raw_log, &extra_secrets);
+        let truncated_log = truncate_redacted_64k(&redacted);
+
+        let tid = format!("ttask_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let aid = format!("ade_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let worktree_path = Some(match worktree_path.filter(|s| !s.trim().is_empty()) {
+            Some(wt) => wt,
+            None => {
+                let default_wt = store_dir.join("worktrees").join(&tid);
+                let _ = fs::create_dir_all(&default_wt);
+                default_wt.to_string_lossy().into_owned()
+            }
+        });
+        let derived_project_dir = worktree_path
+            .as_deref()
+            .and_then(|wt| {
+                let wt_p = Path::new(wt);
+                let parent = wt_p.parent()?;
+                if parent.file_name().and_then(|s| s.to_str()) == Some("worktrees") {
+                    let grand = parent.parent()?;
+                    if grand.file_name().and_then(|s| s.to_str()) == Some(".wpmmcc-dev") {
+                        return grand.parent().map(|p| p.to_string_lossy().into_owned());
+                    }
+                }
+                None
+            })
+            .or_else(|| worktree_path.clone())
+            .unwrap_or_else(|| store_dir.to_string_lossy().to_string());
+        let now = Utc::now().to_rfc3339();
+        let ticket = wpmmcc_protocol::DeployContinuationTicket {
+            task_id: tid.clone(),
+            completed_steps,
+            stuck_step: stuck_step.to_string(),
+            redacted_log_summary: truncated_log,
+            acceptance_criteria: vec![
+                "通过 Compose SEC-001~006 最小权限安全审计".to_string(),
+                "容器成功启动并保持 running 状态".to_string(),
+                "HTTP/TCP 健康探活返回 200/就绪".to_string(),
+            ],
+            repo_url: repo_url.to_string(),
+            target_host_id: target_host_id.to_string(),
+            worktree_path: worktree_path.clone(),
+            assignment_id: Some(aid.clone()),
+            app_name: app_name.map(str::to_string),
+            host_port,
+        };
+
+        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
+        let docs_dir = store_dir.join("install-task-docs");
+        let _ = fs::create_dir_all(&docs_dir);
+        let doc_path = docs_dir.join(format!("{tid}.md"));
+        let _ = atomic_write_bytes(
+            &doc_path,
+            format!(
+                "# Git 部署续接任务单 ({tid})\n\n- Repo: `{repo_url}`\n- Stuck Step: `{stuck_step}`\n\n## Redacted Log Summary\n```\n{}\n```\n",
+                ticket.redacted_log_summary
+            )
+            .as_bytes(),
+        );
+        let mut tpl_tasks: Vec<TemplateInstallTask> = if tpl_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&tpl_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let repo_label = app_name
+            .map(str::to_string)
+            .unwrap_or_else(|| repo_url.rsplit('/').next().unwrap_or("git-deploy").to_string());
+        let integrations = self.load_integrations_store_pub(&store_dir.join("integrations-vault.json")).ok();
+        let default_agent = integrations
+            .as_ref()
+            .and_then(|s| s.view.default_handoff_agent_id.clone())
+            .unwrap_or_else(|| "claude-code".to_string());
+        let auto_handoff = integrations
+            .as_ref()
+            .is_some_and(|s| s.view.auto_handoff_deploy_failure && s.view.default_handoff_agent_id.is_some());
+
+        tpl_tasks.insert(
+            0,
+            TemplateInstallTask {
+                task_id: tid.clone(),
+                repo_name: repo_label.clone(),
+                git_url: repo_url.to_string(),
+                container_id: None,
+                assigned_agent_id: default_agent.clone(),
+                status: "pending".to_string(),
+                rules_text: format!("在隔离工作树修复卡在 `{stuck_step}` 的 Git 部署配方，通过 SEC-001~006 审计并调用 deploy_recipe_submit 提交验证。"),
+                requirements_text: ticket.acceptance_criteria.join("\n"),
+                task_doc_path: doc_path.to_string_lossy().to_string(),
+                progress_logs: vec![format!("[{now}] 自动捕获 Git 部署失败现场，生成续接工单 {tid}")],
+                workspace_path: worktree_path.clone(),
+                synthesized_compose_path: None,
+                active_account_used: None,
+                continuation_ticket: Some(ticket.clone()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        );
+        let _ = atomic_write_json(&tpl_tasks_file, &tpl_tasks);
+
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let task_docs_dir = store_dir.join("ade-task-docs");
+        let _ = fs::create_dir_all(&task_docs_dir);
+        let mut assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let derived_project_dir_for_launch = derived_project_dir.clone();
+        let mut rec = AdeTaskAssignment {
+            assignment_id: aid.clone(),
+            scope_kind: "application".to_string(),
+            target_id: target_host_id.to_string(),
+            project_id: tid.clone(),
+            project_dir: derived_project_dir,
+            app_id: None,
+            deployment_id: None,
+            lifecycle_mode: "one_shot_ops".to_string(),
+            item_kind: "deploy_continuation".to_string(),
+            task_category: Some("deploy_continuation".to_string()),
+            item_id: tid.clone(),
+            title: format!("Deploy Continuation: {repo_label}"),
+            assigned_agent_id: default_agent.clone(),
+            container_id: None,
+            env_stage: Some("staging".to_string()),
+            execution_rules: format!("修复并提交 {repo_url} 的合法 Compose 配方 ({stuck_step})"),
+            status: "assigned".to_string(),
+            task_doc_path: task_docs_dir.join(format!("{aid}.md")).to_string_lossy().to_string(),
+            interactions: vec![format!("[{now}] 部署失败续接工单 {tid} 已入队")],
+            worktree_path,
+            changed_files: vec![],
+            diff_patch: String::new(),
+            review_comments: vec![],
+            active_account_used: None,
+            safety_checkpoint_path: None,
+            bound_skills: vec![],
+            last_run_logs: vec![],
+            followup_rounds: 0,
+            last_health_snapshot: Some(stuck_step.to_string()),
+            linked_fade_task_id: None,
+            continuation_ticket: Some(ticket.clone()),
+            updated_at: now,
+        };
+        if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(&rec) {
+            rec.linked_fade_task_id = Some(ftid);
+        }
+        let _ = self.rewrite_ade_task_markdown(&rec);
+        assignments.insert(0, rec);
+        let _ = atomic_write_json(&ade_tasks_file, &assignments);
+
+        let _ = self.emit_scoped(
+            wpmmcc_protocol::BusEvent::DEPLOY_CONTINUATION_SUGGESTED,
+            None,
+            None,
+            None,
+            serde_json::to_value(&ticket).unwrap_or_default(),
+        );
+
+        if auto_handoff {
+            let _ = self
+                .handle_task_agent_launch(
+                    Some(Path::new(&derived_project_dir_for_launch)),
+                    Some(&tid),
+                    Some(&aid),
+                    &default_agent,
+                    None,
+                    None,
+                    &[],
+                )
+                .await;
+        }
+
+        Ok(ticket)
+    }
+
+    fn collect_integration_extra_secrets(&self, store_dir: &Path) -> Vec<String> {
+        self.load_integrations_store_pub(&store_dir.join("integrations-vault.json"))
+            .map(|int_store| {
+                let mut out = vec![
+                    int_store.oss_secret_key,
+                    int_store.r2_secret_key,
+                    int_store.cf_tunnel_token,
+                ];
+                out.extend(int_store.git_tokens.into_values());
+                out
+            })
+            .unwrap_or_default()
+    }
+
+    fn enqueue_l3_human_confirmation(
+        &self,
+        command_id: &str,
+        project_dir: Option<&str>,
+        payload: &Value,
+    ) -> Result<String, CommandError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let req_id = format!("l3_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let request_json = serde_json::to_string(payload)
+            .map_err(|e| io_err(format!("序列化 L3 待审批载荷失败: {e}")))?;
+        let params_sha = format!("{:x}", Sha256::digest(request_json.as_bytes()));
+        let row = wpmmcc_pm_engine::index::L3PendingRequest {
+            request_id: req_id.clone(),
+            command_id: command_id.to_string(),
+            project_dir: project_dir.map(str::to_string),
+            project_scope: project_dir.unwrap_or("global").to_string(),
+            params_sha256: params_sha,
+            request_json,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 30 * 60 * 1000,
+            status: "pending".to_string(),
+        };
+        let outcome = self
+            .index
+            .insert_pending_l3_request(&row)
+            .map_err(crate::pm_err_to_cmd_err)?;
+        let final_id = match outcome {
+            wpmmcc_pm_engine::index::InsertPendingL3Outcome::Inserted { request_id }
+            | wpmmcc_pm_engine::index::InsertPendingL3Outcome::Merged { request_id } => request_id,
+        };
+        let _ = self.emit_scoped(
+            wpmmcc_protocol::BusEvent::L3_APPROVAL_REQUESTED,
+            None,
+            None,
+            None,
+            json!({
+                "request_id": final_id,
+                "command_id": command_id,
+                "project_dir": project_dir,
+            }),
+        );
+        Ok(final_id)
+    }
+}
+
+fn build_agent_command(bin_path: &Path) -> tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    if let Some(ext) = bin_path.extension().and_then(|s| s.to_str())
+        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.arg("/C").arg(bin_path);
+        return cmd;
+    }
+    tokio::process::Command::new(bin_path)
 }
 
 #[cfg(test)]
@@ -3770,7 +5261,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("wpmmcc-wave5-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
         let prof = ProfileConfig::resolve_with_home(&tmp, Some("wave5"));
-        let bus = CommandBus::new(prof);
+        let bus = CommandBus::new_test_unlocked(prof);
 
         // 1. Start embedded Mock Third-Party Suite on ephemeral port & auto-bind integrations
         let start_res = bus
@@ -4491,5 +5982,573 @@ mod tests {
 
             let _ = fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn phase2a_ade_claim_progress_submit_creates_l3_pending_and_never_auto_merges() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-ade-mcp-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&tmp, Some("ademcp")));
+        let proj_dir = tmp.join("demo-proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let init_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "ADE MCP Demo".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_res.ok, "{:?}", init_res.error);
+        let pid = init_res.project_id.clone().unwrap();
+
+        let assign_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::AdeTaskAssign {
+                    scope_kind: Some("project".into()),
+                    target_project_dir: None,
+                    app_id: None,
+                    deployment_id: None,
+                    lifecycle_mode: Some("stateful_worktree".into()),
+                    item_kind: "board_task".into(),
+                    item_id: "card_101".into(),
+                    title: "Fix Login".into(),
+                    assigned_agent_id: "claude-code".into(),
+                    container_id: None,
+                    env_stage: Some("dev".into()),
+                    execution_rules: "Must not break existing auth".into(),
+                    status: None,
+                    follow_up_message: None,
+                },
+            )
+            .await;
+        assert!(assign_res.ok, "{:?}", assign_res.error);
+        let aid = assign_res.data.unwrap()["assignment"]["assignment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+            session_id: "s1".into(),
+        };
+
+        let claim_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::AdeTaskClaim {
+                    assignment_id: aid.clone(),
+                    agent_id: "codex".into(),
+                    note: Some("picking up via MCP".into()),
+                },
+            )
+            .await;
+        assert!(claim_res.ok, "{:?}", claim_res.error);
+        assert_eq!(claim_res.data.unwrap()["assignment"]["status"], "running");
+
+        let prog_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::AdeTaskProgress {
+                    assignment_id: aid.clone(),
+                    progress_note: "updated handler".into(),
+                    progress_pct: Some(70),
+                },
+            )
+            .await;
+        assert!(prog_res.ok, "{:?}", prog_res.error);
+
+        let sub_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::AdeTaskSubmit {
+                    assignment_id: aid.clone(),
+                    summary: "Ready for human review".into(),
+                    changed_files: vec!["src/login.ts".into()],
+                    worktree_path: None,
+                },
+            )
+            .await;
+        assert!(sub_res.ok, "{:?}", sub_res.error);
+        let sub_data = sub_res.data.unwrap();
+        assert_eq!(sub_data["assignment"]["status"], "review_needed");
+        assert_eq!(sub_data["review_needed"], true);
+
+        // Adversarial: AdeTaskSubmit MUST reject out-of-sandbox worktree_path before persisting it
+        let outside_wt = tmp.join("outside-ade-submit");
+        fs::create_dir_all(&outside_wt).unwrap();
+        let bad_sub = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::AdeTaskSubmit {
+                    assignment_id: aid.clone(),
+                    summary: "Attempt sandbox escape".into(),
+                    changed_files: vec![],
+                    worktree_path: Some(outside_wt.to_string_lossy().to_string()),
+                },
+            )
+            .await;
+        assert!(!bad_sub.ok);
+        assert_eq!(bad_sub.error.unwrap().code, ErrorCode::GuardrailPathOutOfSandbox);
+        let l3_id = sub_data["l3_request_id"].as_str().unwrap();
+        let pending = bus
+            .index()
+            .list_pending_l3_requests(chrono::Utc::now().timestamp_millis())
+            .unwrap();
+        assert!(pending.iter().any(|r| r.request_id == l3_id));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2a_deploy_continuation_redacts_before_truncation_and_blocks_insecure_compose() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-cont-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&tmp, Some("cont")));
+
+        // Build > 64 KiB log with an embedded secret AFTER 64 KiB to prove redaction happens BEFORE truncation!
+        // Plus a secret right at the front so redacted summary also verifies scrubbing!
+        let padding = "x".repeat(70_000);
+        let raw_log = format!("Authorization: Bearer ghp_SecretTokenBeforeTrunc123456\n{padding}\nend");
+        let ticket = bus
+            .capture_deploy_failure_continuation(
+                "https://github.com/example/demo.git",
+                "local",
+                Some("DemoApp"),
+                Some(18080),
+                vec!["git_clone".into()],
+                "docker_compose_up",
+                &raw_log,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!ticket.redacted_log_summary.contains("ghp_SecretTokenBeforeTrunc123456"));
+        assert!(ticket.redacted_log_summary.contains("TRUNCATED_AFTER_64KB_REDACTION"));
+
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: None,
+            session_id: "s1".into(),
+        };
+
+        // Adversarial path confinement checks on MCP-exposed DeployRecipeSubmit
+        let outside_dir = tmp.join("outside-host-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        for bad_wt in [
+            "/etc",
+            "../../../etc",
+            outside_dir.to_string_lossy().as_ref(),
+        ] {
+            let escaped = bus
+                .dispatch(
+                    &mcp_caller,
+                    None,
+                    CommandRequest::DeployRecipeSubmit {
+                        task_id: ticket.task_id.clone(),
+                        worktree_path: Some(bad_wt.to_string()),
+                        compose_yaml: Some(
+                            "services:\n  web:\n    image: node:20-alpine\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n"
+                                .into(),
+                        ),
+                        dockerfile: None,
+                        run_json: None,
+                        summary: Some("path escape attempt".into()),
+                    },
+                )
+                .await;
+            assert!(!escaped.ok, "expected path rejection for {bad_wt}");
+            assert_eq!(
+                escaped.error.unwrap().code,
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "bad_wt={bad_wt}"
+            );
+        }
+        assert!(!outside_dir.join("docker-compose.yml").exists());
+
+        // Adversarial: even if an assignment or task had a poisoned worktree_path/workspace_path on disk,
+        // DeployRecipeSubmit(worktree_path = None) MUST still reject writing outside allowed_roots.
+        let store_dir = bus.v2_store_dir_pub().unwrap();
+        let ade_file = store_dir.join("ade-assignments.json");
+        let tpl_file = store_dir.join("template-install-tasks.json");
+        let mut on_disk: Vec<AdeTaskAssignment> =
+            serde_json::from_str(&fs::read_to_string(&ade_file).unwrap()).unwrap();
+        if let Some(item) = on_disk.iter_mut().find(|a| {
+            a.assignment_id == ticket.task_id
+                || a.item_id == ticket.task_id
+                || a.continuation_ticket
+                    .as_ref()
+                    .is_some_and(|t| t.task_id == ticket.task_id)
+        }) {
+            item.worktree_path = Some(outside_dir.to_string_lossy().to_string());
+        }
+        atomic_write_json(&ade_file, &on_disk).unwrap();
+        let mut tpl_on_disk: Vec<TemplateInstallTask> =
+            serde_json::from_str(&fs::read_to_string(&tpl_file).unwrap()).unwrap();
+        if let Some(t) = tpl_on_disk.iter_mut().find(|t| t.task_id == ticket.task_id) {
+            t.workspace_path = Some(outside_dir.to_string_lossy().to_string());
+        }
+        atomic_write_json(&tpl_file, &tpl_on_disk).unwrap();
+        let poisoned_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::DeployRecipeSubmit {
+                    task_id: ticket.task_id.clone(),
+                    worktree_path: None,
+                    compose_yaml: Some(
+                        "services:\n  web:\n    image: node:20-alpine\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n"
+                            .into(),
+                    ),
+                    dockerfile: None,
+                    run_json: None,
+                    summary: Some("poisoned worktree_path test".into()),
+                },
+            )
+            .await;
+        assert!(!poisoned_res.ok);
+        assert_eq!(
+            poisoned_res.error.unwrap().code,
+            ErrorCode::GuardrailPathOutOfSandbox
+        );
+        assert!(!outside_dir.join("docker-compose.yml").exists());
+        // Restore clean worktree_path/workspace_path so remaining test assertions proceed cleanly
+        let mut restored: Vec<AdeTaskAssignment> =
+            serde_json::from_str(&fs::read_to_string(&ade_file).unwrap()).unwrap();
+        if let Some(item) = restored.iter_mut().find(|a| {
+            a.assignment_id == ticket.task_id
+                || a.item_id == ticket.task_id
+                || a.continuation_ticket
+                    .as_ref()
+                    .is_some_and(|t| t.task_id == ticket.task_id)
+        }) {
+            item.worktree_path = None;
+        }
+        atomic_write_json(&ade_file, &restored).unwrap();
+        let mut tpl_restored: Vec<TemplateInstallTask> =
+            serde_json::from_str(&fs::read_to_string(&tpl_file).unwrap()).unwrap();
+        if let Some(t) = tpl_restored.iter_mut().find(|t| t.task_id == ticket.task_id) {
+            t.workspace_path = None;
+        }
+        atomic_write_json(&tpl_file, &tpl_restored).unwrap();
+
+        // Insecure Compose (privileged: true) MUST fail SEC-001~006 audit in DeployRecipeSubmit.
+        let bad_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::DeployRecipeSubmit {
+                    task_id: ticket.task_id.clone(),
+                    worktree_path: None,
+                    compose_yaml: Some("services:\n  web:\n    image: node:20\n    privileged: true\n".into()),
+                    dockerfile: None,
+                    run_json: None,
+                    summary: Some("bad compose".into()),
+                },
+            )
+            .await;
+        assert!(!bad_res.ok);
+        assert_eq!(bad_res.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        // MCP caller cannot invoke DeployContinuationConfirmApp (L3HumanOnly).
+        let mcp_l3 = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::DeployContinuationConfirmApp {
+                    workspace_id: "personal".into(),
+                    task_id: ticket.task_id.clone(),
+                    app_name: "DemoApp".into(),
+                    target_host_id: "local".into(),
+                    host_port: 18080,
+                    worktree_path: None,
+                    compose_yaml: None,
+                },
+            )
+            .await;
+        assert!(!mcp_l3.ok);
+        assert_eq!(mcp_l3.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+
+        // HumanUi caller CAN confirm and register the FadeApplication.
+        let ok_l3 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::DeployContinuationConfirmApp {
+                    workspace_id: "personal".into(),
+                    task_id: ticket.task_id,
+                    app_name: "DemoApp".into(),
+                    target_host_id: "local".into(),
+                    host_port: 18080,
+                    worktree_path: None,
+                    compose_yaml: Some("services:\n  web:\n    image: node:20-alpine\n    ports:\n      - '127.0.0.1:18080:3000'\n".into()),
+                },
+            )
+            .await;
+        assert!(ok_l3.ok, "{:?}", ok_l3.error);
+        assert_eq!(ok_l3.data.unwrap()["application"]["app_type"], "container_service");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2a_fade_app_install_direct_continuation_deploy_recipe_submit_in_personal_workspace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-fade-inst-cont-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("fadecont")));
+
+        // Bind a busy local port so FadeAppInstallDirect or simulated failure happens inside personal fade/workspaces/personal/apps/<app_id>
+        let personal_app_dir = bus.fade_workspace_dir("personal").join("apps").join("fapp_deadbeef01");
+        fs::create_dir_all(&personal_app_dir).unwrap();
+        let ticket = bus
+            .capture_deploy_failure_continuation(
+                "tpl_official_wordpress_site",
+                "local",
+                Some("PersonalApp"),
+                Some(18099),
+                vec!["fade.app.install_direct:validate:tpl_official_wordpress_site".into()],
+                "fade.app.install_direct.start",
+                "Container start failed",
+                Some(personal_app_dir.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: None,
+            session_id: "s1".into(),
+        };
+        // Calling deploy_recipe_submit(worktree_path: None) in personal workspace MUST NOT reject
+        // `<data_dir>/fade/workspaces/personal/apps/<app_id>` with GuardrailPathOutOfSandbox!
+        let submit_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::DeployRecipeSubmit {
+                    task_id: ticket.task_id,
+                    worktree_path: None,
+                    compose_yaml: Some(
+                        "services:\n  web:\n    image: node:20-alpine\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n"
+                            .into(),
+                    ),
+                    dockerfile: None,
+                    run_json: None,
+                    summary: Some("personal fade app continuation recipe".into()),
+                },
+            )
+            .await;
+        if let Some(ref err) = submit_res.error {
+            assert_ne!(
+                err.code,
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "personal workspace fade app_dir was wrongly blocked by sandbox: {err:?}"
+            );
+        }
+        assert!(
+            personal_app_dir.join("docker-compose.yml").is_file(),
+            "deploy_recipe_submit should stage docker-compose.yml inside personal/apps/<app_id>"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase2a_deploy_continuation_uses_writable_worktree_and_ignores_compose_read_only_true() {
+        assert!(!is_read_only_ade_task(
+            "deploy_continuation",
+            "deploy_continuation",
+            "Hardening requires read_only: true and cap_drop: [ALL]."
+        ));
+        assert!(!is_read_only_ade_task(
+            "ttask_123",
+            "deploy_continuation",
+            "Force read_only: true in docker-compose.yml"
+        ));
+        assert!(!is_read_only_ade_task(
+            "board_task",
+            "ade",
+            "Ensure docker-compose uses read_only: true and no-new-privileges:true."
+        ));
+        assert!(is_read_only_ade_task(
+            "board_task",
+            "ade",
+            "Run in read_only_mode without mutating files."
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-cont-writable-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&tmp, Some("contwr")));
+        let proj_dir = tmp.join("demo-proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let init_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "Writable Continuation".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_res.ok, "{:?}", init_res.error);
+
+        // 1. Trigger ContainerCreate(git_repo) failure (remote without server_id) and confirm
+        //    captured worktree_path sits inside `.wpmmcc-dev/worktrees/` and `deploy_recipe_submit(None)` accepts it.
+        let ctr_fail = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::ContainerCreate {
+                    name: "repo-svc".into(),
+                    target_kind: "remote".into(),
+                    server_id: None,
+                    base_preset: "node-ts".into(),
+                    binding_kind: "git_repo".into(),
+                    git_url: Some("https://github.com/example/repo-svc.git".into()),
+                    project_id: None,
+                    project_dir: Some(proj_dir.to_string_lossy().to_string()),
+                    env_stage: Some("staging".into()),
+                    host_port: None,
+                    container_port: None,
+                    compose_yaml: None,
+                },
+            )
+            .await;
+        assert!(!ctr_fail.ok);
+        let msg = ctr_fail.error.unwrap().message;
+        let marker = "(continuation_task=";
+        let idx = msg.find(marker).expect("expected continuation_task id in error");
+        let tid = msg[idx + marker.len()..].trim_end_matches(')').to_string();
+
+        let store_dir = bus.v2_store_dir_pub().unwrap();
+        let tasks: Vec<TemplateInstallTask> =
+            serde_json::from_str(&fs::read_to_string(store_dir.join("template-install-tasks.json")).unwrap())
+                .unwrap();
+        let t = tasks.iter().find(|t| t.task_id == tid).unwrap();
+        let captured_wt = t.workspace_path.as_deref().unwrap();
+        assert!(
+            captured_wt.contains(".wpmmcc-dev/worktrees/") || captured_wt.contains("/worktrees/"),
+            "unexpected worktree_path from ContainerCreate(git_repo): {captured_wt}"
+        );
+
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: None,
+            session_id: "s1".into(),
+        };
+        let submit_res = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::DeployRecipeSubmit {
+                    task_id: tid.clone(),
+                    worktree_path: None,
+                    compose_yaml: Some(
+                        "services:\n  web:\n    image: node:20-alpine\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n    read_only: true\n"
+                            .into(),
+                    ),
+                    dockerfile: None,
+                    run_json: None,
+                    summary: Some("valid hardened recipe".into()),
+                },
+            )
+            .await;
+        if let Some(ref err) = submit_res.error {
+            assert_ne!(
+                err.code,
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "ContainerCreate worktree_hint should be inside sandbox: {err:?}"
+            );
+        }
+
+        // 2. TaskAgentLaunch on a deploy_continuation ticket whose prompt includes `read_only: true`
+        //    with `project_dir = Some(&proj_dir)` and an explicit `proj_dir/.wpmmcc-dev/worktrees/<tid>`
+        //    must confine/accept it and run with `read_only == false`.
+        let explicit_proj_wt = proj_dir.join(".wpmmcc-dev").join("worktrees").join(&tid);
+        let launch_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::TaskAgentLaunch {
+                    task_id: Some(tid.clone()),
+                    assignment_id: None,
+                    agent_id: "wpmmcc-mock-agent".into(),
+                    worktree_path: Some(explicit_proj_wt.to_string_lossy().into_owned()),
+                    prompt: Some("Compose must set security_opt: [no-new-privileges:true] and read_only: true.".into()),
+                    bound_skill_ids: vec![],
+                },
+            )
+            .await;
+        assert!(launch_res.ok, "{:?}", launch_res.error);
+        let ldata = launch_res.data.unwrap();
+        assert_eq!(ldata["read_only"], false);
+        let used_wt = ldata["worktree_path"].as_str().unwrap();
+        assert!(
+            used_wt.contains(".wpmmcc-dev/worktrees/") || used_wt.contains("/worktrees/"),
+            "deploy_continuation must not use ade-stateless-contexts: {used_wt}"
+        );
+        assert!(Path::new(used_wt).join(".agents/TASK_PROMPT.md").is_file());
+
+        // Also cover TemplateInstallTask fallback (no linked AdeTaskAssignment) with project_dir forwarded.
+        let standalone_tid = "ttask_tpl_only_01";
+        let mut tpl_only: Vec<TemplateInstallTask> =
+            serde_json::from_str(&fs::read_to_string(store_dir.join("template-install-tasks.json")).unwrap())
+                .unwrap();
+        let doc_path = store_dir.join("install-task-docs").join(format!("{standalone_tid}.md"));
+        let _ = fs::create_dir_all(doc_path.parent().unwrap());
+        let _ = fs::write(&doc_path, "# Template only task\n");
+        let tpl_wt = proj_dir.join(".wpmmcc-dev").join("worktrees").join(standalone_tid);
+        tpl_only.push(TemplateInstallTask {
+            task_id: standalone_tid.to_string(),
+            repo_name: "tpl-only".to_string(),
+            git_url: proj_dir.to_string_lossy().into_owned(),
+            container_id: None,
+            assigned_agent_id: "wpmmcc-mock-agent".to_string(),
+            status: "pending".to_string(),
+            rules_text: "Fix compose with read_only: true".to_string(),
+            requirements_text: "Pass SEC-001~006".to_string(),
+            task_doc_path: doc_path.to_string_lossy().into_owned(),
+            progress_logs: vec![],
+            workspace_path: None,
+            synthesized_compose_path: None,
+            active_account_used: None,
+            continuation_ticket: None,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        });
+        atomic_write_json(&store_dir.join("template-install-tasks.json"), &tpl_only).unwrap();
+        let tpl_launch = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::TaskAgentLaunch {
+                    task_id: Some(standalone_tid.to_string()),
+                    assignment_id: None,
+                    agent_id: "wpmmcc-mock-agent".into(),
+                    worktree_path: Some(tpl_wt.to_string_lossy().into_owned()),
+                    prompt: None,
+                    bound_skill_ids: vec![],
+                },
+            )
+            .await;
+        assert!(tpl_launch.ok, "tpl-only TaskAgentLaunch with project_dir failed: {:?}", tpl_launch.error);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

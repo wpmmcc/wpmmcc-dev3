@@ -38,6 +38,7 @@ import hmac
 import importlib.util
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -65,6 +66,7 @@ from fade_runner_evidence import (
 
 ROOT = Path(__file__).resolve().parent.parent
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_RUN_VAULT_PASSPHRASE = secrets.token_urlsafe(32)
 
 
 def log(msg: str) -> None:
@@ -319,6 +321,8 @@ def _ui_bridge_env(home_dir: Path, ui_token: str, bin_dir: Path, dist_dir: Path 
         "USERPROFILE": str(home_dir),
         "NO_PROXY": "127.0.0.1,localhost",
         "WPMMCC_UI_BRIDGE_TOKEN": ui_token,
+        "WPMMCC_SECRET_BACKEND": "file",
+        "WPMMCC_VAULT_PASSPHRASE": _RUN_VAULT_PASSPHRASE,
         "PATH": f"{bin_dir.resolve()}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
     })
     if dist_dir is not None:
@@ -593,7 +597,13 @@ def run_scope_docker_containers(bin_dir: Path) -> tuple[dict[str, str], list[str
                 str(bundle_out),
             ],
             cwd=ROOT,
-            env={**os.environ, "HOME": str(tmp_lc_home), "WPMMCC_VALIDATE_LC_SMOKE": "1"},
+            env={
+                **os.environ,
+                "HOME": str(tmp_lc_home),
+                "WPMMCC_VALIDATE_LC_SMOKE": "1",
+                "WPMMCC_SECRET_BACKEND": "file",
+                "WPMMCC_VAULT_PASSPHRASE": _RUN_VAULT_PASSPHRASE,
+            },
             check=True,
         )
     finally:
@@ -625,6 +635,11 @@ def run_scope_docker_containers(bin_dir: Path) -> tuple[dict[str, str], list[str
             f"gh-docker-beg-{int(time.time()) % 10000}",
         ],
         cwd=ROOT,
+        env={
+            **os.environ,
+            "WPMMCC_SECRET_BACKEND": "file",
+            "WPMMCC_VAULT_PASSPHRASE": _RUN_VAULT_PASSPHRASE,
+        },
         check=True,
     )
     checks["DOCKER-02_BEGINNER_WORKFLOW_WITH_CONTAINERS"] = "Beginner workflow command exited successfully"
@@ -687,7 +702,16 @@ def run_scope_browser_ui(bin_dir: Path, chrome_bin: str | None = None) -> dict[s
     ]
     if chrome_bin:
         portal_cmd.extend(["--chrome-bin", chrome_bin])
-    subprocess.run(portal_cmd, cwd=ROOT, check=True)
+    subprocess.run(
+        portal_cmd,
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "WPMMCC_SECRET_BACKEND": "file",
+            "WPMMCC_VAULT_PASSPHRASE": _RUN_VAULT_PASSPHRASE,
+        },
+        check=True,
+    )
     checks["UI-01_WEB_PORTAL_6_PANELS_CDP"] = "Web Portal Headless Chrome CDP passed all 6 panels + v2.0 modular seats/permissions & >=1GB traffic"
     log(f"  [PASS UI-01] {checks['UI-01_WEB_PORTAL_6_PANELS_CDP']}")
 

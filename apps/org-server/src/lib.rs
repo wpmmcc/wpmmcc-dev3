@@ -17,7 +17,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
@@ -39,10 +39,12 @@ use wpmmcc_protocol::{
 };
 
 const PBKDF2_ITERS: NonZeroU32 = NonZeroU32::new(60_000).unwrap();
-pub const CURRENT_ORG_DB_USER_VERSION: i64 = 1;
+pub const CURRENT_ORG_DB_USER_VERSION: i64 = 2;
+mod bastion;
 mod handoff;
-mod snapshot;
 mod refund_sync;
+mod snapshot;
+mod vault;
 
 #[derive(Clone)]
 pub struct OrgServerState {
@@ -50,6 +52,7 @@ pub struct OrgServerState {
     pub conn: Arc<Mutex<Connection>>,
     pub org_instance_id: String,
     pub signing_key: Arc<Ed25519KeyPair>,
+    pub(crate) vault_signing_pkcs8: Arc<vault::ZeroizingBytes>,
     pub trusted_cloud_pubkey_b64: Arc<Mutex<Option<String>>>,
     pub bootstrap_token: Option<String>,
     pub allow_test_clock: bool,
@@ -57,13 +60,13 @@ pub struct OrgServerState {
     pub clock_override: Arc<Mutex<Option<String>>>,
 }
 
-type ApiResp = (StatusCode, Json<Value>);
+pub(crate) type ApiResp = (StatusCode, Json<Value>);
 
-fn ok_json(v: Value) -> ApiResp {
+pub(crate) fn ok_json(v: Value) -> ApiResp {
     (StatusCode::OK, Json(v))
 }
 
-fn err_json(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiResp {
+pub(crate) fn err_json(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiResp {
     (
         status,
         Json(json!({
@@ -118,7 +121,7 @@ impl OrgServerState {
     pub fn open(data_dir: &Path, instance_id_hint: Option<&str>) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let db_path = data_dir.join("org-server.sqlite");
-        let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        let mut conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;",
@@ -132,154 +135,198 @@ impl OrgServerState {
                 "unsupported org-server database schema user_version={user_version} (max supported={CURRENT_ORG_DB_USER_VERSION})"
             ));
         }
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS org_singleton (
-                 singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-                 org_instance_id TEXT NOT NULL,
-                 organization_id TEXT,
-                 organization_name TEXT,
-                 signing_pkcs8_b64 TEXT NOT NULL,
-                 offline_allowed INTEGER NOT NULL DEFAULT 1,
-                 offline_lease_ttl_hours INTEGER NOT NULL DEFAULT 72,
-                 policy_version INTEGER NOT NULL DEFAULT 1,
-                 license_json TEXT,
-                 cloud_unreachable INTEGER NOT NULL DEFAULT 0,
-                 created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_refunded_licenses (
-                 license_id TEXT PRIMARY KEY,
-                 recorded_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_departments (
-                 department_id TEXT PRIMARY KEY,
-                 organization_id TEXT NOT NULL,
-                 name TEXT NOT NULL,
-                 parent_department_id TEXT,
-                 created_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_members (
-                 member_id TEXT PRIMARY KEY,
-                 login_handle TEXT NOT NULL UNIQUE,
-                 display_name TEXT NOT NULL,
-                 password_salt_b64 TEXT NOT NULL,
-                 password_hash_b64 TEXT NOT NULL,
-                 department_id TEXT,
-                 role TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 grant_json TEXT NOT NULL,
-                 created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_invitations (
-                 invite_code TEXT PRIMARY KEY,
-                 login_handle TEXT NOT NULL,
-                 display_name TEXT NOT NULL,
-                 department_id TEXT,
-                 role TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 created_by TEXT NOT NULL,
-                 created_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_sessions (
-                 token_sha256 TEXT PRIMARY KEY,
-                 member_id TEXT NOT NULL,
-                 device_id TEXT,
-                 created_at TEXT NOT NULL,
-                 expires_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_devices (
-                 device_id TEXT PRIMARY KEY,
-                 member_id TEXT NOT NULL,
-                 record_json TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_projects (
-                 project_id TEXT PRIMARY KEY,
-                 envelope_json TEXT NOT NULL,
-                 meta_json TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_assets (
-                 asset_id TEXT PRIMARY KEY,
-                 asset_type TEXT NOT NULL,
-                 envelope_json TEXT NOT NULL,
-                 meta_json TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_templates (
-                 template_id TEXT PRIMARY KEY,
-                 name TEXT NOT NULL,
-                 resource_kind TEXT NOT NULL,
-                 visibility TEXT NOT NULL,
-                 latest_version TEXT NOT NULL,
-                 approved_internal INTEGER NOT NULL DEFAULT 0,
-                 revisions_json TEXT NOT NULL,
-                 created_by TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_revocations (
-                 revocation_id TEXT PRIMARY KEY,
-                 member_id TEXT NOT NULL,
-                 target_device_id TEXT,
-                 order_json TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_handoff_files (
-                 revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
-                 device_id TEXT NOT NULL,
-                 relative_path TEXT NOT NULL,
-                 sha256 TEXT NOT NULL,
-                 content BLOB NOT NULL,
-                 PRIMARY KEY(revocation_id, device_id, relative_path, sha256)
-             );
-             CREATE TABLE IF NOT EXISTS org_handoff_batches (
-                 revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
-                 device_id TEXT NOT NULL,
-                 manifest_sha256 TEXT NOT NULL,
-                 manifest_json TEXT NOT NULL,
-                 received_at TEXT NOT NULL,
-                 PRIMARY KEY(revocation_id, device_id, manifest_sha256)
-             );
-             CREATE TABLE IF NOT EXISTS org_handoff_chunked_assets (
-                 revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
-                 device_id TEXT NOT NULL,
-                 asset_sha256 TEXT NOT NULL,
-                 original_path TEXT NOT NULL,
-                 total_bytes INTEGER NOT NULL,
-                 chunk_manifest_path TEXT NOT NULL,
-                 chunk_count INTEGER NOT NULL,
-                 PRIMARY KEY(revocation_id, device_id, asset_sha256)
-             );
-             CREATE TABLE IF NOT EXISTS org_revocation_receipts (
-                 revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
-                 device_id TEXT NOT NULL,
-                 order_json TEXT NOT NULL,
-                 PRIMARY KEY(revocation_id, device_id)
-             );
-             CREATE TABLE IF NOT EXISTS org_backups (
-                 backup_id TEXT PRIMARY KEY,
-                 created_by TEXT NOT NULL,
-                 note TEXT NOT NULL,
-                 snapshot_json TEXT NOT NULL,
-                 created_at TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS org_audit_logs (
-                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                 actor_id TEXT NOT NULL,
-                 action TEXT NOT NULL,
-                 target_id TEXT NOT NULL,
-                 outcome TEXT NOT NULL,
-                 detail TEXT NOT NULL,
-                 created_at TEXT NOT NULL
-             );",
-        )
-        .map_err(|e| e.to_string())?;
 
-        if user_version < CURRENT_ORG_DB_USER_VERSION {
+        if user_version < 1 {
             // compat: sequential migration v0 -> v1 (additive schema baseline)
-            conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_ORG_DB_USER_VERSION};"))
-                .map_err(|e| format!("failed to update org db user_version: {e}"))?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed to start v0->v1 migration tx: {e}"))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS org_singleton (
+                     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                     org_instance_id TEXT NOT NULL,
+                     organization_id TEXT,
+                     organization_name TEXT,
+                     signing_pkcs8_b64 TEXT NOT NULL,
+                     offline_allowed INTEGER NOT NULL DEFAULT 1,
+                     offline_lease_ttl_hours INTEGER NOT NULL DEFAULT 72,
+                     policy_version INTEGER NOT NULL DEFAULT 1,
+                     license_json TEXT,
+                     cloud_unreachable INTEGER NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_refunded_licenses (
+                     license_id TEXT PRIMARY KEY,
+                     recorded_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_departments (
+                     department_id TEXT PRIMARY KEY,
+                     organization_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     parent_department_id TEXT,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_members (
+                     member_id TEXT PRIMARY KEY,
+                     login_handle TEXT NOT NULL UNIQUE,
+                     display_name TEXT NOT NULL,
+                     password_salt_b64 TEXT NOT NULL,
+                     password_hash_b64 TEXT NOT NULL,
+                     department_id TEXT,
+                     role TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     grant_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_invitations (
+                     invite_code TEXT PRIMARY KEY,
+                     login_handle TEXT NOT NULL,
+                     display_name TEXT NOT NULL,
+                     department_id TEXT,
+                     role TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     created_by TEXT NOT NULL,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_sessions (
+                     token_sha256 TEXT PRIMARY KEY,
+                     member_id TEXT NOT NULL,
+                     device_id TEXT,
+                     created_at TEXT NOT NULL,
+                     expires_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_devices (
+                     device_id TEXT PRIMARY KEY,
+                     member_id TEXT NOT NULL,
+                     record_json TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_projects (
+                     project_id TEXT PRIMARY KEY,
+                     envelope_json TEXT NOT NULL,
+                     meta_json TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_assets (
+                     asset_id TEXT PRIMARY KEY,
+                     asset_type TEXT NOT NULL,
+                     envelope_json TEXT NOT NULL,
+                     meta_json TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_templates (
+                     template_id TEXT PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     resource_kind TEXT NOT NULL,
+                     visibility TEXT NOT NULL,
+                     latest_version TEXT NOT NULL,
+                     approved_internal INTEGER NOT NULL DEFAULT 0,
+                     revisions_json TEXT NOT NULL,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_revocations (
+                     revocation_id TEXT PRIMARY KEY,
+                     member_id TEXT NOT NULL,
+                     target_device_id TEXT,
+                     order_json TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_handoff_files (
+                     revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
+                     device_id TEXT NOT NULL,
+                     relative_path TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     content BLOB NOT NULL,
+                     PRIMARY KEY(revocation_id, device_id, relative_path, sha256)
+                 );
+                 CREATE TABLE IF NOT EXISTS org_handoff_batches (
+                     revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
+                     device_id TEXT NOT NULL,
+                     manifest_sha256 TEXT NOT NULL,
+                     manifest_json TEXT NOT NULL,
+                     received_at TEXT NOT NULL,
+                     PRIMARY KEY(revocation_id, device_id, manifest_sha256)
+                 );
+                 CREATE TABLE IF NOT EXISTS org_handoff_chunked_assets (
+                     revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
+                     device_id TEXT NOT NULL,
+                     asset_sha256 TEXT NOT NULL,
+                     original_path TEXT NOT NULL,
+                     total_bytes INTEGER NOT NULL,
+                     chunk_manifest_path TEXT NOT NULL,
+                     chunk_count INTEGER NOT NULL,
+                     PRIMARY KEY(revocation_id, device_id, asset_sha256)
+                 );
+                 CREATE TABLE IF NOT EXISTS org_revocation_receipts (
+                     revocation_id TEXT NOT NULL REFERENCES org_revocations(revocation_id),
+                     device_id TEXT NOT NULL,
+                     order_json TEXT NOT NULL,
+                     PRIMARY KEY(revocation_id, device_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS org_backups (
+                     backup_id TEXT PRIMARY KEY,
+                     created_by TEXT NOT NULL,
+                     note TEXT NOT NULL,
+                     snapshot_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS org_audit_logs (
+                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     actor_id TEXT NOT NULL,
+                     action TEXT NOT NULL,
+                     target_id TEXT NOT NULL,
+                     outcome TEXT NOT NULL,
+                     detail TEXT NOT NULL,
+                     created_at TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 1;",
+            )
+            .map_err(|e| format!("failed to execute org db v0->v1 migration: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("failed to commit org db v0->v1 migration: {e}"))?;
+        }
+
+        if user_version < 2 {
+            // Sequential atomic migration v1 -> v2 (Org Encrypted Vault + Host Grants)
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("failed to start v1->v2 migration tx: {e}"))?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS org_vault_secrets (
+                     secret_id TEXT PRIMARY KEY,
+                     scope_kind TEXT NOT NULL,
+                     target_id TEXT NOT NULL,
+                     label TEXT NOT NULL,
+                     auth_kind TEXT NOT NULL,
+                     host_key_sha256 TEXT,
+                     ciphertext_b64 TEXT NOT NULL,
+                     nonce_b64 TEXT NOT NULL,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     UNIQUE(scope_kind, target_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS org_host_grants (
+                     grant_id TEXT PRIMARY KEY,
+                     subject_type TEXT NOT NULL CHECK (subject_type IN ('member', 'department')),
+                     subject_id TEXT NOT NULL,
+                     host_id TEXT NOT NULL,
+                     allowed_actions_json TEXT NOT NULL,
+                     allowed_port_ranges_json TEXT NOT NULL,
+                     allowed_domains_json TEXT NOT NULL,
+                     revoked_at TEXT,
+                     created_by TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_org_host_grants_subject
+                     ON org_host_grants(subject_type, subject_id, host_id);
+                 PRAGMA user_version = 2;",
+            )
+            .map_err(|e| format!("failed to execute org db v1->v2 migration: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("failed to commit org db v1->v2 migration: {e}"))?;
         }
 
         let existing: Option<(String, String)> = conn
@@ -291,10 +338,11 @@ impl OrgServerState {
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let (inst_id, keypair) = if let Some((id, pkcs8_b64)) = existing {
-            let bytes = B64.decode(pkcs8_b64).map_err(|e| e.to_string())?;
+        let (inst_id, keypair, pkcs8_bytes) = if let Some((id, mut pkcs8_b64)) = existing {
+            let bytes = B64.decode(&pkcs8_b64).map_err(|e| e.to_string())?;
+            vault::wipe_string_in_place(&mut pkcs8_b64);
             let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|e| e.to_string())?;
-            (id, kp)
+            (id, kp, vault::ZeroizingBytes::new(bytes))
         } else {
             let id = instance_id_hint
                 .map(str::trim)
@@ -305,20 +353,31 @@ impl OrgServerState {
             let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|e| e.to_string())?;
             let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|e| e.to_string())?;
             let now = Utc::now().to_rfc3339();
+            let mut pkcs8_b64 = B64.encode(pkcs8.as_ref());
             conn.execute(
                 "INSERT INTO org_singleton (singleton_id, org_instance_id, signing_pkcs8_b64, offline_allowed, offline_lease_ttl_hours, policy_version, created_at, updated_at)
                  VALUES (1, ?1, ?2, 1, ?3, 1, ?4, ?4)",
-                params![id, B64.encode(pkcs8.as_ref()), DEFAULT_OFFLINE_LEASE_TTL_HOURS, now],
+                params![id, pkcs8_b64, DEFAULT_OFFLINE_LEASE_TTL_HOURS, now],
             )
             .map_err(|e| e.to_string())?;
-            (id, kp)
+            vault::wipe_string_in_place(&mut pkcs8_b64);
+            (id, kp, vault::ZeroizingBytes::new(pkcs8.as_ref().to_vec()))
         };
+
+        if std::env::var("ORG_VAULT_MASTER_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            vault::ensure_sealed_signing_key_file(data_dir, pkcs8_bytes.as_slice())?;
+        }
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
             org_instance_id: inst_id,
             signing_key: Arc::new(keypair),
+            vault_signing_pkcs8: Arc::new(pkcs8_bytes),
             trusted_cloud_pubkey_b64: Arc::new(Mutex::new(None)),
             bootstrap_token: None,
             allow_test_clock: false,
@@ -482,6 +541,14 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/revocations/{revocation_id}/handoff/download", get(handoff::download_handoff_asset))
         .route("/v1/org/backups", get(list_org_backups).post(create_org_backup))
         .route("/v1/org/backups/{id}/restore-isolated", post(restore_org_backup))
+        .route("/v1/org/vault/secrets", get(vault::list_vault_secrets).post(vault::upsert_vault_secret))
+        .route("/v1/org/vault/secrets/{secret_id}", delete(vault::delete_vault_secret))
+        .route("/v1/org/bastion/grants", get(vault::list_host_grants).post(vault::create_host_grant))
+        .route("/v1/org/bastion/grants/{grant_id}", delete(vault::revoke_host_grant))
+        .route("/v1/org/bastion/probe", post(bastion::bastion_probe))
+        .route("/v1/org/bastion/exec", post(bastion::bastion_exec))
+        .route("/v1/org/bastion/deploy", post(bastion::bastion_deploy))
+        .route("/v1/org/bastion/logs", post(bastion::bastion_logs))
         .route("/v1/org/audit-logs", get(list_org_audit_logs))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -541,15 +608,15 @@ async fn restore_org_backup(
     ok_json(json!({"ok":true, "directory":destination, "switched":false}))
 }
 
-struct AuthedOrgCaller {
-    member: FadeOrgMemberGrant,
-    device_id: Option<String>,
-    token_sha256: String,
-    organization_id: String,
-    license_state: FadeLicenseState,
+pub(crate) struct AuthedOrgCaller {
+    pub(crate) member: FadeOrgMemberGrant,
+    pub(crate) device_id: Option<String>,
+    pub(crate) token_sha256: String,
+    pub(crate) organization_id: String,
+    pub(crate) license_state: FadeLicenseState,
 }
 
-fn authenticate_caller(
+pub(crate) fn authenticate_caller(
     state: &OrgServerState,
     conn: &Connection,
     headers: &HeaderMap,
@@ -684,7 +751,7 @@ fn authenticate_caller(
     })
 }
 
-fn enforce_org_action(
+pub(crate) fn enforce_org_action(
     state: &OrgServerState,
     conn: &Connection,
     caller: &AuthedOrgCaller,
@@ -1297,6 +1364,7 @@ async fn get_current_member(
         FadeAction::RemoteDeployStaging, FadeAction::TemplateUseOrgPrivate,
         FadeAction::TemplateAuthorInternal, FadeAction::TemplateApproveInternal,
         FadeAction::TemplateSubmitPublic, FadeAction::BackupCreate, FadeAction::BackupRestore,
+        FadeAction::BastionUse,
     ].into_iter().filter(|action| caller.member.has_action(*action)).collect();
     let (_, lic_opt) = state.current_license_state(&conn);
     let (org_name, cloud_unreach): (Option<String>, i64) = conn
@@ -2989,6 +3057,9 @@ async fn issue_revocation(
             params![serde_json::to_string(&member).unwrap(), now, req.member_id],
         ), Ok(1)) || conn.execute(
             "UPDATE org_devices SET record_json=json_set(record_json,'$.status','revoked'),updated_at=?1 WHERE member_id=?2",
+            params![now, req.member_id],
+        ).is_err() || conn.execute(
+            "UPDATE org_host_grants SET revoked_at=?1,updated_at=?1 WHERE subject_type='member' AND subject_id=?2 AND revoked_at IS NULL",
             params![now, req.member_id],
         ).is_err() { return failed(); }
     }

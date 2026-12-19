@@ -1452,6 +1452,9 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "fade_template_catalog_query",
   "fade_task_queue_list",
   "ade_task_list",
+  "vault_status",
+  "fade_task_project_kanban_summary",
+  "data_connection_list",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

@@ -1,9 +1,20 @@
 import { useEffect, useRef, useState } from "react";
+import type { DeployContinuationTicket } from "../components/DeployContinuationModal";
 import { useI18n, type MessageKey } from "../i18n";
 import { dispatch, type AgentAdapterDto, type BoardCardDto, type IndexedProjectDto } from "../services/bridge";
-import { Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import { installTaskNote, isInstallTask, visibleBoardNote } from "../utils/installTaskNotes";
 import { normalizeGitHubRepository } from "../utils/githubRepository";
+
+interface TemplateInstallTaskDto {
+  task_id: string;
+  repo_name: string;
+  git_url: string;
+  assigned_agent_id: string;
+  status: string;
+  continuation_ticket?: DeployContinuationTicket | null;
+  updated_at?: string;
+}
 
 const COLUMN_LABELS: Record<BoardCardDto["column"], MessageKey> = {
   todo: "boardColTodo",
@@ -19,6 +30,7 @@ export default function TemplateInstallTasksView({
   failedServiceId,
   missingCompose = false,
   onOpenBoard,
+  onOpenContinuation,
 }: {
   projects: readonly IndexedProjectDto[];
   initialRepository?: string;
@@ -26,6 +38,7 @@ export default function TemplateInstallTasksView({
   failedServiceId?: string;
   missingCompose?: boolean;
   onOpenBoard: (dir: string) => void;
+  onOpenContinuation?: (ticket: DeployContinuationTicket) => void;
 }) {
   const { t } = useI18n();
   const [repository, setRepository] = useState(initialRepository);
@@ -42,6 +55,8 @@ export default function TemplateInstallTasksView({
     dir: string;
     cards: BoardCardDto[] | null;
   } | null>(null);
+  const [continuationTasks, setContinuationTasks] = useState<TemplateInstallTaskDto[]>([]);
+  const [launchFeedback, setLaunchFeedback] = useState<string | null>(null);
   const savingRef = useRef(false);
   const editedRepository = useRef(false);
   const availableProjects = projects.filter((project) => project.exists_on_disk);
@@ -105,6 +120,44 @@ export default function TemplateInstallTasksView({
     });
     return () => { cancelled = true; };
   }, [projectAvailable, projectDir, reload]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void dispatch(null, { command: "template_task_list" })
+      .then((res) => {
+        if (cancelled || !res.ok || !res.data || typeof res.data !== "object") return;
+        const tasks = (res.data as { tasks?: TemplateInstallTaskDto[] }).tasks;
+        setContinuationTasks(Array.isArray(tasks) ? tasks : []);
+      })
+      .catch(() => {
+        if (!cancelled) setContinuationTasks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [reload]);
+
+  const handleLaunchContinuationHeadless = async (task: TemplateInstallTaskDto) => {
+    const chosenAgent = agentId || task.assigned_agent_id || adapters[0]?.id || "claude";
+    setLaunchFeedback(null);
+    const res = await dispatch(null, {
+      command: "task_agent_launch",
+      params: {
+        task_id: task.task_id,
+        assignment_id: task.continuation_ticket?.assignment_id ?? null,
+        agent_id: chosenAgent,
+        worktree_path: task.continuation_ticket?.worktree_path ?? null,
+        prompt: null,
+        bound_skill_ids: [],
+      },
+    });
+    if (!res.ok) {
+      setError(`${res.error?.code ?? "AGENT_LAUNCH_FAILED"}: ${res.error?.message ?? ""}`);
+      return;
+    }
+    setLaunchFeedback(`task.agent.launch -> ${chosenAgent} (${task.task_id})`);
+    setReload((v) => v + 1);
+  };
 
   async function saveTask() {
     if (savingRef.current || !projectAvailable || !requirements.trim()) return;
@@ -211,6 +264,65 @@ export default function TemplateInstallTasksView({
           )}
         </form>
       </Panel>
+      {continuationTasks.length > 0 && (
+        <Panel className="mt-4" data-testid="template-install-continuation-tasks">
+          <PanelHeader
+            title={t("v2InstallTaskListTitle")}
+            desc={t("v2InstallTaskListDesc")}
+            action={
+              <Button size="sm" variant="secondary" onClick={() => setReload((value) => value + 1)}>
+                {t("shellRefreshBtn")}
+              </Button>
+            }
+          />
+          {launchFeedback && (
+            <div className="mx-4 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-mono text-xs text-emerald-900">
+              {launchFeedback}
+            </div>
+          )}
+          <ul className="divide-y">
+            {continuationTasks.map((task) => (
+              <li
+                key={task.task_id}
+                data-testid={`install-continuation-row-${task.task_id}`}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-ink-900">{task.repo_name}</span>
+                    <Badge tone={task.status === "completed" ? "good" : "warn"}>
+                      {task.status}
+                    </Badge>
+                    {task.continuation_ticket && (
+                      <Badge tone="danger">{task.continuation_ticket.stuck_step}</Badge>
+                    )}
+                  </div>
+                  <div className="font-mono text-[11px] text-ink-500">
+                    {`task_id=${task.task_id} · url=${task.git_url} · agent=${task.assigned_agent_id}`}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    onClick={() => void handleLaunchContinuationHeadless(task)}
+                  >
+                    {t("deployContLaunchHeadlessBtn")}
+                  </Button>
+                  {task.continuation_ticket && onOpenContinuation && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => onOpenContinuation(task.continuation_ticket!)}
+                    >
+                      {t("deployContModalTitle")}
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Panel>
+      )}
       {projectAvailable && (
         <Panel className="mt-4">
           <PanelHeader

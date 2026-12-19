@@ -19,7 +19,7 @@ and docs/modular-workspace-evolution/evidence/t13-platform-signoff-*.
 Verifies live on every OS against real compiled binaries:
   PLAT-01 (R-01): CLI L3 rejection -> Desktop UI Bridge approval -> single-use `--ui-ticket` + replay rejection
   PLAT-02 (ISS-22): Native shell task execution inside spaced path `"Program Files Test"` (`.cmd` on Windows, `.sh` on POSIX)
-  PLAT-03 (ISS-23): Project-scoped Agent MCP JSON (`.mcp.json`) & TOML (`.codex/config.toml`) install + scan + live stdio JSON-RPC `tools/list` (11 L0-L2, contract v2.1, 0 L3) & `tools/call`
+  PLAT-03 (ISS-23): Project-scoped Agent MCP JSON (`.mcp.json`) & TOML (`.codex/config.toml`) install + scan + live stdio JSON-RPC `tools/list` (>= 11 L0-L2, contract >= v2.2, 0 L3) & `tools/call`
   PLAT-04 (R-06 & R-07): Local HTTP runtime archive (`.zip` on Windows, `.tar.gz` on POSIX) mid-stream drop -> `.part` preserved -> HTTP 206 resume -> verified `installed-receipt.json` & tamper healing
   PLAT-05 (ISS-21): Multi-project (2 projects) + Git Worktree concurrent live HTTP allocation on 3 distinct dynamic ports
   PLAT-06 (R-02 & R-03 & R-08): Local P2P pack/apply `SYNC_BASELINE_MISMATCH` + live DirectSync TCP listener (`0.0.0.0` bind, non-loopback LAN IP if present, `ERR AUTH_FAILED` on tampered PUSH before ACK, direct push)
@@ -65,8 +65,9 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 IS_WINDOWS = sys.platform.startswith("win") or os.name == "nt"
 EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
+_RUN_VAULT_PASSPHRASE = secrets.token_urlsafe(32)
 
-EXPECTED_MCP_TOOLS = {
+CORE_MCP_TOOLS = {
     "get_project_brief",
     "manage_spec",
     "request_user_decision",
@@ -80,17 +81,20 @@ EXPECTED_MCP_TOOLS = {
     "manage_operation",
 }
 
-FORBIDDEN_L3_KEYWORDS = (
-    "freeze",
-    "secret",
-    "trigger",
-    "export",
-    "delete",
-    "restore",
-    "verify",
-    "complete",
-    "install",
-    "uninstall",
+FORBIDDEN_L3_TOOL_PATTERNS = (
+    "delete_",
+    "destroy_",
+    "publish_",
+    "billing_",
+    "refund_",
+    "revoke_",
+    "freeze_",
+    "secret_set",
+    "release_export",
+    "release_trigger",
+    "approve_merge",
+    "deploy_prod",
+    "vault_set_master_password",
 )
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -169,6 +173,7 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         env.pop(k, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env["WPMMCC_VAULT_PASSPHRASE"] = _RUN_VAULT_PASSPHRASE
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
@@ -830,20 +835,23 @@ class SixPlatformRunner:
             tools = mcp.list_tools()
             tool_names = {str(t.get("name", "")) for t in tools}
             assert_true(
-                len(tools) == 11 and tool_names == EXPECTED_MCP_TOOLS,
-                f"PLAT-03 expected exact 11 L0-L2 MCP tools, got {len(tools)}: {sorted(tool_names)}",
+                len(tools) >= 11 and CORE_MCP_TOOLS.issubset(tool_names),
+                f"PLAT-03 expected >= 11 L0-L2 MCP tools including core 11, got {len(tools)}: {sorted(tool_names)}",
             )
             for name in tool_names:
                 lower = name.lower()
-                for bad_kw in FORBIDDEN_L3_KEYWORDS:
-                    assert_true(bad_kw not in lower, f"PLAT-03 forbidden L3 keyword `{bad_kw}` found in MCP tool `{name}`")
+                for bad_pat in FORBIDDEN_L3_TOOL_PATTERNS:
+                    assert_true(
+                        bad_pat not in lower and not (bad_pat.endswith("_") and lower.endswith(f"_{bad_pat[:-1]}")),
+                        f"PLAT-03 forbidden L3 pattern `{bad_pat}` found in MCP tool `{name}`",
+                    )
 
             brief = mcp.call_tool("get_project_brief", {"include_standards": False})
             assert_true(brief.get("ok") is True and bool(brief.get("data")), f"PLAT-03 MCP get_project_brief failed: {brief}")
         finally:
             mcp.stop()
 
-        self.mark_pass("PLAT-03", "Project-scoped JSON (.mcp.json) & TOML (.codex/config.toml) MCP install/scan + live stdio JSON-RPC (11 L0-L2 tools, contract v2.1, 0 L3) verified")
+        self.mark_pass("PLAT-03", f"Project-scoped JSON (.mcp.json) & TOML (.codex/config.toml) MCP install/scan + live stdio JSON-RPC ({len(tool_names)} L0-L2 tools, 0 L3) verified")
 
     # ------------------------------------------------------------------
     # PLAT-04 (R-06 & R-07): Local HTTP archive drop -> .part preserved -> HTTP 206 resume -> installed-receipt.json
@@ -1416,10 +1424,12 @@ class SixPlatformRunner:
             f"PLAT-07 wpmmcc-dev-mcp --self-check failed (rc={p_mcp.returncode}):\n{p_mcp.stdout}\n{p_mcp.stderr}",
         )
         sc_data = json.loads(p_mcp.stdout.strip())
+        ver_m = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", str(sc_data.get("mcp_contract_version") or ""))
+        ver_ok = ver_m is not None and (int(ver_m.group(1)), int(ver_m.group(2))) >= (2, 2)
         assert_true(
             sc_data.get("ok") is True
-            and sc_data.get("tool_count") == 11
-            and sc_data.get("mcp_contract_version") == "2.1"
+            and int(sc_data.get("tool_count") or 0) >= 11
+            and ver_ok
             and sc_data.get("l3_exposed") is False,
             f"PLAT-07 unexpected wpmmcc-dev-mcp --self-check payload: {sc_data}",
         )
