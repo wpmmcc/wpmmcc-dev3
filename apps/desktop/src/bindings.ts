@@ -34,6 +34,8 @@ export const commands = {
 	unwatchProject: (projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("unwatch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
 	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
+	desktopUpdaterCheck: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("desktop_updater_check", undefined, options),
+	desktopUpdaterInstall: (expectedVersion: string | null, expectedSha256: string | null, expectedBuildNumber: string | null, expectedRevisionSeq: number | null, expectedExpiresAt: string | null, options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("desktop_updater_install", { expectedVersion, expectedSha256, expectedBuildNumber, expectedRevisionSeq, expectedExpiresAt }, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
 	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
 	/**
@@ -3774,6 +3776,26 @@ export type P2pEnvCheckReport_Serialize = {
 	summary: string,
 };
 
+export type PendingUpgradeVerification = PendingUpgradeVerification_Serialize | PendingUpgradeVerification_Deserialize;
+
+export type PendingUpgradeVerification_Deserialize = {
+	target_version: string,
+	target_sha256: string,
+	previous_version: string,
+	target_build_number?: string | null,
+	target_revision_seq?: number,
+	staged_at: string,
+};
+
+export type PendingUpgradeVerification_Serialize = {
+	target_version: string,
+	target_sha256: string,
+	previous_version: string,
+	target_build_number?: string,
+	target_revision_seq: number,
+	staged_at: string,
+};
+
 /**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
 export type PermissionLevel = 
 /**  Read-only query. Safe for UI, CLI, and MCP without interactive confirmation. */
@@ -4674,6 +4696,13 @@ export type UpdateCheckDto_Deserialize = {
 	latest_version?: string | null,
 	endpoint_configured: boolean,
 	detail: string,
+	/**  D03 structured status: `"update_available"` | `"up_to_date"` | `"source_unavailable"` | `"revoked"` */
+	status?: string | null,
+	candidate?: UpdaterCandidateMeta_Deserialize | null,
+	error_code?: string | null,
+	error_message?: string | null,
+	checked_at?: string | null,
+	pending_upgrade?: UpgradeVerificationOutcome_Deserialize | null,
 };
 
 export type UpdateCheckDto_Serialize = {
@@ -4682,6 +4711,13 @@ export type UpdateCheckDto_Serialize = {
 	latest_version: string | null,
 	endpoint_configured: boolean,
 	detail: string,
+	/**  D03 structured status: `"update_available"` | `"up_to_date"` | `"source_unavailable"` | `"revoked"` */
+	status?: string,
+	candidate?: UpdaterCandidateMeta_Serialize,
+	error_code?: string,
+	error_message?: string,
+	checked_at?: string,
+	pending_upgrade?: UpgradeVerificationOutcome_Serialize,
 };
 
 export type UpdateInstallDto = UpdateInstallDto_Serialize | UpdateInstallDto_Deserialize;
@@ -4690,11 +4726,117 @@ export type UpdateInstallDto_Deserialize = {
 	installed: boolean,
 	version?: string | null,
 	detail: string,
+	/**  D03 stage: `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` | `"up_to_date"` */
+	stage?: string | null,
+	error_code?: string | null,
+	expected_version?: string | null,
+	actual_version?: string | null,
+	expected_sha256?: string | null,
+	actual_sha256?: string | null,
+	expected_build_number?: string | null,
+	actual_build_number?: string | null,
+	actual_candidate?: UpdaterCandidateMeta_Deserialize | null,
+	pending_restart?: boolean | null,
+	upgraded_ok?: boolean | null,
+	verification_file?: string | null,
 };
 
 export type UpdateInstallDto_Serialize = {
 	installed: boolean,
 	version: string | null,
+	detail: string,
+	/**  D03 stage: `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` | `"up_to_date"` */
+	stage?: string,
+	error_code?: string,
+	expected_version?: string,
+	actual_version?: string,
+	expected_sha256?: string,
+	actual_sha256?: string,
+	expected_build_number?: string,
+	actual_build_number?: string,
+	actual_candidate?: UpdaterCandidateMeta_Serialize,
+	pending_restart?: boolean,
+	upgraded_ok?: boolean,
+	verification_file?: string,
+};
+
+export type UpdaterCandidateMeta = UpdaterCandidateMeta_Serialize | UpdaterCandidateMeta_Deserialize;
+
+export type UpdaterCandidateMeta_Deserialize = {
+	component: string,
+	channel: string,
+	target: string,
+	version: string,
+	build_number?: string | null,
+	sha256?: string,
+	revision_seq?: number,
+	expires_at?: string | null,
+	revoked?: boolean,
+	notes?: string | null,
+};
+
+export type UpdaterCandidateMeta_Serialize = {
+	component: string,
+	channel: string,
+	target: string,
+	version: string,
+	build_number?: string,
+	sha256: string,
+	revision_seq: number,
+	expires_at?: string,
+	revoked: boolean,
+	notes?: string,
+};
+
+export type UpdaterLockError = UpdaterLockError_Serialize | UpdaterLockError_Deserialize;
+
+export type UpdaterLockError_Deserialize = { code: "UPDATE_REVOKED"; version: string; detail: string } | { code: "UPDATE_MANIFEST_EXPIRED"; expires_at: string; now: string; detail: string } | { code: "UPDATE_REPLAY_REJECTED"; last_seen_revision_seq: number; fetched_revision_seq: number; detail: string } | { code: "UPDATE_CANDIDATE_CHANGED"; expected_version: string; actual_version: string; expected_sha256: string; actual_sha256: string; expected_build_number?: string | null; actual_build_number?: string | null; detail: string };
+
+export type UpdaterLockError_Serialize = { code: "UPDATE_REVOKED"; version: string; detail: string } | { code: "UPDATE_MANIFEST_EXPIRED"; expires_at: string; now: string; detail: string } | { code: "UPDATE_REPLAY_REJECTED"; last_seen_revision_seq: number; fetched_revision_seq: number; detail: string } | { code: "UPDATE_CANDIDATE_CHANGED"; expected_version: string; actual_version: string; expected_sha256: string; actual_sha256: string; expected_build_number?: string; actual_build_number?: string; detail: string };
+
+export type UpdaterProgressEventDto = UpdaterProgressEventDto_Serialize | UpdaterProgressEventDto_Deserialize;
+
+export type UpdaterProgressEventDto_Deserialize = {
+	/**  `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` */
+	stage: string,
+	version?: string | null,
+	downloaded_bytes?: number | null,
+	total_bytes?: number | null,
+	percent?: number | null,
+	detail: string,
+};
+
+export type UpdaterProgressEventDto_Serialize = {
+	/**  `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` */
+	stage: string,
+	version?: string,
+	downloaded_bytes?: number | null,
+	total_bytes?: number | null,
+	percent?: number,
+	detail: string,
+};
+
+export type UpgradeVerificationOutcome = UpgradeVerificationOutcome_Serialize | UpgradeVerificationOutcome_Deserialize;
+
+export type UpgradeVerificationOutcome_Deserialize = {
+	/**  `"none"` | `"upgraded_ok"` | `"pending_restart"` | `"version_mismatch"` */
+	state: string,
+	running_version: string,
+	target_version?: string | null,
+	target_sha256?: string | null,
+	previous_version?: string | null,
+	verified_at: string,
+	detail: string,
+};
+
+export type UpgradeVerificationOutcome_Serialize = {
+	/**  `"none"` | `"upgraded_ok"` | `"pending_restart"` | `"version_mismatch"` */
+	state: string,
+	running_version: string,
+	target_version?: string,
+	target_sha256?: string,
+	previous_version?: string,
+	verified_at: string,
 	detail: string,
 };
 

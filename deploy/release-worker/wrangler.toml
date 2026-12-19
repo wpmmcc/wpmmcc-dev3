@@ -1,0 +1,44 @@
+# Production Cloudflare Worker for Private R2 Release Distribution (D02 / D04)
+#
+# SECURITY INVARIANTS:
+# 1. The production R2 bucket (`wpmmcc-releases-prod`) MUST remain strictly PRIVATE.
+#    NEVER enable public `r2.dev` subdomain access on this bucket — direct `r2.dev`
+#    exposure bypasses revocation checks, authorization enforcement, Range/ETag policy,
+#    and delivery telemetry observation.
+# 2. Candidate/staging builds MUST be uploaded to an isolated bucket or prefix that
+#    this production Worker cannot serve until promoted via the release control plane.
+# 3. NEVER place plaintext secrets in this file. Provision secrets via:
+#      wrangler secret put TELEMETRY_INGEST_TOKEN
+#      wrangler secret put CONTROL_PLANE_INTERNAL_TOKEN   # optional, if control plane requires internal auth
+
+name = "wpmmcc-release-worker"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+workers_dev = false
+
+[vars]
+# Official control-plane origin serving approved channel revisions, artifact metadata,
+# and receiving asynchronous delivery telemetry observations.
+CONTROL_PLANE_ORIGIN = "https://api.wpmmcc.dev"
+RELEASE_CATALOG_PATH_PREFIX = "/v1/releases"
+TELEMETRY_INGEST_PATH = "/v1/releases/telemetry/delivery"
+
+# Exact-origin CORS allowlist (comma-separated).
+# NEVER use wildcard `*` with credentials and NEVER allow `*.r2.dev`.
+ALLOWED_CORS_ORIGINS = "https://wpmmcc.dev,https://www.wpmmcc.dev"
+
+# Short revalidated cache TTL for public manifest & updater metadata (seconds).
+PUBLIC_MANIFEST_MAX_AGE_SECONDS = "60"
+
+# Long immutable cache TTL for verified public artifact bytes keyed by (artifactId, sha256).
+IMMUTABLE_BYTES_MAX_AGE_SECONDS = "31536000"
+
+[[r2_buckets]]
+binding = "RELEASES_BUCKET"
+bucket_name = "wpmmcc-releases-prod"
+preview_bucket_name = "wpmmcc-releases-preview"
+
+# Production custom domain route (attach in Cloudflare dashboard or uncomment with your zone):
+# routes = [
+#   { pattern = "releases.wpmmcc.dev", custom_domain = true }
+# ]

@@ -1,0 +1,15 @@
+{
+  "name": "@wpmmcc/release-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Production Cloudflare Worker for private R2 release distribution and delivery observation (D02/D04)",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

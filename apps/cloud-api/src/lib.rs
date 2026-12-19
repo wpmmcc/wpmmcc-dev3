@@ -12,6 +12,7 @@ pub mod db;
 pub mod payment_providers;
 pub mod pg_store;
 pub mod registry_dist;
+pub mod release_distribution;
 pub mod security;
 pub mod storage;
 pub mod template_scan;
@@ -86,6 +87,20 @@ pub enum CloudError {
     LegacyCloudOrgMigrated(String),
     #[error("{0}")]
     SelfReviewForbidden(String),
+    #[error("{0}")]
+    SelfVerifyForbidden(String),
+    #[error("{0}")]
+    UnknownTarget(String),
+    #[error("{0}")]
+    PrivacyFieldForbidden(String),
+    #[error("{0}")]
+    RevisionConflict(String),
+    #[error("{0}")]
+    ArtifactImmutable(String),
+    #[error("{0}")]
+    VerificationInvalidated(String),
+    #[error("{0}")]
+    ReleaseRevoked(String),
     #[error("请求过于频繁: {0}")]
     TooManyRequests(String),
     #[error("上游网关错误: {0}")]
@@ -115,6 +130,17 @@ impl IntoResponse for CloudError {
             }
             Self::LegacyCloudOrgMigrated(_) => (StatusCode::GONE, "LEGACY_CLOUD_ORG_MIGRATED"),
             Self::SelfReviewForbidden(_) => (StatusCode::FORBIDDEN, "SELF_REVIEW_FORBIDDEN"),
+            Self::SelfVerifyForbidden(_) => (StatusCode::FORBIDDEN, "SELF_VERIFY_FORBIDDEN"),
+            Self::UnknownTarget(_) => (StatusCode::BAD_REQUEST, "UNKNOWN_TARGET"),
+            Self::PrivacyFieldForbidden(_) => {
+                (StatusCode::BAD_REQUEST, "PRIVACY_FIELD_FORBIDDEN")
+            }
+            Self::RevisionConflict(_) => (StatusCode::CONFLICT, "REVISION_CONFLICT"),
+            Self::ArtifactImmutable(_) => (StatusCode::CONFLICT, "ARTIFACT_IMMUTABLE"),
+            Self::VerificationInvalidated(_) => {
+                (StatusCode::CONFLICT, "VERIFICATION_INVALIDATED")
+            }
+            Self::ReleaseRevoked(_) => (StatusCode::GONE, "RELEASE_REVOKED"),
             Self::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BAD_GATEWAY"),
             Self::ServiceUnavailable(_) => {
@@ -1196,14 +1222,66 @@ pub fn build_router(state: CloudState) -> Router {
             "/v1/cdn/templates/{id}/{version}",
             get(templates::cdn_download),
         )
-        // Admin RBAC/TOTP Console, Multi-Admin Auth (T08 3-Role Governance) & Ops Controls
+        // Admin RBAC/TOTP Console, Multi-Admin Auth (T08 + Batch 4 Release 3-Role Governance) & Ops Controls
         .route("/v1/admin/auth/login", post(templates::admin_login_with_governance))
-        .route("/v1/admin/auth/me", get(templates::admin_me_with_governance))
-        .route("/v1/admin/auth/logout", post(admin::admin_logout))
+        .route("/v1/admin/auth/me", get(release_distribution::admin_me_with_release_roles))
+        .route("/v1/admin/auth/logout", post(release_distribution::admin_logout_with_release_roles))
         .route(
             "/v1/admin/admin-users",
             get(templates::admin_list_admin_users_with_governance)
-                .post(templates::admin_create_admin_user_with_governance),
+                .post(release_distribution::admin_create_admin_user_with_release_roles),
+        )
+        // Phase 3 Batch 4 (D01 / D02 / D04 / O05): Single Official Release Catalog, 3-Role Publishing & Telemetry
+        .route(
+            "/v1/releases/manifest.json",
+            get(release_distribution::get_public_manifest),
+        )
+        .route(
+            "/v1/releases/desktop/{target}/{arch}/{current_version}",
+            get(release_distribution::get_desktop_updater_check),
+        )
+        .route(
+            "/v1/releases/download/{artifact_id}",
+            get(release_distribution::download_redirect),
+        )
+        .route(
+            "/v1/releases/files/{artifact_id}/{filename}",
+            get(release_distribution::serve_release_file)
+                .head(release_distribution::serve_release_file),
+        )
+        .route(
+            "/v1/releases/telemetry/delivery-events",
+            post(release_distribution::post_delivery_event),
+        )
+        .route(
+            "/v1/releases/telemetry/personal-event",
+            post(release_distribution::post_personal_telemetry_event),
+        )
+        .route(
+            "/v1/admin/releases",
+            get(release_distribution::admin_list_releases)
+                .post(release_distribution::admin_create_release),
+        )
+        .route(
+            "/v1/admin/releases/{release_id}/artifacts",
+            post(release_distribution::admin_upload_artifact)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/admin/releases/artifacts/{artifact_id}/verify",
+            post(release_distribution::admin_verify_artifact),
+        )
+        .route(
+            "/v1/admin/releases/channels/promote",
+            post(release_distribution::admin_promote_channel),
+        )
+        .route(
+            "/v1/admin/releases/channels/revoke",
+            post(release_distribution::admin_revoke_channel),
+        )
+        .route(
+            "/v1/admin/releases/stats",
+            get(release_distribution::admin_get_release_stats),
         )
         .route(
             "/v1/admin/admin-users/{id}/status",

@@ -44,6 +44,148 @@ export interface IssuedL3TicketView {
   issuedAtMs: number;
 }
 
+export interface UpdaterCandidateMetaDto {
+  component: string;
+  channel: string;
+  target: string;
+  version: string;
+  build_number?: string | null;
+  sha256: string;
+  revision_seq: number;
+  expires_at?: string | null;
+  revoked?: boolean;
+  notes?: string | null;
+}
+
+export interface UpdaterInstallLockPayload {
+  expected_version: string;
+  expected_sha256?: string | null;
+  expected_build_number?: string | null;
+  expected_revision_seq?: number | null;
+  expected_expires_at?: string | null;
+}
+
+export type UpdaterProgressStage =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "verifying_signature"
+  | "installing"
+  | "pending_restart"
+  | "failed";
+
+export interface UpdaterCandidateDiffDto {
+  expected_version: string;
+  actual_version: string;
+  expected_sha256: string;
+  actual_sha256: string;
+  expected_build_number?: string | null;
+  actual_build_number?: string | null;
+  actual_candidate?: UpdaterCandidateMetaDto | null;
+}
+
+export interface PendingUpgradeOutcomeDto {
+  state: string;
+  running_version: string;
+  target_version?: string | null;
+  target_sha256?: string | null;
+  previous_version?: string | null;
+  verified_at?: string;
+  detail?: string;
+}
+
+export type ExtendedUpdateCheckDto = Omit<
+  UpdateCheckDto,
+  "status" | "candidate" | "error_code" | "error_message" | "checked_at" | "pending_upgrade"
+> & {
+  status?: "update_available" | "up_to_date" | "source_unavailable" | "revoked" | string | null;
+  candidate?: UpdaterCandidateMetaDto | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  checked_at?: string | null;
+  pending_upgrade?: PendingUpgradeOutcomeDto | null;
+};
+
+export type ExtendedUpdateInstallDto = Omit<
+  UpdateInstallDto,
+  | "stage"
+  | "error_code"
+  | "expected_version"
+  | "actual_version"
+  | "expected_sha256"
+  | "actual_sha256"
+  | "expected_build_number"
+  | "actual_build_number"
+  | "actual_candidate"
+  | "pending_restart"
+  | "upgraded_ok"
+  | "verification_file"
+> & {
+  stage?: UpdaterProgressStage | "up_to_date" | string | null;
+  error_code?: string | null;
+  expected_version?: string | null;
+  actual_version?: string | null;
+  expected_sha256?: string | null;
+  actual_sha256?: string | null;
+  expected_build_number?: string | null;
+  actual_build_number?: string | null;
+  actual_candidate?: UpdaterCandidateMetaDto | null;
+  pending_restart?: boolean | null;
+  upgraded_ok?: boolean | null;
+  verification_file?: string | null;
+};
+
+export function resolveUpdateCheckStatus(
+  res: ExtendedUpdateCheckDto | null | undefined
+): "update_available" | "up_to_date" | "source_unavailable" | "revoked" {
+  if (!res) return "source_unavailable";
+  if (
+    res.status === "update_available" ||
+    res.status === "up_to_date" ||
+    res.status === "source_unavailable" ||
+    res.status === "revoked"
+  ) {
+    return res.status;
+  }
+  if (res.error_code === "UPDATE_REVOKED" || res.candidate?.revoked) {
+    return "revoked";
+  }
+  if (res.update_available) {
+    return "update_available";
+  }
+  if (res.endpoint_configured === false || Boolean(res.error_code) || Boolean(res.error_message)) {
+    return "source_unavailable";
+  }
+  return "up_to_date";
+}
+
+export function buildUpdaterInstallLock(
+  candidate: UpdaterCandidateMetaDto | null | undefined,
+  fallbackVersion?: string | null
+): UpdaterInstallLockPayload | undefined {
+  if (candidate && candidate.version.trim()) {
+    return {
+      expected_version: candidate.version.trim(),
+      expected_sha256: candidate.sha256 ? candidate.sha256.trim().toLowerCase() : null,
+      expected_build_number: candidate.build_number ?? null,
+      expected_revision_seq:
+        typeof candidate.revision_seq === "number" ? candidate.revision_seq : null,
+      expected_expires_at: candidate.expires_at ?? null,
+    };
+  }
+  const ver = fallbackVersion?.trim();
+  if (ver) {
+    return {
+      expected_version: ver,
+      expected_sha256: null,
+      expected_build_number: null,
+      expected_revision_seq: null,
+      expected_expires_at: null,
+    };
+  }
+  return undefined;
+}
+
 export interface WorkspaceSafetyBridge {
   dispatch(
     projectDir: string | null,
@@ -54,8 +196,8 @@ export interface WorkspaceSafetyBridge {
     requestId: string,
     ttlSecs?: number
   ): Promise<L3ApprovalTicketDto>;
-  checkDesktopUpdate(): Promise<UpdateCheckDto>;
-  installDesktopUpdate(): Promise<UpdateInstallDto>;
+  checkDesktopUpdate(): Promise<ExtendedUpdateCheckDto>;
+  installDesktopUpdate(lock?: UpdaterInstallLockPayload): Promise<ExtendedUpdateInstallDto>;
   pickDirectory(): Promise<string | null>;
   pickFile?(): Promise<string | null>;
   copyToClipboard?(text: string): Promise<void>;
@@ -143,9 +285,15 @@ export interface WorkspaceSafetyState {
   selectedAcceptRenames: string[];
   allowSignerChange: boolean;
   tplFeedback: string | null;
-  updateCheck: UpdateCheckDto | null;
-  updateInstall: UpdateInstallDto | null;
+  updateCheck: ExtendedUpdateCheckDto | null;
+  updateInstall: ExtendedUpdateInstallDto | null;
+  checkingUpdate: boolean;
   installingUpdate: boolean;
+  confirmedUpdateCandidate: UpdaterCandidateMetaDto | null;
+  updaterStage: UpdaterProgressStage;
+  updaterProgressPercent: number | null;
+  updaterCandidateDiff: UpdaterCandidateDiffDto | null;
+  updaterReconfirmRequired: boolean;
   pendingL3: PendingL3Action | null;
   l3Busy: boolean;
   pendingCliL3Reqs: L3PendingRequestDto[];
@@ -297,7 +445,13 @@ export function createWorkspaceSafetyController(
     tplFeedback: null,
     updateCheck: null,
     updateInstall: null,
+    checkingUpdate: false,
     installingUpdate: false,
+    confirmedUpdateCandidate: null,
+    updaterStage: "idle",
+    updaterProgressPercent: null,
+    updaterCandidateDiff: null,
+    updaterReconfirmRequired: false,
     pendingL3: null,
     l3Busy: false,
     pendingCliL3Reqs: [],
@@ -1765,47 +1919,201 @@ export function createWorkspaceSafetyController(
 
   const handleCheckUpdate = async () => {
     const seq = ++updateCheckSeq;
-    updateState({ updateInstall: null });
+    updateState({
+      checkingUpdate: true,
+      updateInstall: null,
+      updaterCandidateDiff: null,
+      updaterReconfirmRequired: false,
+      updaterStage: "checking",
+      updaterProgressPercent: null,
+    });
     try {
       const res = await bridge.checkDesktopUpdate();
       if (!mounted || seq !== updateCheckSeq) return;
-      updateState({ updateCheck: res });
+      const status = resolveUpdateCheckStatus(res);
+      const candidate: UpdaterCandidateMetaDto | null =
+        res.candidate ??
+        (status === "update_available" && res.latest_version
+          ? {
+              component: "desktop_client",
+              channel: "stable",
+              target: "current",
+              version: res.latest_version,
+              build_number: null,
+              sha256: "",
+              revision_seq: 0,
+              expires_at: null,
+              revoked: false,
+              notes: null,
+            }
+          : null);
+      updateState({
+        updateCheck: {
+          ...res,
+          status,
+          candidate,
+          update_available: status === "update_available",
+        },
+        confirmedUpdateCandidate: status === "update_available" ? candidate : null,
+        updaterCandidateDiff: null,
+        updaterReconfirmRequired: false,
+        updaterStage:
+          status === "source_unavailable" || status === "revoked" ? "failed" : "idle",
+      });
     } catch (err) {
       if (!mounted || seq !== updateCheckSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
       updateState({
         updateCheck: {
           current_version: state.updateCheck?.current_version ?? "unknown",
           update_available: false,
           latest_version: null,
           endpoint_configured: state.updateCheck?.endpoint_configured ?? false,
-          detail: err instanceof Error ? err.message : String(err),
+          detail: msg,
+          status: "source_unavailable",
+          candidate: null,
+          error_code: "UPDATE_SOURCE_UNAVAILABLE",
+          error_message: msg,
+          checked_at: new Date(nowFn()).toISOString(),
         },
+        confirmedUpdateCandidate: null,
+        updaterCandidateDiff: null,
+        updaterReconfirmRequired: false,
+        updaterStage: "failed",
       });
+    } finally {
+      if (mounted && seq === updateCheckSeq) {
+        updateState({ checkingUpdate: false });
+      }
     }
   };
 
   const handleInstallUpdate = async () => {
+    if (state.updaterReconfirmRequired) {
+      return;
+    }
     const seq = ++updateInstallSeq;
-    const latestVersion = state.updateCheck?.latest_version ?? null;
-    updateState({ installingUpdate: true, updateInstall: null });
+    const lockedCandidate = state.confirmedUpdateCandidate ?? state.updateCheck?.candidate ?? null;
+    const latestVersion = lockedCandidate?.version ?? state.updateCheck?.latest_version ?? null;
+    const lockPayload = buildUpdaterInstallLock(lockedCandidate, latestVersion);
+    updateState({
+      installingUpdate: true,
+      updateInstall: null,
+      updaterCandidateDiff: null,
+      updaterReconfirmRequired: false,
+      updaterStage: "checking",
+      updaterProgressPercent: null,
+    });
     try {
-      const res = await bridge.installDesktopUpdate();
+      const res = await bridge.installDesktopUpdate(lockPayload);
       if (!mounted || seq !== updateInstallSeq) return;
-      updateState({ updateInstall: res });
+      if (res.error_code === "UPDATE_CANDIDATE_CHANGED") {
+        const diff: UpdaterCandidateDiffDto = {
+          expected_version: res.expected_version ?? lockPayload?.expected_version ?? "",
+          actual_version:
+            res.actual_version ?? res.actual_candidate?.version ?? res.version ?? "",
+          expected_sha256: res.expected_sha256 ?? lockPayload?.expected_sha256 ?? "",
+          actual_sha256: res.actual_sha256 ?? res.actual_candidate?.sha256 ?? "",
+          expected_build_number:
+            res.expected_build_number ?? lockPayload?.expected_build_number ?? null,
+          actual_build_number:
+            res.actual_build_number ?? res.actual_candidate?.build_number ?? null,
+          actual_candidate: res.actual_candidate ?? null,
+        };
+        updateState({
+          updateInstall: res,
+          updaterCandidateDiff: diff,
+          updaterReconfirmRequired: true,
+          updaterStage: "failed",
+          updaterProgressPercent: null,
+        });
+      } else if (res.installed) {
+        updateState({
+          updateInstall: {
+            ...res,
+            stage: res.stage ?? "pending_restart",
+            pending_restart: res.pending_restart ?? true,
+            upgraded_ok: res.upgraded_ok ?? false,
+          },
+          updaterCandidateDiff: null,
+          updaterReconfirmRequired: false,
+          updaterStage: "pending_restart",
+          updaterProgressPercent: 100,
+        });
+      } else {
+        updateState({
+          updateInstall: res,
+          updaterCandidateDiff: null,
+          updaterReconfirmRequired: false,
+          updaterStage: "failed",
+        });
+      }
     } catch (err) {
       if (!mounted || seq !== updateInstallSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
       updateState({
         updateInstall: {
           installed: false,
           version: latestVersion,
-          detail: err instanceof Error ? err.message : String(err),
+          detail: msg,
+          stage: "failed",
+          error_code: "UPDATE_INSTALL_FAILED",
+          pending_restart: false,
+          upgraded_ok: false,
         },
+        updaterStage: "failed",
       });
     } finally {
       if (mounted && seq === updateInstallSeq) {
         updateState({ installingUpdate: false });
       }
     }
+  };
+
+  const handleReconfirmChangedCandidate = () => {
+    const diff = state.updaterCandidateDiff;
+    if (!diff || !mounted) return;
+    const prev = state.confirmedUpdateCandidate ?? state.updateCheck?.candidate ?? null;
+    const nextCandidate: UpdaterCandidateMetaDto = diff.actual_candidate
+      ? { ...diff.actual_candidate }
+      : {
+          component: prev?.component ?? "desktop_client",
+          channel: prev?.channel ?? "stable",
+          target: prev?.target ?? "current",
+          version: diff.actual_version,
+          build_number: diff.actual_build_number ?? null,
+          sha256: diff.actual_sha256,
+          revision_seq: prev?.revision_seq ?? 0,
+          expires_at: prev?.expires_at ?? null,
+          revoked: false,
+          notes: prev?.notes ?? null,
+        };
+    updateState((s) => ({
+      ...s,
+      confirmedUpdateCandidate: nextCandidate,
+      updateCheck: s.updateCheck
+        ? {
+            ...s.updateCheck,
+            status: "update_available",
+            update_available: true,
+            latest_version: nextCandidate.version,
+            candidate: nextCandidate,
+          }
+        : s.updateCheck,
+      updaterCandidateDiff: null,
+      updaterReconfirmRequired: false,
+      updateInstall: null,
+      updaterStage: "idle",
+      updaterProgressPercent: null,
+    }));
+  };
+
+  const setUpdaterProgress = (stage: UpdaterProgressStage, percent?: number | null) => {
+    if (!mounted) return;
+    updateState({
+      updaterStage: stage,
+      updaterProgressPercent: typeof percent === "number" ? percent : null,
+    });
   };
 
   const handlePickOfficialDestDir = async () => {
@@ -1865,7 +2173,9 @@ export function createWorkspaceSafetyController(
       state = {
         ...state,
         cloudLoading: false,
+        checkingUpdate: false,
         installingUpdate: false,
+        updaterStage: "idle",
         l3Busy: false,
         pendingCliL3Loading: false,
       };
@@ -2074,6 +2384,8 @@ export function createWorkspaceSafetyController(
     handleResetTemplateTrust,
     handleCheckUpdate,
     handleInstallUpdate,
+    handleReconfirmChangedCandidate,
+    setUpdaterProgress,
     handlePickOfficialDestDir,
     handlePickCloudDestBase,
   };

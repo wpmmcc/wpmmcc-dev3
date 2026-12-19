@@ -22,6 +22,11 @@ import type { ProfileRuntimeInfo, ProjectProfile } from "../bindings";
 import {
   createWorkspaceSafetyController,
   formatCountdownMs,
+  resolveUpdateCheckStatus,
+  type ExtendedUpdateCheckDto,
+  type ExtendedUpdateInstallDto,
+  type UpdaterInstallLockPayload,
+  type UpdaterProgressStage,
   type WorkspaceSafetyBridge,
   type WorkspaceSafetyController,
 } from "../controllers/workspaceSafetyController";
@@ -67,12 +72,39 @@ interface Props {
   sections?: readonly SafetySection[];
 }
 
+function isTauriWebviewRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 const defaultWorkspaceSafetyBridge: WorkspaceSafetyBridge = {
   dispatch,
   listPendingL3CliRequests,
   approvePendingL3CliRequest,
-  checkDesktopUpdate,
-  installDesktopUpdate,
+  checkDesktopUpdate: async (): Promise<ExtendedUpdateCheckDto> => {
+    if (isTauriWebviewRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<ExtendedUpdateCheckDto>("desktop_updater_check");
+    }
+    return checkDesktopUpdate();
+  },
+  installDesktopUpdate: async (
+    lock?: UpdaterInstallLockPayload
+  ): Promise<ExtendedUpdateInstallDto> => {
+    if (isTauriWebviewRuntime()) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return invoke<ExtendedUpdateInstallDto>("desktop_updater_install", {
+        expectedVersion: lock?.expected_version ?? null,
+        expectedSha256: lock?.expected_sha256 ?? null,
+        expectedBuildNumber: lock?.expected_build_number ?? null,
+        expectedRevisionSeq:
+          typeof lock?.expected_revision_seq === "number"
+            ? lock.expected_revision_seq
+            : null,
+        expectedExpiresAt: lock?.expected_expires_at ?? null,
+      });
+    }
+    return installDesktopUpdate();
+  },
   pickDirectory,
   pickFile,
 };
@@ -290,6 +322,49 @@ export default function WorkspaceSafetyTab({
       setSmartBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!showUpdater || !isTauriWebviewRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ stage?: string; percent?: number | null }>(
+          "wpmmcc://updater-progress",
+          (ev) => {
+            if (!active) return;
+            const rawStage = ev.payload?.stage;
+            const validStages: readonly UpdaterProgressStage[] = [
+              "idle",
+              "checking",
+              "downloading",
+              "verifying_signature",
+              "installing",
+              "pending_restart",
+              "failed",
+            ];
+            if (rawStage && validStages.includes(rawStage as UpdaterProgressStage)) {
+              controller.setUpdaterProgress(
+                rawStage as UpdaterProgressStage,
+                typeof ev.payload?.percent === "number" ? ev.payload.percent : null
+              );
+            }
+          }
+        )
+      )
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [showUpdater, controller]);
 
   useEffect(() => {
     controller.mount();
@@ -2090,71 +2165,270 @@ export default function WorkspaceSafetyTab({
       </section>
       )}
 
-      {/* Track-A Desktop Auto-Updater */}
-      {showUpdater && (
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">{t("safetyUpdaterTitle")}</h2>
-            <p className="text-xs text-slate-500">{t("safetyUpdaterDesc")}</p>
-          </div>
-          <button
-            type="button"
-            disabled={state.installingUpdate}
-            onClick={() => void controller.handleCheckUpdate()}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
+      {/* Track-A Desktop Auto-Updater (D03 candidate lock + staged progress + offline clarity) */}
+      {showUpdater && (() => {
+        const checkStatus = state.updateCheck
+          ? resolveUpdateCheckStatus(state.updateCheck)
+          : null;
+        const lockedCandidate =
+          state.confirmedUpdateCandidate ?? state.updateCheck?.candidate ?? null;
+        const stageText = (() => {
+          switch (state.updaterStage) {
+            case "checking":
+              return t("safetyUpdaterStageChecking");
+            case "downloading":
+              return typeof state.updaterProgressPercent === "number"
+                ? t("safetyUpdaterStageDownloadingPct", {
+                    percent: state.updaterProgressPercent,
+                  })
+                : t("safetyUpdaterStageDownloading");
+            case "verifying_signature":
+              return t("safetyUpdaterStageVerifying");
+            case "installing":
+              return t("safetyUpdaterStageInstalling");
+            case "pending_restart":
+              return t("safetyUpdaterStagePendingRestart");
+            case "failed":
+              return t("safetyUpdaterStageFailed");
+            default:
+              return null;
+          }
+        })();
+        const missingVal = t("safetyUpdaterMissingValue");
+        return (
+          <section
+            data-testid="desktop-updater-section"
+            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
           >
-            <RefreshCw className="h-3.5 w-3.5" /> {t("safetyUpdaterCheckBtn")}
-          </button>
-        </div>
-        {state.updateCheck && (
-          <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-xs text-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                {t("safetyUpdaterCurrentVer")} <code>v{state.updateCheck.current_version}</code> ·{" "}
-                {state.updateCheck.update_available
-                  ? t("safetyUpdaterNewVer", { ver: state.updateCheck.latest_version ?? "" })
-                  : t("safetyUpdaterNoUpdate")}{" "}
-                · {state.updateCheck.detail}
+                <h2 className="text-base font-semibold">{t("safetyUpdaterTitle")}</h2>
+                <p className="text-xs text-slate-500">{t("safetyUpdaterDesc")}</p>
               </div>
-              {state.updateCheck.update_available && (
-                <button
-                  type="button"
-                  data-testid="install-desktop-update-btn"
-                  disabled={state.installingUpdate}
-                  onClick={() => void controller.handleInstallUpdate()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  {state.installingUpdate
-                    ? t("safetyUpdaterInstalling")
-                    : t("safetyUpdaterInstallBtn")}
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={state.installingUpdate || state.checkingUpdate}
+                onClick={() => void controller.handleCheckUpdate()}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${state.checkingUpdate ? "animate-spin" : ""}`}
+                />{" "}
+                {t("safetyUpdaterCheckBtn")}
+              </button>
             </div>
-            {state.updateInstall && (
+
+            {stageText && (
               <div
-                data-testid="install-desktop-update-result"
-                className={`rounded-lg border px-3 py-2 text-xs ${
-                  state.updateInstall.installed
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                    : "border-rose-200 bg-rose-50 text-rose-900"
+                data-testid="updater-progress-stage"
+                data-stage={state.updaterStage}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                  state.updaterStage === "failed"
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : state.updaterStage === "pending_restart"
+                      ? "border-amber-200 bg-amber-50 text-amber-900"
+                      : "border-sky-200 bg-sky-50 text-sky-900"
                 }`}
               >
-                {state.updateInstall.installed
-                  ? t("safetyUpdaterInstalled", {
-                      verPart: state.updateInstall.version
-                        ? ` (v${state.updateInstall.version})`
-                        : "",
-                    })
-                  : t("safetyUpdaterInstallFailed")}
-                {state.updateInstall.detail}
+                <span>
+                  {t("safetyUpdaterStageLabel")} {stageText}
+                </span>
+                {typeof state.updaterProgressPercent === "number" && (
+                  <span className="font-mono">{state.updaterProgressPercent}%</span>
+                )}
               </div>
             )}
-          </div>
-        )}
-      </section>
-      )}
+
+            {state.updateCheck && (
+              <div className="space-y-2.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div>
+                      {t("safetyUpdaterCurrentVer")}{" "}
+                      <code>v{state.updateCheck.current_version}</code> ·{" "}
+                      {checkStatus === "update_available" ? (
+                        <span
+                          data-testid="updater-status-available"
+                          className="font-semibold text-emerald-800"
+                        >
+                          {t("safetyUpdaterNewVer", {
+                            ver:
+                              lockedCandidate?.version ??
+                              state.updateCheck.latest_version ??
+                              "",
+                          })}
+                        </span>
+                      ) : checkStatus === "up_to_date" ? (
+                        <span
+                          data-testid="updater-status-up-to-date"
+                          className="font-semibold text-emerald-700"
+                        >
+                          {t("safetyUpdaterUpToDate")}
+                        </span>
+                      ) : checkStatus === "revoked" ? (
+                        <span
+                          data-testid="updater-status-revoked"
+                          className="font-semibold text-rose-700"
+                        >
+                          {t("safetyUpdaterStatusRevoked")}
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="updater-status-source-unavailable"
+                          className="font-semibold text-amber-800"
+                        >
+                          {t("safetyUpdaterSourceUnavailable")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-600">
+                      {state.updateCheck.error_message || state.updateCheck.detail}
+                      {state.updateCheck.checked_at && (
+                        <span className="ml-2 font-mono text-[10px] text-slate-400">
+                          {t("safetyUpdaterCheckedAt", {
+                            time: state.updateCheck.checked_at,
+                          })}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {checkStatus === "update_available" && (
+                    <button
+                      type="button"
+                      data-testid="install-desktop-update-btn"
+                      disabled={state.installingUpdate || state.updaterReconfirmRequired}
+                      onClick={() => void controller.handleInstallUpdate()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {state.installingUpdate
+                        ? t("safetyUpdaterInstalling")
+                        : t("safetyUpdaterInstallBtn")}
+                    </button>
+                  )}
+                </div>
+
+                {checkStatus === "update_available" && lockedCandidate && (
+                  <div
+                    data-testid="updater-candidate-lock-summary"
+                    className="space-y-1 rounded-lg border border-slate-200 bg-white p-2.5 text-[11px] text-slate-700"
+                  >
+                    <div className="font-semibold text-slate-900">
+                      {t("safetyUpdaterLockHeading")}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-700">
+                      {t("safetyUpdaterLockMeta", {
+                        version: lockedCandidate.version,
+                        channel: lockedCandidate.channel,
+                        target: lockedCandidate.target,
+                        seq: lockedCandidate.revision_seq,
+                      })}
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[10px] text-slate-600">
+                      <span>
+                        {t("safetyUpdaterLockBuild", {
+                          build: lockedCandidate.build_number || missingVal,
+                        })}
+                      </span>
+                      <span>
+                        {t("safetyUpdaterLockExpires", {
+                          expires: lockedCandidate.expires_at || missingVal,
+                        })}
+                      </span>
+                    </div>
+                    <div className="break-all font-mono text-[10px] text-slate-500">
+                      {t("safetyUpdaterLockSha", {
+                        sha: lockedCandidate.sha256 || missingVal,
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {state.updateCheck.pending_upgrade?.state === "upgraded_ok" && (
+                  <div
+                    data-testid="updater-verified-upgrade-banner"
+                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900"
+                  >
+                    {t("safetyUpdaterVerifiedUpgradeNotice", {
+                      detail: state.updateCheck.pending_upgrade.detail ?? "",
+                    })}
+                  </div>
+                )}
+
+                {state.updaterCandidateDiff && state.updaterReconfirmRequired && (
+                  <div
+                    data-testid="updater-candidate-changed-diff"
+                    className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                      <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+                      <span>{t("safetyUpdaterCandidateChangedTitle")}</span>
+                    </div>
+                    <p className="text-[11px] text-amber-900">
+                      {t("safetyUpdaterCandidateChangedDesc")}
+                    </p>
+                    <div className="space-y-1 rounded border border-amber-200 bg-white p-2 font-mono text-[10px] text-slate-800">
+                      <div className="break-all">
+                        {t("safetyUpdaterDiffExpected", {
+                          version: state.updaterCandidateDiff.expected_version || missingVal,
+                          sha: state.updaterCandidateDiff.expected_sha256 || missingVal,
+                        })}
+                      </div>
+                      <div className="break-all font-semibold text-amber-900">
+                        {t("safetyUpdaterDiffActual", {
+                          version: state.updaterCandidateDiff.actual_version || missingVal,
+                          sha: state.updaterCandidateDiff.actual_sha256 || missingVal,
+                        })}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="updater-reconfirm-candidate-btn"
+                      onClick={() => controller.handleReconfirmChangedCandidate()}
+                      className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+                    >
+                      {t("safetyUpdaterReconfirmBtn", {
+                        version: state.updaterCandidateDiff.actual_version || missingVal,
+                      })}
+                    </button>
+                  </div>
+                )}
+
+                {state.updateInstall && (
+                  <div
+                    data-testid="install-desktop-update-result"
+                    className={`space-y-1 rounded-lg border px-3 py-2 text-xs ${
+                      state.updateInstall.installed
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                        : "border-rose-200 bg-rose-50 text-rose-900"
+                    }`}
+                  >
+                    <div>
+                      {state.updateInstall.installed
+                        ? t("safetyUpdaterInstalled", {
+                            verPart: state.updateInstall.version
+                              ? ` (v${state.updateInstall.version})`
+                              : "",
+                          })
+                        : t("safetyUpdaterInstallFailed")}
+                      {state.updateInstall.detail}
+                    </div>
+                    {state.updateInstall.installed &&
+                      state.updateInstall.pending_restart !== false && (
+                        <div
+                          data-testid="updater-pending-restart-notice"
+                          className="text-[11px] font-medium text-amber-800"
+                        >
+                          {t("safetyUpdaterPendingRestartNotice")}
+                        </div>
+                      )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       <ConfirmL3Modal
         open={state.pendingL3 !== null}

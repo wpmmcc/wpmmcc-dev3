@@ -129,6 +129,55 @@ interface RemoteHostBriefDto {
   host?: string;
 }
 
+export const OPTIN_INSTALL_TELEMETRY_KEY = "wpmmcc.optin_install_telemetry";
+export const OPTIN_TELEMETRY_QUEUE_KEY = "wpmmcc.optin_telemetry_queue";
+
+export interface TelemetryStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/** D04: Strictly default OFF; permanently false in Organization workspaces. */
+export function readOptInInstallTelemetryPreference(
+  storage?: TelemetryStorageLike | null,
+  isOrgWorkspace = false
+): boolean {
+  if (isOrgWorkspace) return false;
+  const store =
+    storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+  if (!store) return false;
+  try {
+    return store.getItem(OPTIN_INSTALL_TELEMETRY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** D04: Persist `"0" | "1"` in Personal workspace; disabling or org workspace immediately clears pending queue. */
+export function writeOptInInstallTelemetryPreference(
+  enabled: boolean,
+  storage?: TelemetryStorageLike | null,
+  isOrgWorkspace = false
+): boolean {
+  const store =
+    storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+  const effective = isOrgWorkspace ? false : Boolean(enabled);
+  if (store) {
+    try {
+      if (!isOrgWorkspace) {
+        store.setItem(OPTIN_INSTALL_TELEMETRY_KEY, effective ? "1" : "0");
+      }
+      if (!effective) {
+        store.removeItem(OPTIN_TELEMETRY_QUEUE_KEY);
+      }
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }
+  return effective;
+}
+
 const RFC1123_DOMAIN_RE =
   /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
@@ -340,6 +389,33 @@ export default function SettingsView({
   const effectiveWorkspace = externalWorkspace ?? detectedWorkspace;
   const activeWorkspaceId = effectiveWorkspace?.workspace_id ?? PERSONAL_WORKSPACE_ID;
   const isOrgWorkspace = effectiveWorkspace?.workspace_type === "organization";
+
+  // D04: Personal opt-in install/first-launch telemetry (strictly default OFF; permanently disabled in Org workspaces)
+  const [optInInstallTelemetry, setOptInInstallTelemetry] = useState<boolean>(() =>
+    readOptInInstallTelemetryPreference(undefined, isOrgWorkspace)
+  );
+
+  useEffect(() => {
+    if (isOrgWorkspace) {
+      setOptInInstallTelemetry(false);
+    } else {
+      setOptInInstallTelemetry(readOptInInstallTelemetryPreference(undefined, false));
+    }
+  }, [isOrgWorkspace]);
+
+  const handleToggleOptInTelemetry = (nextEnabled: boolean) => {
+    const effective = writeOptInInstallTelemetryPreference(
+      nextEnabled,
+      undefined,
+      isOrgWorkspace
+    );
+    setOptInInstallTelemetry(effective);
+    setNotice(
+      effective
+        ? t("settingsOptInTelemetryEnabledNotice")
+        : t("settingsOptInTelemetryDisabledNotice")
+    );
+  };
 
   // Phase 2D: Tunnel & Loopback Caddy state
   const [tunnelMode2d, setTunnelMode2d] = useState<"cf_tunnel" | "ssh_reverse_caddy">("cf_tunnel");
@@ -1385,6 +1461,62 @@ export default function SettingsView({
     </Panel>
   );
 
+  const renderOptInTelemetryPanel = () => (
+    <Panel data-testid="settings-optin-telemetry-panel">
+      <PanelHeader
+        title={t("settingsOptInTelemetryTitle")}
+        desc={t("settingsOptInTelemetryDesc")}
+        action={
+          <Badge tone={isOrgWorkspace ? "warn" : optInInstallTelemetry ? "accent" : "neutral"}>
+            {isOrgWorkspace
+              ? t("settingsOptInTelemetryOrgLocked")
+              : optInInstallTelemetry
+                ? t("settingsOptInTelemetryBadgeOn")
+                : t("settingsOptInTelemetryBadgeOff")}
+          </Badge>
+        }
+      />
+      <div className="space-y-3 px-4 py-4 text-xs">
+        {isOrgWorkspace ? (
+          <div
+            data-testid="settings-optin-telemetry-org-locked"
+            className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-3 text-amber-950"
+          >
+            <label className="flex cursor-not-allowed items-center gap-2.5 font-semibold text-amber-900">
+              <input
+                type="checkbox"
+                data-testid="settings-optin-telemetry-toggle"
+                checked={false}
+                disabled
+                readOnly
+              />
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+              <span>{t("settingsOptInTelemetryOrgLocked")}</span>
+            </label>
+            <p className="text-[11px] leading-relaxed text-amber-900">
+              {t("settingsOptInTelemetryOrgLockedDesc")}
+            </p>
+          </div>
+        ) : (
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-ink-200 bg-ink-50/60 px-3.5 py-2.5">
+            <input
+              type="checkbox"
+              data-testid="settings-optin-telemetry-toggle"
+              checked={optInInstallTelemetry}
+              onChange={(e) => handleToggleOptInTelemetry(e.target.checked)}
+            />
+            <span className="font-medium text-ink-900">
+              {t("settingsOptInTelemetryToggleLabel")}
+            </span>
+          </label>
+        )}
+        <p className="text-[11px] leading-relaxed text-ink-600">
+          {t("settingsOptInTelemetryScopeNote")}
+        </p>
+      </div>
+    </Panel>
+  );
+
   const renderDiagnosticsAndOwnerPanels = () => (
     <>
       <Panel data-testid="settings-diagnostics-panel">
@@ -1620,11 +1752,12 @@ export default function SettingsView({
         </div>
       )}
 
-      {/* Tier 1: Preferences (Language, Tips, Auto-Handoff; ZERO Simulation Mode) */}
+      {/* Tier 1: Preferences (Language, Tips, Auto-Handoff, Privacy-First Opt-In Telemetry; ZERO Simulation Mode) */}
       {tab === "preferences" && (
         <>
           {renderLanguagePanel()}
           {renderAutoHandoffPanel()}
+          {renderOptInTelemetryPanel()}
         </>
       )}
 

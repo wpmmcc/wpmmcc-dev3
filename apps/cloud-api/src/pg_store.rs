@@ -91,6 +91,8 @@ pub const PG_MIGRATION_0025: &str =
     include_str!("../migrations/0025_org_instance_seats_commercial.sql");
 pub const PG_MIGRATION_0026: &str =
     include_str!("../migrations/0026_phase3_search_pg_trgm.sql");
+pub const PG_MIGRATION_0027: &str =
+    include_str!("../migrations/0027_phase3_release_distribution_and_telemetry.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -119,6 +121,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0024", PG_MIGRATION_0024),
     ("0025", PG_MIGRATION_0025),
     ("0026", PG_MIGRATION_0026),
+    ("0027", PG_MIGRATION_0027),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -177,6 +180,13 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "fade_catalog_review_v1",
     "official_industry_solutions",
     "official_mcp_connectors",
+    "software_releases",
+    "software_artifacts",
+    "software_channel_revisions",
+    "download_delivery_events",
+    "download_delivery_sessions",
+    "optin_install_events",
+    "daily_distribution_stats",
 ];
 
 #[derive(Clone)]
@@ -10397,6 +10407,27 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
             return Err(format!("0026 PostgreSQL 迁移缺少增量定义 `{item}`"));
         }
     }
+    for item in [
+        "release_builder",
+        "release_verifier",
+        "release_publisher",
+        "software_releases",
+        "software_artifacts",
+        "software_channel_revisions",
+        "download_delivery_events",
+        "download_delivery_sessions",
+        "optin_install_events",
+        "daily_distribution_stats",
+        "delivery_completed_estimated",
+        "telemetry_schema_version",
+        "UNIQUE (component, version)",
+        "UNIQUE (release_id, purpose, os, arch, package_kind)",
+        "UNIQUE (component, channel, target_key, revision_seq)",
+    ] {
+        if !PG_MIGRATION_0027.contains(item) {
+            return Err(format!("0027 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
     Ok(found)
 }
 
@@ -10425,7 +10456,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 26);
+        assert_eq!(MIGRATIONS.len(), 27);
         for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
             assert_eq!(*id, format!("{:04}", index + 1));
         }
@@ -10439,6 +10470,13 @@ mod tests {
         assert!(PG_MIGRATION_0026.contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
         assert!(PG_MIGRATION_0026.contains("gin_trgm_ops"));
         assert!(PG_MIGRATION_0026.contains("idx_templates_status_vis_updated_id"));
+        assert!(PG_MIGRATION_0027.contains("software_releases"));
+        assert!(PG_MIGRATION_0027.contains("software_artifacts"));
+        assert!(PG_MIGRATION_0027.contains("software_channel_revisions"));
+        assert!(PG_MIGRATION_0027.contains("download_delivery_events"));
+        assert!(PG_MIGRATION_0027.contains("download_delivery_sessions"));
+        assert!(PG_MIGRATION_0027.contains("optin_install_events"));
+        assert!(PG_MIGRATION_0027.contains("daily_distribution_stats"));
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

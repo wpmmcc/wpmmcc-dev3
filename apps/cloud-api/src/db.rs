@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0026_phase3_search_pg_trgm.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0027_phase3_release_distribution_and_telemetry.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -160,6 +160,58 @@ fn ensure_sqlite_invitations_allow_declined(conn: &mut Connection) -> Result<(),
                 ON shared_project_invitations (shared_project_id, status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_shr_inv_invitee_status
                 ON shared_project_invitations (invitee_user_id, status, expires_at);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    rebuild_res
+}
+
+fn ensure_sqlite_admin_users_allow_release_roles(conn: &mut Connection) -> Result<(), CloudError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'admin_users'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+    if sql.contains("'release_builder'")
+        && sql.contains("'release_verifier'")
+        && sql.contains("'release_publisher'")
+    {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let rebuild_res: Result<(), CloudError> = (|| {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE admin_users_new (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN (
+                    'super_admin',
+                    'billing_admin',
+                    'template_reviewer',
+                    'release_builder',
+                    'release_verifier',
+                    'release_publisher'
+                )),
+                totp_secret TEXT,
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO admin_users_new
+                (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+            SELECT id, email, password_hash, role, totp_secret, status, created_at, updated_at
+            FROM admin_users;
+            DROP TABLE admin_users;
+            ALTER TABLE admin_users_new RENAME TO admin_users;",
         )?;
         tx.commit()?;
         Ok(())
@@ -631,7 +683,14 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             id TEXT PRIMARY KEY,
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK (role IN ('super_admin', 'billing_admin', 'template_reviewer')),
+            role TEXT NOT NULL CHECK (role IN (
+                'super_admin',
+                'billing_admin',
+                'template_reviewer',
+                'release_builder',
+                'release_verifier',
+                'release_publisher'
+            )),
             totp_secret TEXT,
             status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'disabled')),
             created_at TEXT NOT NULL,
@@ -678,6 +737,138 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
         );
         CREATE INDEX IF NOT EXISTS idx_email_outbox_due
             ON email_outbox (status, next_attempt_at, created_at);
+
+        -- 0027 parity: Official software release catalog, 3-role publishing, delivery & opt-in telemetry.
+        CREATE TABLE IF NOT EXISTS software_releases (
+            release_id TEXT PRIMARY KEY,
+            component TEXT NOT NULL CHECK (component IN ('desktop_client', 'org_server')),
+            version TEXT NOT NULL,
+            build_number TEXT NOT NULL,
+            git_commit TEXT NOT NULL,
+            release_notes TEXT NOT NULL DEFAULT '',
+            support_until TEXT,
+            compatibility_json TEXT NOT NULL DEFAULT '{}',
+            approval_ref TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL,
+            created_by_admin_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (component, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_software_releases_component_created
+            ON software_releases (component, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS software_artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            release_id TEXT NOT NULL REFERENCES software_releases(release_id) ON DELETE CASCADE,
+            purpose TEXT NOT NULL CHECK (purpose IN ('installer', 'updater', 'offline_bundle')),
+            os TEXT NOT NULL CHECK (os IN ('windows', 'darwin', 'linux')),
+            arch TEXT NOT NULL CHECK (arch IN ('x64', 'arm64')),
+            package_kind TEXT NOT NULL,
+            object_key TEXT NOT NULL,
+            filename TEXT NOT NULL DEFAULT '',
+            content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size_bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            signature TEXT NOT NULL DEFAULT '',
+            signing_key_id TEXT NOT NULL DEFAULT '',
+            verification_report_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate', 'verified', 'published', 'revoked')),
+            created_by TEXT NOT NULL DEFAULT '',
+            created_by_admin_id TEXT NOT NULL DEFAULT '',
+            verified_by TEXT,
+            verified_by_admin_id TEXT,
+            verified_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (release_id, purpose, os, arch, package_kind)
+        );
+        CREATE INDEX IF NOT EXISTS idx_software_artifacts_release_status
+            ON software_artifacts (release_id, purpose, os, arch, status);
+
+        CREATE TABLE IF NOT EXISTS software_channel_revisions (
+            revision_id TEXT PRIMARY KEY,
+            component TEXT NOT NULL CHECK (component IN ('desktop_client', 'org_server')),
+            channel TEXT NOT NULL CHECK (channel IN ('stable', 'preview', 'lts')),
+            target_key TEXT NOT NULL,
+            revision_seq INTEGER NOT NULL,
+            release_id TEXT NOT NULL REFERENCES software_releases(release_id),
+            artifact_id TEXT NOT NULL REFERENCES software_artifacts(artifact_id),
+            updater_artifact_id TEXT REFERENCES software_artifacts(artifact_id),
+            manifest_sha256 TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            previous_revision_seq INTEGER NOT NULL DEFAULT 0,
+            published_by TEXT NOT NULL,
+            revoked_at TEXT,
+            revoke_reason TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE (component, channel, target_key, revision_seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_software_channel_rev_lookup
+            ON software_channel_revisions (component, channel, target_key, revision_seq DESC);
+
+        CREATE TABLE IF NOT EXISTS download_delivery_events (
+            event_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            artifact_id TEXT NOT NULL REFERENCES software_artifacts(artifact_id),
+            entity_etag TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'portal',
+            status_code INTEGER NOT NULL,
+            range_start INTEGER NOT NULL,
+            range_end INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            observed_at TEXT NOT NULL,
+            day_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_download_delivery_events_session
+            ON download_delivery_events (session_id, artifact_id, entity_etag);
+
+        CREATE TABLE IF NOT EXISTS download_delivery_sessions (
+            session_id TEXT NOT NULL,
+            artifact_id TEXT NOT NULL REFERENCES software_artifacts(artifact_id),
+            entity_etag TEXT NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            ranges_json TEXT NOT NULL DEFAULT '[]',
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            completed_day_utc TEXT,
+            PRIMARY KEY (session_id, artifact_id, entity_etag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_download_delivery_sessions_artifact
+            ON download_delivery_sessions (artifact_id, started_at);
+
+        CREATE TABLE IF NOT EXISTS optin_install_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL CHECK (event_type IN ('verified', 'installed', 'first_launch', 'upgraded')),
+            component TEXT NOT NULL CHECK (component IN ('desktop_client', 'org_server')),
+            version TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            day_utc TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_optin_install_events_day
+            ON optin_install_events (day_utc, component, version, platform, event_type);
+
+        CREATE TABLE IF NOT EXISTS daily_distribution_stats (
+            day_utc TEXT NOT NULL,
+            component TEXT NOT NULL,
+            version TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            source TEXT NOT NULL,
+            download_requests INTEGER NOT NULL DEFAULT 0,
+            delivery_started INTEGER NOT NULL DEFAULT 0,
+            delivery_completed_estimated INTEGER NOT NULL DEFAULT 0,
+            delivery_errors INTEGER NOT NULL DEFAULT 0,
+            delivery_unknown INTEGER NOT NULL DEFAULT 0,
+            optin_verified INTEGER NOT NULL DEFAULT 0,
+            optin_installed INTEGER NOT NULL DEFAULT 0,
+            optin_first_launch INTEGER NOT NULL DEFAULT 0,
+            optin_upgraded INTEGER NOT NULL DEFAULT 0,
+            telemetry_schema_version TEXT NOT NULL DEFAULT '1.0',
+            PRIMARY KEY (day_utc, component, version, platform, channel, purpose, source)
+        );
+        CREATE INDEX IF NOT EXISTS idx_daily_distribution_stats_lookup
+            ON daily_distribution_stats (day_utc DESC, component, version, platform);
         ",
     )?;
 
@@ -728,6 +919,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "relay_quota_reservations", "claimed_at", "TEXT")?;
 
     ensure_sqlite_invitations_allow_declined(conn)?;
+    ensure_sqlite_admin_users_allow_release_roles(conn)?;
 
     ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_sqlite_column(conn, "shared_projects", "org_id", "TEXT")?;

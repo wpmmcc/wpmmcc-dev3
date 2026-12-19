@@ -1220,13 +1220,169 @@ impl From<WorkspaceServiceSummary> for WorkspaceServiceBrief {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdaterCandidateMeta {
+    pub component: String,
+    pub channel: String,
+    pub target: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_number: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    #[specta(type = Number)]
+    pub revision_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdaterInstallLock {
+    pub version: String,
+    #[serde(default)]
+    pub build_number: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub revision_seq: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub last_seen_revision_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(tag = "code")]
+pub enum UpdaterLockError {
+    #[serde(rename = "UPDATE_REVOKED")]
+    UpdateRevoked {
+        version: String,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_MANIFEST_EXPIRED")]
+    UpdateManifestExpired {
+        expires_at: String,
+        now: String,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_REPLAY_REJECTED")]
+    UpdateReplayRejected {
+        #[specta(type = Number)]
+        last_seen_revision_seq: u64,
+        #[specta(type = Number)]
+        fetched_revision_seq: u64,
+        detail: String,
+    },
+    #[serde(rename = "UPDATE_CANDIDATE_CHANGED")]
+    UpdateCandidateChanged {
+        expected_version: String,
+        actual_version: String,
+        expected_sha256: String,
+        actual_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_build_number: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actual_build_number: Option<String>,
+        detail: String,
+    },
+}
+
+impl UpdaterLockError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UpdateRevoked { .. } => "UPDATE_REVOKED",
+            Self::UpdateManifestExpired { .. } => "UPDATE_MANIFEST_EXPIRED",
+            Self::UpdateReplayRejected { .. } => "UPDATE_REPLAY_REJECTED",
+            Self::UpdateCandidateChanged { .. } => "UPDATE_CANDIDATE_CHANGED",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::UpdateRevoked { detail, .. }
+            | Self::UpdateManifestExpired { detail, .. }
+            | Self::UpdateReplayRejected { detail, .. }
+            | Self::UpdateCandidateChanged { detail, .. } => detail,
+        }
+    }
+}
+
+impl std::fmt::Display for UpdaterLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code(), self.detail())
+    }
+}
+
+impl std::error::Error for UpdaterLockError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct PendingUpgradeVerification {
+    pub target_version: String,
+    pub target_sha256: String,
+    pub previous_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_build_number: Option<String>,
+    #[serde(default)]
+    #[specta(type = Number)]
+    pub target_revision_seq: u64,
+    pub staged_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpgradeVerificationOutcome {
+    /// `"none"` | `"upgraded_ok"` | `"pending_restart"` | `"version_mismatch"`
+    pub state: String,
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    pub verified_at: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdaterProgressEventDto {
+    /// `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"`
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct UpdateCheckDto {
     pub current_version: String,
     pub update_available: bool,
     pub latest_version: Option<String>,
     pub endpoint_configured: bool,
     pub detail: String,
+    /// D03 structured status: `"update_available"` | `"up_to_date"` | `"source_unavailable"` | `"revoked"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<UpdaterCandidateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_upgrade: Option<UpgradeVerificationOutcome>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -1234,6 +1390,31 @@ pub struct UpdateInstallDto {
     pub installed: bool,
     pub version: Option<String>,
     pub detail: String,
+    /// D03 stage: `"checking"` | `"downloading"` | `"verifying_signature"` | `"installing"` | `"pending_restart"` | `"failed"` | `"up_to_date"`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_build_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_candidate: Option<UpdaterCandidateMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_restart: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_file: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -2711,6 +2892,11 @@ fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
         .typ::<RemoteDeployReportDto>()
         .typ::<RemoteLogsReportDto>()
         .typ::<RemoteDeployBriefSummary>()
+        .typ::<UpdaterCandidateMeta>()
+        .typ::<UpdaterLockError>()
+        .typ::<PendingUpgradeVerification>()
+        .typ::<UpgradeVerificationOutcome>()
+        .typ::<UpdaterProgressEventDto>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -2749,6 +2935,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         unwatch_project,
         check_desktop_update,
         install_desktop_update,
+        desktop_updater_check,
+        desktop_updater_install,
         finish_ui_e2e,
         emit_e2e_native_probes,
         e2e_emit_bus_ping,
@@ -2788,6 +2976,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         unwatch_project,
         check_desktop_update,
         install_desktop_update,
+        desktop_updater_check,
+        desktop_updater_install,
         list_pending_l3_cli_requests,
         approve_pending_l3_cli_request
     ]))
@@ -2911,67 +3101,928 @@ fn build_desktop_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater:
     )
 }
 
+const PENDING_UPGRADE_VERIFICATION_FILE: &str = "pending_upgrade_verification.json";
+const LAST_UPGRADE_VERIFICATION_FILE: &str = "upgrade_verification_last.json";
+const UPDATER_LAST_SEEN_REVISION_FILE: &str = "updater_last_seen_revision.json";
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    bytes_to_lower_hex(&digest)
+}
+
+fn atomic_write_json_file<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+    }
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("序列化 JSON 失败 ({}): {e}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
+
+    let write_result = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时文件失败 ({}): {e}", tmp_path.display()))?;
+        file.write_all(serialized.as_bytes())
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("写入并同步临时文件失败 ({}): {e}", tmp_path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("原子替换文件失败 ({} -> {}): {e}", tmp_path.display(), path.display()))?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn normalize_opt_str(val: &Option<String>) -> Option<String> {
+    val.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|e| format!("无效的 RFC3339 时间戳 `{raw}`: {e}"))
+}
+
+/// D03 pure-Rust candidate lock validation executed prior to downloading/installing an update.
+/// Enforces fail-closed revocation, manifest expiry, monotonic anti-replay revision sequence,
+/// and exact `(version, sha256, build_number)` lock parity against the user-confirmed candidate.
+pub fn validate_updater_candidate_lock(
+    expected: &UpdaterInstallLock,
+    fetched: &UpdaterCandidateMeta,
+    now_rfc3339: &str,
+) -> Result<(), UpdaterLockError> {
+    if fetched.revoked {
+        return Err(UpdaterLockError::UpdateRevoked {
+            version: fetched.version.clone(),
+            detail: format!(
+                "渠道版本 v{} 已被发布方撤回，已中止安装。",
+                fetched.version
+            ),
+        });
+    }
+
+    let now_dt = parse_rfc3339_utc(now_rfc3339).map_err(|detail| {
+        UpdaterLockError::UpdateManifestExpired {
+            expires_at: fetched
+                .expires_at
+                .clone()
+                .or_else(|| expected.expires_at.clone())
+                .unwrap_or_default(),
+            now: now_rfc3339.to_string(),
+            detail,
+        }
+    })?;
+
+    if let Some(exp_str) = normalize_opt_str(&fetched.expires_at)
+        .or_else(|| normalize_opt_str(&expected.expires_at))
+    {
+        let exp_dt = parse_rfc3339_utc(&exp_str).map_err(|detail| {
+            UpdaterLockError::UpdateManifestExpired {
+                expires_at: exp_str.clone(),
+                now: now_rfc3339.to_string(),
+                detail,
+            }
+        })?;
+        if exp_dt < now_dt {
+            return Err(UpdaterLockError::UpdateManifestExpired {
+                expires_at: exp_str.clone(),
+                now: now_rfc3339.to_string(),
+                detail: format!(
+                    "更新清单已于 {exp_str} 过期（当前时间 {now_rfc3339}），已拒绝安装。"
+                ),
+            });
+        }
+    }
+
+    let min_allowed_seq = match (expected.last_seen_revision_seq, expected.revision_seq) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(last_seen) = min_allowed_seq
+        && fetched.revision_seq < last_seen
+    {
+        return Err(UpdaterLockError::UpdateReplayRejected {
+            last_seen_revision_seq: last_seen,
+            fetched_revision_seq: fetched.revision_seq,
+            detail: format!(
+                "检测到渠道修订序号回退/重放（当前获取 revision_seq={} < 已见序号 {}），已拒绝安装。",
+                fetched.revision_seq, last_seen
+            ),
+        });
+    }
+
+    let expected_ver = expected.version.trim();
+    let actual_ver = fetched.version.trim();
+    let expected_sha = expected.sha256.trim().to_ascii_lowercase();
+    let actual_sha = fetched.sha256.trim().to_ascii_lowercase();
+    let expected_build = normalize_opt_str(&expected.build_number);
+    let actual_build = normalize_opt_str(&fetched.build_number);
+
+    let version_changed = !expected_ver.is_empty() && expected_ver != actual_ver;
+    let sha_changed = (!expected_sha.is_empty() || !actual_sha.is_empty())
+        && !constant_time_str_eq(&expected_sha, &actual_sha);
+    let build_changed = expected_build != actual_build;
+
+    if version_changed || sha_changed || build_changed {
+        return Err(UpdaterLockError::UpdateCandidateChanged {
+            expected_version: expected_ver.to_string(),
+            actual_version: actual_ver.to_string(),
+            expected_sha256: expected_sha,
+            actual_sha256: actual_sha,
+            expected_build_number: expected_build,
+            actual_build_number: actual_build,
+            detail: format!(
+                "更新候选在确认与安装之间发生变化（已确认 v{}，当前渠道 v{}），请核对差异并重新确认后再安装。",
+                expected_ver, actual_ver
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn json_string_field(val: &serde_json::Value, key: &str) -> Option<String> {
+    val.get(key).and_then(|v| match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+pub fn extract_updater_candidate_meta(
+    version: &str,
+    target: &str,
+    body: Option<&str>,
+    raw_json: &serde_json::Value,
+) -> UpdaterCandidateMeta {
+    let platform_entry = raw_json
+        .get("platforms")
+        .and_then(|p| p.get(target))
+        .unwrap_or(&serde_json::Value::Null);
+
+    let component = json_string_field(raw_json, "component")
+        .unwrap_or_else(|| "desktop_client".to_string());
+    let channel =
+        json_string_field(raw_json, "channel").unwrap_or_else(|| "stable".to_string());
+    let resolved_target = json_string_field(raw_json, "target")
+        .or_else(|| {
+            let t = target.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+    let build_number = json_string_field(platform_entry, "build_number")
+        .or_else(|| json_string_field(raw_json, "build_number"));
+    let sha256 = json_string_field(platform_entry, "sha256")
+        .or_else(|| json_string_field(raw_json, "sha256"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let revision_seq = raw_json
+        .get("revision_seq")
+        .and_then(|v| v.as_u64())
+        .or_else(|| platform_entry.get("revision_seq").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let expires_at = json_string_field(raw_json, "expires_at")
+        .or_else(|| json_string_field(platform_entry, "expires_at"));
+    let revoked = raw_json
+        .get("revoked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || platform_entry
+            .get("revoked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || json_string_field(raw_json, "status")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("revoked"))
+        || json_string_field(platform_entry, "status")
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("revoked"));
+    let notes = body
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| json_string_field(raw_json, "notes"));
+
+    UpdaterCandidateMeta {
+        component,
+        channel,
+        target: resolved_target,
+        version: version.trim().to_string(),
+        build_number,
+        sha256,
+        revision_seq,
+        expires_at,
+        revoked,
+        notes,
+    }
+}
+
+pub fn read_last_seen_updater_revision(data_dir: &Path) -> Option<u64> {
+    let path = data_dir.join(UPDATER_LAST_SEEN_REVISION_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("last_seen_revision_seq").and_then(|v| v.as_u64())
+}
+
+pub fn record_last_seen_updater_revision(data_dir: &Path, rev: u64) -> Result<(), String> {
+    if rev == 0 {
+        return Ok(());
+    }
+    let current = read_last_seen_updater_revision(data_dir).unwrap_or(0);
+    if rev <= current {
+        return Ok(());
+    }
+    let path = data_dir.join(UPDATER_LAST_SEEN_REVISION_FILE);
+    atomic_write_json_file(
+        &path,
+        &serde_json::json!({
+            "last_seen_revision_seq": rev,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+        }),
+    )
+}
+
+pub fn persist_pending_upgrade_verification(
+    data_dir: &Path,
+    record: &PendingUpgradeVerification,
+) -> Result<PathBuf, String> {
+    let path = data_dir.join(PENDING_UPGRADE_VERIFICATION_FILE);
+    atomic_write_json_file(&path, record)?;
+    Ok(path)
+}
+
+/// D03: Verify pending upgrade only after a real relaunch confirms `running_version == target_version`.
+/// Never marks `pending_restart` as `upgraded_ok` while still executing `previous_version`.
+pub fn verify_pending_upgrade_on_launch(
+    data_dir: &Path,
+    running_version: &str,
+    now_rfc3339: &str,
+) -> Result<UpgradeVerificationOutcome, String> {
+    let path = data_dir.join(PENDING_UPGRADE_VERIFICATION_FILE);
+    if !path.is_file() {
+        return Ok(UpgradeVerificationOutcome {
+            state: "none".to_string(),
+            running_version: running_version.trim().to_string(),
+            target_version: None,
+            target_sha256: None,
+            previous_version: None,
+            verified_at: now_rfc3339.to_string(),
+            detail: "无待核验的升级记录。".to_string(),
+        });
+    }
+
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取待核验升级记录失败 ({}): {e}", path.display()))?;
+    let pending: PendingUpgradeVerification = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析待核验升级记录失败 ({}): {e}", path.display()))?;
+
+    let running = running_version.trim();
+    if running == pending.target_version.trim() {
+        let outcome = UpgradeVerificationOutcome {
+            state: "upgraded_ok".to_string(),
+            running_version: running.to_string(),
+            target_version: Some(pending.target_version.clone()),
+            target_sha256: Some(pending.target_sha256.clone()),
+            previous_version: Some(pending.previous_version.clone()),
+            verified_at: now_rfc3339.to_string(),
+            detail: format!(
+                "重启后已核验运行版本 v{} 与目标版本一致（由 v{} 升级完成）。",
+                pending.target_version, pending.previous_version
+            ),
+        };
+        let last_path = data_dir.join(LAST_UPGRADE_VERIFICATION_FILE);
+        let _ = atomic_write_json_file(&last_path, &outcome);
+        let _ = std::fs::remove_file(&path);
+        Ok(outcome)
+    } else if running == pending.previous_version.trim() {
+        Ok(UpgradeVerificationOutcome {
+            state: "pending_restart".to_string(),
+            running_version: running.to_string(),
+            target_version: Some(pending.target_version.clone()),
+            target_sha256: Some(pending.target_sha256.clone()),
+            previous_version: Some(pending.previous_version.clone()),
+            verified_at: now_rfc3339.to_string(),
+            detail: format!(
+                "更新包 v{} 已写入待重启状态，当前仍在运行 v{}，请重启桌面端后完成核验。",
+                pending.target_version, pending.previous_version
+            ),
+        })
+    } else {
+        Ok(UpgradeVerificationOutcome {
+            state: "version_mismatch".to_string(),
+            running_version: running.to_string(),
+            target_version: Some(pending.target_version.clone()),
+            target_sha256: Some(pending.target_sha256.clone()),
+            previous_version: Some(pending.previous_version.clone()),
+            verified_at: now_rfc3339.to_string(),
+            detail: format!(
+                "启动版本核验不一致：期望目标 v{}，当前实际运行 v{}。",
+                pending.target_version, running
+            ),
+        })
+    }
+}
+
+fn emit_updater_progress(
+    app: &tauri::AppHandle,
+    stage: &str,
+    version: Option<String>,
+    downloaded_bytes: Option<f64>,
+    total_bytes: Option<f64>,
+    percent: Option<u32>,
+    detail: impl Into<String>,
+) {
+    let _ = app.emit(
+        "wpmmcc://updater-progress",
+        UpdaterProgressEventDto {
+            stage: stage.to_string(),
+            version,
+            downloaded_bytes,
+            total_bytes,
+            percent,
+            detail: detail.into(),
+        },
+    );
+}
+
+async fn desktop_updater_check_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> UpdateCheckDto {
+    let current_version = app.package_info().version.to_string();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let data_dir = &state.owner.profile_cfg.data_dir;
+    let pending_upgrade = verify_pending_upgrade_on_launch(data_dir, &current_version, &now_rfc3339)
+        .ok()
+        .filter(|v| v.state != "none");
+
+    let updater = match build_desktop_updater(app) {
+        Ok(u) => u,
+        Err(detail) => {
+            state.shell_logger.log_line("WARN", "updater", &detail);
+            return UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: false,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATER_CONFIG_UNAVAILABLE".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            };
+        }
+    };
+
+    match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
+        Ok(Ok(Some(update))) => {
+            let candidate = extract_updater_candidate_meta(
+                &update.version,
+                &update.target,
+                update.body.as_deref(),
+                &update.raw_json,
+            );
+            let last_seen = read_last_seen_updater_revision(data_dir);
+            let check_lock = UpdaterInstallLock {
+                version: candidate.version.clone(),
+                build_number: candidate.build_number.clone(),
+                sha256: candidate.sha256.clone(),
+                revision_seq: None,
+                expires_at: candidate.expires_at.clone(),
+                last_seen_revision_seq: last_seen,
+            };
+
+            if let Err(lock_err) =
+                validate_updater_candidate_lock(&check_lock, &candidate, &now_rfc3339)
+            {
+                let status = match lock_err {
+                    UpdaterLockError::UpdateRevoked { .. } => "revoked",
+                    _ => "source_unavailable",
+                };
+                let detail = lock_err.detail().to_string();
+                state.shell_logger.log_line("WARN", "updater", &detail);
+                return UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail: detail.clone(),
+                    status: Some(status.to_string()),
+                    candidate: Some(candidate),
+                    error_code: Some(lock_err.code().to_string()),
+                    error_message: Some(detail),
+                    checked_at: Some(now_rfc3339),
+                    pending_upgrade,
+                };
+            }
+
+            if candidate.revision_seq > 0 {
+                let _ = record_last_seen_updater_revision(data_dir, candidate.revision_seq);
+            }
+
+            UpdateCheckDto {
+                current_version,
+                update_available: true,
+                latest_version: Some(candidate.version.clone()),
+                endpoint_configured: true,
+                detail: format!(
+                    "发现可用更新 v{}（通过 Minisign 签名通道）。",
+                    candidate.version
+                ),
+                status: Some("update_available".to_string()),
+                candidate: Some(candidate),
+                error_code: None,
+                error_message: None,
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+        Ok(Ok(None)) => UpdateCheckDto {
+            current_version,
+            update_available: false,
+            latest_version: None,
+            endpoint_configured: true,
+            detail: "当前已是最新版本。".to_string(),
+            status: Some("up_to_date".to_string()),
+            candidate: None,
+            error_code: None,
+            error_message: None,
+            checked_at: Some(now_rfc3339),
+            pending_upgrade,
+        },
+        Ok(Err(err)) => {
+            let detail = format!("来源不可达（无法判断是否为最新），已安全保留当前版本：{err}");
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: true,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATE_SOURCE_UNAVAILABLE".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+        Err(_) => {
+            let detail = "更新检查超时（4s），来源不可达（无法判断是否为最新），已安全保留当前版本。".to_string();
+            state.shell_logger.log_line("WARN", "updater", &detail);
+            UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: true,
+                detail: detail.clone(),
+                status: Some("source_unavailable".to_string()),
+                candidate: None,
+                error_code: Some("UPDATE_CHECK_TIMEOUT".to_string()),
+                error_message: Some(detail),
+                checked_at: Some(now_rfc3339),
+                pending_upgrade,
+            }
+        }
+    }
+}
+
+async fn desktop_updater_install_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
+    expected_build_number: Option<String>,
+    expected_revision_seq: Option<u64>,
+    expected_expires_at: Option<String>,
+) -> UpdateInstallDto {
+    let current_version = app.package_info().version.to_string();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+    let data_dir = &state.owner.profile_cfg.data_dir;
+
+    emit_updater_progress(
+        app,
+        "checking",
+        expected_version.clone(),
+        None,
+        None,
+        None,
+        "正在重新检查更新源并校验候选锁...",
+    );
+
+    let updater = match build_desktop_updater(app) {
+        Ok(u) => u,
+        Err(detail) => {
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            emit_updater_progress(app, "failed", expected_version.clone(), None, None, None, &detail);
+            return UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("failed".to_string()),
+                error_code: Some("UPDATER_CONFIG_UNAVAILABLE".to_string()),
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let fetched = extract_updater_candidate_meta(
+                &update.version,
+                &update.target,
+                update.body.as_deref(),
+                &update.raw_json,
+            );
+            let last_seen = read_last_seen_updater_revision(data_dir);
+            let lock = UpdaterInstallLock {
+                version: expected_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fetched.version)
+                    .to_string(),
+                build_number: if expected_version.is_some()
+                    || expected_sha256.is_some()
+                    || expected_build_number.is_some()
+                {
+                    expected_build_number.clone()
+                } else {
+                    fetched.build_number.clone()
+                },
+                sha256: if expected_sha256.is_some() {
+                    expected_sha256.clone().unwrap_or_default()
+                } else if expected_version.is_some() {
+                    // Caller locked version without sha256; keep fetched sha256 to avoid false sha mismatch on legacy manifests.
+                    fetched.sha256.clone()
+                } else {
+                    fetched.sha256.clone()
+                },
+                revision_seq: expected_revision_seq,
+                expires_at: expected_expires_at.clone().or_else(|| fetched.expires_at.clone()),
+                last_seen_revision_seq: last_seen,
+            };
+
+            if let Err(lock_err) = validate_updater_candidate_lock(&lock, &fetched, &now_rfc3339) {
+                let detail = lock_err.detail().to_string();
+                let code = lock_err.code().to_string();
+                state.shell_logger.log_line("WARN", "updater", &detail);
+                emit_updater_progress(
+                    app,
+                    "failed",
+                    Some(fetched.version.clone()),
+                    None,
+                    None,
+                    None,
+                    &detail,
+                );
+                return match lock_err {
+                    UpdaterLockError::UpdateCandidateChanged {
+                        expected_version: exp_v,
+                        actual_version: act_v,
+                        expected_sha256: exp_s,
+                        actual_sha256: act_s,
+                        expected_build_number: exp_b,
+                        actual_build_number: act_b,
+                        detail,
+                    } => UpdateInstallDto {
+                        installed: false,
+                        version: Some(act_v.clone()),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some(code),
+                        expected_version: Some(exp_v),
+                        actual_version: Some(act_v),
+                        expected_sha256: Some(exp_s),
+                        actual_sha256: Some(act_s),
+                        expected_build_number: exp_b,
+                        actual_build_number: act_b,
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    },
+                    _ => UpdateInstallDto {
+                        installed: false,
+                        version: Some(fetched.version.clone()),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some(code),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(fetched.sha256.clone()),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    },
+                };
+            }
+
+            let version = fetched.version.clone();
+            emit_updater_progress(
+                app,
+                "downloading",
+                Some(version.clone()),
+                Some(0.0),
+                None,
+                Some(0),
+                format!("正在下载更新包 v{version}..."),
+            );
+
+            let app_dl = app.clone();
+            let ver_dl = version.clone();
+            let mut downloaded_acc: u64 = 0;
+            let app_verify = app.clone();
+            let ver_verify = version.clone();
+            let downloaded_bytes = match update
+                .download(
+                    |chunk_len, content_len| {
+                        downloaded_acc = downloaded_acc.saturating_add(chunk_len as u64);
+                        let pct = content_len.and_then(|total| {
+                            if total > 0 {
+                                Some(((downloaded_acc.saturating_mul(100)) / total).min(100) as u32)
+                            } else {
+                                None
+                            }
+                        });
+                        emit_updater_progress(
+                            &app_dl,
+                            "downloading",
+                            Some(ver_dl.clone()),
+                            Some(downloaded_acc as f64),
+                            content_len.map(|t| t as f64),
+                            pct,
+                            format!("正在下载更新包 v{ver_dl}..."),
+                        );
+                    },
+                    || {
+                        emit_updater_progress(
+                            &app_verify,
+                            "verifying_signature",
+                            Some(ver_verify.clone()),
+                            None,
+                            None,
+                            Some(100),
+                            format!("正在校验 Minisign 数字签名与 SHA-256 摘要（v{ver_verify}）..."),
+                        );
+                    },
+                )
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let detail = format!("更新下载或 Minisign 验签失败，已安全保留当前版本：{err}");
+                    state.shell_logger.log_line("ERROR", "updater", &detail);
+                    emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                    return UpdateInstallDto {
+                        installed: false,
+                        version: Some(version),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some("UPDATE_SIGNATURE_OR_DOWNLOAD_FAILED".to_string()),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(fetched.sha256.clone()),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    };
+                }
+            };
+
+            let actual_bytes_sha256 = sha256_lower_hex(&downloaded_bytes);
+            let pinned_sha = expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = fetched.sha256.trim();
+                    if s.is_empty() { None } else { Some(s) }
+                });
+            if let Some(req_sha) = pinned_sha
+                && !constant_time_str_eq(&req_sha.to_ascii_lowercase(), &actual_bytes_sha256)
+            {
+                let detail = format!(
+                    "下载包 SHA-256 与已确认摘要不匹配（期望 {}，实际 {}），已中止安装。",
+                    req_sha.to_ascii_lowercase(),
+                    actual_bytes_sha256
+                );
+                state.shell_logger.log_line("ERROR", "updater", &detail);
+                emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                return UpdateInstallDto {
+                    installed: false,
+                    version: Some(version.clone()),
+                    detail,
+                    stage: Some("failed".to_string()),
+                    error_code: Some("UPDATE_CANDIDATE_CHANGED".to_string()),
+                    expected_version: expected_version.or_else(|| Some(version.clone())),
+                    actual_version: Some(version),
+                    expected_sha256: Some(req_sha.to_ascii_lowercase()),
+                    actual_sha256: Some(actual_bytes_sha256),
+                    expected_build_number,
+                    actual_build_number: fetched.build_number.clone(),
+                    actual_candidate: Some(fetched),
+                    pending_restart: Some(false),
+                    upgraded_ok: Some(false),
+                    verification_file: None,
+                };
+            }
+
+            emit_updater_progress(
+                app,
+                "installing",
+                Some(version.clone()),
+                Some(downloaded_bytes.len() as f64),
+                Some(downloaded_bytes.len() as f64),
+                Some(100),
+                format!("正在安装已验签更新 v{version}..."),
+            );
+
+            match update.install(&downloaded_bytes) {
+                Ok(()) => {
+                    let pending_rec = PendingUpgradeVerification {
+                        target_version: version.clone(),
+                        target_sha256: actual_bytes_sha256.clone(),
+                        previous_version: current_version,
+                        target_build_number: fetched.build_number.clone(),
+                        target_revision_seq: fetched.revision_seq,
+                        staged_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    let verification_file = persist_pending_upgrade_verification(data_dir, &pending_rec)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .ok();
+                    if fetched.revision_seq > 0 {
+                        let _ = record_last_seen_updater_revision(data_dir, fetched.revision_seq);
+                    }
+                    let detail = format!(
+                        "已通过 Minisign 验签并写入 v{version}（待重启生效；将在下次启动核验运行版本后标记升级成功）。"
+                    );
+                    emit_updater_progress(
+                        app,
+                        "pending_restart",
+                        Some(version.clone()),
+                        Some(downloaded_bytes.len() as f64),
+                        Some(downloaded_bytes.len() as f64),
+                        Some(100),
+                        &detail,
+                    );
+                    UpdateInstallDto {
+                        installed: true,
+                        version: Some(version.clone()),
+                        detail,
+                        stage: Some("pending_restart".to_string()),
+                        error_code: None,
+                        expected_version: Some(lock.version),
+                        actual_version: Some(version),
+                        expected_sha256: pinned_sha.map(|s| s.to_ascii_lowercase()),
+                        actual_sha256: Some(actual_bytes_sha256),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(true),
+                        upgraded_ok: Some(false),
+                        verification_file,
+                    }
+                }
+                Err(err) => {
+                    let detail = format!("更新安装阶段失败，已安全保留当前版本：{err}");
+                    state.shell_logger.log_line("ERROR", "updater", &detail);
+                    emit_updater_progress(app, "failed", Some(version.clone()), None, None, None, &detail);
+                    UpdateInstallDto {
+                        installed: false,
+                        version: Some(version),
+                        detail,
+                        stage: Some("failed".to_string()),
+                        error_code: Some("UPDATE_INSTALL_FAILED".to_string()),
+                        expected_version,
+                        actual_version: Some(fetched.version.clone()),
+                        expected_sha256,
+                        actual_sha256: Some(actual_bytes_sha256),
+                        expected_build_number,
+                        actual_build_number: fetched.build_number.clone(),
+                        actual_candidate: Some(fetched),
+                        pending_restart: Some(false),
+                        upgraded_ok: Some(false),
+                        verification_file: None,
+                    }
+                }
+            }
+        }
+        Ok(None) => {
+            let detail = "当前已是最新版本，无需下载安装更新。".to_string();
+            UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("up_to_date".to_string()),
+                error_code: None,
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            }
+        }
+        Err(err) => {
+            let detail = format!("更新检查失败（来源不可达），已安全保留当前版本：{err}");
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            emit_updater_progress(app, "failed", expected_version.clone(), None, None, None, &detail);
+            UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+                stage: Some("failed".to_string()),
+                error_code: Some("UPDATE_SOURCE_UNAVAILABLE".to_string()),
+                expected_version,
+                actual_version: None,
+                expected_sha256,
+                actual_sha256: None,
+                expected_build_number,
+                actual_build_number: None,
+                actual_candidate: None,
+                pending_restart: Some(false),
+                upgraded_ok: Some(false),
+                verification_file: None,
+            }
+        }
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 async fn check_desktop_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<UpdateCheckDto, String> {
-    let current_version = app.package_info().version.to_string();
-    let updater = match build_desktop_updater(&app) {
-        Ok(u) => u,
-        Err(detail) => {
-            state.shell_logger.log_line("WARN", "updater", &detail);
-            return Ok(UpdateCheckDto {
-                current_version,
-                update_available: false,
-                latest_version: None,
-                endpoint_configured: false,
-                detail,
-            });
-        }
-    };
-
-    Ok(
-        match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
-            Ok(Ok(Some(update))) => UpdateCheckDto {
-                current_version,
-                update_available: true,
-                latest_version: Some(update.version.clone()),
-                endpoint_configured: true,
-                detail: format!("发现可用更新 v{}（通过 Minisign 签名通道）。", update.version),
-            },
-            Ok(Ok(None)) => UpdateCheckDto {
-                current_version,
-                update_available: false,
-                latest_version: None,
-                endpoint_configured: true,
-                detail: "当前已是最新版本。".to_string(),
-            },
-            Ok(Err(err)) => {
-                let detail = format!("离线或更新源暂不可达，已安全保留当前版本：{err}");
-                state.shell_logger.log_line("ERROR", "updater", &detail);
-                UpdateCheckDto {
-                    current_version,
-                    update_available: false,
-                    latest_version: None,
-                    endpoint_configured: true,
-                    detail,
-                }
-            }
-            Err(_) => {
-                let detail = "更新检查超时（4s），已安全保留当前版本。".to_string();
-                state.shell_logger.log_line("WARN", "updater", &detail);
-                UpdateCheckDto {
-                    current_version,
-                    update_available: false,
-                    latest_version: None,
-                    endpoint_configured: true,
-                    detail,
-                }
-            }
-        },
-    )
+    Ok(desktop_updater_check_inner(&app, &state).await)
 }
 
 #[tauri::command]
@@ -2980,55 +4031,39 @@ async fn install_desktop_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<UpdateInstallDto, String> {
-    let updater = match build_desktop_updater(&app) {
-        Ok(u) => u,
-        Err(detail) => {
-            state.shell_logger.log_line("ERROR", "updater", &detail);
-            return Ok(UpdateInstallDto {
-                installed: false,
-                version: None,
-                detail,
-            });
-        }
-    };
+    Ok(desktop_updater_install_inner(&app, &state, None, None, None, None, None).await)
+}
 
-    Ok(match updater.check().await {
-        Ok(Some(update)) => {
-            let version = update.version.clone();
-            match update.download_and_install(|_chunk, _total| {}, || {}).await {
-                Ok(()) => UpdateInstallDto {
-                    installed: true,
-                    version: Some(version.clone()),
-                    detail: format!(
-                        "已通过 Minisign 验签并安装 v{version}，重启应用后生效。"
-                    ),
-                },
-                Err(err) => {
-                    let detail = format!("更新下载、签名验证或安装失败，已安全保留当前版本：{err}");
-                    state.shell_logger.log_line("ERROR", "updater", &detail);
-                    UpdateInstallDto {
-                        installed: false,
-                        version: Some(version),
-                        detail,
-                    }
-                }
-            }
-        }
-        Ok(None) => UpdateInstallDto {
-            installed: false,
-            version: None,
-            detail: "当前已是最新版本，无需下载安装更新。".to_string(),
-        },
-        Err(err) => {
-            let detail = format!("更新检查失败（网络或签名源不可用），已安全保留当前版本：{err}");
-            state.shell_logger.log_line("ERROR", "updater", &detail);
-            UpdateInstallDto {
-                installed: false,
-                version: None,
-                detail,
-            }
-        }
-    })
+#[tauri::command]
+#[specta::specta]
+async fn desktop_updater_check(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateCheckDto, String> {
+    Ok(desktop_updater_check_inner(&app, &state).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn desktop_updater_install(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
+    expected_build_number: Option<String>,
+    expected_revision_seq: Option<u32>,
+    expected_expires_at: Option<String>,
+) -> Result<UpdateInstallDto, String> {
+    Ok(desktop_updater_install_inner(
+        &app,
+        &state,
+        expected_version,
+        expected_sha256,
+        expected_build_number,
+        expected_revision_seq.map(u64::from),
+        expected_expires_at,
+    )
+    .await)
 }
 
 /// Export TypeScript IPC client & types into `apps/desktop/src/bindings.ts`.
@@ -5369,6 +6404,25 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             let owner_for_task = app_handle.state::<AppState>().owner.clone();
             let profile_info_for_task = app_handle.state::<AppState>().profile_info.clone();
             let logger_for_task = app_handle.state::<AppState>().shell_logger.clone();
+            {
+                let running_ver = app_handle.package_info().version.to_string();
+                let now_str = chrono::Utc::now().to_rfc3339();
+                if let Ok(outcome) = verify_pending_upgrade_on_launch(
+                    &owner_for_task.profile_cfg.data_dir,
+                    &running_ver,
+                    &now_str,
+                ) && outcome.state != "none"
+                {
+                    logger_for_task.log_line(
+                        "INFO",
+                        "updater",
+                        &format!(
+                            "launch upgrade verification state={}: {}",
+                            outcome.state, outcome.detail
+                        ),
+                    );
+                }
+            }
             if let Some(err_msg) = staging_error {
                 let _ = app_handle.emit(
                     "wpmmcc://bus-event",
@@ -6767,6 +7821,163 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[test]
+    fn updater_candidate_lock_rejects_version_sha_build_change_expired_revoked_replay_and_passes_match() {
+        let now = "2026-12-19T20:00:00Z";
+        let sha_12 = "a".repeat(64);
+        let sha_13 = "b".repeat(64);
+
+        let expected = UpdaterInstallLock {
+            version: "1.2.0".to_string(),
+            build_number: Some("20261219.1".to_string()),
+            sha256: sha_12.clone(),
+            revision_seq: Some(12),
+            expires_at: Some("2026-12-20T00:00:00Z".to_string()),
+            last_seen_revision_seq: Some(12),
+        };
+
+        let matching = UpdaterCandidateMeta {
+            component: "desktop_client".to_string(),
+            channel: "stable".to_string(),
+            target: "darwin-aarch64".to_string(),
+            version: "1.2.0".to_string(),
+            build_number: Some("20261219.1".to_string()),
+            sha256: sha_12.clone(),
+            revision_seq: 12,
+            expires_at: Some("2026-12-20T00:00:00Z".to_string()),
+            revoked: false,
+            notes: Some("Verified candidate".to_string()),
+        };
+
+        // 1. Exact matching candidate passes
+        assert!(validate_updater_candidate_lock(&expected, &matching, now).is_ok());
+
+        // 2. Candidate changed from 1.2.0 -> 1.3.0 aborts with UPDATE_CANDIDATE_CHANGED
+        let mut drifted_ver = matching.clone();
+        drifted_ver.version = "1.3.0".to_string();
+        drifted_ver.sha256 = sha_13.clone();
+        drifted_ver.revision_seq = 13;
+        let err_ver = validate_updater_candidate_lock(&expected, &drifted_ver, now).unwrap_err();
+        assert_eq!(err_ver.code(), "UPDATE_CANDIDATE_CHANGED");
+        match err_ver {
+            UpdaterLockError::UpdateCandidateChanged {
+                expected_version,
+                actual_version,
+                expected_sha256,
+                actual_sha256,
+                ..
+            } => {
+                assert_eq!(expected_version, "1.2.0");
+                assert_eq!(actual_version, "1.3.0");
+                assert_eq!(expected_sha256, sha_12);
+                assert_eq!(actual_sha256, sha_13);
+            }
+            other => panic!("expected UpdateCandidateChanged, got {other:?}"),
+        }
+
+        // 2b. Same version but different SHA-256 or build_number also aborts with UPDATE_CANDIDATE_CHANGED
+        let mut drifted_sha = matching.clone();
+        drifted_sha.sha256 = sha_13.clone();
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &drifted_sha, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_CANDIDATE_CHANGED"
+        );
+        let mut drifted_build = matching.clone();
+        drifted_build.build_number = Some("20261219.2".to_string());
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &drifted_build, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_CANDIDATE_CHANGED"
+        );
+
+        // 3. Expired manifest aborts with UPDATE_MANIFEST_EXPIRED
+        let mut expired = matching.clone();
+        expired.expires_at = Some("2026-12-19T19:59:59Z".to_string());
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &expired, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_MANIFEST_EXPIRED"
+        );
+
+        // 4. Revoked manifest aborts with UPDATE_REVOKED
+        let mut revoked = matching.clone();
+        revoked.revoked = true;
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &revoked, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_REVOKED"
+        );
+
+        // 5. Downgrade / replay revision_seq aborts with UPDATE_REPLAY_REJECTED
+        let mut replay = matching.clone();
+        replay.revision_seq = 11;
+        assert_eq!(
+            validate_updater_candidate_lock(&expected, &replay, now)
+                .unwrap_err()
+                .code(),
+            "UPDATE_REPLAY_REJECTED"
+        );
+    }
+
+    #[test]
+    fn updater_pending_upgrade_verification_never_counts_pending_restart_as_upgraded_ok() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-updater-verify-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rec = PendingUpgradeVerification {
+            target_version: "1.2.0".to_string(),
+            target_sha256: "c".repeat(64),
+            previous_version: "1.1.0".to_string(),
+            target_build_number: Some("b42".to_string()),
+            target_revision_seq: 12,
+            staged_at: "2026-12-19T20:00:00Z".to_string(),
+        };
+        let saved = persist_pending_upgrade_verification(&dir, &rec).unwrap();
+        assert!(saved.is_file());
+
+        // Still running previous_version -> MUST stay pending_restart, NEVER upgraded_ok!
+        let before_restart =
+            verify_pending_upgrade_on_launch(&dir, "1.1.0", "2026-12-19T20:01:00Z").unwrap();
+        assert_eq!(before_restart.state, "pending_restart");
+        assert!(saved.is_file(), "pending file must stay until relaunch confirms target version");
+
+        // Next launch running target_version -> verified upgraded_ok and pending file cleared
+        let after_restart =
+            verify_pending_upgrade_on_launch(&dir, "1.2.0", "2026-12-19T20:02:00Z").unwrap();
+        assert_eq!(after_restart.state, "upgraded_ok");
+        assert!(!saved.is_file(), "pending file must be cleaned once upgrade is verified");
+
+        // Monotonic revision_seq tracker never regresses
+        record_last_seen_updater_revision(&dir, 15).unwrap();
+        record_last_seen_updater_revision(&dir, 10).unwrap();
+        assert_eq!(read_last_seen_updater_revision(&dir), Some(15));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updater_specta_bindings_export_to_temp_file_succeeds() {
+        let out = std::env::temp_dir().join(format!(
+            "wpmmcc-updater-bindings-check-{}.ts",
+            Uuid::new_v4().simple()
+        ));
+        export_bindings_to(&out).expect("export_bindings_to with D03 updater commands must succeed");
+        let generated = std::fs::read_to_string(&out).unwrap();
+        assert!(generated.contains("desktopUpdaterCheck"));
+        assert!(generated.contains("desktopUpdaterInstall"));
+        assert!(generated.contains("checkDesktopUpdate"));
+        assert!(generated.contains("installDesktopUpdate"));
+        let _ = std::fs::remove_file(&out);
     }
 
     #[tokio::test]

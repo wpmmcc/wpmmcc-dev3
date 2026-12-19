@@ -4,6 +4,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   Globe,
   RefreshCw,
@@ -35,6 +36,90 @@ interface Props {
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
+export type OrgReleaseArtifactStatus = "downloadable" | "unpublished" | "revoked";
+
+export type ExtendedFadeReleaseCatalogItem = FadeReleaseCatalogItem & {
+  status?: string | null;
+  revoked?: boolean;
+  sha256?: string | null;
+  download_url?: string | null;
+  size_bytes?: number | null;
+  size_label?: string | null;
+  revocation_reason?: string | null;
+};
+
+export interface ReleaseCatalogSummaryCounts {
+  indexed_count: number;
+  downloadable_count: number;
+  revoked_count: number;
+  unpublished_count: number;
+}
+
+/** O05: Classify each release catalog item honestly; catalogued-only rows are NEVER downloadable. */
+export function classifyOrgReleaseArtifact(
+  item: ExtendedFadeReleaseCatalogItem
+): OrgReleaseArtifactStatus {
+  if (item.revoked || item.status === "revoked") {
+    return "revoked";
+  }
+  const hasVerifiedDigest = typeof item.sha256 === "string" && item.sha256.trim().length > 0;
+  const blockedStatus =
+    item.status === "unpublished" ||
+    item.status === "catalogued" ||
+    item.status === "pending" ||
+    item.status === "draft";
+  if (Boolean(item.signed_installer_available) && hasVerifiedDigest && !blockedStatus) {
+    return "downloadable";
+  }
+  return "unpublished";
+}
+
+/** O05: Compute honest separated counts for 已收录 (indexed_count) / 可下载 (downloadable_count) / 已撤回 (revoked_count). */
+export function summarizeReleaseCatalog(
+  releases: readonly ExtendedFadeReleaseCatalogItem[],
+  serverCounts?: Partial<ReleaseCatalogSummaryCounts> | null
+): ReleaseCatalogSummaryCounts {
+  if (releases.length > 0) {
+    let downloadable = 0;
+    let revoked = 0;
+    for (const item of releases) {
+      const st = classifyOrgReleaseArtifact(item);
+      if (st === "downloadable") downloadable += 1;
+      else if (st === "revoked") revoked += 1;
+    }
+    const indexed_count =
+      typeof serverCounts?.indexed_count === "number"
+        ? Math.max(serverCounts.indexed_count, releases.length)
+        : releases.length;
+    const downloadable_count = downloadable;
+    const revoked_count = revoked;
+    const unpublished_count = Math.max(0, indexed_count - downloadable_count - revoked_count);
+    return {
+      indexed_count,
+      downloadable_count,
+      revoked_count,
+      unpublished_count,
+    };
+  }
+  const indexed_count =
+    typeof serverCounts?.indexed_count === "number" ? Math.max(0, serverCounts.indexed_count) : 0;
+  const downloadable_count =
+    typeof serverCounts?.downloadable_count === "number"
+      ? Math.max(0, Math.min(serverCounts.downloadable_count, indexed_count))
+      : 0;
+  const revoked_count =
+    typeof serverCounts?.revoked_count === "number"
+      ? Math.max(0, Math.min(serverCounts.revoked_count, indexed_count))
+      : 0;
+  const unpublished_count = Math.max(0, indexed_count - downloadable_count - revoked_count);
+  return {
+    indexed_count,
+    downloadable_count,
+    revoked_count,
+    unpublished_count,
+  };
+}
+
 const PERIOD_PRESETS_YEARS = [1, 2, 3];
 
 export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }: Props) {
@@ -43,7 +128,9 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
   const [licenseAction, setLicenseAction] = useState<FadeOrgLicenseAction>("purchase");
   const sandbox = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(apiBase);
   const [instances, setInstances] = useState<FadeOrgInstanceRecord[]>([]);
-  const [releases, setReleases] = useState<FadeReleaseCatalogItem[]>([]);
+  const [releases, setReleases] = useState<ExtendedFadeReleaseCatalogItem[]>([]);
+  const [releaseServerCounts, setReleaseServerCounts] =
+    useState<Partial<ReleaseCatalogSummaryCounts> | null>(null);
   const [publicOrgTemplates, setPublicOrgTemplates] = useState<FadePublicOrgTemplateItem[]>([]);
   const [legacyCount, setLegacyCount] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -57,7 +144,19 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         fetchApprovedPublicOrgTemplates(apiBase).catch(() => ({ ok: true, public_templates: [] })),
       ]);
       if (current !== request.current) return;
-      setReleases(Array.isArray(relResp.releases) ? relResp.releases : []);
+      const extendedRelResp = relResp as {
+        ok: boolean;
+        releases?: ExtendedFadeReleaseCatalogItem[];
+        indexed_count?: number;
+        downloadable_count?: number;
+        revoked_count?: number;
+      };
+      setReleases(Array.isArray(extendedRelResp.releases) ? extendedRelResp.releases : []);
+      setReleaseServerCounts({
+        indexed_count: extendedRelResp.indexed_count,
+        downloadable_count: extendedRelResp.downloadable_count,
+        revoked_count: extendedRelResp.revoked_count,
+      });
       setPublicOrgTemplates(
         Array.isArray(pubTplResp.public_templates) ? pubTplResp.public_templates : []
       );
@@ -171,6 +270,7 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
 
   const desktopReleaseCount = releases.filter((r) => r.component === "desktop_client").length;
   const orgServerReleaseCount = releases.filter((r) => r.component === "org_server").length;
+  const releaseSummary = summarizeReleaseCatalog(releases, releaseServerCounts);
 
   return (
     <section
@@ -286,16 +386,102 @@ export default function FadeOrgInstanceLicensePanel({ apiBase, token, onNotify }
         </div>
 
         <div
-          className="rounded-xl border border-slate-200 bg-white p-4 space-y-2"
+          className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
           data-testid="fade-release-distribution-card"
         >
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
             <Server className="h-4 w-4 text-indigo-600" />
-            客户端与组织后台版本分发（F08-04）
+            客户端与组织后台版本分发（O05 / F08-04）
           </div>
-          <p className="text-xs text-slate-600">
-            已收录 {releases.length} 个跨系统架构目标（桌面客户端 {desktopReleaseCount} 项 / 独立组织后台 {orgServerReleaseCount} 项），覆盖 Windows / macOS / Linux × x64 / ARM64，支持协议版本兼容校验与升级回退，零依赖组织私有数据。
+          <div
+            className="grid grid-cols-3 gap-1.5 text-center text-[11px]"
+            data-testid="fade-release-counts-summary"
+          >
+            <div
+              data-testid="fade-release-indexed-count"
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5"
+            >
+              <div className="text-[10px] text-slate-500">已收录</div>
+              <div className="font-mono text-sm font-bold text-slate-900">
+                {releaseSummary.indexed_count}
+              </div>
+            </div>
+            <div
+              data-testid="fade-release-downloadable-count"
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1.5"
+            >
+              <div className="text-[10px] text-emerald-700">可下载</div>
+              <div className="font-mono text-sm font-bold text-emerald-900">
+                {releaseSummary.downloadable_count}
+              </div>
+            </div>
+            <div
+              data-testid="fade-release-revoked-count"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5"
+            >
+              <div className="text-[10px] text-rose-700">已撤回</div>
+              <div className="font-mono text-sm font-bold text-rose-900">
+                {releaseSummary.revoked_count}
+              </div>
+            </div>
+          </div>
+          <p className="text-[11px] leading-relaxed text-slate-600">
+            目录收录目标共 {releaseSummary.indexed_count} 项（桌面客户端 {desktopReleaseCount} 项 / 独立组织后台 {orgServerReleaseCount} 项），其中真正签名验证可下载 {releaseSummary.downloadable_count} 项、已撤回 {releaseSummary.revoked_count} 项。仅「已收录」不代表安装包已发布，未签名或无校验摘要的条目绝不渲染为可下载链接；零依赖组织私有数据。
           </p>
+          {releases.length > 0 && (
+            <div
+              data-testid="fade-release-artifact-matrix"
+              className="max-h-44 space-y-1 overflow-y-auto border-t border-slate-100 pt-2 text-[11px]"
+            >
+              {releases.map((rel, idx) => {
+                const status = classifyOrgReleaseArtifact(rel);
+                const key = `${rel.component}-${rel.platform_os}-${rel.arch}-${rel.version}-${idx}`;
+                const canClick = status === "downloadable" && Boolean(rel.download_url?.trim());
+                return (
+                  <div
+                    key={key}
+                    data-testid={`fade-release-row-${rel.component}-${rel.platform_os}-${rel.arch}`}
+                    data-status={status}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-2 py-1"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-semibold text-slate-800">
+                        {rel.component === "org_server" ? "组织后台" : "桌面端"}
+                      </span>{" "}
+                      <span className="font-mono text-[10px] text-slate-600">
+                        {rel.platform_os}/{rel.arch} · v{rel.version}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {status === "downloadable" ? (
+                        canClick ? (
+                          <a
+                            href={rel.download_url!}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-700"
+                          >
+                            <Download className="h-2.5 w-2.5" />
+                            可下载
+                          </a>
+                        ) : (
+                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            可下载
+                          </span>
+                        )
+                      ) : status === "revoked" ? (
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                          已撤回
+                        </span>
+                      ) : (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                          未发布
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           <div
             className="border-t border-slate-100 pt-2 text-xs text-slate-600 space-y-1"
             data-testid="fade-public-org-templates-card"

@@ -1,0 +1,84 @@
+# Production Override for Standalone Private Organization Node (D05)
+#
+# Usage (without TLS proxy — behind existing corporate reverse proxy / VPN):
+#   docker compose -f docker-compose.org.yml -f docker-compose.prod.override.yml up -d
+#
+# Usage (with built-in Caddy TLS reverse proxy):
+#   docker compose -f docker-compose.org.yml -f docker-compose.prod.override.yml --profile tls-proxy up -d
+
+services:
+  wpmmcc-org-server:
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "${ORG_LOG_MAX_SIZE:-20m}"
+        max-file: "${ORG_LOG_MAX_FILE:-5}"
+    deploy:
+      resources:
+        limits:
+          cpus: "${ORG_CPU_LIMIT:-2.0}"
+          memory: "${ORG_MEMORY_LIMIT:-1G}"
+          pids: 256
+        reservations:
+          cpus: "${ORG_CPU_RESERVATION:-0.25}"
+          memory: "${ORG_MEMORY_RESERVATION:-256M}"
+    networks:
+      - org_internal
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2-alpine}
+    container_name: ${ORG_PROXY_CONTAINER_NAME:-wpmmcc-org-caddy}
+    profiles:
+      - tls-proxy
+    restart: unless-stopped
+    depends_on:
+      wpmmcc-org-server:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - "${ORG_PUBLIC_DOMAIN:-org.example.invalid}"
+      - --to
+      - "http://wpmmcc-org-server:9890"
+    ports:
+      - "${ORG_TLS_HTTP_PORT:-80}:80"
+      - "${ORG_TLS_HTTPS_PORT:-443}:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "${ORG_LOG_MAX_SIZE:-20m}"
+        max-file: "${ORG_LOG_MAX_FILE:-5}"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: "256M"
+    networks:
+      - org_internal
+      - org_edge
+
+networks:
+  # Isolated backend network (no direct external egress by default).
+  org_internal:
+    driver: bridge
+    internal: true
+  # Edge network attached only to the optional TLS reverse proxy.
+  org_edge:
+    driver: bridge
+
+volumes:
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local

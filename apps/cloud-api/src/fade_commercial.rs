@@ -557,59 +557,26 @@ pub struct ReleaseCatalogQuery {
     pub platform_os: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
-/// `GET /v1/fade/releases/catalog` (`F08-04`)
-/// Public version management for `desktop_client` and `org_server` across all 6 OS/arch targets
-/// with compatibility bounds and rollback version metadata (zero org private data dependency!).
+/// `GET /v1/fade/releases/catalog` (`F08-04` / Phase 3 `O05`)
+/// Reads live release/artifact/channel revision statuses from `release_distribution` for
+/// `desktop_client` and `org_server` across all 6 OS/arch targets (zero org private data dependency!).
 pub async fn get_release_distribution_catalog(
+    State(state): State<CloudState>,
     Query(q): Query<ReleaseCatalogQuery>,
-) -> impl IntoResponse {
-    let mut items = Vec::new();
-    for (comp, min_compat, rollback_ver) in [
-        ("desktop_client", "0.1.0", "0.1.0"),
-        ("org_server", "0.1.0", "0.1.0"),
-    ] {
-        for (os, arch) in [
-            ("windows", "x64"),
-            ("windows", "arm64"),
-            ("macos", "x64"),
-            ("macos", "arm64"),
-            ("linux", "x64"),
-            ("linux", "arm64"),
-        ] {
-            if let Some(ref c) = q.component
-                && c.trim() != comp
-            {
-                continue;
-            }
-            if let Some(ref p) = q.platform_os
-                && p.trim() != os
-            {
-                continue;
-            }
-            if let Some(ref a) = q.arch
-                && a.trim() != arch
-            {
-                continue;
-            }
-            items.push(json!({
-                "component": comp,
-                "version": "0.2.0-fade",
-                "platform_os": os,
-                "arch": arch,
-                "min_compatible_protocol": "1.0",
-                "min_compatible_counterpart": min_compat,
-                "rollback_to_version": rollback_ver,
-                "signed_installer_available": false,
-                "depends_on_org_private_data": false,
-            }));
-        }
-    }
-    Json(json!({
-        "ok": true,
-        "releases": items,
-    }))
+) -> Result<impl IntoResponse, CloudError> {
+    let body = crate::release_distribution::build_fade_release_catalog_response(
+        &state,
+        q.component.as_deref(),
+        q.platform_os.as_deref(),
+        q.arch.as_deref(),
+        q.channel.as_deref(),
+    )
+    .await?;
+    Ok(Json(body))
 }
 
 /// `POST /v1/fade/public-submissions` & `POST /v1/org-templates/public-submissions` (T09 / Decision D3)

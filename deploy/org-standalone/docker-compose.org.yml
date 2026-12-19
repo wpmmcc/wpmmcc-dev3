@@ -1,0 +1,61 @@
+# Standalone Private Organization Deployment Bundle (D05)
+#
+# IMPORTANT:
+# - This Compose file deploys ONLY the independent single-organization node
+#   (`wpmmcc-org-server` with embedded `/console`).
+# - It intentionally contains ZERO official vendor services (`cloud-api`,
+#   `web-portal`, `postgres`, `relay-server`, etc.). NEVER hand customers
+#   `deploy/docker-compose.prod.yml` as an organization installer.
+# - The host port binds to loopback (`127.0.0.1:9890`) by default so the admin
+#   console and `#setup` bootstrap entry are NEVER exposed directly on `0.0.0.0`.
+# - For production hardening (restart policy, log rotation, resource limits,
+#   network isolation, optional TLS reverse proxy), layer:
+#     docker compose -f docker-compose.org.yml -f docker-compose.prod.override.yml up -d
+
+services:
+  wpmmcc-org-server:
+    image: ${ORG_SERVER_IMAGE:-ghcr.io/wpmmcc/wpmmcc-org-server:0.2.0}
+    container_name: ${ORG_CONTAINER_NAME:-wpmmcc-org-server}
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    ports:
+      - "${ORG_LISTEN_BIND:-127.0.0.1}:${ORG_LISTEN_PORT:-9890}:9890"
+    environment:
+      WPMMCC_ORG_LISTEN: "0.0.0.0:9890"
+      WPMMCC_ORG_DATA_DIR: "/var/lib/wpmmcc-org"
+      WPMMCC_ORG_INSTANCE_ID: "${ORG_INSTANCE_ID:-}"
+      # One-time setup token (minimum 32 chars). Wired to both env names so
+      # preflight checks and `wpmmcc-org-server` read the same operator secret.
+      ORG_BOOTSTRAP_TOKEN: "${ORG_BOOTSTRAP_TOKEN:-}"
+      WPMMCC_ORG_BOOTSTRAP_TOKEN: "${ORG_BOOTSTRAP_TOKEN:-}"
+      # Independent 256-bit vault master key (store separately from data backups!).
+      ORG_VAULT_MASTER_KEY: "${ORG_VAULT_MASTER_KEY:-}"
+      # Official Ed25519 license verification public key (base64).
+      WPMMCC_ORG_LICENSE_PUBKEY_B64: "${ORG_LICENSE_PUBKEY_B64:-}"
+      # Leave empty for strict air-gapped / offline operation.
+      WPMMCC_ORG_LICENSE_ORIGIN: "${ORG_LICENSE_ORIGIN:-}"
+      RUST_LOG: "${ORG_LOG_LEVEL:-info}"
+    volumes:
+      - org_data:/var/lib/wpmmcc-org
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/bin/bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/9890 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  org_data:
+    driver: local
