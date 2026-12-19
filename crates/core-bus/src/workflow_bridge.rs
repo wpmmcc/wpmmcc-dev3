@@ -1,0 +1,2701 @@
+//! Phase 2C `CommandBus` bridge for workspace-isolated Workflows, BYO Model Vault config,
+//! local DAG orchestration (`AgentDecision` via `agent-adapters`, `ByoModelDecision`, `DataConnection`,
+//! `n8n`, `node_red`, `Condition`), FADE RBAC/B04 checks, and remote `workflow-runner` deployment.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use uuid::Uuid;
+use wpmmcc_agent_adapters::{canonical_agent_id, probe_agent_execution_preflight};
+use wpmmcc_env_providers::process_mgr::sanitize_child_env;
+use wpmmcc_pm_engine::fs_atomic::{
+    AtomicWriteOptions, SymlinkPolicy, atomic_write_json_with_options,
+};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
+use russh::{Disconnect, client};
+use wpmmcc_protocol::{
+    ByoModelConfigUpsertReq, ByoModelProviderConfig, CommandError, CommandRequest, ErrorCode,
+    FadeAction, FadeAssetEnvelope, FadeAssetType, FadeWorkspace, FadeWorkspaceType,
+    PERSONAL_WORKSPACE_ID, RemoteServerRecord, WORKFLOW_DEFINITION_SCHEMA_VERSION,
+    WorkflowDefinition, WorkflowNode, WorkflowNodeKind, WorkflowRunRecord,
+    WorkflowRunnerDeployReq, WorkflowRunnerDeployResult,
+};
+use wpmmcc_remote_deploy::broker::{ResolvedTargetAuth, load_target_auth};
+use wpmmcc_remote_deploy::config::{StoredRemoteTarget, load_targets_store};
+use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
+use wpmmcc_workflow_engine::ssrf::build_ssrf_safe_http_client;
+use wpmmcc_workflow_engine::{
+    ByoModelRuntimeSpec, NodeExecutionContext, UrlPolicy, WorkflowEngineError,
+    WorkflowNodeExecutor, compatible_hosts_for_workflow, execute_builtin_node, execute_workflow,
+    parse_and_validate_ai_json, validate_host_placement, validate_outbound_url,
+    validate_workflow_dag, validate_workflow_urls,
+};
+
+use crate::fade_runtime::PersistedFadeRegistry;
+use crate::{CallerContext, CommandBus};
+
+const BYO_MODELS_SECRET_NS: &str = "__byo_models__";
+const WORKFLOW_RUNNERS_SECRET_NS: &str = "__workflow_runners__";
+const DEFAULT_RUNNER_IMAGE: &str = "wpmmcc/workflow-runner:0.1.0";
+
+fn active_workflow_cancels() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ActiveSshRunnerTunnel {
+    local_endpoint: String,
+    local_addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveSshRunnerTunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn active_runner_tunnels() -> &'static Mutex<HashMap<String, ActiveSshRunnerTunnel>> {
+    static MAP: OnceLock<Mutex<HashMap<String, ActiveSshRunnerTunnel>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WorkflowRunnerEndpointEntry {
+    pub target_host: String,
+    pub container_id: String,
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    pub auth_configured: bool,
+    pub updated_at: String,
+}
+
+fn wf_err(code: ErrorCode, msg: impl Into<String>, hint: impl Into<String>) -> CommandError {
+    CommandError {
+        code,
+        message: msg.into(),
+        hint: hint.into(),
+        retryable: false,
+    }
+}
+
+fn engine_err_to_cmd(err: WorkflowEngineError) -> CommandError {
+    CommandError {
+        code: err.error_code(),
+        message: err.to_string(),
+        hint: "请检查工作流拓扑、节点配置、主机兼容性或外呼 URL 后重试。".to_string(),
+        retryable: err.is_retryable(),
+    }
+}
+
+fn validate_safe_id(raw: &str, label: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        || trimmed.contains("..")
+    {
+        return Err(wf_err(
+            ErrorCode::InvalidParams,
+            format!("{label} 标识符 `{raw}` 非法（仅允许字母/数字/_/-/. 且禁止 ..）"),
+            "请使用合法的安全标识符。",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn atomic_opts_0600() -> AtomicWriteOptions {
+    AtomicWriteOptions {
+        mode: Some(0o600),
+        inherit_existing_mode: false,
+        symlink_policy: SymlinkPolicy::RejectSymlink,
+        sync_all: true,
+    }
+}
+
+fn generate_random_hex_token() -> Result<String, CommandError> {
+    let mut bytes = [0u8; 24];
+    let rng = SystemRandom::new();
+    rng.fill(&mut bytes).map_err(|_| {
+        wf_err(
+            ErrorCode::InternalError,
+            "系统安全随机数生成器不可用，无法生成 runner 鉴权令牌",
+            "",
+        )
+    })?;
+    let mut out = String::with_capacity(48);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+struct BusWorkflowNodeExecutor<'a> {
+    bus: &'a CommandBus,
+    caller: &'a CallerContext,
+    ws_id: &'a str,
+}
+
+#[async_trait]
+impl<'a> WorkflowNodeExecutor for BusWorkflowNodeExecutor<'a> {
+    async fn execute_node(
+        &self,
+        node: &WorkflowNode,
+        interpolated_config: &Value,
+        ctx: &NodeExecutionContext<'_>,
+    ) -> Result<Value, WorkflowEngineError> {
+        if let Some(res) = execute_builtin_node(node, interpolated_config, ctx).await? {
+            return Ok(res);
+        }
+
+        let timeout_secs = u64::from(node.timeout_secs.unwrap_or(60).clamp(1, 600));
+        match node.kind {
+            WorkflowNodeKind::AgentDecision => {
+                self.execute_agent_decision_node(node, interpolated_config, timeout_secs)
+                    .await
+            }
+            WorkflowNodeKind::Agent => {
+                self.execute_local_agent_node(node, interpolated_config, timeout_secs)
+                    .await
+            }
+            WorkflowNodeKind::AppDataConnection => {
+                self.execute_data_connection_node(node, interpolated_config, ctx)
+                    .await
+            }
+            WorkflowNodeKind::AppContainer | WorkflowNodeKind::ContainerAction => {
+                self.execute_container_node(node, interpolated_config).await
+            }
+            WorkflowNodeKind::AppShortcut => {
+                self.execute_shortcut_node(node, interpolated_config)
+            }
+            WorkflowNodeKind::Skill => {
+                let skill_id = interpolated_config
+                    .get("skill_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WorkflowEngineError::ValidationFailed(format!(
+                            "skill node '{}' missing config.skill_id",
+                            node.node_id
+                        ))
+                    })?;
+                Ok(json!({
+                    "skill_id": skill_id,
+                    "applied": true,
+                    "inputs": interpolated_config.get("inputs").cloned().unwrap_or_else(|| json!({})),
+                }))
+            }
+            WorkflowNodeKind::AppProjectOutput => {
+                let output_path = interpolated_config
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(json!({
+                    "project_id": interpolated_config.get("project_id").cloned().unwrap_or(Value::Null),
+                    "output_path": output_path,
+                    "format": interpolated_config.get("format").cloned().unwrap_or_else(|| json!("json")),
+                    "content": interpolated_config.get("content").cloned().unwrap_or(Value::Null),
+                }))
+            }
+            _ => Err(WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::InternalError,
+                message: format!("unhandled workflow node kind {:?}", node.kind),
+            }),
+        }
+    }
+}
+
+impl BusWorkflowNodeExecutor<'_> {
+    async fn execute_agent_decision_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+        timeout_secs: u64,
+    ) -> Result<Value, WorkflowEngineError> {
+        let raw_agent_id = cfg
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "agent_decision node '{}' missing config.agent_id",
+                    node.node_id
+                ))
+            })?;
+        let prompt = cfg
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "agent_decision node '{}' missing config.prompt",
+                    node.node_id
+                ))
+            })?;
+        let output_schema = cfg.get("output_schema").cloned().unwrap_or_else(|| json!({}));
+        let route_keys: Option<Vec<String>> = cfg
+            .get("route_keys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            });
+
+        let stdout = self
+            .run_headless_agent_cli(
+                raw_agent_id,
+                prompt,
+                cfg.get("working_dir").and_then(Value::as_str),
+                true,
+                timeout_secs,
+            )
+            .await?;
+        parse_and_validate_ai_json(&stdout, &output_schema, route_keys.as_deref())
+    }
+
+    async fn execute_local_agent_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+        timeout_secs: u64,
+    ) -> Result<Value, WorkflowEngineError> {
+        let raw_agent_id = cfg
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "agent node '{}' missing config.agent_id",
+                    node.node_id
+                ))
+            })?;
+        let prompt = cfg
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "agent node '{}' missing config.prompt",
+                    node.node_id
+                ))
+            })?;
+
+        let stdout = self
+            .run_headless_agent_cli(
+                raw_agent_id,
+                prompt,
+                cfg.get("working_dir").and_then(Value::as_str),
+                false,
+                timeout_secs,
+            )
+            .await?;
+        if cfg.get("output_format").and_then(Value::as_str) == Some("json") {
+            let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "agent node '{}' output_format=json failed parse: {e}",
+                    node.node_id
+                ))
+            })?;
+            return Ok(parsed);
+        }
+        Ok(json!({ "agent_id": raw_agent_id, "output": stdout }))
+    }
+
+    async fn run_headless_agent_cli(
+        &self,
+        raw_agent_id: &str,
+        prompt: &str,
+        working_dir: Option<&str>,
+        json_decision_mode: bool,
+        timeout_secs: u64,
+    ) -> Result<String, WorkflowEngineError> {
+        let canonical = canonical_agent_id(raw_agent_id);
+        let home_dir = if cfg!(test) {
+            self.bus.profile.data_dir.clone()
+        } else {
+            dirs::home_dir().unwrap_or_else(|| self.bus.profile.data_dir.clone())
+        };
+        let adapters_override = self.bus.profile.resolve_registry_asset("agent-adapters.json");
+        let override_opt = adapters_override.is_file().then_some(adapters_override.as_path());
+        let preflight = probe_agent_execution_preflight(canonical, &home_dir, override_opt);
+        if !preflight.task_execution_supported {
+            let reason = preflight
+                .blocked_reason
+                .unwrap_or_else(|| format!("agent '{raw_agent_id}' does not support headless execution"));
+            return Err(WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::EnvUnavailable,
+                message: reason,
+            });
+        }
+        let bin_path = preflight
+            .cli_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("agent '{raw_agent_id}' executable not resolved"),
+            })?;
+
+        let mut cmd = build_tokio_agent_command(&bin_path);
+        sanitize_child_env(&mut cmd, &BTreeMap::new());
+        cmd.env("HOME", &home_dir)
+            .env("NO_COLOR", "1")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(dir) = working_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                cmd.current_dir(path);
+            }
+        }
+
+        let effective_prompt = if json_decision_mode {
+            format!("{prompt}\nRespond ONLY with valid JSON.")
+        } else {
+            prompt.to_string()
+        };
+
+        match canonical {
+            "claude-code" | "claude" => {
+                cmd.arg("-p").arg(&effective_prompt).arg("--output-format").arg("text");
+            }
+            "codex" => {
+                cmd.arg("exec").arg(&effective_prompt);
+            }
+            "gemini-cli" | "gemini" => {
+                cmd.arg("-p").arg(&effective_prompt);
+            }
+            "antigravity" => {
+                cmd.arg("--no-server")
+                    .arg("--disable-slash-commands")
+                    .arg("--mode")
+                    .arg("plan")
+                    .arg("-p")
+                    .arg(&effective_prompt)
+                    .arg("--output-format")
+                    .arg("text");
+            }
+            _ => {
+                cmd.arg("-p").arg(&effective_prompt);
+            }
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::InternalError,
+                message: format!("agent '{raw_agent_id}' timed out after {timeout_secs}s"),
+            })?
+            .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::EnvUnavailable,
+                message: format!("failed to launch agent '{raw_agent_id}': {e}"),
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::InternalError,
+                message: format!(
+                    "agent '{raw_agent_id}' exited with {}: {}",
+                    output.status.code().unwrap_or(-1),
+                    if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+                ),
+            });
+        }
+        Ok(stdout)
+    }
+
+    async fn execute_data_connection_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+        ctx: &NodeExecutionContext<'_>,
+    ) -> Result<Value, WorkflowEngineError> {
+        let app_id = cfg
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "app_data_connection node '{}' missing config.connection_id",
+                    node.node_id
+                ))
+            })?
+            .to_string();
+        let tool_name = cfg
+            .get("tool_name")
+            .or_else(|| cfg.get("operation"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("list")
+            .to_string();
+        let arguments = cfg
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        // Enforce explicit workflow DataConnection grants if configured in data-connection-grants.json
+        if let Ok(ws_dir) = self.bus.v2_store_dir_for_ws(self.ws_id) {
+            let grants_path = ws_dir.join("data-connection-grants.json");
+            if grants_path.is_file()
+                && let Ok(raw) = fs::read_to_string(&grants_path)
+                && let Ok(grants) = serde_json::from_str::<Vec<wpmmcc_protocol::DataConnectionGrantRecord>>(&raw)
+            {
+                let wf_grants: Vec<_> = grants
+                    .into_iter()
+                    .filter(|g| g.app_id == app_id && g.subject_type.eq_ignore_ascii_case("workflow"))
+                    .collect();
+                if !wf_grants.is_empty() {
+                    let allowed = wf_grants.iter().any(|g| {
+                        (g.subject_id == ctx.workflow.workflow_id || g.subject_id == "*")
+                            && (g.allowed_tools.is_empty()
+                                || g.allowed_tools.iter().any(|t| t == &tool_name || t == "*"))
+                    });
+                    if !allowed {
+                        return Err(WorkflowEngineError::NodeExecutionFailed {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: format!(
+                                "workflow '{}' lacks DataConnection grant for app '{app_id}' tool '{tool_name}'",
+                                ctx.workflow.workflow_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        let req = CommandRequest::DataConnectionInvoke {
+            workspace_id: Some(self.ws_id.to_string()),
+            app_id,
+            tool_name,
+            arguments,
+        };
+        self.bus
+            .handle_data_connection_command(self.caller, &req)
+            .await
+            .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                code: e.code,
+                message: e.message,
+            })
+    }
+
+    async fn execute_container_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+    ) -> Result<Value, WorkflowEngineError> {
+        let container_id = cfg
+            .get("container_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "container node '{}' missing config.container_id",
+                    node.node_id
+                ))
+            })?
+            .to_string();
+        let action = cfg
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("status")
+            .to_string();
+
+        if !matches!(
+            action.as_str(),
+            "start" | "stop" | "restart" | "status" | "inspect"
+        ) {
+            return Err(WorkflowEngineError::ValidationFailed(format!(
+                "container node '{}' unsupported action '{action}'",
+                node.node_id
+            )));
+        }
+
+        if action == "status" || action == "inspect" {
+            let list_req = CommandRequest::ContainerList {
+                server_id: None,
+                project_id: None,
+            };
+            let listed = self
+                .bus
+                .handle_v2_hub_command(self.caller, None, &list_req)
+                .await
+                .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                    code: e.code,
+                    message: e.message,
+                })?;
+            return Ok(json!({ "container_id": container_id, "action": action, "data": listed }));
+        }
+
+        let req = CommandRequest::ContainerAction {
+            container_id: container_id.clone(),
+            action: action.clone(),
+            project_id: None,
+            env_stage: None,
+            tunnel_domain: None,
+        };
+        self.bus
+            .handle_v2_hub_command(self.caller, None, &req)
+            .await
+            .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                code: e.code,
+                message: e.message,
+            })
+    }
+
+    fn execute_shortcut_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+    ) -> Result<Value, WorkflowEngineError> {
+        let shortcut_id = cfg
+            .get("shortcut_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "app_shortcut node '{}' missing config.shortcut_id",
+                    node.node_id
+                ))
+            })?;
+        let part = self
+            .bus
+            .load_workspace_partition(self.ws_id)
+            .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                code: e.code,
+                message: e.message,
+            })?;
+        let app = part
+            .applications
+            .iter()
+            .find(|a| a.app_id == shortcut_id || a.name == shortcut_id)
+            .ok_or_else(|| WorkflowEngineError::NodeExecutionFailed {
+                code: ErrorCode::ValidationFailed,
+                message: format!("shortcut app '{shortcut_id}' not found in workspace"),
+            })?;
+        Ok(json!({
+            "shortcut_id": shortcut_id,
+            "app_id": app.app_id,
+            "resolved": true,
+            "args": cfg.get("args").cloned().unwrap_or_else(|| json!([])),
+        }))
+    }
+}
+
+fn build_tokio_agent_command(bin_path: &Path) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let ext = bin_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.arg("/C").arg(bin_path);
+            return c;
+        }
+    }
+    tokio::process::Command::new(bin_path)
+}
+
+impl CommandBus {
+    fn workflow_store_dir(&self, ws_id: &str) -> Result<PathBuf, CommandError> {
+        let dir = self.v2_store_dir_for_ws(ws_id)?.join("workflows");
+        fs::create_dir_all(&dir).map_err(|e| {
+            wf_err(
+                ErrorCode::InternalError,
+                format!("创建 workflows 目录失败: {e}"),
+                "",
+            )
+        })?;
+        Ok(dir)
+    }
+
+    fn workflow_file_path(&self, ws_id: &str, workflow_id: &str) -> Result<PathBuf, CommandError> {
+        let safe_id = validate_safe_id(workflow_id, "workflow_id")?;
+        Ok(self.workflow_store_dir(ws_id)?.join(format!("{safe_id}.json")))
+    }
+
+    fn byo_models_file_path(&self, ws_id: &str) -> Result<PathBuf, CommandError> {
+        Ok(self.workflow_store_dir(ws_id)?.join("byo-models.json"))
+    }
+
+    fn runners_file_path(&self, ws_id: &str) -> Result<PathBuf, CommandError> {
+        Ok(self.workflow_store_dir(ws_id)?.join("runners.json"))
+    }
+
+    fn load_workflow_definition(
+        &self,
+        ws_id: &str,
+        workflow_id: &str,
+    ) -> Result<WorkflowDefinition, CommandError> {
+        let path = self.workflow_file_path(ws_id, workflow_id)?;
+        if !path.is_file() {
+            return Err(wf_err(
+                ErrorCode::InvalidParams,
+                format!("工作流 `{workflow_id}` 在工作空间 `{ws_id}` 中不存在"),
+                "请先调用 workflow.save 创建或检查 workspace_id。",
+            ));
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("读取工作流定义失败: {e}"), "")
+        })?;
+        let def = serde_json::from_str::<WorkflowDefinition>(&raw).map_err(|e| {
+            wf_err(
+                ErrorCode::ValidationFailed,
+                format!("工作流 JSON 解析失败: {e}"),
+                "",
+            )
+        })?;
+        if def.schema_version == 0 || def.schema_version > WORKFLOW_DEFINITION_SCHEMA_VERSION {
+            return Err(wf_err(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "工作流 `{workflow_id}` 的 schema_version={} 高于当前客户端支持的版本 {WORKFLOW_DEFINITION_SCHEMA_VERSION}（未来版本只拒不写）",
+                    def.schema_version
+                ),
+                "请升级客户端后再打开或修改该工作流。",
+            ));
+        }
+        Ok(def)
+    }
+
+    fn list_workflow_definitions(&self, ws_id: &str) -> Result<Vec<WorkflowDefinition>, CommandError> {
+        let dir = self.workflow_store_dir(ws_id)?;
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("读取 workflows 目录失败: {e}"), "")
+        })? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(file_name, "byo-models.json" | "runners.json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(def) = serde_json::from_str::<WorkflowDefinition>(&raw)
+                && def.schema_version >= 1
+                && def.schema_version <= WORKFLOW_DEFINITION_SCHEMA_VERSION
+            {
+                items.push(def);
+            }
+        }
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(items)
+    }
+
+    fn load_byo_model_configs(&self, ws_id: &str) -> Result<Vec<ByoModelProviderConfig>, CommandError> {
+        let path = self.byo_models_file_path(ws_id)?;
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("读取 BYO Model 配置失败: {e}"), "")
+        })?;
+        let mut items: Vec<ByoModelProviderConfig> = serde_json::from_str(&raw).map_err(|e| {
+            wf_err(ErrorCode::ValidationFailed, format!("BYO Model JSON 解析失败: {e}"), "")
+        })?;
+        let secrets = self.effective_secrets();
+        for item in &mut items {
+            let has_key = secrets
+                .get(BYO_MODELS_SECRET_NS, ws_id, &item.config_id)
+                .ok()
+                .flatten()
+                .is_some_and(|v| !v.trim().is_empty());
+            item.api_key_configured = has_key;
+        }
+        Ok(items)
+    }
+
+    fn load_runner_entries(&self, ws_id: &str) -> Result<Vec<WorkflowRunnerEndpointEntry>, CommandError> {
+        let path = self.runners_file_path(ws_id)?;
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("读取 runner 配置失败: {e}"), "")
+        })?;
+        serde_json::from_str(&raw).map_err(|e| {
+            wf_err(ErrorCode::ValidationFailed, format!("runner JSON 解析失败: {e}"), "")
+        })
+    }
+
+    fn resolve_active_ws_id(
+        &self,
+        reg: &PersistedFadeRegistry,
+        requested: Option<&str>,
+    ) -> String {
+        requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if reg.active_workspace_id.trim().is_empty() {
+                    PERSONAL_WORKSPACE_ID.to_string()
+                } else {
+                    reg.active_workspace_id.clone()
+                }
+            })
+    }
+
+    async fn authorize_workflow_ws(
+        &self,
+        caller: &CallerContext,
+        requested_ws: Option<&str>,
+        action: FadeAction,
+    ) -> Result<(PersistedFadeRegistry, String), CommandError> {
+        self.authorize_workflow_ws_any(caller, requested_ws, &[action], None)
+            .await
+    }
+
+    async fn authorize_workflow_ws_any(
+        &self,
+        caller: &CallerContext,
+        requested_ws: Option<&str>,
+        actions: &[FadeAction],
+        target_host_id: Option<&str>,
+    ) -> Result<(PersistedFadeRegistry, String), CommandError> {
+        let mut reg = self.load_fade_registry()?;
+        let ws_id = self.resolve_active_ws_id(&reg, requested_ws);
+        let is_org = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .is_some_and(|w| w.workspace_type == FadeWorkspaceType::Organization);
+        if is_org {
+            let sync = self.sync_org_workspace_pub(&mut reg, &ws_id).await?;
+            if sync["revoked"] == true {
+                return Err(wf_err(
+                    ErrorCode::AuthScopeViolation,
+                    "组织工作空间已撤权，拒绝工作流访问",
+                    "请重新连接或切换至个人工作空间。",
+                ));
+            }
+        }
+
+        let ws_meta = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .cloned()
+            .ok_or_else(|| {
+                wf_err(
+                    ErrorCode::AuthScopeViolation,
+                    format!("工作空间 `{ws_id}` 不存在或未连接"),
+                    "请先连接对应组织或切换至有效工作空间。",
+                )
+            })?;
+
+        let host_clean = target_host_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local");
+        let host_envelope = host_clean.map(|hid| build_host_asset_envelope(&ws_meta, hid));
+
+        let mut last_err: Option<CommandError> = None;
+        let mut authorized = false;
+        for &act in actions {
+            match self.check_workspace_auth(
+                &reg,
+                &ws_id,
+                host_envelope.clone(),
+                act,
+                caller,
+                false,
+            ) {
+                Ok(_) => {
+                    authorized = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !authorized {
+            return Err(last_err.unwrap_or_else(|| {
+                wf_err(ErrorCode::AuthScopeViolation, "FADE 工作流权限校验未通过", "")
+            }));
+        }
+
+        // Enforce Organization `granted_host_ids` whenever executing/saving/deploying against a non-local host.
+        if let Some(hid) = host_clean
+            && ws_meta.workspace_type == FadeWorkspaceType::Organization
+        {
+            let member = reg.member_grants.get(&ws_id).ok_or_else(|| {
+                wf_err(
+                    ErrorCode::AuthScopeViolation,
+                    format!("ORG_HOST_SCOPE_DENIED: 缺少组织成员主机 `{hid}` 授权记录"),
+                    "请联系组织管理员授予目标主机权限。",
+                )
+            })?;
+            if !member
+                .granted_host_ids
+                .iter()
+                .any(|granted| granted == hid || granted == "*")
+            {
+                return Err(wf_err(
+                    ErrorCode::AuthScopeViolation,
+                    format!(
+                        "ORG_HOST_SCOPE_DENIED: member `{}` is not granted target host `{hid}`",
+                        member.login_handle
+                    ),
+                    "请联系组织管理员在 granted_host_ids 中授予目标主机权限。",
+                ));
+            }
+        }
+
+        Ok((reg, ws_id))
+    }
+
+    fn collect_byo_specs_for_workflow(
+        &self,
+        ws_id: &str,
+        def: &WorkflowDefinition,
+    ) -> Result<Vec<ByoModelRuntimeSpec>, CommandError> {
+        let needed_ids: Vec<String> = def
+            .nodes
+            .iter()
+            .filter(|n| n.kind == WorkflowNodeKind::ByoModelDecision)
+            .filter_map(|n| {
+                n.config
+                    .get("byo_model_config_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .collect();
+        if needed_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let configs = self.load_byo_model_configs(ws_id)?;
+        let secrets = self.effective_secrets();
+        let mut specs = Vec::new();
+        for cid in needed_ids {
+            if specs.iter().any(|s: &ByoModelRuntimeSpec| s.config_id == cid) {
+                continue;
+            }
+            let cfg = configs.iter().find(|c| c.config_id == cid).ok_or_else(|| {
+                wf_err(
+                    ErrorCode::ValidationFailed,
+                    format!("BYO model config `{cid}` 不存在，请先配置自定义模型端点"),
+                    "通过 workflow.byo_model.upsert 添加 OpenAI/Anthropic 兼容端点。",
+                )
+            })?;
+            let api_key = secrets
+                .get(BYO_MODELS_SECRET_NS, ws_id, &cfg.config_id)
+                .map_err(|e| wf_err(ErrorCode::VaultLocked, e.to_string(), "请先解锁 Vault。"))?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!("BYO model `{cid}` 尚未在凭据库中配置 api_key"),
+                        "请重新保存 BYO model 配置并填入有效 api_key。",
+                    )
+                })?;
+            specs.push(ByoModelRuntimeSpec {
+                config_id: cfg.config_id.clone(),
+                provider_kind: cfg.provider_kind.clone(),
+                base_url: cfg.base_url.clone(),
+                model: cfg.model.clone(),
+                api_key,
+            });
+        }
+        Ok(specs)
+    }
+
+    pub(crate) async fn handle_workflow_command(
+        &self,
+        caller: &CallerContext,
+        _project_dir: Option<&Path>,
+        req: &CommandRequest,
+    ) -> Result<Value, CommandError> {
+        match req {
+            CommandRequest::WorkflowList { workspace_id } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        workspace_id.as_deref(),
+                        &[FadeAction::WorkflowManage, FadeAction::WorkflowRun],
+                        None,
+                    )
+                    .await?;
+                let workflows = self.list_workflow_definitions(&ws_id)?;
+                Ok(json!({ "workflows": workflows }))
+            }
+
+            CommandRequest::WorkflowGet {
+                workflow_id,
+                workspace_id,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        workspace_id.as_deref(),
+                        &[FadeAction::WorkflowManage, FadeAction::WorkflowRun],
+                        None,
+                    )
+                    .await?;
+                let wf = self.load_workflow_definition(&ws_id, workflow_id)?;
+                Ok(json!({ "workflow": wf }))
+            }
+
+            CommandRequest::WorkflowInspect {
+                workflow_id,
+                workspace_id,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        workspace_id.as_deref(),
+                        &[FadeAction::WorkflowManage, FadeAction::WorkflowRun],
+                        None,
+                    )
+                    .await?;
+                let wf = self.load_workflow_definition(&ws_id, workflow_id)?;
+                let recent_runs = self
+                    .index
+                    .list_workflow_runs(&ws_id, Some(&wf.workflow_id), 20)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                let compatible_hosts = compatible_hosts_for_workflow(&wf);
+                Ok(json!({
+                    "workflow": wf,
+                    "recent_runs": recent_runs,
+                    "node_count": wf.nodes.len(),
+                    "edge_count": wf.edges.len(),
+                    "compatible_hosts": compatible_hosts,
+                }))
+            }
+
+            CommandRequest::WorkflowSave { definition } => {
+                // Fail closed on unsupported future/zero schema_version BEFORE mutating or writing.
+                if definition.schema_version == 0
+                    || definition.schema_version > WORKFLOW_DEFINITION_SCHEMA_VERSION
+                {
+                    return Err(wf_err(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "不支持的工作流 schema_version={}（当前支持 1..={WORKFLOW_DEFINITION_SCHEMA_VERSION}）",
+                            definition.schema_version
+                        ),
+                        "请升级客户端或使用受支持的 schema_version。",
+                    ));
+                }
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        Some(&definition.workspace_id),
+                        &[FadeAction::WorkflowManage],
+                        Some(definition.target_execution_host.as_str()),
+                    )
+                    .await?;
+                let mut wf = definition.clone();
+                if wf.workflow_id.trim().is_empty() {
+                    wf.workflow_id = format!("wf_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                }
+                validate_safe_id(&wf.workflow_id, "workflow_id")?;
+                wf.workspace_id = ws_id.clone();
+                if wf.target_execution_host.trim().is_empty() {
+                    wf.target_execution_host = "local".to_string();
+                }
+                let now = Utc::now().to_rfc3339();
+                if wf.created_at.trim().is_empty() {
+                    wf.created_at = now.clone();
+                }
+                wf.updated_at = now;
+
+                // Refuse overwriting an existing on-disk workflow from a newer schema version.
+                let path = self.workflow_file_path(&ws_id, &wf.workflow_id)?;
+                if path.is_file() {
+                    let _ = self.load_workflow_definition(&ws_id, &wf.workflow_id)?;
+                }
+
+                // Validate DAG acyclicity and SSRF safety BEFORE writing to disk.
+                validate_workflow_dag(&wf).map_err(engine_err_to_cmd)?;
+                validate_workflow_urls(&wf).map_err(engine_err_to_cmd)?;
+
+                atomic_write_json_with_options(&path, &wf, &atomic_opts_0600()).map_err(|e| {
+                    wf_err(ErrorCode::InternalError, format!("写入工作流文件失败: {e}"), "")
+                })?;
+                Ok(json!({ "workflow": wf }))
+            }
+
+            CommandRequest::WorkflowDelete {
+                workflow_id,
+                workspace_id,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws(caller, workspace_id.as_deref(), FadeAction::WorkflowManage)
+                    .await?;
+                let path = self.workflow_file_path(&ws_id, workflow_id)?;
+                if !path.is_file() {
+                    return Err(wf_err(
+                        ErrorCode::InvalidParams,
+                        format!("工作流 `{workflow_id}` 不存在"),
+                        "",
+                    ));
+                }
+                fs::remove_file(&path).map_err(|e| {
+                    wf_err(ErrorCode::InternalError, format!("删除工作流失败: {e}"), "")
+                })?;
+                Ok(json!({
+                    "deleted": true,
+                    "workflow_id": workflow_id,
+                    "workspace_id": ws_id,
+                }))
+            }
+
+            CommandRequest::WorkflowTrigger {
+                workflow_id,
+                workspace_id,
+                inputs,
+                trigger_kind,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws(caller, workspace_id.as_deref(), FadeAction::WorkflowRun)
+                    .await?;
+                let wf = self.load_workflow_definition(&ws_id, workflow_id)?;
+                // Enforce target_execution_host `granted_host_ids` for non-local execution in Org workspaces.
+                let (_reg2, _) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        Some(&ws_id),
+                        &[FadeAction::WorkflowRun],
+                        Some(wf.target_execution_host.as_str()),
+                    )
+                    .await?;
+
+                validate_workflow_dag(&wf).map_err(engine_err_to_cmd)?;
+                validate_workflow_urls(&wf).map_err(engine_err_to_cmd)?;
+                validate_host_placement(&wf).map_err(engine_err_to_cmd)?;
+
+                let effective_trigger = trigger_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("manual")
+                    .to_string();
+
+                let run_id = format!("wfrun_{}", Uuid::new_v4().simple());
+                let now = Utc::now();
+                let now_rfc = now.to_rfc3339();
+
+                if effective_trigger == "cron" {
+                    let slot = inputs
+                        .get("scheduled_slot_rfc3339")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| now.format("%Y-%m-%dT%H:%M:00Z").to_string());
+                    let claimed = self
+                        .index
+                        .claim_workflow_cron_lease(&wf.workflow_id, &slot, &run_id, &now_rfc)
+                        .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    if !claimed {
+                        return Err(wf_err(
+                            ErrorCode::LeaseConflict,
+                            format!("cron 时间槽 `{slot}` 已被其他调度实例认领"),
+                            "避免同一 cron 槽位重复触发。",
+                        ));
+                    }
+                }
+
+                let byo_specs = self.collect_byo_specs_for_workflow(&ws_id, &wf)?;
+                let initial_rec = WorkflowRunRecord {
+                    run_id: run_id.clone(),
+                    workflow_id: wf.workflow_id.clone(),
+                    workspace_id: ws_id.clone(),
+                    trigger_kind: effective_trigger.clone(),
+                    target_execution_host: wf.target_execution_host.clone(),
+                    status: "running".to_string(),
+                    node_logs: Vec::new(),
+                    final_output: None,
+                    error_code: None,
+                    error_message: None,
+                    started_at: now_rfc,
+                    finished_at: None,
+                };
+                self.index
+                    .insert_workflow_run(&initial_rec)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+
+                let host = wf.target_execution_host.trim();
+                let final_rec = if host.is_empty() || host == "local" {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    if let Ok(mut map) = active_workflow_cancels().lock() {
+                        map.insert(run_id.clone(), cancel_tx);
+                    }
+                    let executor = BusWorkflowNodeExecutor {
+                        bus: self,
+                        caller,
+                        ws_id: &ws_id,
+                    };
+                    let res = execute_workflow(
+                        &wf,
+                        Some(run_id.clone()),
+                        inputs.clone(),
+                        &effective_trigger,
+                        &executor,
+                        &byo_specs,
+                        Some(cancel_rx),
+                    )
+                    .await;
+                    if let Ok(mut map) = active_workflow_cancels().lock() {
+                        map.remove(&run_id);
+                    }
+                    match res {
+                        Ok(rec) => rec,
+                        Err(err) => WorkflowRunRecord {
+                            status: "failed".to_string(),
+                            error_code: Some(format!("{:?}", err.error_code())),
+                            error_message: Some(err.to_string()),
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            ..initial_rec.clone()
+                        },
+                    }
+                } else {
+                    match self
+                        .dispatch_run_to_remote_runner(
+                            &ws_id,
+                            host,
+                            &wf,
+                            inputs,
+                            &effective_trigger,
+                            &byo_specs,
+                            &run_id,
+                        )
+                        .await
+                    {
+                        Ok(rec) => rec,
+                        Err(cmd_err) => {
+                            let failed = WorkflowRunRecord {
+                                status: "failed".to_string(),
+                                error_code: Some(format!("{:?}", cmd_err.code)),
+                                error_message: Some(cmd_err.message.clone()),
+                                finished_at: Some(Utc::now().to_rfc3339()),
+                                ..initial_rec.clone()
+                            };
+                            let _ = self.index.update_workflow_run(&failed);
+                            return Err(cmd_err);
+                        }
+                    }
+                };
+
+                self.index
+                    .update_workflow_run(&final_rec)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+
+                let mut data = serde_json::to_value(&final_rec)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("run".to_string(), serde_json::to_value(&final_rec).unwrap_or(Value::Null));
+                }
+                Ok(data)
+            }
+
+            CommandRequest::WorkflowRunStatus {
+                run_id,
+                workspace_id,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        workspace_id.as_deref(),
+                        &[FadeAction::WorkflowManage, FadeAction::WorkflowRun],
+                        None,
+                    )
+                    .await?;
+                let rec = self
+                    .index
+                    .get_workflow_run(run_id)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?
+                    .filter(|r| r.workspace_id == ws_id)
+                    .ok_or_else(|| {
+                        wf_err(
+                            ErrorCode::InvalidParams,
+                            format!("运行记录 `{run_id}` 在当前工作空间中不存在"),
+                            "",
+                        )
+                    })?;
+                let mut data = serde_json::to_value(&rec)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("run".to_string(), serde_json::to_value(&rec).unwrap_or(Value::Null));
+                }
+                Ok(data)
+            }
+
+            CommandRequest::WorkflowRunCancel {
+                run_id,
+                workspace_id,
+            } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws(caller, workspace_id.as_deref(), FadeAction::WorkflowRun)
+                    .await?;
+                let mut rec = self
+                    .index
+                    .get_workflow_run(run_id)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?
+                    .filter(|r| r.workspace_id == ws_id)
+                    .ok_or_else(|| {
+                        wf_err(
+                            ErrorCode::InvalidParams,
+                            format!("运行记录 `{run_id}` 在当前工作空间中不存在"),
+                            "",
+                        )
+                    })?;
+
+                if let Ok(map) = active_workflow_cancels().lock()
+                    && let Some(tx) = map.get(run_id)
+                {
+                    let _ = tx.send(true);
+                }
+
+                if rec.target_execution_host != "local"
+                    && let Ok((endpoint, token)) = self
+                        .resolve_runner_connection(&ws_id, &rec.target_execution_host)
+                        .await
+                    && let Ok(url) = validate_outbound_url(
+                        &format!("{}/v1/runs/{run_id}/cancel", endpoint.trim_end_matches('/')),
+                        UrlPolicy::ExplicitLocalOrLanAllowed,
+                    )
+                    && let Ok(client) = build_ssrf_safe_http_client(10)
+                {
+                    let mut req = client.post(url);
+                    if let Some(tok) = token {
+                        req = req.bearer_auth(tok);
+                    }
+                    let _ = req.send().await;
+                }
+
+                if rec.status == "running" {
+                    rec.status = "cancelled".to_string();
+                    rec.error_code = Some("InternalError".to_string());
+                    rec.error_message = Some("cancelled by caller".to_string());
+                    rec.finished_at = Some(Utc::now().to_rfc3339());
+                    self.index
+                        .update_workflow_run(&rec)
+                        .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                }
+
+                let mut data = serde_json::to_value(&rec)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("cancelled".to_string(), json!(true));
+                    obj.insert("run".to_string(), serde_json::to_value(&rec).unwrap_or(Value::Null));
+                }
+                Ok(data)
+            }
+
+            CommandRequest::WorkflowRunnerDeploy { req } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws_any(
+                        caller,
+                        Some(&req.workspace_id),
+                        &[FadeAction::WorkflowManage],
+                        Some(req.target_host_id.as_str()),
+                    )
+                    .await?;
+                let res = self.deploy_workflow_runner(&ws_id, req).await?;
+                serde_json::to_value(res).map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))
+            }
+
+            CommandRequest::ByoModelConfigList { workspace_id } => {
+                let (_reg, ws_id) = self
+                    .authorize_workflow_ws(caller, workspace_id.as_deref(), FadeAction::WorkflowManage)
+                    .await?;
+                let configs = self.load_byo_model_configs(&ws_id)?;
+                Ok(json!({ "configs": configs }))
+            }
+
+            CommandRequest::ByoModelConfigUpsert { req } => {
+                self.upsert_byo_model_config(caller, req).await
+            }
+
+            _ => Err(wf_err(
+                ErrorCode::InvalidParams,
+                "unsupported workflow command",
+                "",
+            )),
+        }
+    }
+
+    async fn upsert_byo_model_config(
+        &self,
+        caller: &CallerContext,
+        req: &ByoModelConfigUpsertReq,
+    ) -> Result<Value, CommandError> {
+        let (_reg, ws_id) = self
+            .authorize_workflow_ws(caller, req.workspace_id.as_deref(), FadeAction::WorkflowManage)
+            .await?;
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(wf_err(ErrorCode::ValidationFailed, "BYO model name 不能为空", ""));
+        }
+        let provider_kind = req.provider_kind.trim().to_ascii_lowercase();
+        if !matches!(provider_kind.as_str(), "openai" | "anthropic") {
+            return Err(wf_err(
+                ErrorCode::ValidationFailed,
+                format!("不支持的 BYO provider_kind `{provider_kind}`（仅支持 openai 或 anthropic）"),
+                "",
+            ));
+        }
+        let model = req.model.trim();
+        if model.is_empty() {
+            return Err(wf_err(ErrorCode::ValidationFailed, "BYO model 名称不能为空", ""));
+        }
+        // SSRF check on user-configured endpoint (allows explicit local/LAN CPA endpoints, blocks 169.254/metadata)
+        validate_outbound_url(&req.base_url, UrlPolicy::ExplicitLocalOrLanAllowed)
+            .map_err(engine_err_to_cmd)?;
+
+        let config_id = match req
+            .config_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => validate_safe_id(id, "config_id")?,
+            None => format!("byo_{}", &Uuid::new_v4().simple().to_string()[..12]),
+        };
+
+        let secrets = self.effective_secrets();
+        if let Some(api_key) = req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            secrets
+                .set(BYO_MODELS_SECRET_NS, &ws_id, &config_id, api_key)
+                .map_err(|e| wf_err(ErrorCode::VaultLocked, e.to_string(), "请先解锁凭据库。"))?;
+        }
+        let api_key_configured = secrets
+            .get(BYO_MODELS_SECRET_NS, &ws_id, &config_id)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.trim().is_empty());
+
+        let cfg = ByoModelProviderConfig {
+            config_id: config_id.clone(),
+            name: name.to_string(),
+            provider_kind,
+            base_url: req.base_url.trim().trim_end_matches('/').to_string(),
+            model: model.to_string(),
+            api_key_configured,
+            credential_ref: Some(format!("vault://{BYO_MODELS_SECRET_NS}/{ws_id}/{config_id}")),
+        };
+
+        let mut list = self.load_byo_model_configs(&ws_id)?;
+        list.retain(|item| item.config_id != config_id);
+        list.push(cfg.clone());
+
+        let path = self.byo_models_file_path(&ws_id)?;
+        atomic_write_json_with_options(&path, &list, &atomic_opts_0600()).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("写入 BYO Model 配置失败: {e}"), "")
+        })?;
+        Ok(json!({ "config": cfg }))
+    }
+
+    async fn ensure_ssh_runner_tunnel(
+        &self,
+        ws_id: &str,
+        target_host: &str,
+        remote_port: u16,
+    ) -> Result<String, CommandError> {
+        let key = format!("{ws_id}::{target_host}");
+        if let Ok(map) = active_runner_tunnels().lock()
+            && let Some(existing) = map.get(&key)
+            && !existing.task.is_finished()
+            && std::net::TcpStream::connect_timeout(
+                &existing.local_addr,
+                Duration::from_millis(200),
+            )
+            .is_ok()
+        {
+            return Ok(existing.local_endpoint.clone());
+        }
+
+        let servers_file = self.v2_store_dir_for_ws(ws_id)?.join("servers.json");
+        let (target, auth) = self.resolve_workflow_remote_target(&servers_file, target_host)?;
+        let (local_endpoint, local_addr, task) =
+            open_ssh_local_forward(&target, &auth, remote_port).await?;
+        if let Ok(mut map) = active_runner_tunnels().lock() {
+            map.insert(
+                key,
+                ActiveSshRunnerTunnel {
+                    local_endpoint: local_endpoint.clone(),
+                    local_addr,
+                    task,
+                },
+            );
+        }
+        Ok(local_endpoint)
+    }
+
+    async fn resolve_runner_connection(
+        &self,
+        ws_id: &str,
+        target_host: &str,
+    ) -> Result<(String, Option<String>), CommandError> {
+        if target_host.starts_with("http://") || target_host.starts_with("https://") {
+            validate_outbound_url(target_host, UrlPolicy::ExplicitLocalOrLanAllowed)
+                .map_err(engine_err_to_cmd)?;
+            let tok = self
+                .effective_secrets()
+                .get(WORKFLOW_RUNNERS_SECRET_NS, ws_id, target_host)
+                .ok()
+                .flatten();
+            return Ok((target_host.to_string(), tok));
+        }
+        let entries = self.load_runner_entries(ws_id)?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.target_host == target_host || e.container_id == target_host)
+            .ok_or_else(|| {
+                wf_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("未找到远程 workflow-runner `{target_host}` 部署记录"),
+                    "请先执行 workflow.runner.deploy 部署远程执行器容器。",
+                )
+            })?;
+        let endpoint = if let (Some(ssh_host), Some(remote_port)) =
+            (entry.ssh_target_host.as_deref(), entry.remote_port)
+        {
+            self.ensure_ssh_runner_tunnel(ws_id, ssh_host, remote_port)
+                .await?
+        } else {
+            validate_outbound_url(&entry.endpoint, UrlPolicy::ExplicitLocalOrLanAllowed)
+                .map_err(engine_err_to_cmd)?;
+            entry.endpoint
+        };
+        let tok = self
+            .effective_secrets()
+            .get(WORKFLOW_RUNNERS_SECRET_NS, ws_id, &entry.target_host)
+            .ok()
+            .flatten();
+        Ok((endpoint, tok))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_run_to_remote_runner(
+        &self,
+        ws_id: &str,
+        target_host: &str,
+        wf: &WorkflowDefinition,
+        inputs: &Value,
+        trigger_kind: &str,
+        byo_specs: &[ByoModelRuntimeSpec],
+        run_id: &str,
+    ) -> Result<WorkflowRunRecord, CommandError> {
+        let (endpoint, token_opt) = self.resolve_runner_connection(ws_id, target_host).await?;
+        let tok = token_opt.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            wf_err(
+                ErrorCode::AuthScopeViolation,
+                format!("远程 workflow-runner `{target_host}` 缺少鉴权令牌"),
+                "请重新部署并配置 auth_token。",
+            )
+        })?;
+        let url_raw = format!("{}/v1/runs/execute", endpoint.trim_end_matches('/'));
+        let url = validate_outbound_url(&url_raw, UrlPolicy::ExplicitLocalOrLanAllowed)
+            .map_err(engine_err_to_cmd)?;
+        let client = build_ssrf_safe_http_client(300).map_err(engine_err_to_cmd)?;
+        let body = json!({
+            "workflow": wf,
+            "inputs": inputs,
+            "trigger_kind": trigger_kind,
+            "byo_models": byo_specs,
+            "run_id": run_id,
+        });
+        let resp = client
+            .post(url)
+            .bearer_auth(&tok)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| wf_err(ErrorCode::EnvUnavailable, format!("连接远程 runner 失败: {e}"), ""))?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(wf_err(
+                ErrorCode::InternalError,
+                format!("远程 workflow-runner 返回 HTTP {status}: {err_txt}"),
+                "",
+            ));
+        }
+        resp.json::<WorkflowRunRecord>().await.map_err(|e| {
+            wf_err(
+                ErrorCode::ValidationFailed,
+                format!("解析远程 runner 执行结果失败: {e}"),
+                "",
+            )
+        })
+    }
+
+    fn resolve_workflow_remote_target(
+        &self,
+        servers_file: &Path,
+        server_id: &str,
+    ) -> Result<(StoredRemoteTarget, ResolvedTargetAuth), CommandError> {
+        let clean_sid = server_id.trim();
+        let targets_store = load_targets_store(&self.profile.data_dir)
+            .map_err(crate::remote_err_to_cmd_err)?;
+        let is_pinned_ssh = |t: &StoredRemoteTarget| {
+            t.connection_kind == "ssh"
+                && t.ssh_config.as_ref().is_some_and(|s| {
+                    s.enabled
+                        && s.host_key_sha256
+                            .as_deref()
+                            .is_some_and(|fp| !fp.trim().is_empty())
+                })
+                && !t.host.trim().is_empty()
+        };
+        let target = if let Some(direct) = targets_store
+            .targets
+            .iter()
+            .find(|t| t.target_id == clean_sid && is_pinned_ssh(t))
+        {
+            direct.clone()
+        } else {
+            let servers: Vec<RemoteServerRecord> = if servers_file.is_file() {
+                fs::read_to_string(servers_file)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let srv = servers
+                .iter()
+                .find(|s| s.server_id == clean_sid)
+                .ok_or_else(|| {
+                    wf_err(
+                        ErrorCode::InvalidParams,
+                        format!("指定的远程服务器 `{clean_sid}` 不存在或未完成 SSH 指纹钉扎"),
+                        "请先在服务器/远程目标管理中登记并完成 SSH host key 钉扎。",
+                    )
+                })?;
+            let linked_id = srv
+                .credential_ref
+                .as_deref()
+                .and_then(|r| r.strip_prefix("keyring:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            targets_store
+                .targets
+                .iter()
+                .find(|t| {
+                    is_pinned_ssh(t)
+                        && (linked_id == Some(t.target_id.as_str())
+                            || (t.host.trim() == srv.host.trim()
+                                && t.ssh_config
+                                    .as_ref()
+                                    .map(|s| if s.port > 0 { s.port } else { t.port })
+                                    .unwrap_or(t.port)
+                                    == srv.port))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    wf_err(
+                        ErrorCode::RemoteHostKeyMismatch,
+                        format!("服务器 `{clean_sid}` 未完成 SSH 指纹钉扎或钥匙串凭据登记"),
+                        "请先完成 SSH host key 指纹确认。",
+                    )
+                })?
+        };
+        let auth = load_target_auth(&self.effective_secrets(), &target.target_id)
+            .map_err(crate::remote_err_to_cmd_err)?;
+        Ok((target, auth))
+    }
+
+    async fn deploy_workflow_runner(
+        &self,
+        ws_id: &str,
+        req: &WorkflowRunnerDeployReq,
+    ) -> Result<WorkflowRunnerDeployResult, CommandError> {
+        let target_host = req.target_host_id.trim();
+        if target_host.is_empty() {
+            return Err(wf_err(ErrorCode::InvalidParams, "target_host_id 不能为空", ""));
+        }
+        let port = req.host_port.unwrap_or(19100);
+        let image = DEFAULT_RUNNER_IMAGE;
+
+        let token = generate_random_hex_token()?;
+        self.effective_secrets()
+            .set(WORKFLOW_RUNNERS_SECRET_NS, ws_id, target_host, &token)
+            .map_err(|e| wf_err(ErrorCode::VaultLocked, e.to_string(), ""))?;
+
+        let raw_name = req
+            .runner_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "wpmmcc-wf-runner-{}",
+                    ws_id
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .take(20)
+                        .collect::<String>()
+                )
+            });
+        let container_name = validate_safe_id(&raw_name, "runner_name")?;
+
+        let (container_id, endpoint, ssh_target_host, remote_port) =
+            if target_host == "local" || target_host == "localhost" {
+                let docker_bin =
+                    wpmmcc_env_providers::process_mgr::detect_binary_in_path("docker", &BTreeMap::new())
+                        .or_else(|| {
+                            wpmmcc_env_providers::process_mgr::detect_binary_in_path(
+                                "podman",
+                                &BTreeMap::new(),
+                            )
+                        })
+                        .ok_or_else(|| {
+                            wf_err(
+                                ErrorCode::RemoteDockerMissing,
+                                "未检测到本机 docker 或 podman CLI",
+                                "请安装并启动 Docker / OrbStack / Podman 后重试。",
+                            )
+                        })?;
+
+                let port_map = format!("127.0.0.1:{port}:19100");
+                let mut cmd = tokio::process::Command::new(&docker_bin);
+                wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(
+                    &mut cmd,
+                    &BTreeMap::new(),
+                );
+                cmd.args(["rm", "-f", &container_name]);
+                let _ = cmd.output().await;
+
+                let mut run_cmd = tokio::process::Command::new(&docker_bin);
+                wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(
+                    &mut run_cmd,
+                    &BTreeMap::new(),
+                );
+                run_cmd.args([
+                    "run",
+                    "-d",
+                    "--name",
+                    &container_name,
+                    "--security-opt",
+                    "no-new-privileges:true",
+                    "--cap-drop",
+                    "ALL",
+                    "-p",
+                    &port_map,
+                    "-e",
+                    &format!("WPMMCC_WORKFLOW_RUNNER_AUTH_TOKEN={token}"),
+                    image,
+                ]);
+                let out = run_cmd.output().await.map_err(|e| {
+                    wf_err(ErrorCode::EnvUnavailable, format!("启动本机 runner 容器失败: {e}"), "")
+                })?;
+                if !out.status.success() {
+                    return Err(wf_err(
+                        ErrorCode::EnvUnavailable,
+                        format!(
+                            "本机 runner 容器部署失败: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                        "",
+                    ));
+                }
+                let cid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (cid, format!("http://127.0.0.1:{port}"), None, None)
+            } else {
+                let servers_file = self.v2_store_dir_for_ws(ws_id)?.join("servers.json");
+                let (target, auth) = self.resolve_workflow_remote_target(&servers_file, target_host)?;
+                let mut sess = SshClientSession::connect(&target, &auth).await.map_err(|e| {
+                    wf_err(ErrorCode::RemoteAuthFailed, format!("SSH 连接失败: {e}"), "")
+                })?;
+                let remote_cmd = format!(
+                    "docker rm -f {name} >/dev/null 2>&1 || true; \
+                     docker run -d --name {name} --security-opt no-new-privileges:true --cap-drop ALL \
+                     -p 127.0.0.1:{port}:19100 -e WPMMCC_WORKFLOW_RUNNER_AUTH_TOKEN={tok} {img}",
+                    name = shell_single_quote(&container_name),
+                    tok = shell_single_quote(&token),
+                    img = shell_single_quote(image),
+                );
+                let out = sess.exec_redacted(&remote_cmd, Some(&auth)).await.map_err(|e| {
+                    wf_err(ErrorCode::EnvUnavailable, format!("远程部署 runner 失败: {e}"), "")
+                })?;
+                if out.exit_code != 0 {
+                    return Err(wf_err(
+                        ErrorCode::EnvUnavailable,
+                        format!("远程 docker run 失败: {}", out.stderr.trim()),
+                        "",
+                    ));
+                }
+                let cid = out.stdout.trim().to_string();
+                sess.close().await;
+                // Establish pinned-host-key SSH local forward (`127.0.0.1:<ephemeral> -> 127.0.0.1:<port>`).
+                let tunnel_ep = self.ensure_ssh_runner_tunnel(ws_id, target_host, port).await?;
+                (cid, tunnel_ep, Some(target_host.to_string()), Some(port))
+            };
+
+        let healthy = if let Ok(url) =
+            validate_outbound_url(&format!("{endpoint}/healthz"), UrlPolicy::ExplicitLocalOrLanAllowed)
+            && let Ok(client) = build_ssrf_safe_http_client(5)
+            && let Ok(resp) = client.get(url).send().await
+        {
+            resp.status().is_success()
+        } else {
+            false
+        };
+
+        let mut entries = self.load_runner_entries(ws_id)?;
+        entries.retain(|e| e.target_host != target_host);
+        entries.push(WorkflowRunnerEndpointEntry {
+            target_host: target_host.to_string(),
+            container_id: container_id.clone(),
+            endpoint: endpoint.clone(),
+            ssh_target_host,
+            remote_port,
+            auth_configured: true,
+            updated_at: Utc::now().to_rfc3339(),
+        });
+        let path = self.runners_file_path(ws_id)?;
+        atomic_write_json_with_options(&path, &entries, &atomic_opts_0600()).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("写入 runner 元数据失败: {e}"), "")
+        })?;
+
+        Ok(WorkflowRunnerDeployResult {
+            ok: true,
+            runner_id: container_name,
+            target_host_id: target_host.to_string(),
+            endpoint_url: endpoint,
+            container_id: if container_id.is_empty() {
+                None
+            } else {
+                Some(container_id)
+            },
+            status: if healthy {
+                "healthy".to_string()
+            } else {
+                "deployed".to_string()
+            },
+        })
+    }
+}
+
+fn build_host_asset_envelope(ws: &FadeWorkspace, host_id: &str) -> FadeAssetEnvelope {
+    FadeAssetEnvelope {
+        workspace_id: ws.workspace_id.clone(),
+        workspace_type: ws.workspace_type,
+        organization_id: ws.organization_id.clone(),
+        asset_type: FadeAssetType::HostServer,
+        asset_id: host_id.to_string(),
+        display_name: host_id.to_string(),
+        owner_id: ws
+            .organization_id
+            .clone()
+            .unwrap_or_else(|| "local_owner".to_string()),
+        created_by: ws
+            .active_member_id
+            .clone()
+            .unwrap_or_else(|| "local_user".to_string()),
+        policy_version: ws.policy_version,
+        host_id: Some(host_id.to_string()),
+        remote_only: false,
+        export_allowed: false,
+        created_at: ws.updated_at.clone(),
+        updated_at: ws.updated_at.clone(),
+    }
+}
+
+struct TunnelHostKeyHandler {
+    expected_sha256: String,
+    mismatched: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl client::Handler for TunnelHostKeyHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let fp = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.fingerprint(HashAlg::Sha256).to_string()
+            }
+            PublicKeyOrCertificate::Certificate(cert) => {
+                cert.public_key().fingerprint(HashAlg::Sha256).to_string()
+            }
+        };
+        if self.expected_sha256.trim() != fp {
+            if let Ok(mut g) = self.mismatched.lock() {
+                *g = Some((self.expected_sha256.clone(), fp));
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+async fn open_ssh_local_forward(
+    target: &StoredRemoteTarget,
+    auth: &ResolvedTargetAuth,
+    remote_port: u16,
+) -> Result<(String, std::net::SocketAddr, tokio::task::JoinHandle<()>), CommandError> {
+    let ssh_cfg = target.ssh_config.as_ref().ok_or_else(|| {
+        wf_err(
+            ErrorCode::InvalidParams,
+            format!("远程目标 `{}` 缺少 SSH 配置", target.target_id),
+            "",
+        )
+    })?;
+    let expected_pin = ssh_cfg
+        .host_key_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            wf_err(
+                ErrorCode::RemoteHostKeyMismatch,
+                format!("远程目标 `{}` 未钉扎 SSH HostKey 指纹，拒绝建立隧道", target.target_id),
+                "",
+            )
+        })?
+        .to_string();
+    let ssh_port = if ssh_cfg.port > 0 {
+        ssh_cfg.port
+    } else {
+        target.port
+    };
+    let mismatched = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let handler = TunnelHostKeyHandler {
+        expected_sha256: expected_pin,
+        mismatched: std::sync::Arc::clone(&mismatched),
+    };
+    let cfg = std::sync::Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(300)),
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 6,
+        ..Default::default()
+    });
+    let mut handle = tokio::time::timeout(
+        Duration::from_secs(12),
+        client::connect(cfg, (target.host.as_str(), ssh_port), handler),
+    )
+    .await
+    .map_err(|_| wf_err(ErrorCode::EnvUnavailable, "SSH 隧道连接超时", ""))?
+    .map_err(|e| {
+        if let Ok(g) = mismatched.lock()
+            && let Some((exp, got)) = g.as_ref()
+        {
+            return wf_err(
+                ErrorCode::RemoteHostKeyMismatch,
+                format!("SSH 指纹不匹配: 预期 {exp}，实际 {got}"),
+                "",
+            );
+        }
+        wf_err(ErrorCode::RemoteAuthFailed, format!("SSH 隧道连接失败: {e}"), "")
+    })?;
+
+    let mut authed = false;
+    if let Some(ref pem) = auth.ssh_privkey {
+        let kp = decode_secret_key(pem, auth.ssh_passphrase.as_deref()).map_err(|e| {
+            wf_err(ErrorCode::RemoteAuthFailed, format!("解析 SSH 私钥失败: {e}"), "")
+        })?;
+        let rsa_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        authed = handle
+            .authenticate_publickey(
+                &ssh_cfg.username,
+                PrivateKeyWithHashAlg::new(std::sync::Arc::new(kp), rsa_hash),
+            )
+            .await
+            .map_err(|e| wf_err(ErrorCode::RemoteAuthFailed, e.to_string(), ""))?
+            .success();
+    }
+    if !authed && let Some(ref pw) = auth.ssh_password {
+        authed = handle
+            .authenticate_password(&ssh_cfg.username, pw)
+            .await
+            .map_err(|e| wf_err(ErrorCode::RemoteAuthFailed, e.to_string(), ""))?
+            .success();
+    }
+    if !authed {
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        return Err(wf_err(ErrorCode::RemoteAuthFailed, "SSH 隧道认证失败", ""));
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+        wf_err(ErrorCode::EnvUnavailable, format!("绑定本地隧道端口失败: {e}"), "")
+    })?;
+    let local_addr = listener.local_addr().map_err(|e| {
+        wf_err(ErrorCode::EnvUnavailable, format!("获取本地隧道端口失败: {e}"), "")
+    })?;
+    let local_endpoint = format!("http://127.0.0.1:{}", local_addr.port());
+
+    let shared_handle = std::sync::Arc::new(handle);
+    let task = tokio::spawn(async move {
+        while let Ok((mut tcp_stream, peer_addr)) = listener.accept().await {
+            let h = std::sync::Arc::clone(&shared_handle);
+            tokio::spawn(async move {
+                if let Ok(ch) = h
+                    .channel_open_direct_tcpip(
+                        "127.0.0.1",
+                        u32::from(remote_port),
+                        "127.0.0.1",
+                        u32::from(peer_addr.port()),
+                    )
+                    .await
+                {
+                    let mut ssh_stream = ch.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ssh_stream).await;
+                }
+            });
+        }
+    });
+
+    Ok((local_endpoint, local_addr, task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+    use wpmmcc_protocol::{
+        FadeOrgMemberGrant, FadeOrgRole, FadeWorkspace, FadeWorkspaceType, WorkflowEdge,
+        WorkflowTriggerSpec,
+    };
+
+    fn test_bus(label: &str) -> (CommandBus, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wf-bus-{label}-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some(label),
+        ));
+        (bus, dir)
+    }
+
+    fn human_caller() -> CallerContext {
+        CallerContext::HumanUi
+    }
+
+    fn simple_def(id: &str, nodes: Vec<WorkflowNode>, edges: Vec<WorkflowEdge>) -> WorkflowDefinition {
+        WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: id.into(),
+            workspace_id: PERSONAL_WORKSPACE_ID.into(),
+            name: "Workflow".into(),
+            description: String::new(),
+            nodes,
+            edges,
+            triggers: vec![WorkflowTriggerSpec {
+                trigger_id: "t1".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                enabled: true,
+                cron_expr: None,
+                webhook_path: None,
+                config: json!({}),
+            }],
+            target_execution_host: "local".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_crud_rejects_cycles_ssrf_and_enforces_workspace_isolation_and_fade_b04() {
+        let (bus, dir) = test_bus("crud-fade");
+        let caller = human_caller();
+
+        // 1) Cycle rejected with TopologyCycleDetected
+        let cyclic = simple_def(
+            "wf_cycle",
+            vec![
+                WorkflowNode {
+                    node_id: "a".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "a".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: None,
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "b".into(),
+                    kind: WorkflowNodeKind::Condition,
+                    label: "b".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({"expression": "true"}),
+                    timeout_secs: None,
+                    retry_count: 0,
+                },
+            ],
+            vec![
+                WorkflowEdge {
+                    edge_id: "e1".into(),
+                    source: "a".into(),
+                    target: "b".into(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+                WorkflowEdge {
+                    edge_id: "e2".into(),
+                    source: "b".into(),
+                    target: "a".into(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+            ],
+        );
+        let env = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: cyclic })
+            .await;
+        assert!(!env.ok);
+        assert_eq!(env.error.unwrap().code, ErrorCode::TopologyCycleDetected);
+
+        // 2) SSRF in BYO model rejected with ValidationFailed
+        let ssrf_byo = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigUpsert {
+                    req: ByoModelConfigUpsertReq {
+                        config_id: Some("bad_byo".into()),
+                        name: "Bad".into(),
+                        provider_kind: "openai".into(),
+                        base_url: "http://169.254.169.254/latest/meta-data".into(),
+                        model: "x".into(),
+                        api_key: Some("sk-test-secret-123456".into()),
+                        workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                    },
+                },
+            )
+            .await;
+        assert!(!ssrf_byo.ok);
+        assert_eq!(ssrf_byo.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        // 3) Valid workflow saves cleanly & enforces FADE B04 / Role checks
+        let valid = simple_def(
+            "wf_valid",
+            vec![WorkflowNode {
+                node_id: "start".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                label: "start".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({}),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        let saved = bus
+            .dispatch(&caller, None, CommandRequest::WorkflowSave { definition: valid })
+            .await;
+        assert!(saved.ok, "unexpected err: {:?}", saved.error);
+
+        // Inspect & List
+        let inspected = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowInspect {
+                    workflow_id: "wf_valid".into(),
+                    workspace_id: None,
+                },
+            )
+            .await;
+        assert!(inspected.ok);
+        assert_eq!(inspected.data.unwrap()["node_count"], json!(1));
+
+        // Org workspace with Viewer role CANNOT manage workflows (FadeAction::WorkflowManage)
+        let mut reg = bus.load_fade_registry().unwrap();
+        let org_ws_id = "org_ws_ro";
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: org_ws_id.into(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Org RO".into(),
+            organization_id: Some("org_1".into()),
+            org_instance_id: Some("inst_1".into()),
+            org_server_url: None,
+            department_id: None,
+            active_member_id: Some("m_viewer".into()),
+            active_member_login: Some("viewer".into()),
+            active_role: Some(FadeOrgRole::Viewer),
+            device_id: reg.device_id.clone(),
+            connection_state: wpmmcc_protocol::FadeConnectionState::OfflineLeaseValid,
+            license_state: wpmmcc_protocol::FadeLicenseState::Active,
+            offline_allowed: true,
+            offline_lease_expires_at: Some((Utc::now() + chrono::Duration::hours(24)).to_rfc3339()),
+            policy_version: 1,
+            updated_at: Utc::now().to_rfc3339(),
+        });
+        reg.member_grants.insert(
+            org_ws_id.into(),
+            FadeOrgMemberGrant {
+                member_id: "m_viewer".into(),
+                org_instance_id: "inst_1".into(),
+                organization_id: "org_1".into(),
+                login_handle: "viewer".into(),
+                display_name: "Viewer".into(),
+                department_id: None,
+                role: FadeOrgRole::Viewer,
+                status: "active".into(),
+                extra_actions: vec![],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec![],
+                granted_app_ids: vec![],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            },
+        );
+        bus.save_fade_registry(&reg).unwrap();
+
+        let denied = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowList {
+                    workspace_id: Some(org_ws_id.into()),
+                },
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(denied.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // 4) Future schema_version (> 1) MUST fail closed on save, get, and never overwrite existing v99 file
+        let mut future_wf = simple_def(
+            "wf_future_v99",
+            vec![WorkflowNode {
+                node_id: "start".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                label: "start".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({}),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        future_wf.schema_version = 99;
+        let future_save = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowSave {
+                    definition: future_wf.clone(),
+                },
+            )
+            .await;
+        assert!(!future_save.ok);
+        assert_eq!(future_save.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        // Write a pre-existing v99 workflow on disk -> WorkflowGet and v1 WorkflowSave overwrite MUST fail closed!
+        let future_path = bus
+            .workflow_file_path(PERSONAL_WORKSPACE_ID, "wf_future_disk")
+            .unwrap();
+        future_wf.workflow_id = "wf_future_disk".into();
+        atomic_write_json_with_options(&future_path, &future_wf, &atomic_opts_0600()).unwrap();
+        let future_get = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowGet {
+                    workflow_id: "wf_future_disk".into(),
+                    workspace_id: None,
+                },
+            )
+            .await;
+        assert!(!future_get.ok);
+        assert_eq!(future_get.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        let overwrite_v1 = simple_def(
+            "wf_future_disk",
+            vec![WorkflowNode {
+                node_id: "start".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                label: "start".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({}),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        let overwrite_res = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowSave {
+                    definition: overwrite_v1,
+                },
+            )
+            .await;
+        assert!(!overwrite_res.ok);
+        assert_eq!(overwrite_res.error.unwrap().code, ErrorCode::ValidationFailed);
+        let disk_raw = fs::read_to_string(&future_path).unwrap();
+        assert!(disk_raw.contains("\"schema_version\": 99"));
+
+        // 5) Org granted_host_ids + Operator inspection checks (with valid signed offline lease & device)
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let org_op_ws = "org_ws_op";
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        let now_rfc = Utc::now().to_rfc3339();
+        let exp_rfc = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let lease_payload = wpmmcc_protocol::OrgOfflineLeasePayload {
+            lease_id: "lease_op_1".into(),
+            org_instance_id: "inst_op".into(),
+            organization_id: "org_op".into(),
+            workspace_id: org_op_ws.into(),
+            member_id: "m_op".into(),
+            device_id: reg.device_id.clone(),
+            allowed_actions: vec![FadeAction::WorkflowManage, FadeAction::WorkflowRun],
+            granted_project_ids: vec![],
+            granted_app_ids: vec![],
+            policy_version: 1,
+            issued_at: now_rfc.clone(),
+            expires_at: exp_rfc.clone(),
+        };
+        let signed_lease =
+            wpmmcc_protocol::SignedOrgOfflineLease::sign_with_keypair(lease_payload, &kp).unwrap();
+
+        reg.workspaces.push(FadeWorkspace {
+            workspace_id: org_op_ws.into(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Org Op".into(),
+            organization_id: Some("org_op".into()),
+            org_instance_id: Some("inst_op".into()),
+            org_server_url: Some("offline://org-op.invalid".into()),
+            department_id: None,
+            active_member_id: Some("m_op".into()),
+            active_member_login: Some("operator".into()),
+            active_role: Some(FadeOrgRole::Operator),
+            device_id: reg.device_id.clone(),
+            connection_state: wpmmcc_protocol::FadeConnectionState::OfflineLeaseValid,
+            license_state: wpmmcc_protocol::FadeLicenseState::Active,
+            offline_allowed: true,
+            offline_lease_expires_at: Some(exp_rfc),
+            policy_version: 1,
+            updated_at: now_rfc.clone(),
+        });
+        reg.org_tokens.insert(org_op_ws.into(), "tok_op".into());
+        reg.org_pubkeys.insert(org_op_ws.into(), pubkey_b64);
+        reg.offline_leases.insert(org_op_ws.into(), signed_lease);
+        reg.device_records.insert(
+            org_op_ws.into(),
+            wpmmcc_protocol::FadeDeviceRecord {
+                device_id: reg.device_id.clone(),
+                organization_id: "org_op".into(),
+                member_id: "m_op".into(),
+                device_label: "test-dev".into(),
+                platform_os: "macos-arm64".into(),
+                status: "active".into(),
+                local_exec_authorized: true,
+                offline_lease_allowed: true,
+                offline_lease_ttl_hours: 24,
+                last_seen_at: now_rfc.clone(),
+            },
+        );
+        reg.member_grants.insert(
+            org_op_ws.into(),
+            FadeOrgMemberGrant {
+                member_id: "m_op".into(),
+                org_instance_id: "inst_op".into(),
+                organization_id: "org_op".into(),
+                login_handle: "operator".into(),
+                display_name: "Operator".into(),
+                department_id: None,
+                role: FadeOrgRole::Operator,
+                status: "active".into(),
+                extra_actions: vec![FadeAction::WorkflowManage],
+                denied_actions: vec![],
+                granted_project_ids: vec![],
+                export_authorized_project_ids: vec![],
+                granted_host_ids: vec!["srv_allowed".into()],
+                granted_app_ids: vec![],
+                authorized_device_ids: vec![reg.device_id.clone()],
+                policy_version: 1,
+                updated_at: now_rfc,
+            },
+        );
+        bus.save_fade_registry(&reg).unwrap();
+
+        let mut forbidden_host_wf = simple_def(
+            "wf_host_denied",
+            vec![WorkflowNode {
+                node_id: "s".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                label: "s".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({}),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        forbidden_host_wf.workspace_id = org_op_ws.into();
+        forbidden_host_wf.target_execution_host = "srv_forbidden".into();
+        let host_denied = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowSave {
+                    definition: forbidden_host_wf,
+                },
+            )
+            .await;
+        assert!(!host_denied.ok);
+        let denied_err = host_denied.error.unwrap();
+        assert_eq!(denied_err.code, ErrorCode::AuthScopeViolation);
+        assert!(
+            denied_err.message.contains("ORG_HOST_SCOPE_DENIED"),
+            "expected ORG_HOST_SCOPE_DENIED, got: {}",
+            denied_err.message
+        );
+
+        // With allowed host + Operator role, WorkflowSave + WorkflowInspect (WorkflowRun/Manage) succeed
+        let mut allowed_host_wf = simple_def(
+            "wf_host_ok",
+            vec![WorkflowNode {
+                node_id: "s".into(),
+                kind: WorkflowNodeKind::TriggerManual,
+                label: "s".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({}),
+                timeout_secs: None,
+                retry_count: 0,
+            }],
+            vec![],
+        );
+        allowed_host_wf.workspace_id = org_op_ws.into();
+        allowed_host_wf.target_execution_host = "srv_allowed".into();
+        let host_ok = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowSave {
+                    definition: allowed_host_wf,
+                },
+            )
+            .await;
+        assert!(host_ok.ok, "expected allowed host save to pass: {:?}", host_ok.error);
+
+        // Remove extra WorkflowManage from Operator and confirm Operator can STILL inspect via WorkflowRun!
+        reg.member_grants.get_mut(org_op_ws).unwrap().extra_actions.clear();
+        bus.save_fade_registry(&reg).unwrap();
+        let op_inspect = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowInspect {
+                    workflow_id: "wf_host_ok".into(),
+                    workspace_id: Some(org_op_ws.into()),
+                },
+            )
+            .await;
+        assert!(op_inspect.ok, "Operator must be able to inspect workflows: {:?}", op_inspect.error);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn byo_model_vault_storage_end_to_end_run_and_agent_decision_fail_closed() {
+        let (bus, dir) = test_bus("e2e-ai");
+        let caller = human_caller();
+
+        // Mock OpenAI-compatible + n8n HTTP server on loopback
+        async fn mock_openai() -> (StatusCode, Json<Value>) {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "choices": [{"message": {"content": "{\"route_key\":\"notify\",\"summary\":\"ok\"}"}}]
+                })),
+            )
+        }
+        async fn mock_n8n(Json(body): Json<Value>) -> Json<Value> {
+            Json(json!({"dispatched": body}))
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new()
+                .route("/v1/chat/completions", post(mock_openai))
+                .route("/webhook/notify", post(mock_n8n));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1) Upsert BYO model config and verify API key is NOT written in plaintext JSON!
+        let upserted = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigUpsert {
+                    req: ByoModelConfigUpsertReq {
+                        config_id: Some("my_cpa".into()),
+                        name: "My Custom Endpoint".into(),
+                        provider_kind: "openai".into(),
+                        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                        model: "gpt-custom".into(),
+                        api_key: Some("sk-vault-only-secret-xyz987".into()),
+                        workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                    },
+                },
+            )
+            .await;
+        assert!(upserted.ok, "upsert err: {:?}", upserted.error);
+        let byo_json_path = bus.byo_models_file_path(PERSONAL_WORKSPACE_ID).unwrap();
+        let raw_disk = fs::read_to_string(&byo_json_path).unwrap();
+        assert!(!raw_disk.contains("sk-vault-only-secret-xyz987"));
+        assert!(raw_disk.contains("vault://__byo_models__"));
+
+        // 2) Save & run workflow using ByoModelDecision -> n8n
+        let wf = simple_def(
+            "wf_byo_flow",
+            vec![
+                WorkflowNode {
+                    node_id: "start".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "Start".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: None,
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "decide".into(),
+                    kind: WorkflowNodeKind::ByoModelDecision,
+                    label: "Decide".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "byo_model_config_id": "my_cpa",
+                        "prompt": "Route {{inputs.topic}}",
+                        "output_schema": {
+                            "type": "object",
+                            "required": ["route_key", "summary"],
+                            "properties": {
+                                "route_key": {"type": "string"},
+                                "summary": {"type": "string"}
+                            }
+                        },
+                        "route_keys": ["notify", "ignore"]
+                    }),
+                    timeout_secs: Some(15),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "send_n8n".into(),
+                    kind: WorkflowNodeKind::N8n,
+                    label: "n8n".into(),
+                    position_x: 200.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "webhook_url": format!("http://127.0.0.1:{}/webhook/notify", addr.port()),
+                        "payload": {"summary": "{{nodes.decide.output.summary}}"}
+                    }),
+                    timeout_secs: Some(15),
+                    retry_count: 0,
+                },
+            ],
+            vec![
+                WorkflowEdge {
+                    edge_id: "e1".into(),
+                    source: "start".into(),
+                    target: "decide".into(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+                WorkflowEdge {
+                    edge_id: "e2".into(),
+                    source: "decide".into(),
+                    target: "send_n8n".into(),
+                    source_handle: Some("notify".into()),
+                    condition_expr: None,
+                },
+            ],
+        );
+        assert!(
+            bus.dispatch(&caller, None, CommandRequest::WorkflowSave { definition: wf })
+                .await
+                .ok
+        );
+
+        let triggered = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowTrigger {
+                    workflow_id: "wf_byo_flow".into(),
+                    workspace_id: None,
+                    inputs: json!({"topic": "release"}),
+                    trigger_kind: Some("manual".into()),
+                },
+            )
+            .await;
+        assert!(triggered.ok, "trigger err: {:?}", triggered.error);
+        let run_data = triggered.data.unwrap();
+        assert_eq!(run_data["status"], json!("succeeded"));
+        assert_eq!(
+            run_data["final_output"]["body"]["dispatched"]["summary"],
+            json!("ok")
+        );
+
+        // Status lookup via control.sqlite
+        let run_id = run_data["run_id"].as_str().unwrap().to_string();
+        let status_env = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::WorkflowRunStatus {
+                    run_id,
+                    workspace_id: None,
+                },
+            )
+            .await;
+        assert!(status_env.ok);
+        assert_eq!(status_env.data.unwrap()["status"], json!("succeeded"));
+
+        // 3) AgentDecision with mock CLI registered in agent-adapters.json: invalid JSON fails closed!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = dir.join("mock-bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let mock_cli = bin_dir.join("codex");
+            fs::write(
+                &mock_cli,
+                "#!/bin/sh\necho 'NOT_JSON_OUTPUT'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let codex_auth = bus.profile.data_dir.join(".codex/auth.json");
+            fs::create_dir_all(codex_auth.parent().unwrap()).unwrap();
+            fs::write(&codex_auth, r#"{"OPENAI_API_KEY":"mock-key"}"#).unwrap();
+
+            let adapters_path = bus.profile.resolve_registry_asset("agent-adapters.json");
+            fs::create_dir_all(adapters_path.parent().unwrap()).unwrap();
+            fs::write(
+                &adapters_path,
+                json!({
+                    "adapters": [{
+                        "id": "codex",
+                        "name": "Codex",
+                        "region": "global",
+                        "cli_names": [mock_cli.to_string_lossy()],
+                        "config_dirs": [],
+                        "mcp": {
+                            "format": "toml",
+                            "root_key": "mcp_servers",
+                            "install_mode": "stdio"
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let agent_wf = simple_def(
+                "wf_agent_bad",
+                vec![WorkflowNode {
+                    node_id: "adec".into(),
+                    kind: WorkflowNodeKind::AgentDecision,
+                    label: "Agent Decide".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "agent_id": "codex",
+                        "prompt": "classify",
+                        "output_schema": {
+                            "type": "object",
+                            "required": ["route_key"],
+                            "properties": { "route_key": { "type": "string" } }
+                        },
+                        "route_keys": ["ok", "fail"]
+                    }),
+                    timeout_secs: Some(15),
+                    retry_count: 0,
+                }],
+                vec![],
+            );
+            assert!(
+                bus.dispatch(&caller, None, CommandRequest::WorkflowSave { definition: agent_wf })
+                    .await
+                    .ok
+            );
+            let run_env = bus
+                .dispatch(
+                    &caller,
+                    None,
+                    CommandRequest::WorkflowTrigger {
+                        workflow_id: "wf_agent_bad".into(),
+                        workspace_id: None,
+                        inputs: json!({}),
+                        trigger_kind: None,
+                    },
+                )
+                .await;
+            assert!(run_env.ok);
+            let run_rec = run_env.data.unwrap();
+            assert_eq!(run_rec["status"], json!("failed"));
+            assert_eq!(run_rec["error_code"], json!("ValidationFailed"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

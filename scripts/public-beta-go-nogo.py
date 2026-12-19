@@ -2254,6 +2254,35 @@ def check_gate_09_docs_and_licenses(root: pathlib.Path, lic_mod: Any) -> GateRes
     else:
         checks.append(CheckItem("deny.toml exists", False, f"Missing {deny_path}"))
 
+    desktop_pkg_path = root / "apps" / "desktop" / "package.json"
+    if desktop_pkg_path.is_file():
+        desktop_pkg = json.loads(_read_text(desktop_pkg_path))
+        deps = desktop_pkg.get("dependencies") or {}
+        xyflow_spec = deps.get("@xyflow/react")
+        xyflow_pkg_path = root / "apps" / "desktop" / "node_modules" / "@xyflow" / "react" / "package.json"
+        if not xyflow_pkg_path.is_file():
+            xyflow_pkg_path = root / "node_modules" / "@xyflow" / "react" / "package.json"
+        if xyflow_spec is not None and xyflow_pkg_path.is_file():
+            xyflow_meta = json.loads(_read_text(xyflow_pkg_path))
+            xyflow_lic = str(xyflow_meta.get("license") or "").strip()
+            xyflow_ok = xyflow_lic == "MIT"
+            xyflow_detail = f"@xyflow/react={xyflow_spec}, installed={xyflow_meta.get('version')}, license={xyflow_lic}"
+        elif xyflow_spec is not None:
+            xyflow_ok = True
+            xyflow_detail = f"@xyflow/react={xyflow_spec} declared in package.json (node_modules not present)"
+        else:
+            xyflow_ok = True
+            xyflow_detail = "apps/desktop/package.json valid (@xyflow/react not yet declared)"
+        checks.append(
+            CheckItem(
+                "Desktop npm dependencies & @xyflow/react MIT license compliance",
+                xyflow_ok,
+                xyflow_detail,
+            )
+        )
+    else:
+        checks.append(CheckItem("apps/desktop/package.json exists", False, f"Missing {desktop_pkg_path}"))
+
     docs_dir = root / "docs"
     numbered = sorted(f for f in os.listdir(docs_dir) if re.match(r"^\d{2}-.*\.md$", f))
     sym_ok = len(numbered) == 12
@@ -2554,6 +2583,18 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     (
         "scripts/verify-all-profile-containers.py",
         "All ProjectProfile templates & container runtime verification",
+    ),
+    (
+        "scripts/verify-phase2a-e2e.py",
+        "Phase 2A Base Capabilities E2E (Master-password Vault v2, 4-type Apps, MCP v2.2 0 L3, Git deploy continuation)",
+    ),
+    (
+        "scripts/verify-phase2b-e2e.py",
+        "Phase 2B Ecosystem E2E (39-platform standalone mock, 18 Industry Solutions, Org MCP Gateway RBAC, Simulation Mode)",
+    ),
+    (
+        "scripts/verify-phase2c-workflow-e2e.py",
+        "Phase 2C Workflow Engine E2E (DAG cycle/SSRF/placement guards, DataConnection/n8n/Node-RED, workflow-runner HMAC/Bearer, CPA BYO & Agent AI decision nodes)",
     ),
 )
 

@@ -58,13 +58,13 @@ flowchart TB
 
 ## 二、统一控制面能力、MCP 工具（`MCP_CONTRACT_VERSION = "2.2"`）与 L0–L3 权限矩阵
 
-系统全部核心能力统一收口为 **10 组领域能力 + 正交异步操作管理 + Phase 2A/2B 扩展能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.2"`**）移除固定 11 个工具数量上限（Phase 2B 共暴露 **18 个 L0–L2 工具**：原 11 个核心工具 + 6 个 2A ADE/续作/数据连接工具 + 2B `data_connection_invoke`），**严格保持 0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`VaultLocked`、`OwnerUnavailable`）。其中：
+系统全部核心能力统一收口为 **10 组领域能力 + 正交异步操作管理 + Phase 2A/2B/2C 扩展能力**；`wpmmcc-dev-mcp`（契约版本 **`MCP_CONTRACT_VERSION = "2.2"`**）移除固定 11 个工具数量上限（Phase 2C 共暴露 **20 个 L0–L2 工具**：原 11 个核心工具 + 6 个 2A ADE/续作/数据连接工具 + 2B `data_connection_invoke` + 2C `workflow_inspect` / `workflow_trigger`），**严格保持 0 个 L3 工具**，并对每个工具返回清晰的不可用原因提示（如 `UntrustedProject`、`RecoveryRequired`、`KeyringUnavailable`、`VaultLocked`、`OwnerUnavailable`）。其中：
 * **L0（只读查询）**：MCP 默认免审批；锁定在当前会话 `project_id`，绝不吐出 `.env` 明文。
 * **L1（本地安全写）**：允许在项目沙箱内落盘业务单据与打快照；工作流走**软规范引导**（缺关联文档只加提示不死锁）。
 * **L2（受控环境与测试操作）**：操纵多引擎运行时与执行容器内命令；受项目互斥锁及 **`B3` 混合执行信任门禁**保护（未受人类信任的外部项目阻断 MCP 自动执行）。
 * **L3（人类独占高危红线）**：**`wpmmcc-dev-mcp` 协议层物理不注册（0 个 L3 工具）**；CLI 检测到非人工交互或无桌面 UI 一次性确认票据（Confirmation Nonce）立即返回 `AUTH_HUMAN_APPROVAL_REQUIRED`。
 
-| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（Phase 2B 共 18 个 L0–L2） | 权限等级与治理规则 |
+| 能力域 | 内部 Command ID | `wpmmcc-dev` CLI 语法 | `wpmmcc-dev-mcp` 工具名（Phase 2C 共 20 个 L0–L2） | 权限等级与治理规则 |
 |---|---|---|---|---|
 | **1. 上下文与立项** | `brief.get` / `secret.list_keys` | `wpmmcc-dev brief --json` | `get_project_brief` | **L0** · 按项目类型自适应返回硬件、服务端口、模型或串口摘要、密钥键名（绝不返回明文值）以及 **`preview-proxy` 遥测摘要**（`PreviewTelemetrySummary`：`console_error` / `window_error` / `unhandled_rejection` / 失败 `fetch`，`B1`）；分级裁剪防上下文爆炸 |
 | **2. 需求与增量规范** | `spec.get` / `spec.propose` / `change.delta.list` / `change.delta.create` / `spec.freeze` | `wpmmcc-dev spec <get\|propose\|freeze> --json`<br/>`wpmmcc-dev change <list\|create> --json` | `manage_spec` *(仅 `spec.get` / `spec.propose` / `change.delta.*`；`spec.freeze` 仅限 UI/人类)* | **L0/L1 软规范**（读取/起草基线或 `CHG-xxx` Delta）；**`spec.freeze` 为 L3 人类独占** |
@@ -79,6 +79,7 @@ flowchart TB
 | **11. 异步操作治理（正交）** | Owner Operations API (`/v1/operations/{id}`, `/wait`, `/cancel`, `/by-idempotency-key/{key}`) | `wpmmcc-dev operation <get\|wait\|cancel> --json` | **`manage_operation`** *(`action`: `get` / `wait` (`wait_ms <= 45000`) / `cancel`)* | **L0/L2 正交工具（`B2` / `A6`）** · 严格锁定当前会话 `project_id` 作用域，支持查询长耗时操作状态、有界等待（单次 `<= 45s`）及取消当前项目运行中任务；**0 个 L3 能力，禁止跨项目访问** |
 | **12. 任务中心、ADE 认领与续作（2A）** | `ade.task.list` / `ade.task.claim` / `ade.task.progress` / `ade.task.submit` / `deploy.recipe.submit` | `wpmmcc-dev ade <list\|claim\|progress\|submit> --json` | `ade_task_list` (`L0`) / `ade_task_claim` (`L1`) / `ade_task_progress` (`L1`) / `ade_task_submit` (`L1`) / `deploy_recipe_submit` (`L1`) | **L0/L1** · 外部 Agent 可拉取待办任务、认领、汇报进度、提交工作树 diff 或独立 worktree 修复后的部署配方（`docker-compose.yml` / `Dockerfile` / `run.json`）；**合并主分支、正式建应用（`deploy.continuation.confirm_app`）等关键动作均为 L3 人类独占，MCP 不注册** |
 | **13. 数据连接目录与受控调用（2A / 2B）** | `data_connection.list` / `data_connection.invoke` | `wpmmcc-dev fade --request-json ...` | `data_connection_list` (`L0`) / `data_connection_invoke` (`L2`) | **L0/L2** · `data_connection_list` 返回已授权数据连接元数据与工具 Schema（**绝不返回密钥/Token**）；`data_connection_invoke` 严格为 **L2**，由个人凭据保险库或组织 MCP 网关（`FadeAction::McpGatewayUse`）校验 `read_only` / `read_write` 授权并脱敏审计 |
+| **14. 工作流引擎与 AI 决策节点（2C）** | `workflow.inspect` / `workflow.trigger` / `workflow.*` | `wpmmcc-dev workflow ...` / `wpmmcc-dev fade --request-json ...` | `workflow_inspect` (`L0`) / `workflow_trigger` (`L2`) | **L0/L2** · `workflow_inspect` 返回 DAG 元数据与节点概览；`workflow_trigger` 受 `FadeAction::WorkflowRun`、DAG 无环校验（`TopologyCycleDetected`）与部署主机能力边界约束；`workflow.delete` 与远端 `workflow.runner.deploy` 严格为 **L3**（MCP 零暴露） |
 
 > **预览遥测与浏览器交互边界（`B1`）**：`wpmmcc-dev` 内置 `preview-proxy`（限定仅回环上游、流式透传非 HTML 响应、`connect_timeout` + 响应头超时）自动采集 `console_error`、`window_error`、`unhandled_rejection` 与失败 `fetch`，并通过 `get_project_brief` / `env_control(status)` 脱敏暴露给外部 Agent；若需交互式点击、表单联调或 DOM 巡检，项目生成的 `AGENTS.md` / `SKILL.md` 引导外部 Agent 调用其自身内置浏览器 MCP，`wpmmcc-dev` 不内置无头浏览器或 CDP 驱动。
 
@@ -86,7 +87,7 @@ flowchart TB
 
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[Phase 2A/2B 控制面口径]**：`crates/protocol` 总命令描述符为 **223 条**（在 Phase 2A 的 215 条基础上新增 Phase 2B 的 `catalog.industry_solutions.list` (`L0`)、`catalog.industry_solutions.install` (`L2` 本地 / `L3` 远端)、`mcp.platforms.list` (`L0`)、`data_connection.connect` (`L2`)、`data_connection.grant` (`L2`)、`simulation_mode.get` (`L0`)、`simulation_mode.set` (`L1`)、`data_connection.invoke` (`L2` + MCP `data_connection_invoke`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 18 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[Phase 2A/2B/2C 控制面口径]**：`crates/protocol` 总命令描述符为 **234 条**（在 Phase 2B 的 223 条基础上新增 Phase 2C 的 `workflow.list` (`L0`)、`workflow.get` (`L0`)、`workflow.save` (`L1`)、`workflow.delete` (`L3` UI-only)、`workflow.inspect` (`L0` + MCP `workflow_inspect`)、`workflow.trigger` (`L2` + MCP `workflow_trigger`)、`workflow.run.status` (`L0`)、`workflow.run.cancel` (`L1`)、`workflow.runner.deploy` (`L2` 本地 / `L3` 远端)、`workflow.byo_model.list` (`L0`)、`workflow.byo_model.upsert` (`L1`)）。CLI 对应 `wpmmcc-dev container|init|template|env|hw|p2p|operation|agents runs|remote|skill <search|verify-mount|upgrade|uninstall>|projects resources|associated …`（`template demo-run|demo-stop|demo-promote`；`env contrast|managed-bind|managed-unbind`；`projects resources` / `associated list`）。`template.demo.run` 在实例化后对演示工作区执行 prepare/up，返回诚实 `status`（ready/blocked/failed）与回环 `preview_url`；`template.demo.stop` 先对**该** `demo_run_id` 做 env down 再可选 purge。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) 暴露 `>= 11`（当前 20 个）L0–L2 工具，严格保持 0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -156,7 +157,7 @@ flowchart TB
 
 ### 4. 统一返回信封（`protocol_version: "2.0"`）、Owner 握手、有界等待与事件游标重同步
 
-* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.2"`**（移除 11 个上限，Phase 2B 为 18 个 L0–L2 工具、0 个 L3）。
+* **版本协商与兼容范围**：当前总线通信协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。MCP 工具契约版本独立声明为 **`MCP_CONTRACT_VERSION = "2.2"`**（移除 11 个上限，Phase 2C 为 20 个 L0–L2 工具、0 个 L3）。
 
 #### 4.1 `CommandEnvelope` 返回信封
 
@@ -296,7 +297,7 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 
 组织响应的 `org_public_key_b64` 和 `activation_signature_b64` 分别为实例公钥和实例对 UTF-8 `wpmmcc-activate-v1:{license_id}:{org_instance_id}` 的 Ed25519 签名（标准 Base64）。买方核对后连同这两个 ID 提交官网 `POST /v1/fade/org-instances/activate`。无会话 401，非本人授权 404，缺证明、验签失败或失效 403，已绑定其他公钥 409，同公钥重复确认返回原时间。通用支付回调与管理员退款不处理实例订单。退款后列表不再返回该证书；再购重新签发，保留原实例公钥限制，不继承已退时长。官网记录不等于组织已收到撤销通知。操作与限制见[实例授权说明](fade/instance-license.md)。
 
-依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面提供以下 `fade.*` 与 Phase 2A/2B 扩展命令（`data_connection.list` 与 `data_connection.invoke` 经 L0/L2 安全映射暴露为 MCP 工具，其余仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 维持 `MCP_CONTRACT_VERSION = "2.2"`、L0–L2 工具与 0 个 L3 工具不变）：
+依据 `docs/fade/README.md`、`docs/fade/access.md` 与 `docs/fade/backlog.md`，Owner 控制面提供以下 `fade.*` 与 Phase 2A/2B/2C 扩展命令（`data_connection.list`、`data_connection.invoke`、`workflow.inspect` 与 `workflow.trigger` 经 L0/L2 安全映射暴露为 MCP 工具，其余仅暴露于 `UI` 与 `CLI` `wpmmcc-dev fade --request-json ...` 通道，`wpmmcc-dev-mcp` 维持 `MCP_CONTRACT_VERSION = "2.2"`、L0–L2 工具与 0 个 L3 工具不变）：
 
 | 命令 ID (`command_id`) | 权限等级与幂等类别 | 用途与不变量 |
 |---|---|---|
@@ -328,3 +329,67 @@ Owner 执行 `env.control` 后发出的终态 `operation.*` 事件在 `detail` �
 | `data_connection.grant` | `L2ControlledEnv` (`IdempotentWithKey`) | 将已连接的 `DataConnection` 应用按 `read_only` / `read_write` 授权给指定 Agent、项目或工作流。 |
 | `data_connection.invoke` | `L2ControlledEnv` (`IdempotentWithKey`, MCP `data_connection_invoke`) | 按授权范围调用已连接平台 MCP 工具（组织网关经 `org-server` 校验 `FadeAction::McpGatewayUse` 与即时撤权，模拟模式走独立 `platform-mock-server` 容器）。 |
 | `simulation_mode.get` / `simulation_mode.set` | `L0Read` / `L1LocalSoftWrite` | 查询或切换客户端“模拟模式”及独立 `wpmmcc-platform-mock` 服务地址（默认关闭；发布版二进制零内置模拟数据）。 |
+| `workflow.list` / `workflow.get` | `L0Read` (`PureRead`) | 按当前工作空间列出或读取 `WorkflowDefinition`（`schema_version = 1`，工作空间物理隔离）。 |
+| `workflow.save` | `L1LocalSoftWrite` (`IdempotentWithKey`) | 校验 `FadeAction::WorkflowManage`、执行 DAG 拓扑无环检查（环路 Fail-Closed 返回 `ErrorCode::TopologyCycleDetected`）并原子保存工作流定义。 |
+| `workflow.delete` | `L3HumanOnly` (UI-only) | 仅限桌面人类确认删除工作流定义；MCP 绝不注册。 |
+| `workflow.inspect` | `L0Read` (`PureRead`, MCP `workflow_inspect`) | 返回工作流节点拓扑、触发器及执行主机绑定摘要，供 Agent 只读检查（绝不返回凭据或密钥）。 |
+| `workflow.trigger` | `L2ControlledEnv` (`IdempotentWithKey`, MCP `workflow_trigger`) | 校验 `FadeAction::WorkflowRun`、DAG 无环与节点主机兼容性（远端主机包含本地独占节点直接 Fail-Closed 返回 `EnvUnavailable`），启动受控工作流运行并落盘 `control.sqlite` v6 `workflow_runs`。 |
+| `workflow.run.status` / `workflow.run.cancel` | `L0Read` / `L1LocalSoftWrite` | 查询节点级脱敏日志/输出或取消运行中的工作流实例。 |
+| `workflow.runner.deploy` | 本地 `L2ControlledEnv`，远端 `L3HumanOnly` | 本机或已授权远端主机部署认证的 `wpmmcc-workflow-runner` 容器（默认回环绑定 + HMAC/Bearer 鉴权；远端目标强制人类 L3 确认）。 |
+| `workflow.byo_model.list` / `workflow.byo_model.upsert` | `L0Read` / `L1LocalSoftWrite` | 管理用户自带的 OpenAI/Anthropic 兼容接口配置（`api_key` 仅存入凭据保险库，官方二进制零内置默认地址、零内置密钥、零中转）。 |
+
+#### Phase 2C `WorkflowDefinition` 落盘契约示例（`schema_version = 1`）
+
+```json
+{
+  "schema_version": 1,
+  "workflow_id": "wf_01JXYZ8K9M2N",
+  "workspace_id": "personal",
+  "name": "order-triage",
+  "description": "Webhook -> Agent JSON Decision -> Container Action",
+  "nodes": [
+    {
+      "node_id": "n_trigger",
+      "kind": "trigger_webhook",
+      "label": "Order Webhook",
+      "position_x": 80.0,
+      "position_y": 120.0,
+      "config": { "webhook_path": "/hooks/orders" },
+      "timeout_secs": 30,
+      "retry_count": 0
+    },
+    {
+      "node_id": "n_ai",
+      "kind": "byo_model_decision",
+      "label": "BYO Classifier",
+      "position_x": 360.0,
+      "position_y": 120.0,
+      "config": { "config_id": "byo_custom_1", "output_schema": { "type": "object" } },
+      "timeout_secs": 60,
+      "retry_count": 1
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "e_1",
+      "source": "n_trigger",
+      "target": "n_ai",
+      "source_handle": "default",
+      "condition_expr": null
+    }
+  ],
+  "triggers": [
+    {
+      "trigger_id": "trg_1",
+      "kind": "trigger_webhook",
+      "enabled": true,
+      "cron_expr": null,
+      "webhook_path": "/hooks/orders",
+      "config": {}
+    }
+  ],
+  "target_execution_host": "local",
+  "created_at": "2026-12-19T00:00:00Z",
+  "updated_at": "2026-12-19T00:00:00Z"
+}
+```

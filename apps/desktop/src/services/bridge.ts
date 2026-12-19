@@ -1458,6 +1458,11 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "catalog_industry_solutions_list",
   "mcp_platforms_catalog_list",
   "simulation_mode_get",
+  "workflow_list",
+  "workflow_get",
+  "workflow_inspect",
+  "workflow_run_status",
+  "byo_model_config_list",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

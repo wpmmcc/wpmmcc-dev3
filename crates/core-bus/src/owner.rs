@@ -751,6 +751,16 @@ fn stop_watcher_for_project_dir(
 }
 
 fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, safe_mode: bool) {
+    let finished_at = Utc::now().to_rfc3339();
+    if let Ok(wf_reconciled) = bus.index().reconcile_stale_workflow_runs(&finished_at)
+        && wf_reconciled > 0
+    {
+        tracing::info!(
+            reconciled_workflow_runs = wf_reconciled,
+            "reconciled stale running workflow_runs as InterruptedByRestart on startup"
+        );
+    }
+
     let active = bus.index().list_active_operations().unwrap_or_default();
     if active.is_empty() {
         return;

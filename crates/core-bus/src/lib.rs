@@ -16,6 +16,7 @@ pub mod sandbox;
 pub mod fade_runtime;
 pub mod v2_hub;
 pub mod v2_mock_and_ade;
+pub mod workflow_bridge;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -1218,6 +1219,17 @@ impl CommandBus {
                     | CommandRequest::SimulationModeGet
                     | CommandRequest::SimulationModeSet { .. }
                     | CommandRequest::DataConnectionInvoke { .. }
+                    | CommandRequest::WorkflowList { .. }
+                    | CommandRequest::WorkflowGet { .. }
+                    | CommandRequest::WorkflowSave { .. }
+                    | CommandRequest::WorkflowDelete { .. }
+                    | CommandRequest::WorkflowInspect { .. }
+                    | CommandRequest::WorkflowTrigger { .. }
+                    | CommandRequest::WorkflowRunStatus { .. }
+                    | CommandRequest::WorkflowRunCancel { .. }
+                    | CommandRequest::WorkflowRunnerDeploy { .. }
+                    | CommandRequest::ByoModelConfigList { .. }
+                    | CommandRequest::ByoModelConfigUpsert { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -2113,6 +2125,8 @@ impl CommandBus {
                 | CommandRequest::DeployRecipeSubmit { .. }
                 | CommandRequest::DataConnectionList { .. }
                 | CommandRequest::DataConnectionInvoke { .. }
+                | CommandRequest::WorkflowInspect { .. }
+                | CommandRequest::WorkflowTrigger { .. }
         );
         if matches!(caller, CallerContext::AgentMcp { .. })
             && (!is_global_mcp_v22
@@ -2768,6 +2782,26 @@ impl CommandBus {
             | CommandRequest::CatalogIndustrySolutionsInstall { .. }) => {
                 return match Box::pin(
                     self.handle_industry_solutions_command(caller, project_dir, sol_req),
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            wf_req @ (CommandRequest::WorkflowList { .. }
+            | CommandRequest::WorkflowGet { .. }
+            | CommandRequest::WorkflowSave { .. }
+            | CommandRequest::WorkflowDelete { .. }
+            | CommandRequest::WorkflowInspect { .. }
+            | CommandRequest::WorkflowTrigger { .. }
+            | CommandRequest::WorkflowRunStatus { .. }
+            | CommandRequest::WorkflowRunCancel { .. }
+            | CommandRequest::WorkflowRunnerDeploy { .. }
+            | CommandRequest::ByoModelConfigList { .. }
+            | CommandRequest::ByoModelConfigUpsert { .. }) => {
+                return match Box::pin(
+                    self.handle_workflow_command(caller, project_dir, wf_req),
                 )
                 .await
                 {
@@ -5651,7 +5685,18 @@ impl CommandBus {
                     | CommandRequest::DataConnectionGrant { .. }
                     | CommandRequest::SimulationModeGet
                     | CommandRequest::SimulationModeSet { .. }
-                    | CommandRequest::DataConnectionInvoke { .. } => unreachable!(),
+                    | CommandRequest::DataConnectionInvoke { .. }
+                    | CommandRequest::WorkflowList { .. }
+                    | CommandRequest::WorkflowGet { .. }
+                    | CommandRequest::WorkflowSave { .. }
+                    | CommandRequest::WorkflowDelete { .. }
+                    | CommandRequest::WorkflowInspect { .. }
+                    | CommandRequest::WorkflowTrigger { .. }
+                    | CommandRequest::WorkflowRunStatus { .. }
+                    | CommandRequest::WorkflowRunCancel { .. }
+                    | CommandRequest::WorkflowRunnerDeploy { .. }
+                    | CommandRequest::ByoModelConfigList { .. }
+                    | CommandRequest::ByoModelConfigUpsert { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -18109,6 +18154,12 @@ fn is_mutating_command_id(command_id: &str) -> bool {
             | "p2p.net.pull"
             | "p2p.assist.propose"
             | "p2p.assist.approve"
+            | "workflow.save"
+            | "workflow.delete"
+            | "workflow.trigger"
+            | "workflow.run.cancel"
+            | "workflow.runner.deploy"
+            | "workflow.byo_model.upsert"
     )
 }
 
@@ -20455,6 +20506,10 @@ mod tests {
                 host_port: 18080,
                 worktree_path: None,
                 compose_yaml: None,
+            },
+            CommandRequest::WorkflowDelete {
+                workflow_id: "wf_l3_test".into(),
+                workspace_id: None,
             },
         ];
 

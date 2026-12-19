@@ -1,0 +1,37 @@
+# Multi-stage build for wpmmcc-workflow-runner (pure-Rust, zero OpenSSL, non-root)
+# Mirrors deploy/Dockerfile.platform-mock discipline.
+
+FROM rust:1-bookworm AS builder
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps ./apps
+
+RUN cargo build --release -p wpmmcc-workflow-runner \
+ && strip target/release/wpmmcc-workflow-runner \
+ && if ldd target/release/wpmmcc-workflow-runner | grep -qiE 'libssl|libcrypto'; then \
+      echo "ERROR: unexpected OpenSSL dynamic linkage detected" >&2; exit 1; \
+    fi
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 wpmmcc \
+ && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin wpmmcc \
+ && mkdir -p /var/lib/wpmmcc-workflow-runner \
+ && chown -R wpmmcc:wpmmcc /var/lib/wpmmcc-workflow-runner
+
+COPY --from=builder /build/target/release/wpmmcc-workflow-runner /usr/local/bin/wpmmcc-workflow-runner
+
+ENV WPMMCC_WORKFLOW_RUNNER_LISTEN=0.0.0.0:19100
+ENV WPMMCC_WORKFLOW_RUNNER_DATA_DIR=/var/lib/wpmmcc-workflow-runner
+
+USER wpmmcc
+EXPOSE 19100
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:19100/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/wpmmcc-workflow-runner"]

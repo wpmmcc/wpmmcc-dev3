@@ -13,7 +13,7 @@
 | 协议层 | 权威常量（`crates/protocol/src/lib.rs`） | 当前版本 | 兼容窗口与协商规则 |
 |---|---|---|---|
 | **CommandBus / Owner 协议** | `PROTOCOL_VERSION` / `MIN_SUPPORTED_PROTOCOL_VERSION` | `"2.0"` | 接受 `1.0..=2.x`；拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` |
-| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.2"` | 移除 11 个工具数量上限（Phase 2A 17 个、Phase 2B **18 个** L0–L2 工具含 `data_connection_invoke`）、**严格保持 0 个 L3**、stdio-first |
+| **MCP 工具契约** | `MCP_CONTRACT_VERSION` | `"2.2"` | 移除 11 个工具数量上限（Phase 2A 17 个、Phase 2B 18 个、Phase 2C **20 个** L0–L2 工具含 `data_connection_invoke`、`workflow_inspect`、`workflow_trigger`）、**严格保持 0 个 L3**、stdio-first |
 
 ### 2. SQLite 数据库版本（`PRAGMA user_version`）
 
@@ -22,7 +22,7 @@
 | 数据库文件 | 权威 `user_version` | 负责模块 | 核心表与演进摘要 |
 |---|---|---|---|
 | **`index.sqlite`** | **v6** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**）；**v5→v6** H02 增加 `trusted_root_path` / `trusted_at`，执行信任绑定规范化根路径 |
-| **`control.sqlite`** | **v5** | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离），以及 **v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交，彻底废弃旧版 4096 条侧车 JSON） |
+| **`control.sqlite`** | **v6** *(2C)* | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs`<br/>`crates/workflow-engine` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离）、**v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交），以及 **v6 `workflow_runs` 与 `workflow_cron_leases` 表**（支持重启崩溃恢复确定性状态收敛与 Cron 槽位 `UNIQUE(workflow_id, scheduled_slot_rfc3339)` 去重） |
 | **`org-server.sqlite`** | **v3** *(2B)* | `apps/org-server/src/lib.rs` | 独立组织服务端库：**v1→v2** 新增 `org_vault_secrets`（组织加密保险库）与 `org_host_grants`（主机/端口/域名粒度授权，供堡垒机代理校验）；**v2→v3** 新增 `org_mcp_connections` 与 `org_mcp_grants`（39 家平台组织 MCP 网关连接、只读/读写粒度授权、`policy_version` 与即时撤权） |
 
 > 云端 `apps/cloud-api` 维护 SQLite 与 PostgreSQL 16 双后端迁移（`apps/cloud-api/migrations/0001_*.sql` 起顺序编号），任何表结构变更须双后端同步推进并保持 `PRAGMA`-free 的纯标准 PostgreSQL SQL。
@@ -44,6 +44,8 @@
 | **`registry/mirrors.json` / `registry/agent-adapters.json`** | `"1.1"` / `"2.0"` | `crates/runtime-mgr`<br/>`crates/agent-adapters` | 轨道 B Ed25519 签名校验清单，按 `schema_version` 严格校验后生效 |
 | **`<profile>/official-catalog-cache.json`** | `wpmmcc.official.catalog.v1` *(可选 `industry_solutions_sha256`)* | `crates/protocol`<br/>`crates/core-bus` | 官方 Ed25519 签名目录本地缓存：`industry_solutions_sha256` 为 `None` 时严格保持 `wpmmcc-official-catalog-v1` 签名字节不变；存在时按 `wpmmcc-official-catalog-v2` 校验 `oss_sha256`、`skills_sha256` 与 `industry_solutions_sha256` |
 | **`<profile>/simulation-mode.json`** | `SimulationModeState` (`enabled` / `mock_service_url`) | `crates/protocol`<br/>`crates/core-bus` | 客户端模拟模式持久化开关（默认 `enabled = false`）；仅指向独立容器 `wpmmcc-platform-mock`（`apps/platform-mock-server`），发布版二进制严禁内嵌模拟数据与模拟 Agent |
+| **`<workspace>/workflows/<workflow_id>.json`** | `1` (`WORKFLOW_DEFINITION_SCHEMA_VERSION`) | `crates/protocol`<br/>`crates/workflow-engine` | 工作空间物理隔离的工作流 DAG 定义文件（含 15 类节点、`triggers`、`target_execution_host`）；保存与触发前执行环路检测（`TopologyCycleDetected`）与主机能力边界检查；遇到未知未来 `schema_version > 1` 严格 Fail-Closed 拒绝 |
+| **`<profile>/byo-models.json`** | `"1.0"` | `crates/protocol`<br/>`crates/core-bus` | 用户自带 OpenAI / Anthropic 兼容接口非密元数据列表（`ByoModelProviderConfig`）；`api_key` 严格只写入 `SecretBackend`（`byo_model` 命名空间），官方二进制零默认地址、零密钥、零中转 |
 
 ---
 

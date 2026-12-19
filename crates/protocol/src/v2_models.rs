@@ -989,6 +989,212 @@ pub struct OrgMcpGrantRecord {
     pub revoked_at: Option<String>,
 }
 
+// ============================================================================
+// Phase 2C Contracts: Workflows, DAG Nodes, Remote Runner & BYO Model Nodes
+// ============================================================================
+
+pub const WORKFLOW_DEFINITION_SCHEMA_VERSION: u32 = 1;
+
+fn default_workflow_schema_version() -> u32 {
+    WORKFLOW_DEFINITION_SCHEMA_VERSION
+}
+
+fn default_workflow_host() -> String {
+    "local".to_string()
+}
+
+/// Supported React Flow & Rust Workflow Engine node kinds (Phase 2C Decisions #13, #14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowNodeKind {
+    TriggerManual,
+    TriggerCron,
+    TriggerWebhook,
+    AppContainer,
+    AppShortcut,
+    AppDataConnection,
+    AppProjectOutput,
+    Agent,
+    Skill,
+    ContainerAction,
+    N8n,
+    NodeRed,
+    Condition,
+    AgentDecision,
+    ByoModelDecision,
+}
+
+/// Declarative workflow trigger specification (Manual / Cron / Webhook).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowTriggerSpec {
+    pub trigger_id: String,
+    pub kind: WorkflowNodeKind,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_path: Option<String>,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+/// Single DAG node persisted in `WorkflowDefinition` & rendered on React Flow canvas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowNode {
+    pub node_id: String,
+    pub kind: WorkflowNodeKind,
+    pub label: String,
+    #[serde(default)]
+    pub position_x: f64,
+    #[serde(default)]
+    pub position_y: f64,
+    #[serde(default)]
+    pub config: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub retry_count: u32,
+}
+
+/// Directed DAG edge connecting two `WorkflowNode`s with optional branch handle & condition expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowEdge {
+    pub edge_id: String,
+    pub source: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_expr: Option<String>,
+}
+
+/// Versioned workspace-isolated workflow DAG definition (`schema_version = 1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowDefinition {
+    #[serde(default = "default_workflow_schema_version")]
+    pub schema_version: u32,
+    pub workflow_id: String,
+    pub workspace_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub nodes: Vec<WorkflowNode>,
+    #[serde(default)]
+    pub edges: Vec<WorkflowEdge>,
+    #[serde(default)]
+    pub triggers: Vec<WorkflowTriggerSpec>,
+    #[serde(default = "default_workflow_host")]
+    pub target_execution_host: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Per-node execution log & JSON output captured during a workflow run (`redact_secrets` applied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowNodeRunLog {
+    pub node_id: String,
+    pub kind: WorkflowNodeKind,
+    /// `"pending"` | `"running"` | `"succeeded"` | `"failed"` | `"skipped"` | `"cancelled"`
+    pub status: String,
+    #[specta(type = f64)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub output: serde_json::Value,
+    #[serde(default)]
+    pub redacted_log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+/// Persisted workflow execution run record (`control.sqlite` v6 `workflow_runs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowRunRecord {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub workspace_id: String,
+    /// `"manual"` | `"cron"` | `"webhook"` | `"mcp"`
+    pub trigger_kind: String,
+    pub target_execution_host: String,
+    /// `"queued"` | `"running"` | `"succeeded"` | `"failed"` | `"cancelled"` | `"unknown"`
+    pub status: String,
+    #[serde(default)]
+    pub node_logs: Vec<WorkflowNodeRunLog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+/// User-supplied OpenAI/Anthropic-compatible BYO Model endpoint metadata (never embeds defaults or keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ByoModelProviderConfig {
+    pub config_id: String,
+    pub name: String,
+    /// `"openai"` | `"anthropic"`
+    pub provider_kind: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<String>,
+}
+
+/// Request payload to create or update a BYO Model provider configuration (`workflow.byo_model.upsert`).
+/// Secret `api_key` is stored exclusively in Personal/Org Credential Vault and never persisted in plain JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ByoModelConfigUpsertReq {
+    #[serde(default)]
+    pub config_id: Option<String>,
+    pub name: String,
+    /// `"openai"` | `"anthropic"`
+    pub provider_kind: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// Request payload to deploy `wpmmcc-workflow-runner` locally or onto a registered remote server (`workflow.runner.deploy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowRunnerDeployReq {
+    pub workspace_id: String,
+    /// `"local"` or registered `server_id`
+    pub target_host_id: String,
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    #[serde(default)]
+    pub runner_name: Option<String>,
+}
+
+/// Deployment result for `wpmmcc-workflow-runner`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowRunnerDeployResult {
+    pub ok: bool,
+    pub runner_id: String,
+    pub target_host_id: String,
+    pub endpoint_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    pub status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

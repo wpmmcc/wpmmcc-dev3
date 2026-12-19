@@ -67,6 +67,7 @@ import ProjectViews from "./views/ProjectViews";
 import FadeAppsCenterView from "./views/FadeAppsCenterView";
 import FadeOrgAdminView from "./views/FadeOrgAdminView";
 import FadeTasksCenterView from "./views/FadeTasksCenterView";
+import WorkflowsView from "./views/WorkflowsView";
 import {
   PERSONAL_WORKSPACE_ID,
   WorkspaceEpochTracker,
@@ -154,6 +155,11 @@ const PURE_READ_COMMAND_IDS = new Set([
   "vault.status",
   "fade.task.project_kanban_summary",
   "data_connection.list",
+  "workflow.list",
+  "workflow.get",
+  "workflow.inspect",
+  "workflow.run.status",
+  "workflow.byo_model.list",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -1600,6 +1606,14 @@ export default function App() {
                     setLocation({ kind: "project", view: "safety" });
                   }
                 }}
+              />
+            )}
+
+            {location.view === "workflows" && (
+              <WorkflowsView
+                key={activeFadeWorkspace.workspace_id}
+                activeWorkspace={activeFadeWorkspace}
+                refreshToken={refreshToken}
               />
             )}
 

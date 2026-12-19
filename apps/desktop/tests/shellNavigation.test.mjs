@@ -35,7 +35,7 @@ function renderWithLocale(locale, element) {
   );
 }
 
-test("GLOBAL_VIEWS has 10 FADE primary items (9 in Personal, 10 in Org) and PROJECT_VIEWS has 9 items in canonical order", () => {
+test("GLOBAL_VIEWS has 11 FADE primary items (10 in Personal, 11 in Org) and PROJECT_VIEWS has 9 items in canonical order", () => {
   assert.deepEqual(
     GLOBAL_VIEWS.map((v) => v.id),
     [
@@ -43,6 +43,7 @@ test("GLOBAL_VIEWS has 10 FADE primary items (9 in Personal, 10 in Org) and PROJ
       "projects",
       "apps",
       "templates",
+      "workflows",
       "agents",
       "containers",
       "servers",
@@ -58,6 +59,7 @@ test("GLOBAL_VIEWS has 10 FADE primary items (9 in Personal, 10 in Org) and PROJ
       "projects",
       "apps",
       "templates",
+      "workflows",
       "agents",
       "containers",
       "servers",

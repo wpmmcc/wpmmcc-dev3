@@ -23,6 +23,7 @@ const CONTEXT_GUIDE: Record<
 > = {
   apps: { titleKey: "shellCtxAppsTitle", bodyKey: "shellCtxAppsBody" },
   templates: { titleKey: "shellCtxTemplatesTitle", bodyKey: "shellCtxTemplatesBody" },
+  workflows: { titleKey: "shellCtxWorkflowsTitle", bodyKey: "shellCtxWorkflowsBody" },
   containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },
   servers: { titleKey: "shellCtxServersTitle", bodyKey: "shellCtxServersBody" },
   agents: { titleKey: "shellCtxAgentsTitle", bodyKey: "shellCtxAgentsBody" },

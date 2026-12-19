@@ -19,22 +19,24 @@ import {
   TestTube2,
   TriangleAlert,
   UserRound,
+  Workflow,
   type LucideIcon,
 } from "lucide-react";
 import type { MessageKey, TranslateFn } from "../i18n";
 
 /**
- * FADE 10 Primary Workbench Entries (`docs/fade/README.md` §4 & `F07-01`):
+ * FADE 11 Primary Workbench Entries (`docs/fade/README.md` §4 & `F07-01` + Phase 2C Workflows):
  * 1. home       -> Workbench (`工作台`)
  * 2. projects   -> Project Development (`项目开发`)
  * 3. apps       -> Application Center (`应用中心`)
  * 4. templates  -> Template Center (`模板中心`)
- * 5. agents     -> Agent Center (`Agent 中心`)
- * 6. containers -> Container Management (`容器管理`)
- * 7. servers    -> Servers (`服务器`)
- * 8. org_admin  -> Organization Governance (`组织管理`, visible ONLY in Organization workspace)
- * 9. tasks      -> Task Center (`任务中心`)
- * 10. settings  -> System Settings (`系统设置`, houses Advanced Tools / CLI)
+ * 5. workflows  -> Workflows (`工作流`)
+ * 6. agents     -> Agent Center (`Agent 中心`)
+ * 7. containers -> Container Management (`容器管理`)
+ * 8. servers    -> Servers (`服务器`)
+ * 9. org_admin  -> Organization Governance (`组织管理`, visible ONLY in Organization workspace)
+ * 10. tasks     -> Task Center (`任务中心`)
+ * 11. settings  -> System Settings (`系统设置`, houses Advanced Tools / CLI)
  *
  * `account` lives in the TopBar (`顶栏常驻账号`), and `cli` lives under Settings -> Advanced Tools,
  * while remaining valid `GlobalViewId` targets for programmatic navigation.
@@ -44,6 +46,7 @@ export type GlobalViewId =
   | "projects"
   | "apps"
   | "templates"
+  | "workflows"
   | "agents"
   | "containers"
   | "servers"
@@ -87,6 +90,7 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
   { id: "projects", labelKey: "shellGlobalProjects", descKey: "shellGlobalProjectsDesc", icon: Code2 },
   { id: "apps", labelKey: "shellGlobalApps", descKey: "shellGlobalAppsDesc", icon: LayoutGrid },
   { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate },
+  { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow },
   { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
   { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container },
   { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server },

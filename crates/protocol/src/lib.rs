@@ -4719,6 +4719,58 @@ pub enum CommandRequest {
         #[serde(default)]
         workspace_id: Option<String>,
     },
+    // --- Phase 2C Contracts (Workflows, DAG Engine, Remote Runner & AI Decision Nodes) ---
+    WorkflowList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowGet {
+        workflow_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowSave {
+        definition: WorkflowDefinition,
+    },
+    WorkflowDelete {
+        workflow_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowInspect {
+        workflow_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowTrigger {
+        workflow_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+        #[serde(default)]
+        inputs: serde_json::Value,
+        #[serde(default)]
+        trigger_kind: Option<String>,
+    },
+    WorkflowRunStatus {
+        run_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowRunCancel {
+        run_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    WorkflowRunnerDeploy {
+        req: WorkflowRunnerDeployReq,
+    },
+    ByoModelConfigList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    ByoModelConfigUpsert {
+        req: ByoModelConfigUpsertReq,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -5046,6 +5098,17 @@ const DESC_DATA_CONNECTION_GRANT: CommandDescriptor = desc("data_connection.gran
 const DESC_SIMULATION_MODE_GET: CommandDescriptor = desc("simulation_mode.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.simulation_mode_get.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_SIMULATION_MODE_SET: CommandDescriptor = desc("simulation_mode.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.simulation_mode_set.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_DATA_CONNECTION_INVOKE: CommandDescriptor = desc("data_connection.invoke", PermissionLevel::L2ControlledEnv, Some("data_connection_invoke"), "wpmmcc.cmd.data_connection_invoke.v2", "wpmmcc.res.data_connection_invoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_WORKFLOW_LIST: CommandDescriptor = desc("workflow.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.workflow_list.v2", "wpmmcc.res.workflow_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_GET: CommandDescriptor = desc("workflow.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.workflow_get.v2", "wpmmcc.res.workflow_definition.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_SAVE: CommandDescriptor = desc("workflow.save", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.workflow_save.v2", "wpmmcc.res.workflow_definition.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_DELETE: CommandDescriptor = desc("workflow.delete", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.workflow_delete.v2", "wpmmcc.res.workflow_delete.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
+const DESC_WORKFLOW_INSPECT: CommandDescriptor = desc("workflow.inspect", PermissionLevel::L0Read, Some("workflow_inspect"), "wpmmcc.cmd.workflow_inspect.v2", "wpmmcc.res.workflow_inspect.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_WORKFLOW_TRIGGER: CommandDescriptor = desc("workflow.trigger", PermissionLevel::L2ControlledEnv, Some("workflow_trigger"), "wpmmcc.cmd.workflow_trigger.v2", "wpmmcc.res.workflow_run_record.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI_MCP);
+const DESC_WORKFLOW_RUN_STATUS: CommandDescriptor = desc("workflow.run.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.workflow_run_status.v2", "wpmmcc.res.workflow_run_record.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_RUN_CANCEL: CommandDescriptor = desc("workflow.run.cancel", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.workflow_run_cancel.v2", "wpmmcc.res.workflow_run_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_RUNNER_DEPLOY: CommandDescriptor = desc("workflow.runner.deploy", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.workflow_runner_deploy.v2", "wpmmcc.res.workflow_runner_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_BYO_MODEL_CONFIG_LIST: CommandDescriptor = desc("workflow.byo_model.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.byo_model_list.v2", "wpmmcc.res.byo_model_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_BYO_MODEL_CONFIG_UPSERT: CommandDescriptor = desc("workflow.byo_model.upsert", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.byo_model_upsert.v2", "wpmmcc.res.byo_model_config.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5272,6 +5335,17 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_SIMULATION_MODE_GET,
     DESC_SIMULATION_MODE_SET,
     DESC_DATA_CONNECTION_INVOKE,
+    DESC_WORKFLOW_LIST,
+    DESC_WORKFLOW_GET,
+    DESC_WORKFLOW_SAVE,
+    DESC_WORKFLOW_DELETE,
+    DESC_WORKFLOW_INSPECT,
+    DESC_WORKFLOW_TRIGGER,
+    DESC_WORKFLOW_RUN_STATUS,
+    DESC_WORKFLOW_RUN_CANCEL,
+    DESC_WORKFLOW_RUNNER_DEPLOY,
+    DESC_BYO_MODEL_CONFIG_LIST,
+    DESC_BYO_MODEL_CONFIG_UPSERT,
 ];
 
 impl CommandRequest {
@@ -5503,6 +5577,17 @@ impl CommandRequest {
             Self::SimulationModeGet => &DESC_SIMULATION_MODE_GET,
             Self::SimulationModeSet { .. } => &DESC_SIMULATION_MODE_SET,
             Self::DataConnectionInvoke { .. } => &DESC_DATA_CONNECTION_INVOKE,
+            Self::WorkflowList { .. } => &DESC_WORKFLOW_LIST,
+            Self::WorkflowGet { .. } => &DESC_WORKFLOW_GET,
+            Self::WorkflowSave { .. } => &DESC_WORKFLOW_SAVE,
+            Self::WorkflowDelete { .. } => &DESC_WORKFLOW_DELETE,
+            Self::WorkflowInspect { .. } => &DESC_WORKFLOW_INSPECT,
+            Self::WorkflowTrigger { .. } => &DESC_WORKFLOW_TRIGGER,
+            Self::WorkflowRunStatus { .. } => &DESC_WORKFLOW_RUN_STATUS,
+            Self::WorkflowRunCancel { .. } => &DESC_WORKFLOW_RUN_CANCEL,
+            Self::WorkflowRunnerDeploy { .. } => &DESC_WORKFLOW_RUNNER_DEPLOY,
+            Self::ByoModelConfigList { .. } => &DESC_BYO_MODEL_CONFIG_LIST,
+            Self::ByoModelConfigUpsert { .. } => &DESC_BYO_MODEL_CONFIG_UPSERT,
         }
     }
 
@@ -5598,7 +5683,12 @@ impl CommandRequest {
             | Self::DataConnectionList { .. }
             | Self::CatalogIndustrySolutionsList { .. }
             | Self::McpPlatformsCatalogList { .. }
-            | Self::SimulationModeGet => PermissionLevel::L0Read,
+            | Self::SimulationModeGet
+            | Self::WorkflowList { .. }
+            | Self::WorkflowGet { .. }
+            | Self::WorkflowInspect { .. }
+            | Self::WorkflowRunStatus { .. }
+            | Self::ByoModelConfigList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -5618,6 +5708,11 @@ impl CommandRequest {
                     .target_host_id
                     .as_deref()
                     .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local") =>
+            {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::WorkflowRunnerDeploy { req }
+                if req.target_host_id.trim() != "local" =>
             {
                 PermissionLevel::L3HumanOnly
             }
@@ -5677,7 +5772,10 @@ impl CommandRequest {
             | Self::AdeTaskProgress { .. }
             | Self::AdeTaskSubmit { .. }
             | Self::DeployRecipeSubmit { .. }
-            | Self::SimulationModeSet { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::SimulationModeSet { .. }
+            | Self::WorkflowSave { .. }
+            | Self::WorkflowRunCancel { .. }
+            | Self::ByoModelConfigUpsert { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -5723,7 +5821,9 @@ impl CommandRequest {
             | Self::CatalogIndustrySolutionsInstall { .. }
             | Self::DataConnectionConnect { .. }
             | Self::DataConnectionGrant { .. }
-            | Self::DataConnectionInvoke { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::DataConnectionInvoke { .. }
+            | Self::WorkflowTrigger { .. }
+            | Self::WorkflowRunnerDeploy { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -5776,7 +5876,8 @@ impl CommandRequest {
             | Self::RemoteStagingLeaseRevoke { .. }
             | Self::SkillUninstall { .. }
             | Self::VaultSetMasterPassword { .. }
-            | Self::DeployContinuationConfirmApp { .. } => PermissionLevel::L3HumanOnly,
+            | Self::DeployContinuationConfirmApp { .. }
+            | Self::WorkflowDelete { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -6198,7 +6299,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 223);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 234);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7203,6 +7304,68 @@ mod tests {
                 arguments: serde_json::json!({}),
                 workspace_id: None,
             },
+            CommandRequest::WorkflowList { workspace_id: None },
+            CommandRequest::WorkflowGet {
+                workflow_id: "wf_1".into(),
+                workspace_id: None,
+            },
+            CommandRequest::WorkflowSave {
+                definition: WorkflowDefinition {
+                    schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+                    workflow_id: "wf_1".into(),
+                    workspace_id: "personal".into(),
+                    name: "Sample".into(),
+                    description: String::new(),
+                    nodes: vec![],
+                    edges: vec![],
+                    triggers: vec![],
+                    target_execution_host: "local".into(),
+                    created_at: "2026-12-19T00:00:00Z".into(),
+                    updated_at: "2026-12-19T00:00:00Z".into(),
+                },
+            },
+            CommandRequest::WorkflowDelete {
+                workflow_id: "wf_1".into(),
+                workspace_id: None,
+            },
+            CommandRequest::WorkflowInspect {
+                workflow_id: "wf_1".into(),
+                workspace_id: None,
+            },
+            CommandRequest::WorkflowTrigger {
+                workflow_id: "wf_1".into(),
+                workspace_id: None,
+                inputs: serde_json::json!({}),
+                trigger_kind: Some("manual".into()),
+            },
+            CommandRequest::WorkflowRunStatus {
+                run_id: "run_1".into(),
+                workspace_id: None,
+            },
+            CommandRequest::WorkflowRunCancel {
+                run_id: "run_1".into(),
+                workspace_id: None,
+            },
+            CommandRequest::WorkflowRunnerDeploy {
+                req: WorkflowRunnerDeployReq {
+                    workspace_id: "personal".into(),
+                    target_host_id: "local".into(),
+                    host_port: Some(18095),
+                    runner_name: Some("local-runner".into()),
+                },
+            },
+            CommandRequest::ByoModelConfigList { workspace_id: None },
+            CommandRequest::ByoModelConfigUpsert {
+                req: ByoModelConfigUpsertReq {
+                    config_id: None,
+                    name: "Custom OpenAI".into(),
+                    provider_kind: "openai".into(),
+                    base_url: "https://example.invalid/v1".into(),
+                    model: "custom-model".into(),
+                    api_key: None,
+                    workspace_id: None,
+                },
+            },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -7881,5 +8044,154 @@ mod tests {
         };
         assert_eq!(install_local.permission_level(), PermissionLevel::L2ControlledEnv);
         assert!(!install_local.is_mcp_exposed());
+    }
+
+    #[test]
+    fn phase2c_contract_freeze_workflows_and_ai_nodes() {
+        assert_eq!(MCP_CONTRACT_VERSION, "2.2");
+        assert_eq!(WORKFLOW_DEFINITION_SCHEMA_VERSION, 1);
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::TopologyCycleDetected).unwrap(),
+            "\"TOPOLOGY_CYCLE_DETECTED\""
+        );
+
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 20);
+        assert!(mcp_tools.contains("workflow_inspect"));
+        assert!(mcp_tools.contains("workflow_trigger"));
+        assert_eq!(
+            ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+                .count(),
+            0
+        );
+
+        let wf_inspect = CommandRequest::WorkflowInspect {
+            workflow_id: "wf_demo".into(),
+            workspace_id: Some("personal".into()),
+        };
+        assert_eq!(wf_inspect.command_id(), "workflow.inspect");
+        assert_eq!(wf_inspect.permission_level(), PermissionLevel::L0Read);
+        assert!(wf_inspect.is_mcp_exposed());
+
+        let wf_trigger = CommandRequest::WorkflowTrigger {
+            workflow_id: "wf_demo".into(),
+            workspace_id: Some("personal".into()),
+            inputs: serde_json::json!({"ticket":"T-1"}),
+            trigger_kind: Some("mcp".into()),
+        };
+        assert_eq!(wf_trigger.command_id(), "workflow.trigger");
+        assert_eq!(wf_trigger.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(wf_trigger.is_mcp_exposed());
+
+        let wf_delete = CommandRequest::WorkflowDelete {
+            workflow_id: "wf_demo".into(),
+            workspace_id: None,
+        };
+        assert_eq!(wf_delete.command_id(), "workflow.delete");
+        assert_eq!(wf_delete.permission_level(), PermissionLevel::L3HumanOnly);
+        assert_eq!(wf_delete.descriptor().supported_surfaces, SURFACES_UI_ONLY);
+        assert!(!wf_delete.is_mcp_exposed());
+
+        let deploy_local = CommandRequest::WorkflowRunnerDeploy {
+            req: WorkflowRunnerDeployReq {
+                workspace_id: "personal".into(),
+                target_host_id: "local".into(),
+                host_port: Some(19100),
+                runner_name: None,
+            },
+        };
+        assert_eq!(deploy_local.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(!deploy_local.is_mcp_exposed());
+
+        let deploy_remote = CommandRequest::WorkflowRunnerDeploy {
+            req: WorkflowRunnerDeployReq {
+                workspace_id: "personal".into(),
+                target_host_id: "srv_s6".into(),
+                host_port: Some(19100),
+                runner_name: Some("s6-runner".into()),
+            },
+        };
+        assert_eq!(deploy_remote.permission_level(), PermissionLevel::L3HumanOnly);
+        assert!(!deploy_remote.is_mcp_exposed());
+
+        let all_kinds = [
+            WorkflowNodeKind::TriggerManual,
+            WorkflowNodeKind::TriggerCron,
+            WorkflowNodeKind::TriggerWebhook,
+            WorkflowNodeKind::AppContainer,
+            WorkflowNodeKind::AppShortcut,
+            WorkflowNodeKind::AppDataConnection,
+            WorkflowNodeKind::AppProjectOutput,
+            WorkflowNodeKind::Agent,
+            WorkflowNodeKind::Skill,
+            WorkflowNodeKind::ContainerAction,
+            WorkflowNodeKind::N8n,
+            WorkflowNodeKind::NodeRed,
+            WorkflowNodeKind::Condition,
+            WorkflowNodeKind::AgentDecision,
+            WorkflowNodeKind::ByoModelDecision,
+        ];
+        assert_eq!(all_kinds.len(), 15);
+        let nodes: Vec<WorkflowNode> = all_kinds
+            .iter()
+            .enumerate()
+            .map(|(idx, kind)| WorkflowNode {
+                node_id: format!("n_{idx}"),
+                kind: *kind,
+                label: format!("Node {idx}"),
+                position_x: (idx as f64) * 120.0,
+                position_y: 40.0,
+                config: serde_json::json!({}),
+                timeout_secs: Some(30),
+                retry_count: 1,
+            })
+            .collect();
+        let def = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_freeze".into(),
+            workspace_id: "personal".into(),
+            name: "Phase 2C Freeze".into(),
+            description: "Covers all 15 node kinds".into(),
+            nodes,
+            edges: vec![WorkflowEdge {
+                edge_id: "e_0_1".into(),
+                source: "n_0".into(),
+                target: "n_13".into(),
+                source_handle: Some("default".into()),
+                condition_expr: None,
+            }],
+            triggers: vec![WorkflowTriggerSpec {
+                trigger_id: "trg_1".into(),
+                kind: WorkflowNodeKind::TriggerCron,
+                enabled: true,
+                cron_expr: Some("*/5 * * * *".into()),
+                webhook_path: None,
+                config: serde_json::json!({}),
+            }],
+            target_execution_host: "local".into(),
+            created_at: "2026-12-19T00:00:00Z".into(),
+            updated_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let def_round: WorkflowDefinition =
+            serde_json::from_str(&serde_json::to_string(&def).unwrap()).unwrap();
+        assert_eq!(def, def_round);
+
+        let byo = ByoModelProviderConfig {
+            config_id: "byo_1".into(),
+            name: "User Endpoint".into(),
+            provider_kind: "anthropic".into(),
+            base_url: "https://user-llm.example.invalid".into(),
+            model: "user-model".into(),
+            api_key_configured: true,
+            credential_ref: Some("vault:byo_1".into()),
+        };
+        let byo_round: ByoModelProviderConfig =
+            serde_json::from_str(&serde_json::to_string(&byo).unwrap()).unwrap();
+        assert_eq!(byo, byo_round);
     }
 }

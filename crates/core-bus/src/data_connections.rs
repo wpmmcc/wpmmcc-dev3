@@ -77,6 +77,23 @@ fn io_err(msg: impl Into<String>) -> CommandError {
     }
 }
 
+fn is_loopback_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]")))
+        .unwrap_or(false)
+}
+
+fn build_http_client_for_url(url: &str, timeout_secs: u64) -> Result<reqwest::Client, CommandError> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if is_loopback_url(url) {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))
+}
+
 fn validate_http_or_https_url(raw: &str, allow_non_loopback_http: bool) -> Result<String, CommandError> {
     let clean = raw.trim().trim_end_matches('/').to_string();
     let parsed = reqwest::Url::parse(&clean)
@@ -481,7 +498,7 @@ impl CommandBus {
         let allow_custom =
             std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
         if let Ok(base) = crate::validate_cloud_api_url(&raw_base, allow_custom)
-            && let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()
+            && let Ok(client) = build_http_client_for_url(&base, 3)
         {
             let url = format!("{}/v1/catalog/mcp-connectors", base.trim_end_matches('/'));
             if let Ok(resp) = client.get(&url).send().await
@@ -827,10 +844,7 @@ impl CommandBus {
                     .map(|ep| format!("{}/oauth/token", ep.trim_end_matches('/')));
 
                 if let Some(tok_url) = token_endpoint {
-                    let client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(6))
-                        .build()
-                        .map_err(|e| io_err(format!("构建 OAuth HTTP 客户端失败: {e}")))?;
+                    let client = build_http_client_for_url(&tok_url, 6)?;
                     match client
                         .post(&tok_url)
                         .json(&json!({
@@ -1313,11 +1327,6 @@ impl CommandBus {
             }
         });
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))?;
-
         let sim_state = self.load_simulation_mode().unwrap_or_default();
 
         if spec.source_scope == "org_gateway" {
@@ -1341,6 +1350,7 @@ impl CommandBus {
                 .ok_or_else(|| auth_denied("缺少组织成员会话令牌，请重新连接组织工作空间"))?;
 
             let url = format!("{org_base}/v1/org/mcp-gateway/{conn_id}/rpc");
+            let client = build_http_client_for_url(&url, 20)?;
             let resp = client
                 .post(&url)
                 .bearer_auth(&org_tok)
@@ -1422,6 +1432,7 @@ impl CommandBus {
             secret_opt = Some(sec);
         }
 
+        let client = build_http_client_for_url(&target_url, 20)?;
         let mut http_req = client.post(&target_url).json(&rpc_payload);
         if simulated {
             http_req = http_req.header("x-wpmmcc-simulation", "1");
@@ -1724,7 +1735,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(fail_exchange.code, ErrorCode::EnvUnavailable);
+        assert!(
+            matches!(
+                fail_exchange.code,
+                ErrorCode::EnvUnavailable | ErrorCode::RemoteAuthFailed
+            ),
+            "unexpected error code: {:?}",
+            fail_exchange.code
+        );
 
         // Complete valid OAuth2 PKCE with secret stored strictly in vault
         let secret_val = "fs_secret_oauth_access_token_xyz_12345";

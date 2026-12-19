@@ -229,6 +229,24 @@ pub struct DataConnectionInvokeParams {
     pub workspace_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowInspectParams {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowTriggerParams {
+    pub workflow_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub inputs: serde_json::Value,
+    #[serde(default)]
+    pub trigger_kind: Option<String>,
+}
+
 /// Default bounded wait window (ms) for long-running MCP tools (`A6` / `B2`) so external Agent
 /// clients with ~60s tool timeouts receive a clean `pending: true` + `operation_id` instead of hanging.
 const MCP_BOUNDED_WAIT_MS: u32 = 45_000;
@@ -784,6 +802,32 @@ impl WpmmccMcpServer {
         })
         .await
     }
+
+    #[tool(description = "19. Read-only inspect a workspace workflow DAG definition, node/edge topology, host compatibility, and recent run logs (never exposes BYO/Vault credentials).")]
+    async fn workflow_inspect(
+        &self,
+        Parameters(p): Parameters<WorkflowInspectParams>,
+    ) -> String {
+        self.dispatch_json(CommandRequest::WorkflowInspect {
+            workflow_id: p.workflow_id,
+            workspace_id: p.workspace_id,
+        })
+        .await
+    }
+
+    #[tool(description = "20. Execute a saved workflow DAG with structured JSON inputs inside FADE workspace and host-placement boundaries.")]
+    async fn workflow_trigger(
+        &self,
+        Parameters(p): Parameters<WorkflowTriggerParams>,
+    ) -> String {
+        self.dispatch_json(CommandRequest::WorkflowTrigger {
+            workflow_id: p.workflow_id,
+            workspace_id: p.workspace_id,
+            inputs: p.inputs,
+            trigger_kind: p.trigger_kind,
+        })
+        .await
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -911,12 +955,14 @@ mod tests {
             "deploy_recipe_submit",
             "data_connection_list",
             "data_connection_invoke",
+            "workflow_inspect",
+            "workflow_trigger",
         ]
         .into_iter()
         .map(ToString::to_string)
         .collect();
 
-        assert_eq!(registered.len(), 18);
+        assert_eq!(registered.len(), 20);
         assert_eq!(registered, expected);
 
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -1423,7 +1469,7 @@ mod tests {
         assert!(instructions.contains("wpmmcc-dev remote"));
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 20);
         let mut saw_prepare_release = false;
         for tool in tools {
             let desc = tool.description.as_deref().unwrap_or("").to_lowercase();

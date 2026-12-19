@@ -1,0 +1,27 @@
+[package]
+name = "wpmmcc-workflow-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Lightweight pure-Rust DAG workflow execution engine for wpmmcc-dev (embedded Owner + remote workflow-runner)"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

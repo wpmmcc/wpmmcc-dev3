@@ -11,11 +11,12 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, OwnerServer},
 };
 use wpmmcc_protocol::{
-    AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope,
-    CommandError, CommandRequest, ContainerSynthesisInput, DataConnectionConnectReq,
-    DataConnectionGrantReq, DecisionOption, EnvAction, ErrorCode, IndustrySolutionInstallReq,
-    IssueStatus, ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
-    TemplateMigrationManifest,
+    AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ByoModelConfigUpsertReq,
+    ChecklistItem, CommandEnvelope, CommandError, CommandRequest, ContainerSynthesisInput,
+    DataConnectionConnectReq, DataConnectionGrantReq, DecisionOption, EnvAction, ErrorCode,
+    IndustrySolutionInstallReq, IssueStatus, ProjectProfile, RemotePlanProfileDto,
+    RemoteServiceBindingDto, ResponseMeta, TemplateMigrationManifest, WorkflowDefinition,
+    WorkflowRunnerDeployReq,
 };
 
 #[derive(Parser)]
@@ -346,6 +347,17 @@ enum Commands {
         #[arg(long)]
         query: Option<String>,
     },
+    /// Manage workspace DAG workflows (`list`, `get`, `save`, `delete`, `inspect`, `trigger`, `run-status`, `run-cancel`, `runner-deploy`).
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowSub,
+    },
+    /// Manage user-supplied BYO OpenAI/Anthropic model configurations (`list`, `upsert`).
+    #[command(name = "byo-model")]
+    ByoModel {
+        #[command(subcommand)]
+        action: ByoModelSub,
+    },
     /// Industry Solutions curated suites (`catalog.industry_solutions.list` / `install`).
     #[command(name = "industry-solutions")]
     IndustrySolutions {
@@ -479,6 +491,107 @@ enum SimulationModeSub {
         enabled: bool,
         #[arg(long = "mock-service-url")]
         mock_service_url: Option<String>,
+    },
+}
+
+/// Manage DAG workflows, runs, and remote `workflow-runner` containers.
+#[derive(Subcommand)]
+enum WorkflowSub {
+    /// List workflows in a workspace (`workflow.list`).
+    List {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Fetch a single workflow definition (`workflow.get`).
+    Get {
+        #[arg(long = "workflow-id")]
+        workflow_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Inspect workflow topology, host compatibility, and recent runs (`workflow.inspect`).
+    Inspect {
+        #[arg(long = "workflow-id")]
+        workflow_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Save or update a workflow definition from JSON file or inline JSON (`workflow.save`).
+    Save {
+        #[arg(long = "file")]
+        file: Option<PathBuf>,
+        #[arg(long = "json-spec")]
+        json_spec: Option<String>,
+    },
+    /// Delete a saved workflow (`workflow.delete`).
+    Delete {
+        #[arg(long = "workflow-id")]
+        workflow_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Trigger workflow execution (`workflow.trigger`).
+    Trigger {
+        #[arg(long = "workflow-id")]
+        workflow_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+        #[arg(long = "inputs-json", default_value = "{}")]
+        inputs_json: String,
+        #[arg(long = "trigger-kind")]
+        trigger_kind: Option<String>,
+    },
+    /// Query status of a workflow run (`workflow.run.status`).
+    RunStatus {
+        #[arg(long = "run-id")]
+        run_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Cancel an active workflow run (`workflow.run.cancel`).
+    RunCancel {
+        #[arg(long = "run-id")]
+        run_id: String,
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Deploy remote or local `wpmmcc-workflow-runner` container (`workflow.runner.deploy`).
+    RunnerDeploy {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "target-host-id", visible_alias = "target-host", default_value = "local")]
+        target_host_id: String,
+        #[arg(long = "host-port", visible_alias = "listen-port")]
+        host_port: Option<u16>,
+        #[arg(long = "runner-name")]
+        runner_name: Option<String>,
+    },
+}
+
+/// Manage user-supplied BYO OpenAI/Anthropic model configurations (`workflow.byo_model.*`).
+#[derive(Subcommand)]
+enum ByoModelSub {
+    /// List configured BYO model providers (`workflow.byo_model.list`).
+    List {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+    },
+    /// Upsert a BYO model provider configuration (API key stored strictly in Vault).
+    Upsert {
+        #[arg(long = "workspace-id", default_value = "personal")]
+        workspace_id: String,
+        #[arg(long = "config-id")]
+        config_id: Option<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long = "provider-kind")]
+        provider_kind: String,
+        #[arg(long = "base-url")]
+        base_url: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long = "api-key")]
+        api_key: Option<String>,
     },
 }
 
@@ -4059,6 +4172,142 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 mock_service_url,
             },
         },
+        Commands::Workflow { action } => match action {
+            WorkflowSub::List { workspace_id } => CommandRequest::WorkflowList { workspace_id },
+            WorkflowSub::Get {
+                workflow_id,
+                workspace_id,
+            } => CommandRequest::WorkflowGet {
+                workflow_id,
+                workspace_id,
+            },
+            WorkflowSub::Inspect {
+                workflow_id,
+                workspace_id,
+            } => CommandRequest::WorkflowInspect {
+                workflow_id,
+                workspace_id,
+            },
+            WorkflowSub::Save { file, json_spec } => {
+                let raw = match (file, json_spec) {
+                    (Some(p), _) => std::fs::read_to_string(&p).map_err(|e| {
+                        (
+                            "workflow.save",
+                            CommandError {
+                                code: ErrorCode::InvalidParams,
+                                message: format!("读取工作流文件 `{}` 失败: {e}", p.display()),
+                                hint: "请检查文件路径与权限。".to_string(),
+                                retryable: false,
+                            },
+                        )
+                    })?,
+                    (None, Some(s)) => s,
+                    (None, None) => {
+                        return Err((
+                            "workflow.save",
+                            CommandError {
+                                code: ErrorCode::InvalidParams,
+                                message: "缺少 --file 或 --json-spec 参数".to_string(),
+                                hint: "请提供工作流 JSON 定义。".to_string(),
+                                retryable: false,
+                            },
+                        ));
+                    }
+                };
+                let workflow: WorkflowDefinition = serde_json::from_str(&raw).map_err(|e| {
+                    (
+                        "workflow.save",
+                        CommandError {
+                            code: ErrorCode::ValidationFailed,
+                            message: format!("解析 WorkflowDefinition JSON 失败: {e}"),
+                            hint: "请检查工作流 JSON 结构。".to_string(),
+                            retryable: false,
+                        },
+                    )
+                })?;
+                CommandRequest::WorkflowSave { definition: workflow }
+            }
+            WorkflowSub::Delete {
+                workflow_id,
+                workspace_id,
+            } => CommandRequest::WorkflowDelete {
+                workflow_id,
+                workspace_id,
+            },
+            WorkflowSub::Trigger {
+                workflow_id,
+                workspace_id,
+                inputs_json,
+                trigger_kind,
+            } => {
+                let inputs: serde_json::Value = serde_json::from_str(&inputs_json).map_err(|e| {
+                    (
+                        "workflow.trigger",
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!("--inputs-json 解析失败: {e}"),
+                            hint: "请传入合法 JSON。".to_string(),
+                            retryable: false,
+                        },
+                    )
+                })?;
+                CommandRequest::WorkflowTrigger {
+                    workflow_id,
+                    workspace_id,
+                    inputs,
+                    trigger_kind,
+                }
+            }
+            WorkflowSub::RunStatus {
+                run_id,
+                workspace_id,
+            } => CommandRequest::WorkflowRunStatus {
+                run_id,
+                workspace_id,
+            },
+            WorkflowSub::RunCancel {
+                run_id,
+                workspace_id,
+            } => CommandRequest::WorkflowRunCancel {
+                run_id,
+                workspace_id,
+            },
+            WorkflowSub::RunnerDeploy {
+                workspace_id,
+                target_host_id,
+                host_port,
+                runner_name,
+            } => CommandRequest::WorkflowRunnerDeploy {
+                req: WorkflowRunnerDeployReq {
+                    workspace_id,
+                    target_host_id,
+                    host_port,
+                    runner_name,
+                },
+            },
+        },
+        Commands::ByoModel { action } => match action {
+            ByoModelSub::List { workspace_id } => CommandRequest::ByoModelConfigList { workspace_id },
+            ByoModelSub::Upsert {
+                workspace_id,
+                config_id,
+                name,
+                provider_kind,
+                base_url,
+                model,
+                api_key,
+            } => CommandRequest::ByoModelConfigUpsert {
+                req: ByoModelConfigUpsertReq {
+                    config_id,
+                    name,
+                    provider_kind,
+                    base_url,
+                    model,
+                    api_key,
+                    workspace_id: Some(workspace_id),
+                },
+            },
+        },
         Commands::KanbanSummary { workspace_id } => {
             CommandRequest::FadeTaskProjectKanbanSummary { workspace_id }
         }
@@ -6708,6 +6957,64 @@ mod tests {
         assert!(matches!(
             build_command_request(dc_inv.command).unwrap(),
             CommandRequest::DataConnectionInvoke { app_id, tool_name, .. } if app_id == "fapp_1" && tool_name == "search_docs"
+        ));
+    }
+
+    #[test]
+    fn phase2c_cli_parses_workflow_and_byo_model_commands() {
+        let wf_list = Cli::try_parse_from(["wpmmcc-dev", "workflow", "list"]).unwrap();
+        assert!(matches!(
+            build_command_request(wf_list.command).unwrap(),
+            CommandRequest::WorkflowList { workspace_id: None }
+        ));
+
+        let wf_insp = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "workflow",
+            "inspect",
+            "--workflow-id",
+            "wf_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(wf_insp.command).unwrap(),
+            CommandRequest::WorkflowInspect { workflow_id, .. } if workflow_id == "wf_1"
+        ));
+
+        let wf_trig = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "workflow",
+            "trigger",
+            "--workflow-id",
+            "wf_1",
+            "--inputs-json",
+            r#"{"env":"staging"}"#,
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(wf_trig.command).unwrap(),
+            CommandRequest::WorkflowTrigger { workflow_id, inputs, .. }
+                if workflow_id == "wf_1" && inputs["env"] == "staging"
+        ));
+
+        let byo_up = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "byo-model",
+            "upsert",
+            "--name",
+            "Local CPA",
+            "--provider-kind",
+            "openai",
+            "--base-url",
+            "http://127.0.0.1:18080/v1",
+            "--model",
+            "custom-gpt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(byo_up.command).unwrap(),
+            CommandRequest::ByoModelConfigUpsert { req }
+                if req.provider_kind == "openai" && req.model == "custom-gpt"
         ));
     }
 }

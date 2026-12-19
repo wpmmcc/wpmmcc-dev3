@@ -111,6 +111,8 @@ impl FadeOrgRole {
                 FadeAction::TemplateSubmitPublic,
                 FadeAction::BastionUse,
                 FadeAction::McpGatewayUse,
+                FadeAction::WorkflowManage,
+                FadeAction::WorkflowRun,
             ],
             Self::Admin => vec![
                 FadeAction::ProjectReadMeta,
@@ -122,6 +124,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::TemplateApproveInternal,
                 FadeAction::McpGatewayUse,
+                FadeAction::WorkflowManage,
             ],
             Self::Developer => vec![
                 FadeAction::ProjectReadMeta,
@@ -132,6 +135,8 @@ impl FadeOrgRole {
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::AgentUse,
                 FadeAction::McpGatewayUse,
+                FadeAction::WorkflowManage,
+                FadeAction::WorkflowRun,
             ],
             Self::Operator => vec![
                 FadeAction::ProjectReadMeta,
@@ -142,6 +147,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::BastionUse,
                 FadeAction::McpGatewayUse,
+                FadeAction::WorkflowRun,
             ],
             Self::Tester => vec![
                 FadeAction::ProjectReadMeta,
@@ -150,6 +156,7 @@ impl FadeOrgRole {
                 FadeAction::TemplateUseOrgPrivate,
                 FadeAction::BastionUse,
                 FadeAction::McpGatewayUse,
+                FadeAction::WorkflowRun,
             ],
             Self::Viewer => vec![FadeAction::ProjectReadMeta],
         }
@@ -186,6 +193,8 @@ pub enum FadeAction {
     AuditRead,
     BastionUse,
     McpGatewayUse,
+    WorkflowManage,
+    WorkflowRun,
 }
 
 impl FadeAction {
@@ -218,7 +227,9 @@ impl FadeAction {
             | Self::AgentExtensionInstall
             | Self::MemberAndDeviceManage
             | Self::PolicyConfigure
-            | Self::McpGatewayUse => false,
+            | Self::McpGatewayUse
+            | Self::WorkflowManage
+            | Self::WorkflowRun => false,
         }
     }
 
@@ -242,7 +253,9 @@ impl FadeAction {
             | Self::AgentUse
             | Self::AgentExtensionInstall
             | Self::BackupCreate
-            | Self::BackupRestore => true,
+            | Self::BackupRestore
+            | Self::WorkflowManage
+            | Self::WorkflowRun => true,
             Self::TemplateUseOrgPrivate
             | Self::TemplateAuthorInternal
             | Self::TemplateApproveInternal
@@ -1826,5 +1839,55 @@ mod tests {
                 .default_template_actions()
                 .contains(&FadeAction::McpGatewayUse)
         );
+    }
+
+    #[test]
+    fn phase2c_workflow_manage_and_run_policy_matrix() {
+        for action in [FadeAction::WorkflowManage, FadeAction::WorkflowRun] {
+            assert!(
+                action.allowed_in_personal_workspace(),
+                "{action:?} must be allowed in personal workspace"
+            );
+            assert!(
+                !action.allowed_during_license_expiry(false),
+                "{action:?} must be blocked when org license expired"
+            );
+            assert!(
+                !action.allowed_during_license_expiry(true),
+                "{action:?} must be blocked even in emergency recovery when org license expired"
+            );
+            assert!(!action.requires_l3_human_approval());
+        }
+
+        for role in [FadeOrgRole::Owner, FadeOrgRole::Admin, FadeOrgRole::Developer] {
+            assert!(
+                role.default_template_actions().contains(&FadeAction::WorkflowManage),
+                "role {role:?} must include WorkflowManage"
+            );
+        }
+        for role in [FadeOrgRole::Operator, FadeOrgRole::Tester, FadeOrgRole::Viewer] {
+            assert!(
+                !role.default_template_actions().contains(&FadeAction::WorkflowManage),
+                "role {role:?} must NOT include WorkflowManage"
+            );
+        }
+
+        for role in [
+            FadeOrgRole::Owner,
+            FadeOrgRole::Developer,
+            FadeOrgRole::Operator,
+            FadeOrgRole::Tester,
+        ] {
+            assert!(
+                role.default_template_actions().contains(&FadeAction::WorkflowRun),
+                "role {role:?} must include WorkflowRun"
+            );
+        }
+        for role in [FadeOrgRole::Admin, FadeOrgRole::Viewer] {
+            assert!(
+                !role.default_template_actions().contains(&FadeAction::WorkflowRun),
+                "role {role:?} must NOT include WorkflowRun"
+            );
+        }
     }
 }

@@ -245,6 +245,42 @@ export type BusEvent_Serialize = {
 	resync_required: boolean,
 };
 
+/**
+ *  Request payload to create or update a BYO Model provider configuration (`workflow.byo_model.upsert`).
+ *  Secret `api_key` is stored exclusively in Personal/Org Credential Vault and never persisted in plain JSON.
+ */
+export type ByoModelConfigUpsertReq = ByoModelConfigUpsertReq_Serialize | ByoModelConfigUpsertReq_Deserialize;
+
+/**
+ *  Request payload to create or update a BYO Model provider configuration (`workflow.byo_model.upsert`).
+ *  Secret `api_key` is stored exclusively in Personal/Org Credential Vault and never persisted in plain JSON.
+ */
+export type ByoModelConfigUpsertReq_Deserialize = {
+	config_id?: string | null,
+	name: string,
+	/**  `"openai"` | `"anthropic"` */
+	provider_kind: string,
+	base_url: string,
+	model: string,
+	api_key?: string | null,
+	workspace_id?: string | null,
+};
+
+/**
+ *  Request payload to create or update a BYO Model provider configuration (`workflow.byo_model.upsert`).
+ *  Secret `api_key` is stored exclusively in Personal/Org Credential Vault and never persisted in plain JSON.
+ */
+export type ByoModelConfigUpsertReq_Serialize = {
+	config_id: string | null,
+	name: string,
+	/**  `"openai"` | `"anthropic"` */
+	provider_kind: string,
+	base_url: string,
+	model: string,
+	api_key: string | null,
+	workspace_id: string | null,
+};
+
 /**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
 export type CapabilityAtom = CapabilityAtom_Serialize | CapabilityAtom_Deserialize;
 
@@ -1317,6 +1353,36 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	tool_name: string,
 	arguments?: unknown,
 	workspace_id?: string | null,
+} } | { command: "workflow_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "workflow_get"; params: {
+	workflow_id: string,
+	workspace_id?: string | null,
+} } | { command: "workflow_save"; params: {
+	definition: WorkflowDefinition_Deserialize,
+} } | { command: "workflow_delete"; params: {
+	workflow_id: string,
+	workspace_id?: string | null,
+} } | { command: "workflow_inspect"; params: {
+	workflow_id: string,
+	workspace_id?: string | null,
+} } | { command: "workflow_trigger"; params: {
+	workflow_id: string,
+	workspace_id?: string | null,
+	inputs?: unknown,
+	trigger_kind?: string | null,
+} } | { command: "workflow_run_status"; params: {
+	run_id: string,
+	workspace_id?: string | null,
+} } | { command: "workflow_run_cancel"; params: {
+	run_id: string,
+	workspace_id?: string | null,
+} } | { command: "workflow_runner_deploy"; params: {
+	req: WorkflowRunnerDeployReq_Deserialize,
+} } | { command: "byo_model_config_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "byo_model_config_upsert"; params: {
+	req: ByoModelConfigUpsertReq_Deserialize,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2205,6 +2271,36 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	tool_name: string,
 	arguments: unknown,
 	workspace_id: string | null,
+} } | { command: "workflow_list"; params: {
+	workspace_id: string | null,
+} } | { command: "workflow_get"; params: {
+	workflow_id: string,
+	workspace_id: string | null,
+} } | { command: "workflow_save"; params: {
+	definition: WorkflowDefinition_Serialize,
+} } | { command: "workflow_delete"; params: {
+	workflow_id: string,
+	workspace_id: string | null,
+} } | { command: "workflow_inspect"; params: {
+	workflow_id: string,
+	workspace_id: string | null,
+} } | { command: "workflow_trigger"; params: {
+	workflow_id: string,
+	workspace_id: string | null,
+	inputs: unknown,
+	trigger_kind: string | null,
+} } | { command: "workflow_run_status"; params: {
+	run_id: string,
+	workspace_id: string | null,
+} } | { command: "workflow_run_cancel"; params: {
+	run_id: string,
+	workspace_id: string | null,
+} } | { command: "workflow_runner_deploy"; params: {
+	req: WorkflowRunnerDeployReq_Serialize,
+} } | { command: "byo_model_config_list"; params: {
+	workspace_id: string | null,
+} } | { command: "byo_model_config_upsert"; params: {
+	req: ByoModelConfigUpsertReq_Serialize,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -4128,6 +4224,63 @@ export type WizardVisibleWhen = {
 	equals: string,
 };
 
+/**  Versioned workspace-isolated workflow DAG definition (`schema_version = 1`). */
+export type WorkflowDefinition = WorkflowDefinition_Serialize | WorkflowDefinition_Deserialize;
+
+/**  Versioned workspace-isolated workflow DAG definition (`schema_version = 1`). */
+export type WorkflowDefinition_Deserialize = {
+	schema_version?: number,
+	workflow_id: string,
+	workspace_id: string,
+	name: string,
+	description?: string,
+	nodes?: WorkflowNode_Deserialize[],
+	edges?: WorkflowEdge_Deserialize[],
+	triggers?: WorkflowTriggerSpec_Deserialize[],
+	target_execution_host?: string,
+	created_at?: string,
+	updated_at?: string,
+};
+
+/**  Versioned workspace-isolated workflow DAG definition (`schema_version = 1`). */
+export type WorkflowDefinition_Serialize = {
+	schema_version: number,
+	workflow_id: string,
+	workspace_id: string,
+	name: string,
+	description: string,
+	nodes: WorkflowNode_Serialize[],
+	edges: WorkflowEdge_Serialize[],
+	triggers: WorkflowTriggerSpec_Serialize[],
+	target_execution_host: string,
+	created_at: string,
+	updated_at: string,
+};
+
+/**  Directed DAG edge connecting two `WorkflowNode`s with optional branch handle & condition expression. */
+export type WorkflowEdge = WorkflowEdge_Serialize | WorkflowEdge_Deserialize;
+
+/**  Directed DAG edge connecting two `WorkflowNode`s with optional branch handle & condition expression. */
+export type WorkflowEdge_Deserialize = {
+	edge_id: string,
+	source: string,
+	target: string,
+	source_handle?: string | null,
+	condition_expr?: string | null,
+};
+
+/**  Directed DAG edge connecting two `WorkflowNode`s with optional branch handle & condition expression. */
+export type WorkflowEdge_Serialize = {
+	edge_id: string,
+	source: string,
+	target: string,
+	source_handle?: string,
+	condition_expr?: string,
+};
+
+/**  Single DAG node persisted in `WorkflowDefinition` & rendered on React Flow canvas. */
+export type WorkflowNode = WorkflowNode_Serialize | WorkflowNode_Deserialize;
+
 /**  Uniform workflow node projection across all 4 application types (Phase 2A/2C). */
 export type WorkflowNodeDescriptor = WorkflowNodeDescriptor_Serialize | WorkflowNodeDescriptor_Deserialize;
 
@@ -4151,6 +4304,77 @@ export type WorkflowNodeDescriptor_Serialize = {
 	/**  `"http_endpoint"` | `"mcp_tool_call"` | `"local_exec"` | `"container_exec"` */
 	invocation_kind: string,
 	entrypoint: string | null,
+};
+
+/**  Supported React Flow & Rust Workflow Engine node kinds (Phase 2C Decisions #13, #14). */
+export type WorkflowNodeKind = "trigger_manual" | "trigger_cron" | "trigger_webhook" | "app_container" | "app_shortcut" | "app_data_connection" | "app_project_output" | "agent" | "skill" | "container_action" | "n8n" | "node_red" | "condition" | "agent_decision" | "byo_model_decision";
+
+/**  Single DAG node persisted in `WorkflowDefinition` & rendered on React Flow canvas. */
+export type WorkflowNode_Deserialize = {
+	node_id: string,
+	kind: WorkflowNodeKind,
+	label: string,
+	position_x?: number | null,
+	position_y?: number | null,
+	config?: unknown,
+	timeout_secs?: number | null,
+	retry_count?: number,
+};
+
+/**  Single DAG node persisted in `WorkflowDefinition` & rendered on React Flow canvas. */
+export type WorkflowNode_Serialize = {
+	node_id: string,
+	kind: WorkflowNodeKind,
+	label: string,
+	position_x: number | null,
+	position_y: number | null,
+	config: unknown,
+	timeout_secs?: number,
+	retry_count: number,
+};
+
+/**  Request payload to deploy `wpmmcc-workflow-runner` locally or onto a registered remote server (`workflow.runner.deploy`). */
+export type WorkflowRunnerDeployReq = WorkflowRunnerDeployReq_Serialize | WorkflowRunnerDeployReq_Deserialize;
+
+/**  Request payload to deploy `wpmmcc-workflow-runner` locally or onto a registered remote server (`workflow.runner.deploy`). */
+export type WorkflowRunnerDeployReq_Deserialize = {
+	workspace_id: string,
+	/**  `"local"` or registered `server_id` */
+	target_host_id: string,
+	host_port?: number | null,
+	runner_name?: string | null,
+};
+
+/**  Request payload to deploy `wpmmcc-workflow-runner` locally or onto a registered remote server (`workflow.runner.deploy`). */
+export type WorkflowRunnerDeployReq_Serialize = {
+	workspace_id: string,
+	/**  `"local"` or registered `server_id` */
+	target_host_id: string,
+	host_port: number | null,
+	runner_name: string | null,
+};
+
+/**  Declarative workflow trigger specification (Manual / Cron / Webhook). */
+export type WorkflowTriggerSpec = WorkflowTriggerSpec_Serialize | WorkflowTriggerSpec_Deserialize;
+
+/**  Declarative workflow trigger specification (Manual / Cron / Webhook). */
+export type WorkflowTriggerSpec_Deserialize = {
+	trigger_id: string,
+	kind: WorkflowNodeKind,
+	enabled?: boolean,
+	cron_expr?: string | null,
+	webhook_path?: string | null,
+	config?: unknown,
+};
+
+/**  Declarative workflow trigger specification (Manual / Cron / Webhook). */
+export type WorkflowTriggerSpec_Serialize = {
+	trigger_id: string,
+	kind: WorkflowNodeKind,
+	enabled: boolean,
+	cron_expr?: string,
+	webhook_path?: string,
+	config: unknown,
 };
 
 export type WorkspaceServiceBrief = WorkspaceServiceBrief_Serialize | WorkspaceServiceBrief_Deserialize;

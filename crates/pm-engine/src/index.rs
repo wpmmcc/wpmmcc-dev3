@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
     AgentRunRecord, AgentRunStatus, AuditLogEntry, BoardCard, ChangeDeltaCard, CommandError,
     DecisionCard, ExecutionRecord, IndexedProject, IssueRecord, OperationRecord, OperationState,
-    PortLease, ProjectMode, ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
+    PortLease, ProjectMode, ProjectProfile, SearchHit, SpecDocument, WorkflowNodeRunLog,
+    WorkflowRunRecord, WpmmccProject,
 };
 
 use crate::PmError;
@@ -2275,6 +2276,191 @@ impl LocalIndex {
         };
         Ok(changed)
     }
+
+    /// Persist a new workflow run record in `control.sqlite` (`v6`).
+    pub fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let node_logs_json = serde_json::to_string(&run.node_logs)?;
+        let final_output_json = run
+            .final_output
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        conn.execute(
+            "INSERT INTO workflow_runs (
+                run_id, workflow_id, workspace_id, target_host, status,
+                error_code, error_message, node_logs_json, started_at, finished_at,
+                trigger_kind, final_output_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                run.run_id,
+                run.workflow_id,
+                run.workspace_id,
+                run.target_execution_host,
+                run.status,
+                run.error_code,
+                run.error_message,
+                node_logs_json,
+                run.started_at,
+                run.finished_at,
+                run.trigger_kind,
+                final_output_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Update an existing workflow run record in `control.sqlite` (`v6`).
+    pub fn update_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let node_logs_json = serde_json::to_string(&run.node_logs)?;
+        let final_output_json = run
+            .final_output
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        conn.execute(
+            "UPDATE workflow_runs
+             SET status = ?2,
+                 error_code = ?3,
+                 error_message = ?4,
+                 node_logs_json = ?5,
+                 finished_at = ?6,
+                 final_output_json = ?7
+             WHERE run_id = ?1",
+            params![
+                run.run_id,
+                run.status,
+                run.error_code,
+                run.error_message,
+                node_logs_json,
+                run.finished_at,
+                final_output_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch one workflow run by `run_id` (optionally scoped to `workspace_id`).
+    pub fn get_workflow_run(&self, run_id: &str) -> Result<Option<WorkflowRunRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT run_id, workflow_id, workspace_id, target_host, status,
+                        error_code, error_message, node_logs_json, started_at, finished_at,
+                        trigger_kind, final_output_json
+                 FROM workflow_runs
+                 WHERE run_id = ?1",
+                params![run_id],
+                map_workflow_run_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// List recent workflow runs for a workspace (and optional `workflow_id`).
+    pub fn list_workflow_runs(
+        &self,
+        workspace_id: &str,
+        workflow_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRunRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let cap = (limit.clamp(1, 200)) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, workflow_id, workspace_id, target_host, status,
+                    error_code, error_message, node_logs_json, started_at, finished_at,
+                    trigger_kind, final_output_json
+             FROM workflow_runs
+             WHERE workspace_id = ?1
+               AND (?2 IS NULL OR workflow_id = ?2)
+             ORDER BY started_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, workflow_id, cap], map_workflow_run_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically claim a `(workflow_id, scheduled_slot_rfc3339)` cron lease.
+    /// Returns `Ok(true)` if claimed, `Ok(false)` if that slot was already claimed.
+    pub fn claim_workflow_cron_lease(
+        &self,
+        workflow_id: &str,
+        scheduled_slot_rfc3339: &str,
+        run_id: &str,
+        claimed_at: &str,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO workflow_cron_leases (
+                workflow_id, scheduled_slot_rfc3339, run_id, claimed_at
+             ) VALUES (?1, ?2, ?3, ?4)",
+            params![workflow_id, scheduled_slot_rfc3339, run_id, claimed_at],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Startup reconciliation: mark any orphaned `running` rows in `workflow_runs` as
+    /// `failed` with `error_code = 'InterruptedByRestart'`.
+    pub fn reconcile_stale_workflow_runs(&self, finished_at: &str) -> Result<usize, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "UPDATE workflow_runs
+             SET status = 'failed',
+                 error_code = COALESCE(error_code, 'InterruptedByRestart'),
+                 error_message = COALESCE(error_message, 'workflow run interrupted by owner restart'),
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status = 'running'",
+            params![finished_at],
+        )?;
+        Ok(changed)
+    }
+}
+
+fn map_workflow_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunRecord> {
+    let node_logs_raw: String = r.get(7)?;
+    let node_logs: Vec<WorkflowNodeRunLog> =
+        serde_json::from_str(&node_logs_raw).unwrap_or_default();
+    let final_output_raw: Option<String> = r.get(11)?;
+    let final_output = final_output_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    Ok(WorkflowRunRecord {
+        run_id: r.get(0)?,
+        workflow_id: r.get(1)?,
+        workspace_id: r.get(2)?,
+        target_execution_host: r.get(3)?,
+        status: r.get(4)?,
+        error_code: r.get(5)?,
+        error_message: r.get(6)?,
+        node_logs,
+        started_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        trigger_kind: r.get(10)?,
+        final_output,
+    })
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), PmError> {
@@ -2937,6 +3123,54 @@ fn migrate_control_v5(control_conn: &mut Connection) -> Result<(), PmError> {
     Ok(())
 }
 
+fn migrate_control_v6(control_conn: &mut Connection) -> Result<(), PmError> {
+    let ver: i32 = control_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= 6 {
+        return Ok(());
+    }
+    let tx = control_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            run_id TEXT PRIMARY KEY,
+            workflow_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            target_host TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error_code TEXT,
+            error_message TEXT,
+            node_logs_json TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            trigger_kind TEXT NOT NULL DEFAULT 'manual',
+            final_output_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_ws_started
+            ON workflow_runs (workspace_id, workflow_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
+            ON workflow_runs (status);
+
+        CREATE TABLE IF NOT EXISTS workflow_cron_leases (
+            workflow_id TEXT NOT NULL,
+            scheduled_slot_rfc3339 TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            claimed_at TEXT NOT NULL,
+            PRIMARY KEY (workflow_id, scheduled_slot_rfc3339)
+        );
+        ",
+    )?;
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (6, '2c_workflow_runs_and_cron_leases_v6', 'v6', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 6;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
     let ver: i32 = index_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if ver >= 5 {
@@ -2971,7 +3205,7 @@ fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
 
 /// Highest `PRAGMA user_version` this binary can migrate/write (R02 / compatibility.md).
 pub const CURRENT_INDEX_SCHEMA_VERSION: i32 = 6;
-pub const CURRENT_CONTROL_SCHEMA_VERSION: i32 = 5;
+pub const CURRENT_CONTROL_SCHEMA_VERSION: i32 = 6;
 
 fn canonicalize_trust_root(root: &Path) -> String {
     fs::canonicalize(root)
@@ -3047,6 +3281,7 @@ fn init_split_schemas(
     ensure_agent_runs_schema_idempotent(control_conn)?;
     ensure_remote_leases_schema_idempotent(control_conn)?;
     migrate_control_v5(control_conn)?;
+    migrate_control_v6(control_conn)?;
     finalize_index_v4(index_conn)?;
     migrate_index_v5(index_conn)?;
     migrate_index_v6(index_conn)?;
@@ -3466,7 +3701,7 @@ mod tests {
         // Opening via LocalIndex::open must cleanly run forward migrations through CURRENT_INDEX_SCHEMA_VERSION preserving all rows
         let idx = LocalIndex::open(&db_path).unwrap();
         assert_eq!(idx.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
 
         let projects = idx.list_projects().unwrap();
         assert_eq!(projects.len(), 1);
@@ -3523,7 +3758,7 @@ mod tests {
         // Re-opening is idempotent at CURRENT_INDEX_SCHEMA_VERSION
         let reopened = LocalIndex::open(&db_path).unwrap();
         assert_eq!(reopened.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(reopened.control_schema_version().unwrap(), 5);
+        assert_eq!(reopened.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
         assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
     }
 
@@ -3597,7 +3832,7 @@ mod tests {
 
         let idx = LocalIndex::open(&db_path).unwrap();
         assert_eq!(idx.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
         let logs = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].duration_ms, 0);
@@ -3652,7 +3887,7 @@ mod tests {
 
         let idx = LocalIndex::open(&index_path).unwrap();
         assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
         assert!(control_path.is_file());
         assert!(bak_path.is_file());
         assert!(!g.0.join("index.sqlite.pre-v4.bak.tmp").exists());
@@ -3765,7 +4000,7 @@ mod tests {
         // Re-open MUST resume cleanly: finalize index.sqlite -> CURRENT without overwriting control.sqlite!
         let resumed = LocalIndex::open(&index_path).unwrap();
         assert_eq!(resumed.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(resumed.control_schema_version().unwrap(), 5);
+        assert_eq!(resumed.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
 
         {
             let raw_idx = Connection::open(&index_path).unwrap();
@@ -3855,7 +4090,7 @@ mod tests {
     fn a03_operations_executions_env_instances_crud_and_orphan_reconciliation() {
         let idx = LocalIndex::open_in_memory().unwrap();
         assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
-        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
 
         let op_old_run = OperationRecord {
             operation_id: "op_1".into(),
@@ -4253,9 +4488,9 @@ mod tests {
             assert!(!column_exists(&ctrl_conn, "operations", "request_fingerprint").unwrap());
         }
 
-        // Opening via LocalIndex migrates control.sqlite 4 -> 5 cleanly
+        // Opening via LocalIndex migrates control.sqlite 4 -> CURRENT_CONTROL_SCHEMA_VERSION cleanly
         let idx = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), CURRENT_CONTROL_SCHEMA_VERSION);
         assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
 
         let op = OperationRecord {
@@ -4819,9 +5054,100 @@ mod tests {
             ))
             .unwrap();
         }
-        let err = idx
-            .insert_pending_l3_request(&sample_pending("l3req_e_x", "sha_e_x", now))
-            .unwrap_err();
+        let err =
+            idx.insert_pending_l3_request(&sample_pending("l3req_e_x", "sha_e_x", now))
+                .unwrap_err();
         assert!(err.to_string().contains("待审队列已满"));
+    }
+
+    #[test]
+    fn phase2c_control_v5_migrates_to_v6_and_reconciles_stale_workflow_runs() {
+        let g = Guard::new("phase2c-v5-v6");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+
+        // Build a frozen v5 database (no workflow_runs / workflow_cron_leases).
+        {
+            let mut idx_conn = Connection::open(&index_path).unwrap();
+            let mut ctrl_conn = Connection::open(&control_path).unwrap();
+            configure_pragmas(&idx_conn).unwrap();
+            configure_pragmas(&ctrl_conn).unwrap();
+            let v = ensure_index_v3(&idx_conn).unwrap();
+            migrate_control_v4(&idx_conn, &mut ctrl_conn, Some(&index_path), v).unwrap();
+            ensure_agent_runs_schema_idempotent(&ctrl_conn).unwrap();
+            ensure_remote_leases_schema_idempotent(&ctrl_conn).unwrap();
+            migrate_control_v5(&mut ctrl_conn).unwrap();
+            finalize_index_v4(&mut idx_conn).unwrap();
+            migrate_index_v5(&mut idx_conn).unwrap();
+            migrate_index_v6(&mut idx_conn).unwrap();
+            assert!(!table_exists(&ctrl_conn, "workflow_runs").unwrap());
+            assert!(!table_exists(&ctrl_conn, "workflow_cron_leases").unwrap());
+            let ver: i32 = ctrl_conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 5);
+        }
+
+        // Open through LocalIndex -> migrates v5 -> v6 cleanly.
+        let idx = LocalIndex::open_split(&index_path, &control_path).unwrap();
+        assert_eq!(idx.control_schema_version().unwrap(), 6);
+
+        // Cron lease dedup (same slot can only be claimed once).
+        assert!(idx.claim_workflow_cron_lease("wf_1", "2026-12-19T10:00:00Z", "run_a", "2026-12-19T10:00:01Z").unwrap());
+        assert!(!idx.claim_workflow_cron_lease("wf_1", "2026-12-19T10:00:00Z", "run_b", "2026-12-19T10:00:02Z").unwrap());
+        assert!(idx.claim_workflow_cron_lease("wf_1", "2026-12-19T10:05:00Z", "run_c", "2026-12-19T10:05:01Z").unwrap());
+
+        // Insert running & succeeded workflow_runs and reconcile stale running rows on restart.
+        let running = WorkflowRunRecord {
+            run_id: "wfrun_stale".into(),
+            workflow_id: "wf_1".into(),
+            workspace_id: "ws_1".into(),
+            trigger_kind: "manual".into(),
+            target_execution_host: "local".into(),
+            status: "running".into(),
+            node_logs: vec![],
+            final_output: None,
+            error_code: None,
+            error_message: None,
+            started_at: "2026-12-19T10:00:00Z".into(),
+            finished_at: None,
+        };
+        let done = WorkflowRunRecord {
+            run_id: "wfrun_done".into(),
+            workflow_id: "wf_1".into(),
+            workspace_id: "ws_1".into(),
+            trigger_kind: "manual".into(),
+            target_execution_host: "local".into(),
+            status: "succeeded".into(),
+            node_logs: vec![],
+            final_output: Some(serde_json::json!({"ok": true})),
+            error_code: None,
+            error_message: None,
+            started_at: "2026-12-19T09:50:00Z".into(),
+            finished_at: Some("2026-12-19T09:50:05Z".into()),
+        };
+        idx.insert_workflow_run(&running).unwrap();
+        idx.insert_workflow_run(&done).unwrap();
+
+        let reconciled = idx.reconcile_stale_workflow_runs("2026-12-19T10:05:00Z").unwrap();
+        assert_eq!(reconciled, 1);
+
+        let stale_after = idx.get_workflow_run("wfrun_stale").unwrap().unwrap();
+        assert_eq!(stale_after.status, "failed");
+        assert_eq!(stale_after.error_code.as_deref(), Some("InterruptedByRestart"));
+        assert_eq!(stale_after.finished_at.as_deref(), Some("2026-12-19T10:05:00Z"));
+
+        let done_after = idx.get_workflow_run("wfrun_done").unwrap().unwrap();
+        assert_eq!(done_after.status, "succeeded");
+        drop(idx);
+
+        // Fail-closed on future control.sqlite user_version > 6.
+        {
+            let ctrl_conn = Connection::open(&control_path).unwrap();
+            ctrl_conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+        }
+        let err = match LocalIndex::open_split(&index_path, &control_path) {
+            Ok(_) => panic!("expected future control.sqlite user_version = 7 to be rejected"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("user_version=7"));
     }
 }

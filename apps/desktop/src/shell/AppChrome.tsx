@@ -39,6 +39,7 @@ const SHORT_LABEL: Record<GlobalViewId, MessageKey> = {
   projects: "shellActivityShortProjects",
   apps: "shellActivityShortApps",
   templates: "shellActivityShortTemplates",
+  workflows: "shellActivityShortWorkflows",
   agents: "shellActivityShortAgents",
   containers: "shellActivityShortContainers",
   servers: "shellActivityShortServers",

@@ -13,6 +13,7 @@ members = [
     "crates/core-bus",
     "crates/pm-engine",
     "crates/p2p-sync",
+    "crates/workflow-engine",
     "crates/app-cli",
     "crates/app-mcp",
     "apps/desktop/src-tauri",
@@ -20,6 +21,7 @@ members = [
     "apps/cloud-api",
     "apps/org-server",
     "apps/platform-mock-server",
+    "apps/workflow-runner",
 ]
 
 [workspace.package]
@@ -45,6 +47,7 @@ wpmmcc-delivery = { path = "crates/delivery" }
 wpmmcc-remote-deploy = { path = "crates/remote-deploy" }
 wpmmcc-pm-engine = { path = "crates/pm-engine" }
 wpmmcc-p2p-sync = { path = "crates/p2p-sync" }
+wpmmcc-workflow-engine = { path = "crates/workflow-engine" }
 wpmmcc-core-bus = { path = "crates/core-bus" }
 
 # Serialization & Schema
