@@ -125,6 +125,7 @@ def start_ui_bridge() -> None:
     UI_BRIDGE_TOKEN = secrets.token_hex(24)
     env = os.environ.copy()
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env.setdefault("WPMMCC_VAULT_PASSPHRASE", "container-e2e-vault-pass-2026")
     env["WPMMCC_UI_BRIDGE_TOKEN"] = UI_BRIDGE_TOKEN
     proc = subprocess.Popen(
         [str(DESKTOP_BIN), "--profile", PROFILE_NAME, "--ui-bridge", "127.0.0.1:0"],
@@ -244,7 +245,12 @@ def run_cli(
         cmd.extend(sub_args)
         proc = run_cmd(
             cmd,
-            env={"WPMMCC_SECRET_BACKEND": "file"},
+            env={
+                "WPMMCC_SECRET_BACKEND": "file",
+                "WPMMCC_VAULT_PASSPHRASE": os.environ.get(
+                    "WPMMCC_VAULT_PASSPHRASE", "container-e2e-vault-pass-2026"
+                ),
+            },
             timeout=timeout,
             check=False,
         )

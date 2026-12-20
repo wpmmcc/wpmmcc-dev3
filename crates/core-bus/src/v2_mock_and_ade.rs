@@ -7483,8 +7483,9 @@ mod tests {
         let ldata = launch_res.data.unwrap();
         assert_eq!(ldata["read_only"], false);
         let used_wt = ldata["worktree_path"].as_str().unwrap();
+        let used_wt_norm = used_wt.replace('\\', "/");
         assert!(
-            used_wt.contains(".wpmmcc-dev/worktrees/") || used_wt.contains("/worktrees/"),
+            used_wt_norm.contains(".wpmmcc-dev/worktrees/") || used_wt_norm.contains("/worktrees/"),
             "deploy_continuation must not use ade-stateless-contexts: {used_wt}"
         );
         assert!(Path::new(used_wt).join(".agents/TASK_PROMPT.md").is_file());
