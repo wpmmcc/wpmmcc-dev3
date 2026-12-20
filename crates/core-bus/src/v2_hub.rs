@@ -1037,27 +1037,26 @@ impl CommandBus {
         container_port: Option<u16>,
         compose_yaml: Option<&str>,
     ) -> Result<Value, CommandError> {
-        match self
-            .handle_container_create_inner(
-                caller,
-                project_dir,
-                store,
-                servers_file,
-                containers_file,
-                name,
-                target_kind,
-                server_id,
-                base_preset,
-                binding_kind,
-                git_url,
-                project_id,
-                req_proj_dir,
-                env_stage,
-                host_port,
-                container_port,
-                compose_yaml,
-            )
-            .await
+        match Box::pin(self.handle_container_create_inner(
+            caller,
+            project_dir,
+            store,
+            servers_file,
+            containers_file,
+            name,
+            target_kind,
+            server_id,
+            base_preset,
+            binding_kind,
+            git_url,
+            project_id,
+            req_proj_dir,
+            env_stage,
+            host_port,
+            container_port,
+            compose_yaml,
+        ))
+        .await
         {
             Ok(val) => Ok(val),
             Err(err) => {
@@ -2927,7 +2926,7 @@ impl CommandBus {
                     tail_lines: None,
                 };
                 if let Some(bastion_resp) =
-                    self.call_org_bastion(caller, "probe", &bastion_req).await?
+                    Box::pin(self.call_org_bastion(caller, "probe", &bastion_req)).await?
                 {
                     srv.last_probed_at = Some(Utc::now().to_rfc3339());
                     srv.status = if bastion_resp.ok {
@@ -3059,7 +3058,7 @@ impl CommandBus {
                 // Stage 3-5: Real SSH handshake + safe read-only OS/engine/disk probe
                 let ssh_connect = tokio::time::timeout(
                     Duration::from_secs(8),
-                    SshClientSession::connect(&ssh_target, &ssh_auth),
+                    Box::pin(SshClientSession::connect(&ssh_target, &ssh_auth)),
                 )
                 .await;
                 let mut sess = match ssh_connect {
@@ -3506,7 +3505,8 @@ impl CommandBus {
                 if git_url.trim().is_empty() {
                     return Err(bad_req("开源项目 Git 地址不能为空"));
                 }
-                if let Ok((snap, _)) = self.resolve_official_catalog_for_read(None, false).await
+                if let Ok((snap, _)) =
+                    Box::pin(self.resolve_official_catalog_for_read(None, false)).await
                     && let Some(hit) = snap.oss_items.iter().find(|it| {
                         it.url.eq_ignore_ascii_case(git_url.trim())
                             || (!repo_name.trim().is_empty()
@@ -3564,8 +3564,7 @@ impl CommandBus {
                                 if err.message.contains("continuation_task=") {
                                     return Err(err);
                                 }
-                                let ticket = self
-                                    .capture_deploy_failure_continuation(
+                                let ticket = Box::pin(self.capture_deploy_failure_continuation(
                                         git_url.trim(),
                                         server_id.as_deref().unwrap_or("local"),
                                         Some(&effective_name),
@@ -3574,7 +3573,7 @@ impl CommandBus {
                                         "container_create_git_deploy",
                                         &err.message,
                                         None,
-                                    )
+                                    ))
                                     .await
                                     .ok();
                                 let detail = if let Some(ref tk) = ticket {
@@ -4620,12 +4619,12 @@ impl CommandBus {
                 let status = if !enabled {
                     "paused".to_string()
                 } else if persisted.view.cf_tunnel.token_configured {
-                    self.sync_tunnel_route_remote(
+                    Box::pin(self.sync_tunnel_route_remote(
                         project_id.trim(),
                         env_stage.trim(),
                         &hostname,
                         local_target_url.trim(),
-                    )
+                    ))
                     .await
                     .ok_or_else(|| CommandError {
                         code: ErrorCode::EnvUnavailable,
@@ -4775,8 +4774,8 @@ impl CommandBus {
                 let (remote_key, remote_etag, sync_status) = match st {
                     "r2" | "oss" => {
                         let key = format!("wpmmcc-backups/{sc}/{bid}.tar.zst");
-                        let (etag, status) = match self
-                            .upload_backup_via_sigv4(st, &key, &compressed)
+                        let (etag, status) = match Box::pin(self
+                            .upload_backup_via_sigv4(st, &key, &compressed))
                             .await
                         {
                             Ok(res) => res,
@@ -4987,25 +4986,25 @@ impl CommandBus {
                 }))
             }
             CommandRequest::TunnelReverseBind { req } => {
-                self.handle_tunnel_reverse_bind(caller, req).await
+                Box::pin(self.handle_tunnel_reverse_bind(caller, req)).await
             }
             CommandRequest::TunnelCaddyDeploy { req } => {
-                self.handle_tunnel_caddy_deploy(caller, req).await
+                Box::pin(self.handle_tunnel_caddy_deploy(caller, req)).await
             }
             CommandRequest::BackupPlanUpsert { req } => {
-                self.handle_backup_plan_upsert(caller, req).await
+                Box::pin(self.handle_backup_plan_upsert(caller, req)).await
             }
             CommandRequest::BackupPlanList { workspace_id } => {
                 self.handle_backup_plan_list(caller, workspace_id.as_deref())
             }
             CommandRequest::BackupPlanRun { req } => {
-                self.handle_backup_plan_run(caller, project_dir, req).await
+                Box::pin(self.handle_backup_plan_run(caller, project_dir, req)).await
             }
             CommandRequest::GitRepoOperate { req } => {
-                self.handle_git_repo_operate(caller, req).await
+                Box::pin(self.handle_git_repo_operate(caller, req)).await
             }
             CommandRequest::GitOrgGiteaDeploy { req } => {
-                self.handle_git_org_gitea_deploy(caller, req).await
+                Box::pin(self.handle_git_org_gitea_deploy(caller, req)).await
             }
             _ => Err(bad_req("未知的 v2 指令")),
         }

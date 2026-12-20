@@ -2810,27 +2810,47 @@ fn local_v2_base_url(host: &str) -> String {
 
 async fn local_probe_v2(host: &str) -> bool {
     let url = format!("{}/v2/", local_v2_base_url(host).trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()
-    else {
-        return true;
-    };
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            code == 200 || code == 401
+    Box::pin(async move {
+        let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .build()
+        else {
+            return true;
+        };
+        match client.get(&url).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                code == 200 || code == 401
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
-    }
+    })
+    .await
 }
 
 /// Ensure a local container image exists for `platform` (if specified), automatically probing
 /// registry `/v2/` reachability, promoting to Mainland China mirrors when `preset != "global"`
 /// and direct upstream is unreachable or fails, and re-tagging back to `canonical_image`.
 pub async fn ensure_local_docker_image_smart(
+    docker_bin: &Path,
+    ctx: &EnvContext,
+    canonical_image: &str,
+    platform: Option<&str>,
+    per_candidate_timeout: Duration,
+) -> Result<serde_json::Value, EnvError> {
+    Box::pin(ensure_local_docker_image_smart_inner(
+        docker_bin,
+        ctx,
+        canonical_image,
+        platform,
+        per_candidate_timeout,
+    ))
+    .await
+}
+
+async fn ensure_local_docker_image_smart_inner(
     docker_bin: &Path,
     ctx: &EnvContext,
     canonical_image: &str,

@@ -2135,7 +2135,7 @@ impl CommandBus {
                         Some(req.target_host_id.as_str()),
                     )
                     .await?;
-                let res = self.deploy_workflow_runner(&ws_id, req).await?;
+                let res = Box::pin(self.deploy_workflow_runner(&ws_id, req)).await?;
                 serde_json::to_value(res).map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))
             }
 

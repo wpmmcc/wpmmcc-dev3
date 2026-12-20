@@ -640,6 +640,30 @@ pub async fn ensure_remote_images_smart(
     intranet_registry_mirror: Option<&str>,
     allow_client_relay: bool,
 ) -> Result<Vec<RemoteImagePullOutcome>, RemoteDeployError> {
+    Box::pin(ensure_remote_images_smart_inner(
+        session,
+        target,
+        auth,
+        images,
+        mirror_preset,
+        mirrors_override_path,
+        intranet_registry_mirror,
+        allow_client_relay,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_remote_images_smart_inner(
+    session: &mut SshClientSession,
+    target: &StoredRemoteTarget,
+    auth: &ResolvedTargetAuth,
+    images: &[String],
+    mirror_preset: &str,
+    mirrors_override_path: Option<&Path>,
+    intranet_registry_mirror: Option<&str>,
+    allow_client_relay: bool,
+) -> Result<Vec<RemoteImagePullOutcome>, RemoteDeployError> {
     let mut clean_images = Vec::new();
     let mut seen_imgs = BTreeSet::new();
     for raw in images {

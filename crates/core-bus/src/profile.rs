@@ -504,6 +504,17 @@ impl ProfileConfig {
                         });
                         continue;
                     }
+                    // Fast path: when already executing from the staged `bin_dir`, `src` and
+                    // `dest_path` resolve to the exact same physical file (skip multi-hundred-MB
+                    // unoptimized Blake3 re-hashing on every daemon launch).
+                    if !dst_meta.file_type().is_symlink()
+                        && let (Ok(canon_src), Ok(canon_dst)) =
+                            (fs::canonicalize(src), fs::canonicalize(&dest_path))
+                        && canon_src == canon_dst
+                    {
+                        outcome.up_to_date.push(base_name.to_string());
+                        continue;
+                    }
                     let src_hash = match blake3_file(src) {
                         Ok(h) => h,
                         Err(e) => {
@@ -1603,6 +1614,11 @@ mod tests {
             fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
             b"triple-mcp-sidecar"
         );
+
+        // 3. Re-staging directly from `bin_dir` (same canonical path) hits O(1) fast path without error.
+        let self_out = cfg_bundle.stage_binaries_from_dir(&cfg_bundle.bin_dir).unwrap();
+        assert_eq!(self_out.staged.len(), 0);
+        assert_eq!(self_out.up_to_date.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }

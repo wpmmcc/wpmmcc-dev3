@@ -5052,8 +5052,6 @@ async fn run_owner_server(
         None
     };
 
-    let hydrate_bus = wpmmcc_core_bus::CommandBus::new(profile_cfg.clone());
-    let _ = hydrate_bus.ensure_mock_suite_hydrated().await;
     let mut handle = match OwnerServer::start_with_options(profile_cfg, ui_secret, safe_mode) {
         Ok(h) => h,
         Err(err) => {
@@ -5067,6 +5065,7 @@ async fn run_owner_server(
             return 1;
         }
     };
+    let _ = handle.bus().ensure_mock_suite_hydrated().await;
 
     tokio::select! {
         _ = owner_shutdown_signal() => {

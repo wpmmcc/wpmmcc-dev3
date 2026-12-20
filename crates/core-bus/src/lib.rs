@@ -2019,7 +2019,7 @@ impl CommandBus {
         project_dir: Option<&Path>,
         req: CommandRequest,
     ) -> CommandEnvelope<serde_json::Value> {
-        self.dispatch_with_cancel(caller, project_dir, req, None, None)
+        Box::pin(self.dispatch_with_cancel(caller, project_dir, req, None, None))
             .await
     }
 
@@ -2069,9 +2069,15 @@ impl CommandBus {
             String::new()
         };
 
-        let mut env = self
-            .dispatch_inner_with_cancel(caller, project_dir, req, started, operation_id, cancel_rx)
-            .await;
+        let mut env = Box::pin(self.dispatch_inner_with_cancel(
+            caller,
+            project_dir,
+            req,
+            started,
+            operation_id,
+            cancel_rx,
+        ))
+        .await;
 
         if should_audit && self.storage_init_error.is_none() {
             let (caller_kind, caller_id) = caller_audit_identity(caller);
