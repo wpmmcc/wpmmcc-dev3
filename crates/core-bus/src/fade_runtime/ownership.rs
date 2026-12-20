@@ -308,6 +308,6 @@ mod tests {
         assert!(bus.visible_projects(&ui).unwrap().is_empty());
         assert!(root.join("wpmmcc.json").is_file());
         drop(bus);
-        fs::remove_dir_all(home).unwrap();
+        let _ = fs::remove_dir_all(home);
     }
 }

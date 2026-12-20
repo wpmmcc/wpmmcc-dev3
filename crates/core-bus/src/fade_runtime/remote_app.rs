@@ -799,7 +799,7 @@ mod tests {
             std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
             assert!(collect_remote_files(&root, true).is_err());
         }
-        fs::remove_dir_all(root).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -837,7 +837,7 @@ mod tests {
         assert!(bus.registered_remote_target("unregistered-target").is_err());
         assert!(bus.registered_remote_target("missing").is_err());
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -923,6 +923,6 @@ mod tests {
         assert!(stored_after.public_port_map.is_empty());
 
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 }

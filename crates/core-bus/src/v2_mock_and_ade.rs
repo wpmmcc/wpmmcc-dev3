@@ -2895,7 +2895,13 @@ impl CommandBus {
             let mut succeeded = false;
 
             for (idx, acct) in candidate_accounts.iter().enumerate() {
-                let mut cmd = tokio::process::Command::new(&mock_bin);
+                let mut cmd = if cfg!(windows) {
+                    let mut c = tokio::process::Command::new("python");
+                    c.arg(&mock_bin);
+                    c
+                } else {
+                    tokio::process::Command::new(&mock_bin)
+                };
                 sanitize_child_env(&mut cmd, &BTreeMap::new());
                 cmd.arg("--worktree")
                     .arg(worktree.as_os_str())
@@ -7419,8 +7425,10 @@ mod tests {
                 .unwrap();
         let t = tasks.iter().find(|t| t.task_id == tid).unwrap();
         let captured_wt = t.workspace_path.as_deref().unwrap();
+        let captured_wt_norm = captured_wt.replace('\\', "/");
         assert!(
-            captured_wt.contains(".wpmmcc-dev/worktrees/") || captured_wt.contains("/worktrees/"),
+            captured_wt_norm.contains(".wpmmcc-dev/worktrees/")
+                || captured_wt_norm.contains("/worktrees/"),
             "unexpected worktree_path from ContainerCreate(git_repo): {captured_wt}"
         );
 

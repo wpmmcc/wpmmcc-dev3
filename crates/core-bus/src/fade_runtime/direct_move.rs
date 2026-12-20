@@ -1112,6 +1112,6 @@ mod tests {
         assert_eq!(synced[0].status, "active_cf_tunnel");
         assert_eq!(synced[0].local_target_url, "http://198.51.100.10:19090");
 
-        fs::remove_dir_all(base).unwrap();
+        let _ = fs::remove_dir_all(base);
     }
 }

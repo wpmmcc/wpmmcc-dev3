@@ -663,6 +663,8 @@ async fn p2a_mcp_v22_contract_and_git_deploy_continuation_l3_gate() {
     let hardened_compose = format!(
         "services:\n  app:\n    image: node:20-alpine\n    command: [\"node\", \"-e\", \"require('http').createServer((_,res)=>{{res.writeHead(200);res.end('ok')}}).listen(3000,'0.0.0.0')\"]\n    read_only: true\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n    ports:\n      - '127.0.0.1:{free_port}:3000'\n"
     );
+    let has_live_container_engine =
+        wpmmcc_core_bus::fade_runtime::probe_live_container_engine().is_some();
     let good_recipe = bus
         .dispatch(
             &mcp_caller,
@@ -677,6 +679,13 @@ async fn p2a_mcp_v22_contract_and_git_deploy_continuation_l3_gate() {
             },
         )
         .await;
+    if !has_live_container_engine {
+        // On CI runners without a local Linux container daemon (e.g. macOS/Windows runners),
+        // DeployRecipeSubmit MUST fail closed honestly with EnvUnavailable (R11).
+        assert!(!good_recipe.ok, "expected fail-closed EnvUnavailable without container engine");
+        assert_eq!(good_recipe.error.unwrap().code, ErrorCode::EnvUnavailable);
+        return;
+    }
     assert!(good_recipe.ok, "{:?}", good_recipe.error);
 
     // App MUST NOT exist before human L3 confirmation.

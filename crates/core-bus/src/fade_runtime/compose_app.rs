@@ -993,7 +993,7 @@ mod tests {
         atomic_write_bytes(&compose, b"services: {}").unwrap();
         assert!(bus.prepare_app_runtime(&app, template, "Test", "1.0.0", 18777, Some(&runtime.digest)).is_err());
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -1081,6 +1081,6 @@ mod tests {
         assert!(obs.last_error.is_some());
         assert!(!app_dir.exists());
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 }

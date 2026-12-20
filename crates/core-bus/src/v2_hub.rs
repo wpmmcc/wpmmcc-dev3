@@ -542,10 +542,16 @@ pub(crate) async fn run_local_engine_cmd(
 }
 
 pub(crate) fn local_engine_bin_for_driver(driver: &str) -> Option<String> {
-    let preferred = if driver.starts_with("podman") {
+    let d = driver.trim();
+    let preferred = if matches!(d, "podman" | "podman_compose" | "local_podman") {
         "podman"
-    } else {
+    } else if matches!(d, "docker" | "docker_compose" | "local_docker" | "local_compose") {
         "docker"
+    } else if Path::new(d).is_absolute() {
+        let raw_bin = d.strip_suffix("_compose").unwrap_or(d);
+        return Path::new(raw_bin).is_file().then(|| raw_bin.to_string());
+    } else {
+        return None;
     };
     let empty = BTreeMap::new();
     if let Some(p) = detect_binary_in_path(preferred, &empty) {

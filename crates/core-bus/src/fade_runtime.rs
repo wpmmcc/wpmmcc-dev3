@@ -6024,7 +6024,7 @@ mod tests {
             assert!(bus.load_workspace_partition(PERSONAL_WORKSPACE_ID).unwrap().deployments.is_empty());
         }
         drop(bus);
-        fs::remove_dir_all(home).unwrap();
+        let _ = fs::remove_dir_all(home);
     }
 
     #[tokio::test]
@@ -6425,7 +6425,7 @@ mod tests {
         drop(listener);
         assert!(bus.local_start_port_conflict(&reg, &dep).is_ok());
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -8409,7 +8409,7 @@ mod tests {
             assert_eq!(err.code, ErrorCode::CorruptTrustStore);
         }
 
-        fs::remove_dir_all(base).unwrap();
+        let _ = fs::remove_dir_all(base);
     }
 
     #[tokio::test]

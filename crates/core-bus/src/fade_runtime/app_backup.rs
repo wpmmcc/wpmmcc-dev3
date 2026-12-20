@@ -1576,7 +1576,7 @@ mod tests {
         .unwrap();
         assert!(out.stdout.is_empty());
         assert_eq!(fs::read(&dest).unwrap(), b"tar-stream-payload");
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[cfg(unix)]

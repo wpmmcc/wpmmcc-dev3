@@ -231,7 +231,7 @@ pub async fn soft_scan_public_git(
     let scratch;
     let clone_root = if let Some(d) = dest_dir {
         fs::create_dir_all(d)?;
-        fs::canonicalize(d)?
+        strip_windows_verbatim_prefix(fs::canonicalize(d)?)
     } else {
         scratch = ScanScratch::new(&std::env::temp_dir())?;
         scratch.0.clone()
@@ -356,6 +356,20 @@ fn failed_detection(
         detected_license: None,
         lockfiles: vec![],
     }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
 }
 
 fn normalize_base_dir(raw: &str) -> Result<String, PmError> {

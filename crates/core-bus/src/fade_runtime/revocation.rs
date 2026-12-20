@@ -2226,7 +2226,7 @@ mod tests {
         atomic_write_bytes(&file, b"do not replay cleanup").unwrap();
         bus.apply_five_step_revocation(&mut reg, saved, None).await.unwrap();
         assert!(file.is_file());
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2248,7 +2248,7 @@ mod tests {
         assert_eq!(reg.workspaces[1].connection_state, FadeConnectionState::RevokedLocked);
         assert_eq!(reg.pending_revocations[&id].state, FadeRevocationState::CleanedVerified);
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2291,7 +2291,7 @@ mod tests {
         assert!(!backup.exists());
         assert_eq!(fs::read(other).unwrap(), b"private backup");
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2348,7 +2348,7 @@ mod tests {
         assert_eq!(done.cleaned_asset_ids, ["fbak_a"]);
         assert!(!staging.exists());
         assert!(bus.load_workspace_partition(&id).unwrap().backups.is_empty());
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2369,7 +2369,7 @@ mod tests {
         assert_eq!(reg.pending_revocations[&done.workspace_id].state, FadeRevocationState::CleanedVerified);
         assert!(!index.exists());
         assert_eq!(fs::read(&other).unwrap(), b"personal");
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2390,7 +2390,7 @@ mod tests {
         let pending = bus.apply_five_step_revocation(&mut reopened, pending, None).await.unwrap();
         assert_eq!(pending.failed_asset_ids, ["handoff_io"]);
         assert_eq!(fs::read(file).unwrap(), b"only copy");
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2412,7 +2412,7 @@ mod tests {
         let mut reopened = bus.load_fade_registry().unwrap();
         bus.apply_five_step_revocation(&mut reopened, pending, None).await.unwrap();
         assert_eq!(reopened.pending_revocations.values().next().unwrap().state, FadeRevocationState::CleanedVerified);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     fn compose_fixture(
@@ -2561,7 +2561,7 @@ mod tests {
             assert!(!compose_export_complete(&root, &dep));
         }
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -2583,7 +2583,7 @@ mod tests {
         assert!(after.is_empty());
 
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -2630,7 +2630,7 @@ mod tests {
         assert!(export_dir.join("n8n_data.tar").is_file());
 
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -2658,7 +2658,7 @@ mod tests {
         assert!(failed.iter().any(|item| item == "retained_app_data"));
         assert!(!failed.iter().any(|item| item == "apps"));
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -2757,7 +2757,7 @@ mod tests {
         assert_eq!(total_size, 65 * 1024 * 1024);
 
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -2860,7 +2860,7 @@ mod tests {
         assert!(store.direct_moves.is_empty());
 
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 
     #[tokio::test]
@@ -3008,6 +3008,6 @@ mod tests {
 
         let _ = o_fail.revocation_id;
         drop(bus);
-        fs::remove_dir_all(tmp).unwrap();
+        let _ = fs::remove_dir_all(tmp);
     }
 }
