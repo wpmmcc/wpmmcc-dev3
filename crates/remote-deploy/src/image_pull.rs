@@ -233,7 +233,8 @@ async fn remote_probe_v2(
 ) -> bool {
     let v2 = format!("{}/v2/", base_url.trim_end_matches('/'));
     let cmd = format!(
-        "curl -sS --max-time 3 -o /dev/null -w '%{{http_code}}' {} || true",
+        "curl -sS -4 --connect-timeout 3 --max-time 4 -o /dev/null -w '%{{http_code}}' {} || curl -sS --connect-timeout 3 --max-time 4 -o /dev/null -w '%{{http_code}}' {} || true",
+        shell_single_quote(&v2),
         shell_single_quote(&v2)
     );
     let Ok(out) = session
@@ -735,157 +736,175 @@ pub async fn ensure_remote_images_smart(
             }
         }
 
-        // Tier 2: Remote Mainland-First Mirror Pull
-        let candidates = build_remote_candidates(
-            &canonical,
-            &effective_region,
-            norm_preset,
-            &manifest,
-            Some(&health),
-            &intranet_mirrors,
-        );
+        // Tier 2: Remote Mainland-First Mirror Pull (with automatic CN fallback promotion if direct pull fails)
         let mut tier2_outcome: Option<RemoteImagePullOutcome> = None;
         let mut last_err = String::new();
+        let mut seen_pull_refs: BTreeSet<String> = BTreeSet::new();
+        let mut promoted_cn = effective_region == "china_mainland";
 
-        for cand in &candidates {
-            if let Some(ref host) = cand.mirror_host
-                && failed_hosts.contains(host)
-            {
-                continue;
-            }
-            if has_curl {
-                let probe_host = cand.mirror_host.clone().unwrap_or_else(|| {
-                    let (reg, _) = parse_registry_and_repo(&canonical);
-                    if reg == "docker.io" {
-                        "registry-1.docker.io".to_string()
-                    } else {
-                        reg
-                    }
-                });
-                let reachable = match host_v2_reachable.get(&probe_host).copied() {
-                    Some(v) => v,
-                    None => {
-                        let base = mirror_v2_base_url(&probe_host, &intranet_scheme_map);
-                        let ok = remote_probe_v2(session, auth, &base).await;
-                        host_v2_reachable.insert(probe_host.clone(), ok);
-                        ok
-                    }
-                };
-                if !reachable {
-                    if let Some(ref host) = cand.mirror_host {
-                        failed_hosts.insert(host.clone());
-                    }
-                    last_err = format!("mirror `{probe_host}` /v2/ preflight unreachable");
+        loop {
+            let candidates = build_remote_candidates(
+                &canonical,
+                &effective_region,
+                if promoted_cn { "china_mainland" } else { norm_preset },
+                &manifest,
+                Some(&health),
+                &intranet_mirrors,
+            );
+
+            for cand in &candidates {
+                if !seen_pull_refs.insert(cand.pull_ref.clone()) {
                     continue;
                 }
-            }
+                if let Some(ref host) = cand.mirror_host
+                    && failed_hosts.contains(host)
+                {
+                    continue;
+                }
+                if has_curl {
+                    let probe_host = cand.mirror_host.clone().unwrap_or_else(|| {
+                        let (reg, _) = parse_registry_and_repo(&canonical);
+                        if reg == "docker.io" {
+                            "registry-1.docker.io".to_string()
+                        } else {
+                            reg
+                        }
+                    });
+                    let reachable = match host_v2_reachable.get(&probe_host).copied() {
+                        Some(v) => v,
+                        None => {
+                            let base = mirror_v2_base_url(&probe_host, &intranet_scheme_map);
+                            let ok = remote_probe_v2(session, auth, &base).await;
+                            host_v2_reachable.insert(probe_host.clone(), ok);
+                            ok
+                        }
+                    };
+                    if !reachable {
+                        if let Some(ref host) = cand.mirror_host {
+                            failed_hosts.insert(host.clone());
+                        }
+                        last_err = format!("mirror `{probe_host}` /v2/ preflight unreachable");
+                        continue;
+                    }
+                }
 
-            let started = Instant::now();
-            let pull_cmd = format!(
-                "docker pull {} 2>&1",
-                shell_single_quote(&cand.pull_ref)
-            );
-            let pull_res = session
-                .exec_redacted_with_timeout(&pull_cmd, Some(auth), REMOTE_IMAGE_PULL_TIMEOUT)
-                .await;
-            let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                let started = Instant::now();
+                let pull_cmd = format!(
+                    "docker pull {} 2>&1",
+                    shell_single_quote(&cand.pull_ref)
+                );
+                let pull_res = session
+                    .exec_redacted_with_timeout(&pull_cmd, Some(auth), REMOTE_IMAGE_PULL_TIMEOUT)
+                    .await;
+                let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
-            match pull_res {
-                Ok(out) if out.exit_code == 0 => {
-                    if cand.pull_ref != canonical {
-                        let tag_cmd = format!(
-                            "docker tag {} {}",
-                            shell_single_quote(&cand.pull_ref),
-                            shell_single_quote(&canonical)
-                        );
-                        let tag_out = session
-                            .exec_redacted_with_timeout(&tag_cmd, Some(auth), REMOTE_INSPECT_TIMEOUT)
-                            .await?;
-                        if tag_out.exit_code != 0 {
+                match pull_res {
+                    Ok(out) if out.exit_code == 0 => {
+                        if cand.pull_ref != canonical {
+                            let tag_cmd = format!(
+                                "docker tag {} {}",
+                                shell_single_quote(&cand.pull_ref),
+                                shell_single_quote(&canonical)
+                            );
+                            let tag_out = session
+                                .exec_redacted_with_timeout(&tag_cmd, Some(auth), REMOTE_INSPECT_TIMEOUT)
+                                .await?;
+                            if tag_out.exit_code != 0 {
+                                return Err(RemoteDeployError::ExecutionFailed(format!(
+                                    "远端镜像重打标签 `{}` -> `{canonical}` 失败: {}",
+                                    cand.pull_ref,
+                                    tag_out.stderr.trim()
+                                )));
+                            }
+                        }
+                        if !remote_image_cached_for_platform(session, auth, &canonical, &remote_platform).await? {
                             return Err(RemoteDeployError::ExecutionFailed(format!(
-                                "远端镜像重打标签 `{}` -> `{canonical}` 失败: {}",
-                                cand.pull_ref,
-                                tag_out.stderr.trim()
+                                "远端拉取镜像 `{canonical}` 后平台校验未匹配 `{remote_platform}`"
                             )));
                         }
-                    }
-                    if !remote_image_cached_for_platform(session, auth, &canonical, &remote_platform).await? {
-                        return Err(RemoteDeployError::ExecutionFailed(format!(
-                            "远端拉取镜像 `{canonical}` 后平台校验未匹配 `{remote_platform}`"
-                        )));
-                    }
-                    if let Some(ref host) = cand.mirror_host {
-                        record_mirror_outcome(
-                            health_path.as_deref(),
-                            &MirrorOutcome {
-                                url: host,
-                                layer: "containers",
-                                region: &effective_region,
-                                ok: true,
-                                latency_ms: elapsed_ms,
-                                error: None,
-                            },
-                        );
-                    }
-                    let source = cand
-                        .mirror_host
-                        .as_ref()
-                        .map(|h| {
-                            if intranet_scheme_map.contains_key(h) {
-                                format!("remote_intranet:{h}")
-                            } else {
-                                format!("remote_mirror:{h}")
-                            }
-                        })
-                        .unwrap_or_else(|| "remote_direct".to_string());
-                    tier2_outcome = Some(RemoteImagePullOutcome {
-                        image: canonical.clone(),
-                        cached: false,
-                        source,
-                        pulled_from: Some(cand.pull_ref.clone()),
-                        mirror_host: cand.mirror_host.clone(),
-                        relayed_from_client: false,
-                    });
-                    break;
-                }
-                Ok(out) => {
-                    let combined = format!("{}\n{}", out.stdout, out.stderr);
-                    let snippet = combined
-                        .lines()
-                        .rev()
-                        .take(6)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    if let Some(ref host) = cand.mirror_host {
-                        let is_not_found = cand.cache_miss_tolerated
-                            && classify_container_pull_failure_is_not_found(&combined);
-                        if !is_not_found {
+                        if let Some(ref host) = cand.mirror_host {
                             record_mirror_outcome(
                                 health_path.as_deref(),
                                 &MirrorOutcome {
                                     url: host,
                                     layer: "containers",
                                     region: &effective_region,
-                                    ok: false,
+                                    ok: true,
                                     latency_ms: elapsed_ms,
-                                    error: Some(&snippet),
+                                    error: None,
                                 },
                             );
+                        }
+                        let source = cand
+                            .mirror_host
+                            .as_ref()
+                            .map(|h| {
+                                if intranet_scheme_map.contains_key(h) {
+                                    format!("remote_intranet:{h}")
+                                } else {
+                                    format!("remote_mirror:{h}")
+                                }
+                            })
+                            .unwrap_or_else(|| "remote_direct".to_string());
+                        tier2_outcome = Some(RemoteImagePullOutcome {
+                            image: canonical.clone(),
+                            cached: false,
+                            source,
+                            pulled_from: Some(cand.pull_ref.clone()),
+                            mirror_host: cand.mirror_host.clone(),
+                            relayed_from_client: false,
+                        });
+                        break;
+                    }
+                    Ok(out) => {
+                        let combined = format!("{}\n{}", out.stdout, out.stderr);
+                        let snippet = combined
+                            .lines()
+                            .rev()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        if let Some(ref host) = cand.mirror_host {
+                            let is_not_found = cand.cache_miss_tolerated
+                                && classify_container_pull_failure_is_not_found(&combined);
+                            if !is_not_found {
+                                record_mirror_outcome(
+                                    health_path.as_deref(),
+                                    &MirrorOutcome {
+                                        url: host,
+                                        layer: "containers",
+                                        region: &effective_region,
+                                        ok: false,
+                                        latency_ms: elapsed_ms,
+                                        error: Some(&snippet),
+                                    },
+                                );
+                                failed_hosts.insert(host.clone());
+                            }
+                        }
+                        last_err = snippet;
+                    }
+                    Err(err) => {
+                        if let Some(ref host) = cand.mirror_host {
                             failed_hosts.insert(host.clone());
                         }
+                        last_err = err.to_string();
                     }
-                    last_err = snippet;
-                }
-                Err(err) => {
-                    if let Some(ref host) = cand.mirror_host {
-                        failed_hosts.insert(host.clone());
-                    }
-                    last_err = err.to_string();
                 }
             }
+
+            if tier2_outcome.is_some() {
+                break;
+            }
+            if norm_preset != "global" && !promoted_cn {
+                promoted_cn = true;
+                effective_region = "china_mainland".to_string();
+                continue;
+            }
+            break;
         }
 
         if let Some(outcome) = tier2_outcome {
@@ -1258,6 +1277,39 @@ mod tests {
         sess_b.close().await;
         assert_eq!(res_b[0].source, "remote_intranet:198.51.100.10:5000");
         assert!(!cmds_b.lock().unwrap().iter().any(|c| c.starts_with("curl ")));
+
+        // Case C: curl absent + preset="auto" (non-CN default) + direct upstream blocked -> MUST auto-promote to CN SWR mirror!
+        let cmds_c = Arc::new(Mutex::new(Vec::new()));
+        let srv_c = ScriptedSshServer {
+            expected_pw: "pw-test".into(),
+            commands: Arc::clone(&cmds_c),
+            curl_present: false,
+            cached_platform: None,
+            curl_status_map: BTreeMap::new(),
+            pull_behavior: BTreeMap::from([
+                ("swr.cn-north-4.myhuaweicloud.com".into(), (0, "Downloaded from SWR".into())),
+                ("pull 'caddy:2-alpine'".into(), (1, "context deadline exceeded".into())),
+            ]),
+            loaded_images: Arc::new(Mutex::new(BTreeSet::new())),
+        };
+        let (port_c, fp_c) = spawn_scripted_sshd(srv_c).await;
+        let (target_c, auth_c) = test_target(port_c, fp_c);
+        let mut sess_c = SshClientSession::connect(&target_c, &auth_c).await.unwrap();
+        let res_c = ensure_remote_images_smart(
+            &mut sess_c,
+            &target_c,
+            &auth_c,
+            &["caddy:2-alpine".into()],
+            "auto",
+            Some(&manifest_path),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        sess_c.close().await;
+        assert_eq!(res_c[0].mirror_host.as_deref(), Some("swr.cn-north-4.myhuaweicloud.com"));
+        assert!(cmds_c.lock().unwrap().iter().any(|c| c.contains("docker tag 'swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/caddy:2-alpine' 'caddy:2-alpine'")));
 
         let _ = fs::remove_dir_all(tmp);
     }

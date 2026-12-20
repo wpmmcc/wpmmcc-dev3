@@ -702,8 +702,6 @@ struct BackupPlanUpsertArgs {
     scope: String,
     #[arg(long = "target-id")]
     target_id: Option<String>,
-    #[arg(long = "project-dir")]
-    project_dir: Option<String>,
     #[arg(long = "target-provider", value_enum)]
     target_provider: BackupProviderArg,
     #[arg(long = "addressing-style")]
@@ -2663,7 +2661,7 @@ async fn async_main() {
         Commands::Brief { summary: true, .. }
     );
 
-    let req = match build_command_request(cli.command) {
+    let mut req = match build_command_request(cli.command) {
         Ok(req) => req,
         Err((cmd_id, err)) => {
             let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -2676,6 +2674,12 @@ async fn async_main() {
             process::exit(1);
         }
     };
+    if let CommandRequest::BackupPlanUpsert { req: ref mut bpreq } = req
+        && bpreq.project_dir.is_none()
+        && let Some(ref pd) = cli.project_dir
+    {
+        bpreq.project_dir = Some(pd.to_string_lossy().into_owned());
+    }
 
     let command_id = req.command_id().to_string();
     let client = match OwnerClient::connect_or_spawn(&profile_cfg, None, None).await {
@@ -4642,7 +4646,6 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     name,
                     scope,
                     target_id,
-                    project_dir,
                     target_provider,
                     addressing_style,
                     endpoint,
@@ -4664,7 +4667,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                         name,
                         scope,
                         target_id,
-                        project_dir,
+                        project_dir: None,
                         target_provider: target_provider.into(),
                         addressing_style,
                         endpoint,

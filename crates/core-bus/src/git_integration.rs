@@ -908,9 +908,27 @@ echo "GITEA_READY=1"
 
         let (target, auth) =
             self.resolve_remote_container_target(&store_dir.join("servers.json"), host_id)?;
+        let mirror_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let intranet_mirror = std::env::var("WPMMCC_INTRANET_DOCKER_MIRROR").ok();
         let mut ssh = SshClientSession::connect(&target, &auth)
             .await
             .map_err(crate::remote_err_to_cmd_err)?;
+        if let Err(e) = wpmmcc_remote_deploy::image_pull::ensure_remote_images_smart(
+            &mut ssh,
+            &target,
+            &auth,
+            std::slice::from_ref(&image),
+            &mirror_preset,
+            Some(&mirrors_override),
+            intranet_mirror.as_deref(),
+            true,
+        )
+        .await
+        {
+            ssh.close().await;
+            return Err(crate::remote_err_to_cmd_err(e));
+        }
         let out = ssh
             .exec_redacted(&cmd, None)
             .await

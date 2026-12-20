@@ -2766,6 +2766,70 @@ async fn docker_image_cached_for_platform(
 
 /// Ensure `canonical_image` is present in the local container daemon using Mainland-first
 /// multi-mirror failover, circuit-breaker telemetry, and automatic re-tagging to `canonical_image`.
+fn canonical_upstream_probe_host(image: &str) -> String {
+    let trimmed = image.trim();
+    let without_digest = trimmed.split_once('@').map(|(a, _)| a).unwrap_or(trimmed);
+    let name_part = match without_digest.rsplit_once('/') {
+        Some((dir, last)) => match last.split_once(':') {
+            Some((n, _)) => format!("{dir}/{n}"),
+            None => without_digest.to_string(),
+        },
+        None => match without_digest.split_once(':') {
+            Some((n, _)) => n.to_string(),
+            None => without_digest.to_string(),
+        },
+    };
+    match name_part.split_once('/') {
+        Some((first, _))
+            if first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost") =>
+        {
+            let lower = first.to_ascii_lowercase();
+            if matches!(lower.as_str(), "docker.io" | "index.docker.io" | "registry-1.docker.io") {
+                "registry-1.docker.io".to_string()
+            } else {
+                lower
+            }
+        }
+        _ => "registry-1.docker.io".to_string(),
+    }
+}
+
+fn local_v2_base_url(host: &str) -> String {
+    if host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("172.")
+        || host.starts_with("localhost")
+        || host.contains(':')
+    {
+        format!("http://{host}")
+    } else {
+        format!("https://{host}")
+    }
+}
+
+async fn local_probe_v2(host: &str) -> bool {
+    let url = format!("{}/v2/", local_v2_base_url(host).trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+    else {
+        return true;
+    };
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            code == 200 || code == 401
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ensure a local container image exists for `platform` (if specified), automatically probing
+/// registry `/v2/` reachability, promoting to Mainland China mirrors when `preset != "global"`
+/// and direct upstream is unreachable or fails, and re-tagging back to `canonical_image`.
 pub async fn ensure_local_docker_image_smart(
     docker_bin: &Path,
     ctx: &EnvContext,
@@ -2793,145 +2857,220 @@ pub async fn ensure_local_docker_image_smart(
         .get("WPMMCC_MIRROR_PRESET")
         .map(String::as_str)
         .unwrap_or("auto");
-    let effective_region = effective_region_from_ctx(ctx);
+    let norm_preset = wpmmcc_runtime_mgr::normalize_mirror_preset(preset);
+    let mut effective_region = effective_region_from_ctx(ctx);
     let health_path = mirror_health_path_from_ctx(ctx);
     let health = wpmmcc_runtime_mgr::load_mirror_health(health_path);
-    let candidates = wpmmcc_runtime_mgr::resolve_container_image_pull_candidates(
-        clean_image,
-        &effective_region,
-        preset,
-        &manifest,
-        Some(&health),
-    );
-    if candidates.is_empty() {
-        return Err(EnvError::Recipe(format!("未能解析镜像 `{clean_image}` 的拉取候选节点")));
+
+    let preflight_enabled = if cfg!(test) {
+        ctx.scoped_env
+            .get("WPMMCC_FORCE_LOCAL_V2_PREFLIGHT")
+            .map(String::as_str)
+            == Some("1")
+    } else {
+        ctx.scoped_env
+            .get("WPMMCC_SKIP_LOCAL_V2_PREFLIGHT")
+            .map(String::as_str)
+            != Some("1")
+    };
+
+    let mut host_v2_reachable: BTreeMap<String, bool> = BTreeMap::new();
+    let upstream_host = canonical_upstream_probe_host(clean_image);
+
+    // If preset is not explicitly `global` and region resolved non-CN (e.g. macOS Asia/Singapore or en_US),
+    // probe direct upstream `/v2/` first; if unreachable, auto-promote immediately to Mainland China mirrors!
+    if preflight_enabled && norm_preset != "global" && effective_region != "china_mainland" {
+        let direct_ok = local_probe_v2(&upstream_host).await;
+        host_v2_reachable.insert(upstream_host.clone(), direct_ok);
+        if !direct_ok {
+            effective_region = "china_mainland".to_string();
+        }
     }
 
     let mut failed_hosts: BTreeSet<String> = BTreeSet::new();
     let mut tried: Vec<String> = Vec::new();
+    let mut seen_refs: BTreeSet<String> = BTreeSet::new();
     let mut last_err = String::new();
+    let mut promoted_cn_fallback = effective_region == "china_mainland";
 
-    for cand in candidates {
-        if let Some(ref host) = cand.mirror_host
-            && failed_hosts.contains(host)
-        {
+    loop {
+        let candidates = wpmmcc_runtime_mgr::resolve_container_image_pull_candidates(
+            clean_image,
+            &effective_region,
+            if promoted_cn_fallback { "china_mainland" } else { preset },
+            &manifest,
+            Some(&health),
+        );
+        if candidates.is_empty() && tried.is_empty() {
+            return Err(EnvError::Recipe(format!("未能解析镜像 `{clean_image}` 的拉取候选节点")));
+        }
+
+        for cand in candidates {
+            if !seen_refs.insert(cand.pull_ref.clone()) {
+                continue;
+            }
+            if let Some(ref host) = cand.mirror_host
+                && failed_hosts.contains(host)
+            {
+                continue;
+            }
+            if preflight_enabled {
+                let probe_host = cand
+                    .mirror_host
+                    .clone()
+                    .unwrap_or_else(|| upstream_host.clone());
+                let reachable = match host_v2_reachable.get(&probe_host).copied() {
+                    Some(v) => v,
+                    None => {
+                        let ok = local_probe_v2(&probe_host).await;
+                        host_v2_reachable.insert(probe_host.clone(), ok);
+                        ok
+                    }
+                };
+                if !reachable {
+                    if let Some(ref host) = cand.mirror_host {
+                        failed_hosts.insert(host.clone());
+                        wpmmcc_runtime_mgr::record_mirror_outcome(
+                            health_path,
+                            &wpmmcc_runtime_mgr::MirrorOutcome {
+                                url: host,
+                                layer: "containers",
+                                region: &effective_region,
+                                ok: false,
+                                latency_ms: 3000,
+                                error: Some("local /v2/ preflight unreachable"),
+                            },
+                        );
+                    }
+                    last_err = format!("mirror `{probe_host}` /v2/ preflight unreachable");
+                    continue;
+                }
+            }
+
+            tried.push(cand.pull_ref.clone());
+            let started = std::time::Instant::now();
+            let mut pull_cmd = tokio::process::Command::new(docker_bin);
+            pull_cmd.arg("pull");
+            if let Some(plat) = platform.map(str::trim).filter(|s| !s.is_empty()) {
+                pull_cmd.args(["--platform", plat]);
+            }
+            pull_cmd
+                .arg(&cand.pull_ref)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            process_mgr::sanitize_local_docker_child_env(&mut pull_cmd, &ctx.scoped_env);
+
+            let (succeeded, timed_out, combined) =
+                match tokio::time::timeout(per_candidate_timeout, pull_cmd.output()).await {
+                    Ok(Ok(out)) => {
+                        let text = format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        (out.status.success(), false, text)
+                    }
+                    Ok(Err(e)) => {
+                        return Err(EnvError::RuntimeMissing(format!(
+                            "启动本地 docker pull 失败: {e}"
+                        )));
+                    }
+                    Err(_) => (
+                        false,
+                        true,
+                        format!("pull timeout after {}s", per_candidate_timeout.as_secs()),
+                    ),
+                };
+            let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+
+            if succeeded {
+                if cand.pull_ref != clean_image {
+                    let mut tag_cmd = tokio::process::Command::new(docker_bin);
+                    tag_cmd
+                        .args(["tag", &cand.pull_ref, clean_image])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .kill_on_drop(true);
+                    process_mgr::sanitize_local_docker_child_env(&mut tag_cmd, &ctx.scoped_env);
+                    let tag_out = tokio::time::timeout(Duration::from_secs(15), tag_cmd.output())
+                        .await
+                        .map_err(|_| EnvError::Exec(format!("镜像重打标签 `{clean_image}` 超时 (15s)")))??;
+                    if !tag_out.status.success() {
+                        let err_txt = String::from_utf8_lossy(&tag_out.stderr);
+                        return Err(EnvError::Exec(format!(
+                            "镜像 `{}` 重打规范标签 `{clean_image}` 失败: {}",
+                            cand.pull_ref,
+                            err_txt.trim()
+                        )));
+                    }
+                }
+                if let Some(ref host) = cand.mirror_host {
+                    wpmmcc_runtime_mgr::record_mirror_outcome(
+                        health_path,
+                        &wpmmcc_runtime_mgr::MirrorOutcome {
+                            url: host,
+                            layer: "containers",
+                            region: &effective_region,
+                            ok: true,
+                            latency_ms: elapsed_ms,
+                            error: None,
+                        },
+                    );
+                }
+                let source = cand
+                    .mirror_host
+                    .as_ref()
+                    .map(|h| format!("local_mirror:{h}"))
+                    .unwrap_or_else(|| "local_direct".to_string());
+                return Ok(serde_json::json!({
+                    "image": clean_image,
+                    "cached": false,
+                    "pulled_from": cand.pull_ref,
+                    "mirror_host": cand.mirror_host,
+                    "source": source,
+                }));
+            }
+
+            if looks_like_container_unavailable(&combined, "") {
+                return Err(EnvError::RuntimeMissing(format!(
+                    "本地容器引擎不可达，无法拉取镜像 `{clean_image}`: {}",
+                    compress_build_log(&combined, None).excerpt.trim()
+                )));
+            }
+
+            let excerpt = compress_build_log(&combined, None).excerpt.trim().to_string();
+            if let Some(ref host) = cand.mirror_host {
+                let is_cache_miss = cand.cache_miss_tolerated
+                    && !timed_out
+                    && wpmmcc_runtime_mgr::classify_container_pull_failure_is_not_found(&combined);
+                if !is_cache_miss {
+                    wpmmcc_runtime_mgr::record_mirror_outcome(
+                        health_path,
+                        &wpmmcc_runtime_mgr::MirrorOutcome {
+                            url: host,
+                            layer: "containers",
+                            region: &effective_region,
+                            ok: false,
+                            latency_ms: elapsed_ms,
+                            error: Some(&excerpt),
+                        },
+                    );
+                    failed_hosts.insert(host.clone());
+                }
+            }
+            last_err = excerpt;
+        }
+
+        // Auto-promote to Mainland China mirrors if non-global direct pull failed!
+        if norm_preset != "global" && !promoted_cn_fallback {
+            promoted_cn_fallback = true;
+            effective_region = "china_mainland".to_string();
             continue;
         }
-        tried.push(cand.pull_ref.clone());
-        let started = std::time::Instant::now();
-        let mut pull_cmd = tokio::process::Command::new(docker_bin);
-        pull_cmd.arg("pull");
-        if let Some(plat) = platform.map(str::trim).filter(|s| !s.is_empty()) {
-            pull_cmd.args(["--platform", plat]);
-        }
-        pull_cmd
-            .arg(&cand.pull_ref)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        process_mgr::sanitize_local_docker_child_env(&mut pull_cmd, &ctx.scoped_env);
-
-        let (succeeded, timed_out, combined) =
-            match tokio::time::timeout(per_candidate_timeout, pull_cmd.output()).await {
-                Ok(Ok(out)) => {
-                    let text = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    (out.status.success(), false, text)
-                }
-                Ok(Err(e)) => {
-                    return Err(EnvError::RuntimeMissing(format!(
-                        "启动本地 docker pull 失败: {e}"
-                    )));
-                }
-                Err(_) => (
-                    false,
-                    true,
-                    format!("pull timeout after {}s", per_candidate_timeout.as_secs()),
-                ),
-            };
-        let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-
-        if succeeded {
-            if cand.pull_ref != clean_image {
-                let mut tag_cmd = tokio::process::Command::new(docker_bin);
-                tag_cmd
-                    .args(["tag", &cand.pull_ref, clean_image])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .kill_on_drop(true);
-                process_mgr::sanitize_local_docker_child_env(&mut tag_cmd, &ctx.scoped_env);
-                let tag_out = tokio::time::timeout(Duration::from_secs(15), tag_cmd.output())
-                    .await
-                    .map_err(|_| EnvError::Exec(format!("镜像重打标签 `{clean_image}` 超时 (15s)")))??;
-                if !tag_out.status.success() {
-                    let err_txt = String::from_utf8_lossy(&tag_out.stderr);
-                    return Err(EnvError::Exec(format!(
-                        "镜像 `{}` 重打规范标签 `{clean_image}` 失败: {}",
-                        cand.pull_ref,
-                        err_txt.trim()
-                    )));
-                }
-            }
-            if let Some(ref host) = cand.mirror_host {
-                wpmmcc_runtime_mgr::record_mirror_outcome(
-                    health_path,
-                    &wpmmcc_runtime_mgr::MirrorOutcome {
-                        url: host,
-                        layer: "containers",
-                        region: &effective_region,
-                        ok: true,
-                        latency_ms: elapsed_ms,
-                        error: None,
-                    },
-                );
-            }
-            let source = cand
-                .mirror_host
-                .as_ref()
-                .map(|h| format!("local_mirror:{h}"))
-                .unwrap_or_else(|| "local_direct".to_string());
-            return Ok(serde_json::json!({
-                "image": clean_image,
-                "cached": false,
-                "pulled_from": cand.pull_ref,
-                "mirror_host": cand.mirror_host,
-                "source": source,
-            }));
-        }
-
-        if looks_like_container_unavailable(&combined, "") {
-            return Err(EnvError::RuntimeMissing(format!(
-                "本地容器引擎不可达，无法拉取镜像 `{clean_image}`: {}",
-                compress_build_log(&combined, None).excerpt.trim()
-            )));
-        }
-
-        let excerpt = compress_build_log(&combined, None).excerpt.trim().to_string();
-        if let Some(ref host) = cand.mirror_host {
-            let is_cache_miss = cand.cache_miss_tolerated
-                && !timed_out
-                && wpmmcc_runtime_mgr::classify_container_pull_failure_is_not_found(&combined);
-            if !is_cache_miss {
-                wpmmcc_runtime_mgr::record_mirror_outcome(
-                    health_path,
-                    &wpmmcc_runtime_mgr::MirrorOutcome {
-                        url: host,
-                        layer: "containers",
-                        region: &effective_region,
-                        ok: false,
-                        latency_ms: elapsed_ms,
-                        error: Some(&excerpt),
-                    },
-                );
-                failed_hosts.insert(host.clone());
-            }
-        }
-        last_err = excerpt;
+        break;
     }
 
     Err(EnvError::Exec(format!(
@@ -7430,6 +7569,98 @@ exit 0
         );
         // 1ms.run success MUST record latency
         assert!(health.endpoints["https://docker.1ms.run"].ewma_latency_ms.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_smart_image_pull_auto_promotes_to_cn_mirrors_on_direct_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        wpmmcc_runtime_mgr::allow_unsigned_mirrors_override_for_tests();
+
+        let dir = temp_dir("local-smart-auto-cn");
+        let fake_bin = dir.join("fake-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let manifest_path = dir.join("mirrors.json");
+        let log_file = dir.join("docker_calls.log");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "2.2",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "ddn_mirror_prefixes_cn": ["swr.cn-north-4.myhuaweicloud.com/ddn-k8s"],
+                        "registries_cn": ["docker.1ms.run", "docker.m.daocloud.io"]
+                    },
+                    "package_managers": {}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let docker_bin = fake_bin.join("docker");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+if [ "$1" = "pull" ]; then
+  ref="$2"
+  case "$ref" in
+    swr.cn-north-4.myhuaweicloud.com/*)
+      echo "Status: Downloaded newer image for $ref"
+      exit 0
+      ;;
+    *)
+      echo "Error response from daemon: Get \"https://registry-1.docker.io/v2/\": context deadline exceeded" >&2
+      exit 1
+      ;;
+  esac
+fi
+exit 0
+"#,
+            log = log_file.display()
+        );
+        fs::write(&docker_bin, script).unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("WPMMCC_MIRROR_PRESET".into(), "auto".into());
+        scoped_env.insert("WPMMCC_EFFECTIVE_REGION".into(), "ap_east".into());
+        scoped_env.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".into(),
+            manifest_path.to_string_lossy().into_owned(),
+        );
+        let ctx = EnvContext {
+            project_id: "proj_auto_cn".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+
+        let out = ensure_local_docker_image_smart(
+            &docker_bin,
+            &ctx,
+            "nginx:alpine",
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("auto preset must auto-promote to CN SWR mirror when direct pull fails");
+        assert_eq!(out["mirror_host"], "swr.cn-north-4.myhuaweicloud.com");
+        assert_eq!(
+            out["pulled_from"],
+            "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine"
+        );
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert!(calls.contains("pull nginx:alpine"));
+        assert!(calls.contains("pull swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine"));
+        assert!(calls.contains("tag swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine nginx:alpine"));
 
         let _ = fs::remove_dir_all(dir);
     }

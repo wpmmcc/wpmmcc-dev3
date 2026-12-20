@@ -655,7 +655,7 @@ impl CommandBus {
         self.v2_workspace_store_dir()
     }
 
-    fn build_v2_env_context(&self, project_root: &Path, project_id: &str) -> EnvContext {
+    pub(crate) fn build_v2_env_context(&self, project_root: &Path, project_id: &str) -> EnvContext {
         let runtimes_dir = self.profile.effective_runtimes_dir();
         let mirror_preset = self.profile.effective_mirror_preset();
         let mirrors_override = self.profile.mirrors_override_path();

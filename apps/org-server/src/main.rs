@@ -49,11 +49,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let listener = TcpListener::bind(&cli.listen).await?;
-    *state.trusted_cloud_pubkey_b64.lock().expect("pk") = std::env::var("WPMMCC_ORG_LICENSE_PUBKEY_B64").ok();
-    state.bootstrap_token = std::env::var("WPMMCC_ORG_BOOTSTRAP_TOKEN").ok();
+    *state.trusted_cloud_pubkey_b64.lock().expect("pk") = std::env::var("WPMMCC_ORG_LICENSE_PUBKEY_B64")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    state.bootstrap_token = std::env::var("WPMMCC_ORG_BOOTSTRAP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     state.allow_test_clock = listener.local_addr()?.ip().is_loopback()
         && std::env::var("WPMMCC_ORG_TEST_CLOCK").as_deref() == Ok("1");
-    if let Ok(origin) = std::env::var("WPMMCC_ORG_LICENSE_ORIGIN") {
+    if let Some(origin) = std::env::var("WPMMCC_ORG_LICENSE_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         state.start_refund_sync(&origin)?;
     }
     tracing::info!(

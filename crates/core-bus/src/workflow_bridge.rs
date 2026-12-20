@@ -2674,6 +2674,20 @@ impl CommandBus {
                             )
                         })?;
 
+                let runner_ctx = self.build_v2_env_context(
+                    &self.profile.data_dir.join("workflow-runner"),
+                    "workflow_runner",
+                );
+                wpmmcc_env_providers::ensure_local_docker_image_smart(
+                    &docker_bin,
+                    &runner_ctx,
+                    image,
+                    None,
+                    Duration::from_secs(180),
+                )
+                .await
+                .map_err(|e| wf_err(ErrorCode::EnvUnavailable, format!("本机智能拉取 runner 镜像失败: {e}"), ""))?;
+
                 let port_map = format!("127.0.0.1:{port}:19100");
                 let mut cmd = tokio::process::Command::new(&docker_bin);
                 wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(
@@ -2723,6 +2737,23 @@ impl CommandBus {
                 let (target, auth) = self.resolve_workflow_remote_target(&servers_file, target_host)?;
                 let mut sess = SshClientSession::connect(&target, &auth).await.map_err(|e| {
                     wf_err(ErrorCode::RemoteAuthFailed, format!("SSH 连接失败: {e}"), "")
+                })?;
+                let mirror_preset = self.profile.effective_mirror_preset();
+                let mirrors_override = self.profile.mirrors_override_path();
+                let intranet_mirror = std::env::var("WPMMCC_INTRANET_DOCKER_MIRROR").ok();
+                wpmmcc_remote_deploy::image_pull::ensure_remote_images_smart(
+                    &mut sess,
+                    &target,
+                    &auth,
+                    &[image.to_string()],
+                    &mirror_preset,
+                    Some(&mirrors_override),
+                    intranet_mirror.as_deref(),
+                    true,
+                )
+                .await
+                .map_err(|e| {
+                    wf_err(ErrorCode::EnvUnavailable, format!("远程智能拉取 runner 镜像失败: {e}"), "")
                 })?;
                 let remote_cmd = format!(
                     "docker rm -f {name} >/dev/null 2>&1 || true; \

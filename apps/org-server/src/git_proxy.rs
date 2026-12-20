@@ -889,10 +889,27 @@ fn load_git_vault_token(
 }
 
 fn build_upstream_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms.clamp(200, 30_000)))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(ca_path) = std::env::var("WPMMCC_ORG_EXTRA_CA_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let pem = std::fs::read(&ca_path)
+            .map_err(|e| format!("无法读取自定义组织 CA 证书 `{ca_path}`: {e}"))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| format!("解析自定义组织 CA 证书 `{ca_path}` 失败: {e}"))?;
+        if certs.is_empty() {
+            return Err(format!("自定义组织 CA 证书 `{ca_path}` 不包含有效 PEM 证书"));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
         .build()
         .map_err(|e| format!("无法初始化上游 Git HTTP 客户端: {e}"))
 }
@@ -3811,6 +3828,25 @@ pub(crate) async fn deploy_org_gitea(
         if let Err(e) = sess.sftp_write_file(&compose_path, compose_yaml.as_bytes()).await {
             sess.close().await;
             return err_json(StatusCode::BAD_GATEWAY, "BASTION_SFTP_FAILED", e.to_string());
+        }
+        let compose_images = wpmmcc_env_providers::extract_compose_images_from_yaml(&compose_yaml);
+        if !compose_images.is_empty() {
+            let intranet_mirror = std::env::var("WPMMCC_INTRANET_DOCKER_MIRROR").ok();
+            if let Err(e) = wpmmcc_remote_deploy::image_pull::ensure_remote_images_smart(
+                &mut sess,
+                &target,
+                &auth,
+                &compose_images,
+                "auto",
+                None,
+                intranet_mirror.as_deref(),
+                false,
+            )
+            .await
+            {
+                sess.close().await;
+                return err_json(StatusCode::BAD_GATEWAY, "GITEA_IMAGE_PULL_FAILED", e.to_string());
+            }
         }
         let cmd = format!(
             "docker compose -f {} -p {} up -d --remove-orphans",

@@ -891,6 +891,25 @@ async fn execute_bastion_ssh(
                 sess.close().await;
                 return Err((StatusCode::BAD_GATEWAY, "BASTION_SFTP_FAILED", e.to_string()));
             }
+            let compose_images = wpmmcc_env_providers::extract_compose_images_from_yaml(&compose_yaml);
+            if !compose_images.is_empty() {
+                let intranet_mirror = std::env::var("WPMMCC_INTRANET_DOCKER_MIRROR").ok();
+                if let Err(e) = wpmmcc_remote_deploy::image_pull::ensure_remote_images_smart(
+                    &mut sess,
+                    &prepared.target,
+                    &prepared.auth,
+                    &compose_images,
+                    "auto",
+                    None,
+                    intranet_mirror.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    sess.close().await;
+                    return Err(map_ssh_error(e));
+                }
+            }
             let deploy_cmd = format!(
                 "{} up -d --remove-orphans",
                 compose_cmd_prefix(&stack_slug)
