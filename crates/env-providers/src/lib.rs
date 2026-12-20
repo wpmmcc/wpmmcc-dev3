@@ -6941,14 +6941,19 @@ prepare_cmd = "exit 1"
         srv.abort();
 
         // 2. Unused port times out and returns probed port + REDACTED log tail!
-        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
+        // Bind a TCP socket without calling listen() so the kernel reserves `dead_port`
+        // (preventing parallel tests from stealing it) while connect() reliably gets ECONNREFUSED.
+        let reserved_dead_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved_dead_socket
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let dead_port = reserved_dead_socket.local_addr().unwrap().port();
 
         let timeout_err =
             probe_service_readiness(None, Some(dead_port), &log_path, Duration::from_millis(250))
                 .await
                 .unwrap_err();
+        drop(reserved_dead_socket);
         assert!(
             timeout_err.contains(&format!("127.0.0.1:{dead_port}")),
             "timeout error must include probed port: {timeout_err}"
