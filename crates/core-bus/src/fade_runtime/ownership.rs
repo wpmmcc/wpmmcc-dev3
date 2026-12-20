@@ -121,7 +121,7 @@ impl CommandBus {
             }
             if env.workspace_type == FadeWorkspaceType::Organization
                 && !reg.member_grants.get(&env.workspace_id)
-                    .is_some_and(|grant| grant.granted_project_ids.contains(&env.asset_id))
+                    .is_some_and(|grant| wpmmcc_protocol::member_can_view_org_project(grant, &env.asset_id))
             {
                 return false;
             }

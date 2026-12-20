@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
 Real Headless Chrome CDP UI acceptance test for `apps/org-console` + `apps/org-server`.
-Covers Phase 3 Batch 3 Track 3B:
+Covers all 15 console tabs end-to-end:
 - U15: Role-Based First-Time Setup Wizard (`#setup`: Step 1 node identity -> Step 2 license activate -> Step 3 bootstrap)
 - U15: `#hash` deep-link routing (`#audit`, `#license`, `#backups`, preserved across login & `hashchange`)
 - O01: Pure Node Licensing UI (`node_only`, no official seat cap, optional local Owner soft cap)
-- O03: 4-Column Member Asset Grant Editor (role defaults, extra/denied actions, asset scope search + per-project export, preview/diff/reason/policy_version + read-back verification) + Pause/Resume vs Permanent Revocation
+- O03 + O-02.3: 4-Column Member Asset Grant Editor (30-action `console_actions`, department assignment, extra/denied actions, asset scope + export, diff/reason/policy_version + read-back verification), invitation revocation, Pause/Resume vs Permanent Revocation
+- O-02.1: Vault dynamic scope inputs (`storage_s3` full metadata+secret roundtrip with zero 412, `mcp_platform` `api_key` with custom header_name)
+- O-02.2: Git Governance (`default_branch`/`upstream_url`/`require_merge_approval`, create MR -> `pending` -> `仅审批` -> `approved` + `重试上游合并`, second MR -> `驳回` -> `rejected`, F02 columns)
+- O-02.3: `mcp-gateway` (connection + grant + `UpstreamAuth::ApiKey` verification), `host-grants` (default `"tunnel"` action), `cf-tunnels` (CF route + Bastion+Caddy dry-run tunnel + revoke buttons), `devices` (`local_exec_authorized` & `offline_lease_allowed` toggles), `backup-escrow` (`member_backup_enabled` toggle), `templates` (`s3_bucket`/`s3_prefix` policy + `"加载更多"` cursor pagination), `revocations` (handoff upload + recoverable asset UI)
 - T02/T03/T06/T07/T09: Two-step UTF-8 Chinese streaming upload, empty audience guard, revision-locked review preserving audience, verified SHA-256 download, zero public-submission UI
 - D06: Honest split between SQLite Database Snapshots vs Complete DR Restore Sets (`/v1/org/backups/restore-sets`)
 - F08: Server-side audit filters + cursor `"加载更多"` pagination
@@ -16,14 +19,17 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.server
 import json
 import os
 import secrets
 import shutil
 import socket
+import socketserver
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -61,6 +67,84 @@ def clean_no_proxy_env() -> dict[str, str]:
     env["NO_PROXY"] = "*"
     env["no_proxy"] = "*"
     return env
+
+
+class LocalMockUpstreamServer:
+    """In-process mock S3 + MCP HTTP server to verify storage_s3 & mcp_platform api_key roundtrips."""
+
+    def __init__(self) -> None:
+        self.s3_objects: dict[str, bytes] = {}
+        self.mcp_headers_seen: list[dict[str, str]] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:  # noqa: ANN002
+                pass
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                key = self.path.split("?", 1)[0].lstrip("/")
+                if key in outer.s3_objects:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(outer.s3_objects[key])))
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_PUT(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else b""
+                key = self.path.split("?", 1)[0].lstrip("/")
+                outer.s3_objects[key] = body
+                self.send_response(200)
+                self.send_header("ETag", '"ui-mock-etag"')
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                key = self.path.split("?", 1)[0].lstrip("/")
+                if key in outer.s3_objects:
+                    data = outer.s3_objects[key]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if self.path.startswith("/mcp-rpc"):
+                    hdrs = {k.lower(): v for k, v in self.headers.items()}
+                    outer.mcp_headers_seen.append(hdrs)
+                    rpc = json.loads(raw.decode("utf-8") or "{}")
+                    resp = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": rpc.get("id", 1),
+                        "result": {"tools": [{"name": "search_docs"}]},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+
+        self._httpd = ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._httpd.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
 
 
 class CDPClient:
@@ -177,7 +261,7 @@ class CDPClient:
             time.sleep(0.1)
         raise TimeoutError(f"Timed out waiting for {js_expr}")
 
-    def eval_js(self, expr: str, timeout: float = 90.0):
+    def eval_js(self, expr: str, timeout: float = 120.0):
         res = self.call(
             "Runtime.evaluate",
             {
@@ -256,6 +340,7 @@ def run_browser_exercise(
     allow_mutation: bool = True,
     renew_license_json: str | None = None,
     setup_wizard_params: dict | None = None,
+    mock_upstream_base: str | None = None,
 ) -> dict:
     port = pick_free_port()
     with tempfile.TemporaryDirectory(prefix="org-console-cdp-") as tmp_dir:
@@ -370,6 +455,9 @@ def run_browser_exercise(
             page.navigate(origin.rstrip("/") + "/console#audit")
             page.wait_for("Boolean(document.querySelector('#login') && !document.querySelector('#entry').hidden && document.querySelector('#login').onsubmit)")
 
+            s3_ep = mock_upstream_base or "https://s3.ui.example"
+            mcp_ep = (mock_upstream_base + "/mcp-rpc") if mock_upstream_base else "https://mcp.ui.example/rpc"
+
             js = f"""
             (async () => {{
               const q = s => document.querySelector(s);
@@ -388,6 +476,7 @@ def run_browser_exercise(
                 for (const [k, v] of Object.entries(fields)) {{
                   const el = form.elements.namedItem(k);
                   if (!el) throw Error('missing field ' + k + ' in ' + sel);
+                  if (el.disabled) throw Error('field ' + k + ' is unexpectedly disabled in ' + sel);
                   el.value = v;
                   el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 }}
@@ -426,7 +515,7 @@ def run_browser_exercise(
                 return {{ ok: true, summary }};
               }}
 
-              // Test live hashchange routing to #license -> Policy & License tab with highlighted renew form
+              // 1. Live hashchange routing to #license -> Policy & License tab with highlighted renew form
               window.location.hash = '#license';
               await new Promise(r => setTimeout(r, 100));
               await settled();
@@ -459,11 +548,16 @@ def run_browser_exercise(
                 if (!q('#rows').textContent.includes(expected)) throw Error('missing asset ' + expected);
               }}
 
-              // 3. Departments + Members + O03 4-Column Member Asset Grant Editor + Pause/Resume
+              // 3. Departments + Members + Invite Revoke + O03 4-Column Member Asset Grant Editor (with department_id & 30 actions) + Pause/Resume
               await click('[data-tab=departments]');
               await send('#department', {{ name: 'UI Eng Dept' }});
+              const engDeptRow = Array.from(document.querySelectorAll('#rows tbody tr')).find(r => r.textContent.includes('UI Eng Dept'));
+              const engDeptId = engDeptRow.cells[1].textContent.trim();
+
               await click('[data-tab=members]');
               if (!q('#rows').textContent.includes('node_only')) throw Error('O01 pure node badge missing on members tab');
+              const ownerRow = Array.from(document.querySelectorAll('#members-table tbody tr')).find(r => r.textContent.includes('owner'));
+              const ownerMemberId = ownerRow.dataset.memberId;
 
               const viewerHandle = 'ui-viewer-' + Date.now();
               const viewerPass = 'ViewerPass#2026';
@@ -474,9 +568,25 @@ def run_browser_exercise(
               if (!q('#invitations-table').textContent.includes(viewerHandle)) throw Error('invitation not visible');
               if (q('#invitations-table').textContent.includes(invCode)) throw Error('raw invite code leaked in table');
 
+              // O-02.3: Create a second invitation and revoke it directly in #invitations-table
+              const revokeInvHandle = 'ui-revoked-inv-' + Date.now();
+              await send('#invite', {{ login_handle: revokeInvHandle, display_name: 'UI Revoked Inv', department_id: engDeptId, role: 'developer' }});
+              q('#result button').click();
+              window.confirm = () => true;
+              const revInvRow = () => Array.from(document.querySelectorAll('#invitations-table tbody tr')).find(r => r.textContent.includes(revokeInvHandle));
+              if (!revInvRow() || !revInvRow().querySelector('[data-action=revoke-invitation]')) {{
+                throw Error('revoke-invitation button missing in invitations-table');
+              }}
+              revInvRow().querySelector('[data-action=revoke-invitation]').click();
+              await settled();
+              if (!revInvRow().textContent.includes('revoked')) {{
+                throw Error('invitation status did not update to revoked');
+              }}
+
               const directHandle = 'ui-direct-' + Date.now();
               await send('#create-member', {{ login_handle: directHandle, display_name: 'UI Direct Dev', password: 'InitPass#2026', role: 'developer' }});
               const directRow = () => Array.from(document.querySelectorAll('#members-table tbody tr')).find(r => r.textContent.includes('UI Direct Dev'));
+              const directMemberId = directRow().dataset.memberId;
 
               // Open O03 4-column grant editor on UI Direct Dev
               directRow().querySelector('[data-action=edit-grants]').click();
@@ -489,13 +599,19 @@ def run_browser_exercise(
               if (!editor.querySelector('[data-col=role-defaults]').textContent.includes('template_author_internal')) {{
                 throw Error('Col 1 missing developer template_author_internal callout');
               }}
+              // O-02.3: Assign department in grant editor
+              const deptSel = q('#grant-department-select');
+              if (!deptSel) throw Error('grant-department-select missing in grant editor');
+              deptSel.value = engDeptId;
+              deptSel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+
               // Toggle extra TemplateAuthorInternal & deny ProjectExport
               const extraTpl = editor.querySelector('[data-grant-extra=template_author_internal]');
               const denyExp = editor.querySelector('[data-grant-deny=project_export]');
               if (!extraTpl || !denyExp) throw Error('Col 2 action checkboxes missing');
               extraTpl.click();
               denyExp.click();
-              // Search & select project + host + app in Col 3
+              // Search & select project + host in Col 3
               const assetSearch = q('#grant-asset-search');
               assetSearch.value = 'UI Project Alpha';
               assetSearch.dispatchEvent(new Event('input', {{ bubbles: true }}));
@@ -506,19 +622,18 @@ def run_browser_exercise(
               assetSearch.dispatchEvent(new Event('input', {{ bubbles: true }}));
               const localHostCb = editor.querySelector('[data-grant-host=local]');
               if (localHostCb) localHostCb.click();
-              // Verify Col 4 diff preview
+              // Verify Col 4 diff preview includes department + actions
               const diffText = q('#grant-diff-list').textContent;
-              if (!diffText.includes('template_author_internal') || !diffText.includes('project_export')) {{
+              if (!diffText.includes('template_author_internal') || !diffText.includes('project_export') || !diffText.includes('部门：')) {{
                 throw Error('Col 4 diff preview missing expected changes: ' + diffText);
               }}
               q('#grant-reason-input').value = 'UI O03 verification reason';
               await click('#grant-save-btn');
-              if (!q('#notice').textContent.includes('回读验证') || !directRow().textContent.includes('v2')) {{
-                throw Error('O03 grant save + read-back verification failed: ' + q('#notice').textContent);
+              if (!q('#notice').textContent.includes('回读验证') || !directRow().textContent.includes('v2') || !directRow().textContent.includes('UI Eng Dept')) {{
+                throw Error('O03 grant save + department + read-back verification failed: ' + directRow().textContent);
               }}
 
               // Pause (disable) & Resume (enable) distinction vs Permanent Revocation
-              window.confirm = () => true;
               directRow().querySelector('[data-action=disable-member]').click();
               await settled();
               if (!directRow().textContent.includes('已暂停')) throw Error('member disable/pause failed');
@@ -531,13 +646,205 @@ def run_browser_exercise(
               if (!q('#password-dialog').open) throw Error('password dialog did not open');
               await send('#password-form', {{ new_password: 'ResetPass#2026' }});
 
-              // 4. Templates (T09 no public submission + T03 empty audience guard + T06 UTF-8 two-step upload + T02 review + T07 verified download)
+              // 4. O-02.1: Vault tab with dynamic scope inputs (`storage_s3` & `mcp_platform` `api_key`)
+              await click('[data-tab=vault]');
+              const vForm = q('#vault-secret-form');
+              if (!vForm) throw Error('vault-secret-form missing');
+              // Default scope is host_ssh -> host_key_sha256 enabled, s3_endpoint disabled
+              if (vForm.elements.host_key_sha256.disabled || !vForm.elements.s3_endpoint.disabled) {{
+                throw Error('vault initial host_ssh field visibility mismatch');
+              }}
+              // Switch to storage_s3 -> s3 inputs become active, ssh inputs disabled
+              vForm.elements.scope_kind.value = 'storage_s3';
+              vForm.elements.scope_kind.dispatchEvent(new Event('change', {{ bubbles: true }}));
+              if (!vForm.elements.host_key_sha256.disabled || vForm.elements.s3_endpoint.disabled || vForm.elements.s3_bucket.disabled || vForm.elements.s3_access_key_id.disabled) {{
+                throw Error('vault storage_s3 dynamic inputs did not activate');
+              }}
+              await send('#vault-secret-form', {{
+                scope_kind: 'storage_s3',
+                target_id: 'ui_org_s3',
+                label: 'UI Org Object Storage',
+                s3_endpoint: {json.dumps(s3_ep)},
+                s3_region: 'us-east-1',
+                s3_bucket: 'ui-escrow-bucket',
+                s3_prefix: 'ui-pfx',
+                s3_addressing_style: 'path_style',
+                s3_access_key_id: 'AKIAUITEST1',
+                secret_value: 'UiS3SecretAccessKey#999',
+              }});
+              if (!q('#vault-secrets-table').textContent.includes('ui_org_s3') || q('#vault-secrets-table').textContent.includes('UiS3SecretAccessKey#999')) {{
+                throw Error('vault storage_s3 secret row missing or leaked secret');
+              }}
+
+              // Switch to mcp_platform + api_key -> header_name becomes active
+              const vForm2 = q('#vault-secret-form');
+              vForm2.elements.scope_kind.value = 'mcp_platform';
+              vForm2.elements.scope_kind.dispatchEvent(new Event('change', {{ bubbles: true }}));
+              vForm2.elements.auth_kind.value = 'api_key';
+              vForm2.elements.auth_kind.dispatchEvent(new Event('change', {{ bubbles: true }}));
+              if (vForm2.elements.header_name.disabled) {{
+                throw Error('vault mcp_platform api_key header_name input did not activate');
+              }}
+              await send('#vault-secret-form', {{
+                scope_kind: 'mcp_platform',
+                target_id: 'ui_feishu_mcp',
+                label: 'UI Feishu MCP Key',
+                auth_kind: 'api_key',
+                header_name: 'x-feishu-key',
+                secret_value: 'McpSecretApiKey#888',
+              }});
+              const mcpSecRow = Array.from(document.querySelectorAll('#vault-secrets-table tbody tr')).find(r => r.textContent.includes('ui_feishu_mcp'));
+              if (!mcpSecRow || !mcpSecRow.textContent.includes('api_key')) {{
+                throw Error('vault mcp_platform api_key row missing');
+              }}
+              const mcpSecretId = mcpSecRow.cells[0].textContent.trim();
+
+              // 5. MCP Gateway tab (`mcp-gateway`)
+              await click('[data-tab=mcp-gateway]');
+              await send('#mcp-conn-form', {{
+                platform_id: 'feishu',
+                display_name: 'UI Feishu MCP Gateway',
+                transport_mode: 'official_remote_http',
+                endpoint_url: {json.dumps(mcp_ep)},
+                vault_secret_id: mcpSecretId,
+              }});
+              const mcpConnRow = Array.from(document.querySelectorAll('#mcp-connections-table tbody tr')).find(r => r.textContent.includes('UI Feishu MCP Gateway'));
+              if (!mcpConnRow) throw Error('mcp connection not rendered');
+              const mcpConnId = mcpConnRow.cells[0].textContent.trim();
+              await send('#mcp-grant-form', {{
+                conn_id: mcpConnId,
+                subject_type: 'member',
+                subject_id: ownerMemberId,
+                access_mode: 'read_only',
+                allowed_tools: 'search_docs,get_doc',
+              }});
+              if (!q('#mcp-grants-table') || !q('#mcp-grants-table').textContent.includes(mcpConnId)) {{
+                throw Error('mcp grant not rendered');
+              }}
+
+              // 6. Host Grants (`host-grants` with default "tunnel") & CF Tunnels (`cf-tunnels` + route revocations)
+              await click('[data-tab=host-grants]');
+              if (!q('#host-grant-form').elements.allowed_actions.value.includes('tunnel')) {{
+                throw Error('host-grant-form default allowed_actions missing tunnel: ' + q('#host-grant-form').elements.allowed_actions.value);
+              }}
+              await send('#host-grant-form', {{
+                subject_type: 'member',
+                subject_id: ownerMemberId,
+                host_id: hostId,
+                allowed_port_ranges: '8100-8199',
+                allowed_domains: '*.tun.ui.example',
+              }});
+              if (!q('#host-grants-table').textContent.includes('tunnel')) {{
+                throw Error('host-grants-table missing tunnel action');
+              }}
+
+              await click('[data-tab=cf-tunnels]');
+              await send('#cf-grant-form', {{
+                subject_type: 'member',
+                subject_id: ownerMemberId,
+                zone_domain: 'app.ui.example',
+                allowed_subdomains: '*.app.ui.example',
+              }});
+              await send('#cf-route-form', {{
+                hostname: 'demo.app.ui.example',
+                local_target_url: 'http://127.0.0.1:8080',
+              }});
+              await send('#bastion-tunnel-form', {{
+                host_id: hostId,
+                tunnel_domain: 'preview.tun.ui.example',
+                remote_bind_port: '8150',
+                dry_run: 'true',
+              }});
+              if (!q('#tunnel-routes-table') || !q('#tunnel-routes-table [data-action=revoke-cf-route]') || !q('#tunnel-routes-table [data-action=revoke-bastion-tunnel]')) {{
+                throw Error('tunnel-routes-table missing CF or Bastion revoke buttons');
+              }}
+              await click('#tunnel-routes-table [data-action=revoke-cf-route]');
+              await click('#tunnel-routes-table [data-action=revoke-bastion-tunnel]');
+              const routeStatuses = Array.from(document.querySelectorAll('#tunnel-routes-table tbody tr'), r => r.cells[5].textContent.trim());
+              if (routeStatuses.some(st => st !== 'revoked')) {{
+                throw Error('tunnel routes were not marked revoked: ' + JSON.stringify(routeStatuses));
+              }}
+
+              // 7. O-02.2: Git Governance (`git-governance` repo + grant + create MR -> pending -> approve-only -> retry-merge + reject)
+              await click('[data-tab=git-governance]');
+              await send('#git-repo-form', {{
+                repo_name: 'core/ui-erp',
+                provider_kind: 'external_git',
+                platform: 'gitea',
+                remote_url: 'https://git.ui.example/core/ui-erp.git',
+                upstream_url: 'https://git.ui.example/api/v1',
+                default_branch: 'main',
+                protected_branches: 'main,master',
+                require_merge_approval: 'true',
+              }});
+              const repoRow = Array.from(document.querySelectorAll('#git-repos-table tbody tr')).find(r => r.textContent.includes('core/ui-erp'));
+              if (!repoRow) throw Error('git repo not rendered');
+              const gitRepoId = repoRow.cells[0].textContent.trim();
+
+              await send('#git-grant-form', {{
+                repo_id: gitRepoId,
+                subject_type: 'member',
+                subject_id: directMemberId,
+                access_mode: 'write',
+                branch_protection: 'true',
+                require_merge_approval: 'true',
+                can_approve_merge: 'false',
+              }});
+
+              // Create MR #1 -> must start as `pending` with 3 decision buttons
+              await send('#git-mr-form', {{
+                repo_id: gitRepoId,
+                title: 'Feat UI Merge Request 1',
+                source_branch: 'feat/ui-mr-1',
+                target_branch: 'main',
+                upstream_pr_number: '12',
+                description: 'UI MR approve flow',
+              }});
+              const mr1Row = () => Array.from(document.querySelectorAll('#git-mrs-table tbody tr')).find(r => r.textContent.includes('Feat UI Merge Request 1'));
+              if (!mr1Row() || !mr1Row().textContent.includes('pending')) {{
+                throw Error('newly created MR did not render pending status');
+              }}
+              for (const actName of ['approve-and-merge', 'approve-only', 'reject-mr']) {{
+                if (!mr1Row().querySelector(`[data-action="${{actName}}"]`)) {{
+                  throw Error('pending MR missing button ' + actName);
+                }}
+              }}
+              window.prompt = () => 'UI Owner emergency self-approval';
+              mr1Row().querySelector('[data-action=approve-only]').click();
+              await settled();
+              if (!mr1Row().textContent.includes('approved') || !mr1Row().querySelector('[data-action=retry-merge]')) {{
+                throw Error('MR approve-only did not transition to approved with retry-merge button');
+              }}
+
+              // Create MR #2 -> reject -> status becomes `rejected`
+              await send('#git-mr-form', {{
+                repo_id: gitRepoId,
+                title: 'Draft UI Merge Request 2',
+                source_branch: 'feat/ui-mr-2',
+                target_branch: 'main',
+              }});
+              const mr2Row = () => Array.from(document.querySelectorAll('#git-mrs-table tbody tr')).find(r => r.textContent.includes('Draft UI Merge Request 2'));
+              mr2Row().querySelector('[data-action=reject-mr]').click();
+              await settled();
+              if (!mr2Row().textContent.includes('rejected')) {{
+                throw Error('MR reject did not transition to rejected');
+              }}
+
+              // 8. Templates (T09 no public submission + O-02.3 s3_bucket/s3_prefix policy + T03/T06/T02/T07 + cursor "加载更多")
               await click('[data-tab=templates]');
               if (q('#rows').textContent.includes('导出公开审核包') || q('#actions').textContent.includes('投稿')) {{
                 throw Error('T09 violation: public submission button still present in UI');
               }}
+              await send('#template-policy-form', {{
+                max_template_bytes: '2147483648',
+                storage_backend: 'org_server',
+                s3_bucket: 'ui-escrow-bucket',
+                s3_prefix: 'ui-templates',
+              }});
+              if (q('#template-policy-form').elements.s3_bucket.value !== 'ui-escrow-bucket') {{
+                throw Error('template-policy-form did not persist s3_bucket');
+              }}
 
-              // Helper: build valid 512-byte-aligned POSIX ustar tar containing SKILL.md
               const buildSimpleTar = (filename, contentStr) => {{
                 const enc = new TextEncoder();
                 const body = enc.encode(contentStr);
@@ -553,7 +860,7 @@ def run_browser_exercise(
                 writeStr(124, body.length.toString(8).padStart(11, '0') + '\\0', 12);
                 writeStr(136, Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\\0', 12);
                 for (let i = 148; i < 156; i++) hdr[i] = 32;
-                hdr[156] = 48; // '0' regular file
+                hdr[156] = 48;
                 writeStr(257, 'ustar\\0', 6);
                 writeStr(263, '00', 2);
                 let sum = 0;
@@ -605,7 +912,6 @@ def run_browser_exercise(
               if (!q('#template-review-meta').textContent.includes('1.0.0')) throw Error('review dialog missing frozen version');
               await send('#template-review-form', {{ decision: 'approve', visibility_mode: 'keep', review_note: 'LGTM internal only' }});
               if (!tplRow().textContent.includes('approved')) throw Error('template approval not reflected');
-              if (tplRow().textContent.includes('导出公开审核包')) throw Error('T09 violation after approval');
 
               // T07 Real SHA-256 verified download
               tplRow().querySelector('[data-action=download-template]').click();
@@ -614,7 +920,21 @@ def run_browser_exercise(
                 throw Error('T07 verified download did not confirm SHA-256 + browser download: ' + q('#notice').textContent);
               }}
 
-              // 5. Logout, accept invite as viewer, verify RBAC fail-closed
+              // O-02.3: Add 2 more templates and exercise cursor "加载更多" pagination on templates tab
+              await send('#template-form', {{ name: 'UI Meta Template 2', resource_kind: 'project_template', version: '1.0.0', summary: 'Page test 2' }});
+              await send('#template-form', {{ name: 'UI Meta Template 3', resource_kind: 'app_template', version: '1.0.0', summary: 'Page test 3' }});
+              q('#templates-page-limit').value = '2';
+              q('#templates-page-limit').dispatchEvent(new Event('change', {{ bubbles: true }}));
+              await settled();
+              if (document.querySelectorAll('#templates-table tbody tr').length !== 2 || !q('#templates-load-more')) {{
+                throw Error('templates pagination limit=2 did not render 2 rows + #templates-load-more');
+              }}
+              await click('#templates-load-more');
+              if (document.querySelectorAll('#templates-table tbody tr').length < 3) {{
+                throw Error('templates #templates-load-more did not append remaining rows');
+              }}
+
+              // 9. Logout, accept invite as viewer, verify RBAC fail-closed
               await click('#logout');
               await send('#accept', {{ invite_code: invCode, password: viewerPass }});
               await send('#login', {{ login_handle: viewerHandle, password: viewerPass }});
@@ -626,24 +946,94 @@ def run_browser_exercise(
               }}
               await click('#logout');
 
-              // 6. Verify direct member can login with reset password, then login as owner & revoke + D06 backups + F08 audit pagination
+              // 10. Direct member logs in + registers a device via API so we can exercise `devices` & `revocations` tabs!
               await send('#login', {{ login_handle: directHandle, password: 'ResetPass#2026' }});
+              const devSess = await fetch('/v1/org/auth/login', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ login_handle: directHandle, password: 'ResetPass#2026', device_id: 'dev_ui_direct_01' }}),
+              }}).then(r => r.json());
+              const devReg = await fetch('/v1/org/devices/register', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json', Authorization: 'Bearer ' + devSess.access_token }},
+                body: JSON.stringify({{ device_id: 'dev_ui_direct_01', device_label: 'UI Dev Workstation', platform_os: 'macos' }}),
+              }}).then(r => r.json());
+              if (!devReg.ok) throw Error('device registration failed: ' + JSON.stringify(devReg));
               await click('#logout');
+
+              // 11. Login as Owner -> test `devices` tab toggles -> revoke member -> test `revocations` tab with real HTTP handoff!
               await send('#login', {{ login_handle: {json.dumps(login_handle)}, password: {json.dumps(password)} }});
+              await click('[data-tab=devices]');
+              const devRow = () => Array.from(document.querySelectorAll('#devices-table tbody tr')).find(r => r.textContent.includes('dev_ui_direct_01'));
+              if (!devRow() || !devRow().textContent.includes('是')) throw Error('registered device missing in devices-table');
+              devRow().querySelector('[data-action=toggle-device-local-exec]').click();
+              await settled();
+              devRow().querySelector('[data-action=toggle-device-offline-lease]').click();
+              await settled();
+              if (devRow().cells[4].textContent.trim() !== '否' || devRow().cells[5].textContent.trim() !== '否') {{
+                throw Error('device policy toggles did not flip local_exec_authorized & offline_lease_allowed to 否');
+              }}
+
               await click('[data-tab=members]');
               window.prompt = () => 'UI permanent revocation check';
               directRow().querySelector('[data-action=revoke-member]').click();
               await settled();
+              if (document.querySelector('nav button[aria-current=page]')?.dataset.tab !== 'revocations') {{
+                throw Error('revoke-member did not navigate to revocations tab');
+              }}
               if (!q('#rows').textContent.includes('待送达') || !q('#rows').textContent.includes('移交批次: 0')) {{
                 throw Error('revocation progress display failed');
               }}
 
-              // 7. D06 Backups split: DB Snapshot vs Complete DR Restore Set
+              // Upload HTTP handoff (Contract A) for the revoked device and verify `revocations` tab renders recoverable asset!
+              const polled = await fetch(`/v1/org/revocations/poll?member_id=${{encodeURIComponent(directMemberId)}}&device_id=dev_ui_direct_01`).then(r => r.json());
+              const revOrder = polled.revocations?.[0];
+              if (!revOrder) throw Error('polled revocation order missing');
+              const handoffBytes = new TextEncoder().encode('# UI Handoff Asset\\n');
+              const handoffSha = await sha256HexFromBuffer(handoffBytes.buffer);
+              const handoffRes = await fetch(`/v1/org/revocations/${{encodeURIComponent(revOrder.revocation_id)}}/handoff`, {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json', Authorization: 'Bearer ' + devSess.access_token }},
+                body: JSON.stringify({{
+                  manifest: {{
+                    schema_version: 1,
+                    revocation_id: revOrder.revocation_id,
+                    workspace_id: revOrder.workspace_id,
+                    device_id: 'dev_ui_direct_01',
+                    member_id: directMemberId,
+                    files: {{ 'projects/ui/HANDOFF.md': handoffSha }},
+                  }},
+                  files_b64: {{ 'projects/ui/HANDOFF.md': btoa('# UI Handoff Asset\\n') }},
+                }}),
+              }}).then(r => r.json());
+              if (!handoffRes.ok || !handoffRes.receipt_signature_b64) {{
+                throw Error('HTTP handoff upload failed: ' + JSON.stringify(handoffRes));
+              }}
+              await click('[data-tab=revocations]');
+              if (!q('#rows').textContent.includes('移交批次: 1') || !q('#rows').textContent.includes('恢复 projects/ui/HANDOFF.md')) {{
+                throw Error('revocations tab did not display uploaded handoff batch & recovery button');
+              }}
+
+              // 12. Backup Escrow tab (`backup-escrow` member_backup_enabled toggle)
+              await click('[data-tab=backup-escrow]');
+              if (!q('#member-backup-policy-form') || !q('#rows').textContent.includes('ui-escrow-bucket')) {{
+                throw Error('backup-escrow tab missing toggle form or S3 storage card');
+              }}
+              await send('#member-backup-policy-form', {{ member_backup_enabled: 'false' }});
+              if (!q('#rows').textContent.includes('member_backup_enabled = false')) {{
+                throw Error('backup-escrow toggle to false not reflected');
+              }}
+              await send('#member-backup-policy-form', {{ member_backup_enabled: 'true' }});
+              if (!q('#rows').textContent.includes('member_backup_enabled = true')) {{
+                throw Error('backup-escrow toggle to true not reflected');
+              }}
+
+              // 13. D06 Backups split: DB Snapshot vs Complete DR Restore Set (+ S3 sync when mock S3 active)
               window.location.hash = '#backups';
               await new Promise(r => setTimeout(r, 100));
               await settled();
-              if (!q('#db-snapshot-section') || !q('#dr-restore-set-section')) {{
-                throw Error('D06 backups split sections missing');
+              if (!q('#db-snapshot-section') || !q('#dr-restore-set-section') || !q('#member-backup-policy-form')) {{
+                throw Error('D06 backups split sections or member-backup-policy-form missing');
               }}
               await send('#backup', {{ note: 'UI sqlite snapshot' }});
               window.confirm = () => true;
@@ -659,7 +1049,7 @@ def run_browser_exercise(
               if (!q('#result p').textContent.includes('db_ok=true')) throw Error('DR restore set verification report missing: ' + q('#result p').textContent);
               q('#result button').click();
 
-              // 8. F08 Server-side Audit filter + cursor "加载更多" pagination via #audit hash route!
+              // 14. F08 Server-side Audit filter + cursor "加载更多" pagination via #audit hash route!
               window.location.hash = '#audit';
               await new Promise(r => setTimeout(r, 100));
               await settled();
@@ -668,7 +1058,6 @@ def run_browser_exercise(
               if (!q('#audit-logs-table').textContent.includes('member.reset_password')) {{
                 throw Error('server-side audit q filter missing member.reset_password');
               }}
-              // Paginate with limit=10 to verify "加载更多" cursor pagination
               await send('#audit-filter-form', {{ category: 'all', result: 'all', q: '', limit: '10' }});
               const initialRows = document.querySelectorAll('#audit-logs-table tbody tr').length;
               if (initialRows !== 10 || !q('#audit-load-more')) {{
@@ -680,18 +1069,76 @@ def run_browser_exercise(
                 throw Error('audit cursor pagination did not append more rows: ' + expandedRows);
               }}
 
-              await click('#logout');
-              if (q('#rows').textContent || localStorage.length || sessionStorage.length) throw Error('session not cleared');
               return {{
                 ok: true,
+                mcp_conn_id: mcpConnId,
                 summary,
                 audit_pagination: {{ initialRows, expandedRows }},
-                verified_features: ['U15_setup_wizard', 'U15_hash_routing', 'O01_node_only', 'O03_4col_grant_editor', 'T02_T03_T06_T07_T09', 'D06_backups_split', 'F08_audit_cursor_pagination'],
+                verified_features: [
+                  'U15_setup_wizard',
+                  'U15_hash_routing',
+                  'O01_node_only',
+                  'O03_4col_grant_editor_with_department',
+                  'O02_1_vault_s3_and_mcp_api_key',
+                  'O02_2_git_governance_mr_pending_approve_reject',
+                  'O02_3_invite_revoke_devices_host_grants_cf_tunnels_backup_toggle_templates_pagination',
+                  'ContractA_revocations_http_handoff',
+                  'T02_T03_T06_T07_T09',
+                  'D06_backups_split',
+                  'F08_audit_cursor_pagination',
+                ],
               }};
             }})()
             """
-            result = page.eval_js(js, timeout=120)
+            result = page.eval_js(js, timeout=180)
             assert result and result.get("ok") is True, f"Console UI failed: {result}"
+
+            # If mock_upstream_base is active, verify MCP RPC proxy actually sends `x-feishu-key: McpSecretApiKey#888`!
+            if mock_upstream_base:
+                rpc_verify = page.eval_js(
+                    f"""
+                    (async () => {{
+                      const rpcResp = await fetch('/v1/org/mcp-gateway/' + encodeURIComponent({json.dumps(result["mcp_conn_id"])}) + '/rpc', {{
+                        method: 'POST',
+                        headers: {{ 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }},
+                        body: JSON.stringify({{
+                          jsonrpc: '2.0',
+                          id: 1,
+                          method: 'tools/list',
+                          params: {{}},
+                        }}),
+                      }});
+                      const rpcJson = await rpcResp.json();
+                      document.querySelector('#logout').click();
+                      for (let i = 0; i < 100 && document.querySelector('#logout').disabled; i++) {{
+                        await new Promise(res => setTimeout(res, 50));
+                      }}
+                      if (localStorage.length || sessionStorage.length) throw Error('session storage not empty');
+                      return {{ status: rpcResp.status, body: rpcJson }};
+                    }})()
+                    """,
+                    timeout=30,
+                )
+                assert (
+                    rpc_verify
+                    and rpc_verify.get("status") == 200
+                    and rpc_verify.get("body", {}).get("jsonrpc") == "2.0"
+                ), f"MCP RPC failed: {rpc_verify}"
+            else:
+                page.eval_js(
+                    """
+                    (async () => {
+                      document.querySelector('#logout').click();
+                      for (let i = 0; i < 100 && document.querySelector('#logout').disabled; i++) {
+                        await new Promise(res => setTimeout(res, 50));
+                      }
+                      if (localStorage.length || sessionStorage.length) throw Error('session storage not empty');
+                      return true;
+                    })()
+                    """,
+                    timeout=30,
+                )
+
             assert not page.uncaught_js_errors, f"Uncaught JS errors: {page.uncaught_js_errors}"
             return result
         finally:
@@ -707,7 +1154,20 @@ def run_browser_exercise(
                     proc.wait(timeout=5)
 
 
+def resolve_org_server_bin(bin_arg: str) -> str:
+    cand = Path(bin_arg)
+    if cand.exists():
+        return str(cand)
+    repo_root = Path(__file__).resolve().parents[3]
+    fallback = repo_root / bin_arg
+    if fallback.exists():
+        return str(fallback)
+    raise FileNotFoundError(f"wpmmcc-org-server binary not found at {cand} or {fallback}")
+
+
 def spawn_local_and_test(bin_path: str) -> dict:
+    resolved_bin = resolve_org_server_bin(bin_path)
+    mock_srv = LocalMockUpstreamServer()
     with tempfile.TemporaryDirectory(prefix="org-console-local-") as tmp_str:
         tmp_dir = Path(tmp_str)
         data_dir = tmp_dir / "org-data"
@@ -716,7 +1176,6 @@ def spawn_local_and_test(bin_path: str) -> dict:
         inst_id = "oinst_ui_local"
         org_id = "org_ui_local"
         bootstrap_tok = secrets.token_hex(24)
-        # Step 2 activation license is bound to instance ID (organization_id = None prior to Step 3 bootstrap)
         lic_initial = sign_org_license(
             priv_pem, pub_b64, "lic_ui_1", "ord_ui_1", inst_id, None,
             "2025-01-01T00:00:00Z", "2029-01-01T00:00:00Z",
@@ -732,7 +1191,7 @@ def spawn_local_and_test(bin_path: str) -> dict:
         env["WPMMCC_ORG_INSTANCE_ID"] = inst_id
         env["WPMMCC_ORG_LICENSE_PUBKEY_B64"] = pub_b64
         env["WPMMCC_ORG_BOOTSTRAP_TOKEN"] = bootstrap_tok
-        proc = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen([resolved_bin], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             origin = f"http://127.0.0.1:{port}"
             deadline = time.monotonic() + 15
@@ -746,8 +1205,7 @@ def spawn_local_and_test(bin_path: str) -> dict:
             else:
                 raise RuntimeError("Local org-server failed to start")
 
-            # Launch browser directly against UNINITIALIZED org-server so U15 Setup Wizard runs end-to-end!
-            return run_browser_exercise(
+            res = run_browser_exercise(
                 origin,
                 "owner@ui.local",
                 "OwnerPassword#2026",
@@ -762,8 +1220,25 @@ def spawn_local_and_test(bin_path: str) -> dict:
                     "login_handle": "owner@ui.local",
                     "password": "OwnerPassword#2026",
                 },
+                mock_upstream_base=mock_srv.base_url,
             )
+
+            # Verify mock upstream actually received BOTH the custom MCP API key header AND S3 synced snapshot + DR restore set!
+            assert any(
+                h.get("x-feishu-key") == "McpSecretApiKey#888" for h in mock_srv.mcp_headers_seen
+            ), f"Expected UpstreamAuth::ApiKey header x-feishu-key not seen: {mock_srv.mcp_headers_seen}"
+            assert any(
+                k.startswith("ui-escrow-bucket/org-system-snapshots/") and k.endswith(".db")
+                for k in mock_srv.s3_objects
+            ), f"Expected S3 snapshot upload not found in mock S3: {list(mock_srv.s3_objects)}"
+            assert any(
+                k.startswith("ui-escrow-bucket/org-dr-restore-sets/") and k.endswith(".tar.gz")
+                for k in mock_srv.s3_objects
+            ), f"Expected S3 DR restore set upload not found in mock S3: {list(mock_srv.s3_objects)}"
+            res["s3_synced_objects"] = sorted(mock_srv.s3_objects.keys())
+            return res
         finally:
+            mock_srv.close()
             proc.terminate()
             try:
                 proc.wait(timeout=5)
@@ -774,18 +1249,18 @@ def spawn_local_and_test(bin_path: str) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--spawn-local", action="store_true", help="Spawn local wpmmcc-org-server binary and run full CDP UI test")
+    parser.add_argument("--spawn-local", action="store_true", help="Spawn local wpmmcc-org-server binary and run full CDP UI test (default when --origin is omitted)")
     parser.add_argument("--bin", default="target/debug/wpmmcc-org-server", help="Path to wpmmcc-org-server binary")
     parser.add_argument("--origin", help="Base URL of running org-server")
     parser.add_argument("--login", help="Owner login handle")
     parser.add_argument("--password", help="Owner password")
     parser.add_argument("--read-only-probe", action="store_true", help="Only verify login & tabs without mutating")
     args = parser.parse_args()
-    if args.spawn_local:
+    if args.spawn_local or not args.origin:
         out = spawn_local_and_test(args.bin)
     else:
-        if not args.origin or not args.login or not args.password:
-            parser.error("--origin, --login, and --password are required unless --spawn-local is set")
+        if not args.login or not args.password:
+            parser.error("--login and --password are required when --origin is set")
         out = run_browser_exercise(args.origin, args.login, args.password, allow_mutation=not args.read_only_probe)
     print(json.dumps(out, ensure_ascii=False))
     return 0

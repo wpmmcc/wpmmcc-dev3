@@ -259,6 +259,8 @@ export type BackupPlanUpsertReq_Deserialize = {
 	retention_count?: number | null,
 	encrypt?: boolean,
 	enabled?: boolean,
+	/**  `"personal"` | `"org_escrow"` (auto-detected in Org workspace when S3 AK/SK omitted) */
+	storage_mode?: string | null,
 };
 
 /**  Create or update an encrypted S3/WebDAV backup plan (`backup.plan.upsert`). */
@@ -283,6 +285,8 @@ export type BackupPlanUpsertReq_Serialize = {
 	retention_count: number | null,
 	encrypt: boolean,
 	enabled: boolean,
+	/**  `"personal"` | `"org_escrow"` (auto-detected in Org workspace when S3 AK/SK omitted) */
+	storage_mode: string | null,
 };
 
 /**  Supported S3-compatible and WebDAV backup target providers (Phase 2D Decision #16). */
@@ -1283,6 +1287,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	backup_id: string,
 	target_dir?: string | null,
 	prefer_remote_download?: boolean | null,
+	passphrase?: string | null,
 } } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
 	org_server_url: string,
 } } | { command: "fade_workspace_connect_org"; params: {
@@ -1387,6 +1392,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	project_id: string,
 	output_path: string,
 } } | { command: "fade_app_register_typed"; params: {
+	app_id?: string | null,
 	workspace_id: string,
 	app_name: string,
 	app_type: FadeAppType,
@@ -1543,6 +1549,21 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 /**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
 { command: "project_doc_list"; params: {
 	doc_kind?: string | null,
+} } | { command: "tunnel_reverse_unbind"; params: {
+	workspace_id?: string | null,
+	route_id: string,
+} } | { command: "data_connection_test"; params: {
+	workspace_id?: string | null,
+	connection_id: string,
+} } | { command: "fade_app_shortcut_launch"; params: {
+	workspace_id: string,
+	app_id: string,
+} } | { command: "project_resource_bindings_get"; params: {
+	project_dir?: string | null,
+} } | { command: "project_resource_bindings_save"; params: {
+	bindings: ProjectResourceBindingsDto_Deserialize,
+} } | { command: "org_template_materialize"; params: {
+	req: OrgTemplateMaterializeReq_Deserialize,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2286,6 +2307,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	backup_id: string,
 	target_dir: string | null,
 	prefer_remote_download: boolean | null,
+	passphrase: string | null,
 } } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
 	org_server_url: string,
 } } | { command: "fade_workspace_connect_org"; params: {
@@ -2390,6 +2412,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	project_id: string,
 	output_path: string,
 } } | { command: "fade_app_register_typed"; params: {
+	app_id: string | null,
 	workspace_id: string,
 	app_name: string,
 	app_type: FadeAppType,
@@ -2546,6 +2569,21 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 /**  F09: List project governance documents with their SHA-256 baselines and updated timestamps. */
 { command: "project_doc_list"; params: {
 	doc_kind: string | null,
+} } | { command: "tunnel_reverse_unbind"; params: {
+	workspace_id: string | null,
+	route_id: string,
+} } | { command: "data_connection_test"; params: {
+	workspace_id: string | null,
+	connection_id: string,
+} } | { command: "fade_app_shortcut_launch"; params: {
+	workspace_id: string,
+	app_id: string,
+} } | { command: "project_resource_bindings_get"; params: {
+	project_dir: string | null,
+} } | { command: "project_resource_bindings_save"; params: {
+	bindings: ProjectResourceBindingsDto_Serialize,
+} } | { command: "org_template_materialize"; params: {
+	req: OrgTemplateMaterializeReq_Serialize,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -2691,6 +2729,35 @@ export type DataConnectionGrantReq_Serialize = {
 	/**  `"read_only"` | `"read_write"` */
 	access_mode: string,
 	allowed_tools: string[],
+};
+
+/**  Real probe result for `DataConnectionTest` (`data_connection.test`, `C-05`). */
+export type DataConnectionTestResult = DataConnectionTestResult_Serialize | DataConnectionTestResult_Deserialize;
+
+/**  Real probe result for `DataConnectionTest` (`data_connection.test`, `C-05`). */
+export type DataConnectionTestResult_Deserialize = {
+	ok: boolean,
+	connection_id: string,
+	platform_id: string,
+	transport_kind: string,
+	source_scope: string,
+	status: string,
+	latency_ms: number | null,
+	detail: string,
+	tools_count?: number | null,
+};
+
+/**  Real probe result for `DataConnectionTest` (`data_connection.test`, `C-05`). */
+export type DataConnectionTestResult_Serialize = {
+	ok: boolean,
+	connection_id: string,
+	platform_id: string,
+	transport_kind: string,
+	source_scope: string,
+	status: string,
+	latency_ms: number | null,
+	detail: string,
+	tools_count?: number,
 };
 
 /**  Human-in-the-loop clarification or architecture choice option. */
@@ -2982,6 +3049,102 @@ export type ExecutionRecord_Serialize = {
 /**  Unified 4-Type Application taxonomy (Phase 2A Decision #19). */
 export type FadeAppType = "container_service" | "shortcut" | "data_connection" | "project_output";
 
+/**  First-class Application, Release, and Deployment models (`F04-01`..`F04-05`, Phase 2A Decision #19). */
+export type FadeApplication = FadeApplication_Serialize | FadeApplication_Deserialize;
+
+/**  First-class Application, Release, and Deployment models (`F04-01`..`F04-05`, Phase 2A Decision #19). */
+export type FadeApplication_Deserialize = {
+	envelope: FadeAssetEnvelope_Deserialize,
+	app_id: string,
+	name: string,
+	app_type?: FadeAppType,
+	/**  `"direct_template"` | `"project_release"` | `"shortcut"` | `"data_connection"` */
+	origin_kind: string,
+	source_template_id?: string | null,
+	source_project_id?: string | null,
+	source_project_root_path?: string | null,
+	source_archive_path?: string | null,
+	has_source_code: boolean,
+	license_spdx: string,
+	license_allows_modification: boolean,
+	active_release_id?: string | null,
+	shortcut_spec?: AppShortcutSpec_Deserialize | null,
+	data_connection_spec?: AppDataConnectionSpec_Deserialize | null,
+	workflow_node_capable?: boolean,
+	workflow_node_descriptor?: WorkflowNodeDescriptor_Deserialize | null,
+};
+
+/**  First-class Application, Release, and Deployment models (`F04-01`..`F04-05`, Phase 2A Decision #19). */
+export type FadeApplication_Serialize = {
+	envelope: FadeAssetEnvelope_Serialize,
+	app_id: string,
+	name: string,
+	app_type: FadeAppType,
+	/**  `"direct_template"` | `"project_release"` | `"shortcut"` | `"data_connection"` */
+	origin_kind: string,
+	source_template_id: string | null,
+	source_project_id: string | null,
+	source_project_root_path: string | null,
+	source_archive_path: string | null,
+	has_source_code: boolean,
+	license_spdx: string,
+	license_allows_modification: boolean,
+	active_release_id: string | null,
+	shortcut_spec: AppShortcutSpec_Serialize | null,
+	data_connection_spec: AppDataConnectionSpec_Serialize | null,
+	workflow_node_capable: boolean,
+	workflow_node_descriptor: WorkflowNodeDescriptor_Serialize | null,
+};
+
+/**  Mandatory attribution envelope attached to every private resource (`access.md` §1). */
+export type FadeAssetEnvelope = FadeAssetEnvelope_Serialize | FadeAssetEnvelope_Deserialize;
+
+/**  Mandatory attribution envelope attached to every private resource (`access.md` §1). */
+export type FadeAssetEnvelope_Deserialize = {
+	workspace_id: string,
+	workspace_type: FadeWorkspaceType,
+	organization_id?: string | null,
+	asset_type: FadeAssetType,
+	asset_id: string,
+	display_name: string,
+	/**  Note (`access.md` §1): Creator is NOT automatically the owner! In org workspaces, `owner_id` is the org or designated owner. */
+	owner_id: string,
+	created_by: string,
+	policy_version: number | null,
+	host_id?: string | null,
+	/**  `B02`: When true, local execution/download is strictly forbidden on member devices. */
+	remote_only?: boolean,
+	/**  `Q05`: Defaults to `true` in Personal workspace and `false` in Organization workspace! */
+	export_allowed: boolean,
+	created_at: string,
+	updated_at: string,
+};
+
+/**  Mandatory attribution envelope attached to every private resource (`access.md` §1). */
+export type FadeAssetEnvelope_Serialize = {
+	workspace_id: string,
+	workspace_type: FadeWorkspaceType,
+	organization_id: string | null,
+	asset_type: FadeAssetType,
+	asset_id: string,
+	display_name: string,
+	/**  Note (`access.md` §1): Creator is NOT automatically the owner! In org workspaces, `owner_id` is the org or designated owner. */
+	owner_id: string,
+	created_by: string,
+	policy_version: number | null,
+	host_id: string | null,
+	/**  `B02`: When true, local execution/download is strictly forbidden on member devices. */
+	remote_only: boolean,
+	/**  `Q05`: Defaults to `true` in Personal workspace and `false` in Organization workspace! */
+	export_allowed: boolean,
+	created_at: string,
+	updated_at: string,
+};
+
+export type FadeAssetType = "project" | "project_source" | "application" | "release" | "deployment" | "container" | "database" | "volume" | "private_image" | "network" | "port_binding" | "host_server" | "git_credential" | "template" | "agent_extension" | "task_record" | "preview_tunnel" | "backup_archive" | "secret_key";
+
+export type FadeWorkspaceType = "personal" | "organization";
+
 /**  Fit / capacity action being gated (`host.fit.evaluate`). */
 export type FitIntent = "env_up" | "demo_run" | "template_instantiate" | "skill_import" | "agent_install" | "browse";
 
@@ -3060,7 +3223,7 @@ export type GitRepoOperateReq = GitRepoOperateReq_Serialize | GitRepoOperateReq_
 /**  Personal or Organization Git operation request (`git.repo.operate`). */
 export type GitRepoOperateReq_Deserialize = {
 	workspace_id: string,
-	/**  `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
+	/**  `"repo_list"` | `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
 	action: string,
 	repo_id?: string | null,
 	repo_url?: string | null,
@@ -3074,10 +3237,12 @@ export type GitRepoOperateReq_Deserialize = {
 	pr_description?: string | null,
 	worktree_card_id?: string | null,
 	source_commit_sha?: string | null,
+	source_head_sha?: string | null,
 	target_commit_sha?: string | null,
 	diff_sha256?: string | null,
 	upstream_pr_number?: number | null,
 	merge_method?: string | null,
+	execute_merge?: boolean | null,
 	expected_source_commit_sha?: string | null,
 	expected_target_commit_sha?: string | null,
 	expected_diff_sha256?: string | null,
@@ -3092,7 +3257,7 @@ export type GitRepoOperateReq_Deserialize = {
 /**  Personal or Organization Git operation request (`git.repo.operate`). */
 export type GitRepoOperateReq_Serialize = {
 	workspace_id: string,
-	/**  `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
+	/**  `"repo_list"` | `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"` */
 	action: string,
 	repo_id: string | null,
 	repo_url: string | null,
@@ -3106,10 +3271,12 @@ export type GitRepoOperateReq_Serialize = {
 	pr_description: string | null,
 	worktree_card_id: string | null,
 	source_commit_sha: string | null,
+	source_head_sha: string | null,
 	target_commit_sha: string | null,
 	diff_sha256: string | null,
 	upstream_pr_number: number | null,
 	merge_method: string | null,
+	execute_merge: boolean | null,
 	expected_source_commit_sha: string | null,
 	expected_target_commit_sha: string | null,
 	expected_diff_sha256: string | null,
@@ -3640,6 +3807,39 @@ export type OperationRecord_Serialize = {
 /**  Lifecycle state of a tracked runtime operation or child execution. */
 export type OperationState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "unknown";
 
+/**  Download, SHA-256 verify, and install/create/mount an approved Org private template or skill (`org.template.materialize`, `O-01`). */
+export type OrgTemplateMaterializeReq = OrgTemplateMaterializeReq_Serialize | OrgTemplateMaterializeReq_Deserialize;
+
+/**  Download, SHA-256 verify, and install/create/mount an approved Org private template or skill (`org.template.materialize`, `O-01`). */
+export type OrgTemplateMaterializeReq_Deserialize = {
+	workspace_id: string,
+	template_id: string,
+	/**  `"install_app"` | `"create_project"` | `"mount_skill"` */
+	mode: string,
+	version?: string | null,
+	app_name?: string | null,
+	target_host_id?: string | null,
+	host_port?: number | null,
+	target_project_dir?: string | null,
+	project_name?: string | null,
+	target_agents?: string[],
+};
+
+/**  Download, SHA-256 verify, and install/create/mount an approved Org private template or skill (`org.template.materialize`, `O-01`). */
+export type OrgTemplateMaterializeReq_Serialize = {
+	workspace_id: string,
+	template_id: string,
+	/**  `"install_app"` | `"create_project"` | `"mount_skill"` */
+	mode: string,
+	version: string | null,
+	app_name: string | null,
+	target_host_id: string | null,
+	host_port: number | null,
+	target_project_dir: string | null,
+	project_name: string | null,
+	target_agents: string[],
+};
+
 /**  Organization template storage & size policy (`org.template.policy.update`, default 2 GiB). */
 export type OrgTemplatePolicyDto = OrgTemplatePolicyDto_Serialize | OrgTemplatePolicyDto_Deserialize;
 
@@ -3890,6 +4090,31 @@ export type ProfileRuntimeInfo_Serialize = {
 
 /**  Supported project domain profiles (DOC-04 / DOC-07). */
 export type ProjectProfile = "web" | "script" | "ai-llm" | "app" | "hardware" | "monorepo";
+
+/**  Persisted project resource association bindings (`.wpmmcc-dev/resource-bindings.json`, `C-05`). */
+export type ProjectResourceBindingsDto = ProjectResourceBindingsDto_Serialize | ProjectResourceBindingsDto_Deserialize;
+
+/**  Persisted project resource association bindings (`.wpmmcc-dev/resource-bindings.json`, `C-05`). */
+export type ProjectResourceBindingsDto_Deserialize = {
+	project_dir?: string,
+	project_id?: string | null,
+	container_ids?: string[],
+	app_ids?: string[],
+	data_connection_ids?: string[],
+	server_ids?: string[],
+	updated_at?: string,
+};
+
+/**  Persisted project resource association bindings (`.wpmmcc-dev/resource-bindings.json`, `C-05`). */
+export type ProjectResourceBindingsDto_Serialize = {
+	project_dir: string,
+	project_id?: string,
+	container_ids: string[],
+	app_ids: string[],
+	data_connection_ids: string[],
+	server_ids: string[],
+	updated_at: string,
+};
 
 /**  Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`. */
 export type ProtocolHandshake = ProtocolHandshake_Serialize | ProtocolHandshake_Deserialize;

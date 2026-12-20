@@ -12,5 +12,10 @@
         "installerHooks": "windows/hooks.nsh"
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "dangerousInsecureTransportProtocol": false
+    }
   }
 }

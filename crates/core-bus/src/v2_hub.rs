@@ -2611,12 +2611,15 @@ impl CommandBus {
                 | CommandRequest::IntegrationVerify { .. }
                 | CommandRequest::BackupRestore { .. }
                 | CommandRequest::TunnelReverseBind { .. }
+                | CommandRequest::TunnelReverseUnbind { .. }
                 | CommandRequest::TunnelCaddyDeploy { .. }
                 | CommandRequest::BackupPlanUpsert { .. }
                 | CommandRequest::BackupPlanList { .. }
                 | CommandRequest::BackupPlanRun { .. }
                 | CommandRequest::GitRepoOperate { .. }
                 | CommandRequest::GitOrgGiteaDeploy { .. }
+                | CommandRequest::ProjectResourceBindingsGet { .. }
+                | CommandRequest::ProjectResourceBindingsSave { .. }
         )
     }
 
@@ -2643,7 +2646,43 @@ impl CommandBus {
                     FadeAction::ProjectReadMeta,
                     None,
                 )?;
+                if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization {
+                    let _ = self.sync_org_bastion_servers_for_ws(&ws.workspace_id).await;
+                }
                 let mut servers: Vec<RemoteServerRecord> = read_json_vec(&servers_file)?;
+                if ws.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization
+                    && let Ok(reg) = self.load_fade_registry()
+                    && let Some(mg) = reg.member_grants.get(&ws.workspace_id)
+                {
+                    for hid in &mg.granted_host_ids {
+                        let clean_hid = hid.trim();
+                        if !clean_hid.is_empty()
+                            && clean_hid != "local"
+                            && !servers.iter().any(|s| s.server_id == clean_hid)
+                        {
+                            servers.push(RemoteServerRecord {
+                                server_id: clean_hid.to_string(),
+                                name: format!("Org Bastion ({clean_hid})"),
+                                host: clean_hid.to_string(),
+                                port: 22,
+                                ssh_user: "org-bastion".to_string(),
+                                auth_mode: "org_bastion".to_string(),
+                                credential_ref: None,
+                                runtime_kind: "docker".to_string(),
+                                workspace_dir: "/opt/wpmmcc-containers".to_string(),
+                                status: "ready".to_string(),
+                                os_arch: None,
+                                cpu_cores: None,
+                                memory_mb: None,
+                                last_probed_at: None,
+                                probe_note: Some("组织堡垒机已授权主机（凭据由 org-server 托管）".to_string()),
+                                probe_stage: Some("deployable".to_string()),
+                                probe_stages: None,
+                                linked_target_id: None,
+                            });
+                        }
+                    }
+                }
                 if ws.workspace_id == PERSONAL_WORKSPACE_ID
                     && let Ok(rd_store) =
                         wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
@@ -2707,11 +2746,26 @@ impl CommandBus {
                 ssh_password,
                 ssh_privkey,
             } => {
-                let ws = self.enforce_v2_active_workspace_auth(
+                let is_org_bastion_explicit = auth_mode.trim() == "org_bastion"
+                    && server_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                let ws = match self.enforce_v2_active_workspace_auth(
                     caller,
                     FadeAction::HostManage,
                     server_id.as_deref(),
-                )?;
+                ) {
+                    Ok(ws) => ws,
+                    Err(e) if is_org_bastion_explicit => self
+                        .enforce_v2_active_workspace_auth(
+                            caller,
+                            FadeAction::BastionUse,
+                            server_id.as_deref(),
+                        )
+                        .map_err(|_| e)?,
+                    Err(e) => return Err(e),
+                };
                 if name.trim().is_empty() || host.trim().is_empty() {
                     return Err(bad_req("服务器名称与主机地址不能为空"));
                 }
@@ -4595,8 +4649,45 @@ impl CommandBus {
             }
 
             CommandRequest::TunnelRouteList => {
-                let routes: Vec<TunnelDomainRoute> = read_json_vec(&tunnels_file)?;
-                Ok(json!({ "routes": routes }))
+                let legacy_routes: Vec<TunnelDomainRoute> = read_json_vec(&tunnels_file)?;
+                let routes_2d_file = store.join(crate::tunnel_caddy::TUNNEL_ROUTES_2D_FILE);
+                let routes_2d: Vec<wpmmcc_protocol::TunnelRouteRecord> =
+                    read_json_vec(&routes_2d_file)?;
+                let seen_2d_ids: std::collections::BTreeSet<&str> =
+                    routes_2d.iter().map(|r| r.route_id.as_str()).collect();
+                let mut merged: Vec<Value> = Vec::with_capacity(legacy_routes.len() + routes_2d.len());
+                for r in &legacy_routes {
+                    if seen_2d_ids.contains(r.route_id.as_str()) {
+                        continue;
+                    }
+                    let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("tunnel_mode".into(), json!("cf_tunnel"));
+                        obj.insert("target_host_id".into(), json!("local"));
+                        obj.insert("tunnel_domain".into(), json!(r.public_hostname));
+                    }
+                    merged.push(v);
+                }
+                for r2 in &routes_2d {
+                    merged.push(json!({
+                        "route_id": r2.route_id,
+                        "workspace_id": r2.workspace_id,
+                        "project_id": r2.project_id.clone().unwrap_or_default(),
+                        "env_stage": "prod",
+                        "container_id": r2.container_id,
+                        "public_hostname": r2.tunnel_domain,
+                        "tunnel_domain": r2.tunnel_domain,
+                        "local_target_url": r2.local_target_url,
+                        "tunnel_mode": r2.tunnel_mode,
+                        "target_host_id": r2.target_host_id,
+                        "remote_bind_port": r2.remote_bind_port,
+                        "caddy_https_enabled": r2.caddy_https_enabled,
+                        "enabled": r2.enabled,
+                        "status": r2.status,
+                        "updated_at": r2.updated_at,
+                    }));
+                }
+                Ok(json!({ "routes": merged, "routes_2d": routes_2d }))
             }
             CommandRequest::TunnelRouteBind {
                 route_id,
@@ -4607,6 +4698,57 @@ impl CommandBus {
                 local_target_url,
                 enabled,
             } => {
+                // C-05: If disabling/unbinding an existing 2D route via TunnelRouteBind(enabled: false),
+                // update `tunnel-routes-2d.json` and clear `c.tunnel_domain` on `containers.json` directly!
+                if !*enabled
+                    && let Some(rid_2d) = route_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let routes_2d_file = store.join(crate::tunnel_caddy::TUNNEL_ROUTES_2D_FILE);
+                    let mut routes_2d: Vec<wpmmcc_protocol::TunnelRouteRecord> =
+                        read_json_vec(&routes_2d_file)?;
+                    if let Some(ex2) = routes_2d.iter_mut().find(|r| r.route_id == rid_2d) {
+                        let _ = self.reverse_tunnels.close_route(rid_2d).await;
+                        ex2.enabled = false;
+                        ex2.status = "stopped".to_string();
+                        ex2.updated_at = Utc::now().to_rfc3339();
+                        let dom_to_clear = ex2.tunnel_domain.clone();
+                        let cid_to_clear = container_id.clone().or_else(|| ex2.container_id.clone());
+                        let snapshot = ex2.clone();
+                        atomic_write_json(&routes_2d_file, &routes_2d)
+                            .map_err(|e| io_err(format!("更新 2D 隧道路由状态失败: {e}")))?;
+                        let mut containers: Vec<ManagedContainerRecord> =
+                            read_json_vec(&containers_file)?;
+                        let mut changed = false;
+                        for c in &mut containers {
+                            if cid_to_clear.as_deref() == Some(c.container_id.as_str())
+                                || c.tunnel_domain.as_deref() == Some(dom_to_clear.as_str())
+                            {
+                                c.tunnel_domain = None;
+                                c.updated_at = Utc::now().to_rfc3339();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let _ = atomic_write_json(&containers_file, &containers);
+                        }
+                        return Ok(json!({
+                            "route": {
+                                "route_id": snapshot.route_id,
+                                "project_id": snapshot.project_id.unwrap_or_default(),
+                                "env_stage": env_stage.trim(),
+                                "container_id": snapshot.container_id,
+                                "public_hostname": snapshot.tunnel_domain,
+                                "tunnel_domain": snapshot.tunnel_domain,
+                                "local_target_url": snapshot.local_target_url,
+                                "tunnel_mode": snapshot.tunnel_mode,
+                                "target_host_id": snapshot.target_host_id,
+                                "enabled": false,
+                                "status": "stopped",
+                                "updated_at": snapshot.updated_at,
+                            }
+                        }));
+                    }
+                }
                 if subdomain_or_hostname.trim().is_empty() || local_target_url.trim().is_empty() {
                     return Err(bad_req("外部访问域名与本地目标服务地址不能为空"));
                 }
@@ -4976,6 +5118,7 @@ impl CommandBus {
                 backup_id,
                 target_dir,
                 prefer_remote_download,
+                passphrase,
             } => {
                 let (report, encryption_format, decrypted) = self
                     .restore_backup_phase2d_aware(
@@ -4983,6 +5126,7 @@ impl CommandBus {
                         backup_id,
                         target_dir.as_deref(),
                         prefer_remote_download.unwrap_or(true),
+                        passphrase.as_deref(),
                     )
                     .await?;
                 Ok(json!({
@@ -4993,6 +5137,17 @@ impl CommandBus {
             }
             CommandRequest::TunnelReverseBind { req } => {
                 Box::pin(self.handle_tunnel_reverse_bind(caller, req)).await
+            }
+            CommandRequest::TunnelReverseUnbind {
+                workspace_id,
+                route_id,
+            } => {
+                Box::pin(self.handle_tunnel_reverse_unbind(
+                    caller,
+                    workspace_id.as_deref(),
+                    route_id,
+                ))
+                .await
             }
             CommandRequest::TunnelCaddyDeploy { req } => {
                 Box::pin(self.handle_tunnel_caddy_deploy(caller, req)).await
@@ -5011,6 +5166,77 @@ impl CommandBus {
             }
             CommandRequest::GitOrgGiteaDeploy { req } => {
                 Box::pin(self.handle_git_org_gitea_deploy(caller, req)).await
+            }
+            CommandRequest::ProjectResourceBindingsGet {
+                project_dir: req_proj_dir,
+            } => {
+                let root = req_proj_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| project_dir.map(Path::to_path_buf))
+                    .ok_or_else(|| bad_req("读取项目资源绑定需要提供 project_dir"))?;
+                let bindings_path = root.join(".wpmmcc-dev").join("resource-bindings.json");
+                let mut dto = if bindings_path.is_file() {
+                    let raw = fs::read_to_string(&bindings_path)
+                        .map_err(|e| io_err(format!("读取 resource-bindings.json 失败: {e}")))?;
+                    serde_json::from_str::<wpmmcc_protocol::ProjectResourceBindingsDto>(&raw)
+                        .map_err(|e| bad_req(format!("解析 resource-bindings.json 失败: {e}")))?
+                } else {
+                    wpmmcc_protocol::ProjectResourceBindingsDto::default()
+                };
+                dto.project_dir = root.to_string_lossy().to_string();
+                if dto.project_id.is_none()
+                    && let Ok(p) = crate::load_project(&root)
+                {
+                    dto.project_id = Some(p.project_id);
+                }
+                Ok(json!({ "bindings": dto }))
+            }
+            CommandRequest::ProjectResourceBindingsSave { bindings } => {
+                let root = if !bindings.project_dir.trim().is_empty() {
+                    PathBuf::from(bindings.project_dir.trim())
+                } else if let Some(p) = project_dir {
+                    p.to_path_buf()
+                } else {
+                    return Err(bad_req("保存项目资源绑定需要提供 project_dir"));
+                };
+                if !root.is_dir() {
+                    return Err(bad_req(format!(
+                        "项目目录不存在: {}",
+                        root.display()
+                    )));
+                }
+                let meta_dir = root.join(".wpmmcc-dev");
+                fs::create_dir_all(&meta_dir)
+                    .map_err(|e| io_err(format!("创建 .wpmmcc-dev 目录失败: {e}")))?;
+                let dedup = |items: &[String]| -> Vec<String> {
+                    let mut out = Vec::new();
+                    for item in items {
+                        let t = item.trim();
+                        if !t.is_empty() && !out.iter().any(|x| x == t) {
+                            out.push(t.to_string());
+                        }
+                    }
+                    out
+                };
+                let project_id = bindings.project_id.clone().or_else(|| {
+                    crate::load_project(&root).ok().map(|p| p.project_id)
+                });
+                let saved = wpmmcc_protocol::ProjectResourceBindingsDto {
+                    project_dir: root.to_string_lossy().to_string(),
+                    project_id,
+                    container_ids: dedup(&bindings.container_ids),
+                    app_ids: dedup(&bindings.app_ids),
+                    data_connection_ids: dedup(&bindings.data_connection_ids),
+                    server_ids: dedup(&bindings.server_ids),
+                    updated_at: Utc::now().to_rfc3339(),
+                };
+                let bindings_path = meta_dir.join("resource-bindings.json");
+                atomic_write_json(&bindings_path, &saved)
+                    .map_err(|e| io_err(format!("保存 resource-bindings.json 失败: {e}")))?;
+                Ok(json!({ "bindings": saved }))
             }
             _ => Err(bad_req("未知的 v2 指令")),
         }

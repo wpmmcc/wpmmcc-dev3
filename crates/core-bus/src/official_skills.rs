@@ -66,7 +66,7 @@ pub fn find_skill(skill_id: &str) -> Result<OfficialSkillItemDto, CommandError> 
         })
 }
 
-fn skill_markdown(item: &OfficialSkillItemDto) -> String {
+pub(crate) fn skill_markdown(item: &OfficialSkillItemDto) -> String {
     let when = if item.when_to_use.trim().is_empty() {
         format!("Use this skill when the task matches: {}", item.description)
     } else {
@@ -645,8 +645,51 @@ mod r15_lifecycle {
         scope: Option<&str>,
         is_upgrade: bool,
     ) -> Result<Value, CommandError> {
-        let ws = bus.enforce_v2_active_workspace_auth(caller, FadeAction::AgentExtensionInstall, None)?;
-        let store_dir = bus.v2_store_dir_pub()?;
+        handle_skill_install_or_upgrade_for_workspace(
+            bus,
+            caller,
+            None,
+            project_dir,
+            skill_id,
+            target_agents,
+            inline_content_override,
+            project_dir_override,
+            scope,
+            is_upgrade,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_skill_install_or_upgrade_for_workspace(
+        bus: &CommandBus,
+        caller: &CallerContext,
+        workspace_id_override: Option<&str>,
+        project_dir: Option<&Path>,
+        skill_id: &str,
+        target_agents: &[String],
+        inline_content_override: Option<&str>,
+        project_dir_override: Option<&str>,
+        scope: Option<&str>,
+        is_upgrade: bool,
+    ) -> Result<Value, CommandError> {
+        let (ws, store_dir) = if let Some(ws_id) = workspace_id_override.map(str::trim).filter(|s| !s.is_empty()) {
+            let reg = bus.load_fade_registry()?;
+            let ws = bus.check_workspace_auth(
+                &reg,
+                ws_id,
+                None,
+                FadeAction::AgentExtensionInstall,
+                caller,
+                false,
+            )?;
+            let store = bus.v2_store_dir_for_ws(ws_id)?;
+            (ws, store)
+        } else {
+            let ws = bus.enforce_v2_active_workspace_auth(caller, FadeAction::AgentExtensionInstall, None)?;
+            let store = bus.v2_store_dir_pub()?;
+            (ws, store)
+        };
         let agent_cfg_file = store_dir.join("agent-configs.json");
 
         let (snap, _) = bus.resolve_official_catalog_for_read(None, false).await?;
@@ -701,7 +744,10 @@ mod r15_lifecycle {
             item.kind.trim().to_string()
         };
 
-        let home_dir = dirs::home_dir().unwrap_or_else(|| bus.profile.data_dir.clone());
+        let home_dir = std::env::var_os("WPMMCC_AGENT_HOME_DIR")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| bus.profile.data_dir.clone());
         let (body, upstream_source) = resolve_verified_extension_payload(
             &item,
             &effective_kind,
@@ -1250,7 +1296,10 @@ mod r15_lifecycle {
             _ => "global",
         };
 
-        let home_dir = dirs::home_dir().unwrap_or_else(|| bus.profile.data_dir.clone());
+        let home_dir = std::env::var_os("WPMMCC_AGENT_HOME_DIR")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| bus.profile.data_dir.clone());
         let backups_dir = bus.membership_backups_dir();
         let adapters_override = bus.profile.resolve_registry_asset("agent-adapters.json");
         let override_opt = adapters_override.is_file().then_some(adapters_override.as_path());
@@ -1559,7 +1608,8 @@ mod r15_lifecycle {
 #[allow(unused_imports)]
 pub use r15_lifecycle::{
     InstalledExtensionLedger, InstalledExtensionRecord, handle_skill_install_or_upgrade,
-    handle_skill_uninstall, uninstall_extension_record_for_revocation,
+    handle_skill_install_or_upgrade_for_workspace, handle_skill_uninstall,
+    uninstall_extension_record_for_revocation,
 };
 
 #[cfg(test)]

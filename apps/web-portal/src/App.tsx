@@ -351,7 +351,7 @@ export default function App() {
               }`}
             >
               <UserCheck className="h-3.5 w-3.5 text-emerald-600" />
-              用户与创作者门户
+              官方下载与公共目录门户
             </button>
             <button
               type="button"
@@ -404,11 +404,11 @@ export default function App() {
             </button>
             {me ? (
               <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-[11px] font-semibold text-emerald-800">
-                {me.email} · {me.is_paid_member ? "Pro" : "Free"}
+                {me.email} · {me.is_paid_member ? "历史留存权益" : "官网账号"}
               </span>
             ) : (
               <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
-                免登录访客
+                免登录访客（个人桌面版全功能免费）
               </span>
             )}
           </div>
@@ -435,7 +435,7 @@ export default function App() {
               <span className="truncate font-medium">
                 {notice
                   ? notice.message
-                  : "公告：个人本地使用和自有主机部署无需登录官网。组织实例正式销售尚未开放。"}
+                  : "公告：个人桌面版免登录、100% 免费且不限量；官方模板与 18 大行业解决方案公开可用；组织后台仅按独立节点授权（开放 Mock / 沙箱演练），历史存量记录只读保留。"}
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -473,7 +473,7 @@ export default function App() {
           />
         ) : (
           <>
-            <DesktopDownloadPanel />
+            <DesktopDownloadPanel apiBase={apiBase} />
             {/* Portal Section Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-sm">
               <div className="flex flex-wrap gap-1.5">
@@ -481,11 +481,11 @@ export default function App() {
                   [
                     { id: "all", label: "全部工作台" },
                     { id: "account", label: "账号与设备会话" },
-                    { id: "billing", label: "按需项目计费与流量充值" },
-                    { id: "organizations", label: "旧版组织记录" },
-                    { id: "templates", label: "模板市场与万级 ACL" },
+                    { id: "billing", label: "组织节点授权与中继流量" },
+                    { id: "organizations", label: "旧版组织记录（只读）" },
+                    { id: "templates", label: "模板与行业解决方案" },
                     { id: "ecosystem", label: "镜像源与能力目录" },
-                    { id: "shared", label: "旧版共享项目" },
+                    { id: "shared", label: "旧版共享项目（历史兼容）" },
                   ] as const
                 ).map((sec) => (
                   <button
@@ -559,6 +559,7 @@ export default function App() {
 
             {(portalSection === "all" || portalSection === "ecosystem") && (
               <EcosystemCatalogPanel
+                apiBase={apiBase}
                 bundle={registryBundle}
                 loading={refreshing}
                 officialTemplates={templates.filter((t) => Boolean(t.is_official))}

@@ -10,6 +10,7 @@ import IssuesAgentsTab from "../components/IssuesAgentsTab";
 import OverviewTab from "../components/OverviewTab";
 import TestingTab from "../components/TestingTab";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
+import type { FadeWorkspaceDto } from "../controllers/fadeWorkspaceController";
 import { useI18n, type MessageKey } from "../i18n";
 import type {
   IndexedProjectDto,
@@ -25,6 +26,7 @@ interface Props {
   view: ProjectViewId;
   projectDir: string;
   activeProject: IndexedProjectDto | null;
+  activeWorkspace?: FadeWorkspaceDto | null;
   refreshToken: number;
   profileInfo: ProfileRuntimeInfo | null;
   hwReport: HardwareReport_Serialize | null;
@@ -58,6 +60,7 @@ export default function ProjectViews({
   view,
   projectDir,
   activeProject,
+  activeWorkspace = null,
   refreshToken,
   profileInfo,
   hwReport,
@@ -118,6 +121,7 @@ export default function ProjectViews({
             projectId={activeProject?.project_id}
             refreshToken={refreshToken}
             runningServices={runningServices}
+            activeWorkspace={activeWorkspace}
             onNavigateView={onNavigateView}
             onGoGlobal={onGoGlobal}
             onGoMachine={onGoMachine}
@@ -161,6 +165,7 @@ export default function ProjectViews({
             projectId={activeProject?.project_id}
             refreshToken={refreshToken}
             runningServices={runningServices}
+            activeWorkspace={activeWorkspace}
             onNavigateView={onNavigateView}
             onGoGlobal={onGoGlobal}
             onGoMachine={onGoMachine}
@@ -258,6 +263,8 @@ export default function ProjectViews({
           sections={["delivery", "guides"]}
           projectDir={projectDir}
           refreshToken={refreshToken}
+          activeProject={activeProject}
+          activeWorkspace={activeWorkspace}
         />
       )}
     </div>

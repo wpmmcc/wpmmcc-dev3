@@ -31,6 +31,53 @@ impl Drop for ByoModelRuntimeSpec {
     }
 }
 
+/// Transient in-memory runtime credential spec for Personal HTTP MCP DataConnections (`C-04.3`).
+/// Never persisted to disk or echoed in logs; zeroed/cleared on drop.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDataConnectionSpec {
+    pub connection_id: String,
+    pub platform_id: String,
+    pub endpoint_url: String,
+    /// `"bearer_token"` | `"oauth2_pkce"` | `"api_key"`
+    pub auth_mode: String,
+    pub secret_token: String,
+    #[serde(default)]
+    pub granted_scopes: String,
+}
+
+impl Drop for RuntimeDataConnectionSpec {
+    fn drop(&mut self) {
+        let len = self.secret_token.len();
+        if len > 0 {
+            self.secret_token.replace_range(.., &"0".repeat(len));
+            self.secret_token.clear();
+            self.secret_token.shrink_to_fit();
+        }
+    }
+}
+
+/// Render skill markdown instructions with workflow inputs (`{{inputs.foo}}` / `{{foo}}` + JSON context).
+pub fn render_skill_instructions(skill_markdown: &str, inputs: &Value) -> String {
+    let mut rendered = skill_markdown.to_string();
+    if let Some(obj) = inputs.as_object() {
+        for (k, v) in obj {
+            let val_str = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            rendered = rendered
+                .replace(&format!("{{{{inputs.{k}}}}}"), &val_str)
+                .replace(&format!("{{{{{k}}}}}"), &val_str);
+        }
+    }
+    if !inputs.is_null() && inputs != &json!({}) {
+        let compact = serde_json::to_string(inputs).unwrap_or_else(|_| "{}".to_string());
+        format!("{}\n\n[Inputs]\n{}", rendered.trim(), compact)
+    } else {
+        rendered.trim().to_string()
+    }
+}
+
 /// Redact bearer tokens, OpenAI/Anthropic style keys, URL query credentials, and explicit secrets,
 /// then cap output at `64 * 1024` bytes.
 pub fn redact_workflow_secrets(raw: &str, extra_secrets: &[&str]) -> String {
@@ -355,4 +402,159 @@ pub async fn execute_byo_model_decision(
     };
 
     parse_and_validate_ai_json(&content_text, output_schema, route_keys)
+}
+
+/// Execute a free-form / skill prompt against the user's configured BYO OpenAI-compatible or
+/// Anthropic-compatible model (`C-02.3`), returning the model's assistant output text.
+pub async fn execute_byo_model_prompt(
+    spec: &ByoModelRuntimeSpec,
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+) -> Result<String, WorkflowEngineError> {
+    if spec.model.trim().is_empty() {
+        return Err(WorkflowEngineError::ValidationFailed(
+            "BYO model config missing 'model'".to_string(),
+        ));
+    }
+    if spec.api_key.trim().is_empty() {
+        return Err(WorkflowEngineError::ValidationFailed(format!(
+            "BYO model '{}' has no api_key configured in Vault",
+            spec.config_id
+        )));
+    }
+    let endpoint_url_raw = match spec.provider_kind.trim().to_ascii_lowercase().as_str() {
+        "openai" => build_openai_chat_url(&spec.base_url),
+        "anthropic" => build_anthropic_messages_url(&spec.base_url),
+        other => {
+            return Err(WorkflowEngineError::ValidationFailed(format!(
+                "unsupported BYO provider_kind '{other}' (expected 'openai' or 'anthropic')"
+            )));
+        }
+    };
+
+    let url = validate_outbound_url(&endpoint_url_raw, UrlPolicy::ExplicitLocalOrLanAllowed)?;
+    resolve_and_check_ip(&url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
+    let client = build_ssrf_safe_http_client(timeout_secs)?;
+    let secrets = [spec.api_key.as_str()];
+
+    let eff_user = if user_prompt.trim().is_empty() {
+        "Apply the system skill instructions and produce the requested output."
+    } else {
+        user_prompt.trim()
+    };
+
+    let (req_builder, is_anthropic) = if spec.provider_kind.eq_ignore_ascii_case("anthropic") {
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(spec.model));
+        body.insert("max_tokens".into(), json!(max_tokens.unwrap_or(1024)));
+        if !system_prompt.trim().is_empty() {
+            body.insert("system".into(), json!(system_prompt.trim()));
+        }
+        body.insert(
+            "messages".into(),
+            json!([{ "role": "user", "content": eff_user }]),
+        );
+        if let Some(temp) = temperature {
+            body.insert("temperature".into(), json!(temp));
+        }
+        (
+            client
+                .post(url)
+                .header("x-api-key", spec.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .json(&Value::Object(body)),
+            true,
+        )
+    } else {
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(spec.model));
+        let mut msgs = Vec::new();
+        if !system_prompt.trim().is_empty() {
+            msgs.push(json!({ "role": "system", "content": system_prompt.trim() }));
+        }
+        msgs.push(json!({ "role": "user", "content": eff_user }));
+        body.insert("messages".into(), Value::Array(msgs));
+        if let Some(temp) = temperature {
+            body.insert("temperature".into(), json!(temp));
+        }
+        if let Some(mt) = max_tokens {
+            body.insert("max_tokens".into(), json!(mt));
+        }
+        (
+            client
+                .post(url)
+                .bearer_auth(spec.api_key.trim())
+                .json(&Value::Object(body)),
+            false,
+        )
+    };
+
+    let resp = req_builder.send().await.map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+        code: wpmmcc_protocol::ErrorCode::EnvUnavailable,
+        message: redact_workflow_secrets(&format!("BYO model HTTP call failed: {e}"), &secrets),
+    })?;
+
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(WorkflowEngineError::ValidationFailed(format!(
+            "WORKFLOW_SSRF_REDIRECT_BLOCKED: BYO model endpoint redirected ({})",
+            status.as_u16()
+        )));
+    }
+    let raw_body = resp.text().await.map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+        code: wpmmcc_protocol::ErrorCode::InternalError,
+        message: redact_workflow_secrets(&format!("BYO model response read failed: {e}"), &secrets),
+    })?;
+    if !status.is_success() {
+        return Err(WorkflowEngineError::NodeExecutionFailed {
+            code: wpmmcc_protocol::ErrorCode::InternalError,
+            message: redact_workflow_secrets(
+                &format!("BYO model endpoint returned HTTP {}: {}", status.as_u16(), raw_body),
+                &secrets,
+            ),
+        });
+    }
+    let payload: Value = serde_json::from_str(&raw_body).map_err(|e| {
+        WorkflowEngineError::ValidationFailed(format!(
+            "BYO model endpoint returned non-JSON envelope: {e}"
+        ))
+    })?;
+
+    let content_text = if is_anthropic {
+        payload
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                let joined: String = arr
+                    .iter()
+                    .filter_map(|blk| blk.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if joined.is_empty() { None } else { Some(joined) }
+            })
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(
+                    "Anthropic response missing content[].text".to_string(),
+                )
+            })?
+    } else {
+        payload
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|choice| choice.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(
+                    "OpenAI response missing choices[0].message.content".to_string(),
+                )
+            })?
+    };
+
+    Ok(redact_workflow_secrets(&content_text, &secrets))
 }

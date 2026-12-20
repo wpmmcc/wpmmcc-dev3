@@ -1130,6 +1130,7 @@ test("M3C AdminConsolePanel removes client-supplied X-Admin-Actor and wires sess
   assert.deepStrictEqual(getAdminRoleCapabilities("super_admin"), {
     canOverview: true,
     canTemplates: true,
+    canReleases: true,
     canUsersRead: true,
     canUsersGrant: true,
     canUsersBan: true,
@@ -1139,6 +1140,7 @@ test("M3C AdminConsolePanel removes client-supplied X-Admin-Actor and wires sess
   assert.deepStrictEqual(getAdminRoleCapabilities("billing_admin"), {
     canOverview: true,
     canTemplates: false,
+    canReleases: false,
     canUsersRead: true,
     canUsersGrant: true,
     canUsersBan: false,
@@ -1148,15 +1150,29 @@ test("M3C AdminConsolePanel removes client-supplied X-Admin-Actor and wires sess
   assert.deepStrictEqual(getAdminRoleCapabilities("template_reviewer"), {
     canOverview: true,
     canTemplates: true,
+    canReleases: false,
     canUsersRead: false,
     canUsersGrant: false,
     canUsersBan: false,
     canOrders: false,
     canAuditLogs: false,
   });
+  for (const relRole of ["release_builder", "release_verifier", "release_publisher"]) {
+    assert.deepStrictEqual(getAdminRoleCapabilities(relRole), {
+      canOverview: false,
+      canTemplates: false,
+      canReleases: true,
+      canUsersRead: false,
+      canUsersGrant: false,
+      canUsersBan: false,
+      canOrders: false,
+      canAuditLogs: false,
+    });
+  }
   assert.deepStrictEqual(getAdminRoleCapabilities("unknown_role"), {
     canOverview: false,
     canTemplates: false,
+    canReleases: false,
     canUsersRead: false,
     canUsersGrant: false,
     canUsersBan: false,

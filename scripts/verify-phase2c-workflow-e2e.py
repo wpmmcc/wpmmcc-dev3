@@ -1457,6 +1457,7 @@ class Phase2CWorkflowE2ERunner:
         ssh_port = str(args.ssh_port or "22").strip()
         ssh_user = (args.ssh_user or "root").strip()
         ssh_pw = (args.ssh_password or "").strip()
+        host_key_sha256 = (args.ssh_host_key_sha256 or "").strip()
         prof = f"p2c-ssh-{self.run_id}"
         pw = f"P2C-Ssh-{secrets.token_urlsafe(12)}"
 
@@ -1474,6 +1475,10 @@ class Phase2CWorkflowE2ERunner:
             "auth_mode": "password" if ssh_pw else "ssh_key",
             "runtime_kind": "docker",
         }
+        if ssh_pw:
+            upsert_params["ssh_password"] = ssh_pw
+        if host_key_sha256:
+            upsert_params["host_key_sha256"] = host_key_sha256
 
         up = br.dispatch(None, "server_upsert", upsert_params)
         assert_true(up.get("ok") is True, f"server_upsert failed: {up}")
@@ -1483,13 +1488,32 @@ class Phase2CWorkflowE2ERunner:
             and (prb.get("data") or {}).get("server", {}).get("status") == "ready",
             f"server_probe failed or unreachable: {prb}",
         )
+
+        runner_name = f"wpmmcc-p2c-runner-{self.run_id}"
+        dep = br.dispatch(
+            None,
+            "workflow_runner_deploy",
+            {
+                "req": {
+                    "workspace_id": "personal",
+                    "target_host_id": srv_id,
+                    "host_port": reserve_port(),
+                    "runner_name": runner_name,
+                }
+            },
+            timeout=180.0,
+        )
+        assert_true(
+            dep.get("ok") is True and bool((dep.get("data") or {}).get("endpoint_url")),
+            f"workflow_runner_deploy to {srv_id} failed: {dep}",
+        )
         br.stop()
 
         self.record(
             "P2C-CLUSTER-RUNNER",
             "PASS",
             "real_acceptance",
-            f"Remote SSH target {ssh_user}@{ssh_host}:{ssh_port} probed ready cleanly",
+            f"Remote SSH target {ssh_user}@{ssh_host}:{ssh_port} probed ready and deployed workflow-runner ({runner_name})",
         )
 
     def cleanup(self) -> None:

@@ -107,23 +107,33 @@ def verify_org_console(origin: str, root: Path) -> None:
                 return 'mutation';
               await click('#logout');
               await send('#login', owner);
-              const memberRow = () => Array.from(document.querySelectorAll('#rows tbody tr'))
+              await click('[data-tab=members]');
+              const memberRow = () => Array.from(document.querySelectorAll('#members-table tbody tr, #rows tbody tr'))
                 .find(row => row.textContent.includes('Console viewer'));
-              memberRow().querySelector('select').value = 'tester';
-              memberRow().querySelector('button').click();
+              memberRow().querySelector('[data-action=edit-grants]').click();
               await settled();
-              if (memberRow().cells[2].textContent !== 'tester') return 'grant';
+              const editor = q('#member-grant-editor');
+              if (!editor) return 'grant-editor-missing';
+              for (const col of ['role-defaults', 'action-overrides', 'asset-scope', 'effective-preview']) {
+                if (!editor.querySelector(`[data-col="${col}"]`)) return 'grant-col-' + col;
+              }
+              const roleSel = q('#grant-role-select');
+              roleSel.value = 'tester';
+              roleSel.dispatchEvent(new Event('change', { bubbles: true }));
+              if (q('#grant-reason-input')) q('#grant-reason-input').value = 'Console grant editor check';
+              await click('#grant-save-btn');
+              if (!memberRow().textContent.includes('tester')) return 'grant';
               window.prompt = () => 'End of test membership';
-              memberRow().querySelector('.danger').click();
+              (memberRow().querySelector('[data-action=revoke-member]') || memberRow().querySelector('.danger')).click();
               await settled();
-              if (!q('#rows').textContent.includes('pending_delivery')) return 'revocation';
+              if (!q('#rows').textContent.includes('待送达') && !q('#rows').textContent.includes('pending_delivery')) return 'revocation';
               if ((await fetch('/v1/org/auth/me', {headers})).status !== 401) return 'revoked-session';
               await click('[data-tab=audit-logs]');
               if (!q('#rows').textContent.includes('revocation.issue')) return 'audit';
               await click('[data-tab=backups]');
               await send('#backup', {note:'Console fixture'});
               window.confirm = () => true;
-              await click('#rows tbody button');
+              await click('#db-snapshots-table tbody button, #rows tbody button');
               if (!q('#result p').textContent.includes('restore-')) return 'restore';
               q('#result button').click();
               await click('#logout');
@@ -359,22 +369,22 @@ def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc_fade_e2e_"))
 
     try:
-        # 1. Verify MCP Contract v2.1 (11 L0-L2 tools, 0 L3 exposed)
+        # 1. Verify MCP Contract v2.2 (20 L0-L2 tools, 0 L3 exposed)
         mcp_out = json.loads(run_cmd([str(mcp_bin), "--self-check"], env).stdout.strip())
         assert mcp_out["ok"] is True
-        assert mcp_out["tool_count"] == 11
+        assert mcp_out["tool_count"] == 20, f"Expected tool_count == 20, got {mcp_out}"
         assert mcp_out["l3_exposed"] is False
-        assert mcp_out["mcp_contract_version"] == "2.1"
+        assert mcp_out["mcp_contract_version"] == "2.2", f"Expected mcp_contract_version == '2.2', got {mcp_out}"
         results.append(
             {
-                "id": "INV-MCP-11",
+                "id": "INV-MCP-20",
                 "status": "PASS",
                 "category": "real_acceptance",
                 "uses_mock": False,
-                "detail": "wpmmcc-dev-mcp exposes 11 L0-L2 tools, 0 L3 tools, contract v2.1",
+                "detail": "wpmmcc-dev-mcp exposes 20 L0-L2 tools, 0 L3 tools, contract v2.2",
             }
         )
-        log_excerpts.append("MCP self-check: 11 L0-L2 tools, 0 L3 tools, v2.1")
+        log_excerpts.append("MCP self-check: 20 L0-L2 tools, 0 L3 tools, v2.2")
 
         # 2. Spawn live Official Cloud API + Two Independent Single-Org Servers (Org A & Org B)
         cloud_port = pick_free_port()
@@ -874,6 +884,7 @@ def main() -> int:
         org_b_tpl_ids = {e["entry"]["template_id"] for e in org_b_cat["data"]["templates"]}
         assert org_a_tpl_id not in org_b_tpl_ids, "Org B must never see Org A private template!"
 
+        # Phase 3 T09: Org -> Official public online template submission is permanently disabled (410 ORG_PUBLIC_SUBMISSION_DISABLED)
         org_tpl_pub = run_cli_fade(
             cli_bin,
             profile,
@@ -888,10 +899,26 @@ def main() -> int:
             },
             cli_env,
         )
-        assert org_tpl_pub["ok"] is True, "Q07 public submission failed"
-        submission = org_tpl_pub["data"]["cloud_submission"]
-        assert submission["status"] == "pending_review" and submission["submission_id"]
-        assert org_tpl_pub["data"]["org_bundle"]["public_submission_bundle"]["license_id"]
+        assert org_tpl_pub["ok"] is False, f"Expected T09 permanent cutoff rejection for submit_public_package, got {org_tpl_pub}"
+        pub_err_text = json.dumps(org_tpl_pub, ensure_ascii=False)
+        assert (
+            "ORG_PUBLIC_SUBMISSION_DISABLED" in pub_err_text or "410" in pub_err_text
+        ), f"Expected 410 ORG_PUBLIC_SUBMISSION_DISABLED in CLI error: {org_tpl_pub}"
+        cloud_pub_code, cloud_pub_body = http_req(
+            "POST",
+            f"{cloud_url}/v1/fade/public-submissions",
+            {
+                "org_instance_id": "inst-org-a",
+                "resource_kind": "app_template",
+                "name": "acme-internal-order-gateway",
+                "version": "1.2.0",
+                "org_admin_confirmed": True,
+            },
+            headers=buyer_hdr,
+        )
+        assert cloud_pub_code == 410 and isinstance(cloud_pub_body, dict) and cloud_pub_body.get("code") == "ORG_PUBLIC_SUBMISSION_DISABLED", (
+            f"Expected 410 ORG_PUBLIC_SUBMISSION_DISABLED from cloud-api, got {cloud_pub_code} {cloud_pub_body}"
+        )
 
         # F05-02: T1 & unconfirmed T2 direct install rejected!
         app_port = pick_free_port()

@@ -243,4 +243,30 @@ test("AssociatedResourcesPanel SSR renders stable IDs from projectionOverride", 
     })
   );
   assert.ok(zhHtml.includes("关联资源"));
+
+  const orgHtml = renderWithLocale(
+    "en",
+    createElement(AssociatedResourcesPanel, {
+      projectDir: "/tmp/proj",
+      projectId: "proj_ssr",
+      refreshToken: 0,
+      runningServices: [],
+      activeWorkspace: {
+        workspace_id: "ws_org_demo",
+        workspace_type: "organization",
+        display_name: "Demo Org",
+        organization_id: "org_demo_live",
+        device_id: "dev_1",
+        connection_state: "active_online",
+        license_state: "active",
+        offline_allowed: true,
+        policy_version: 1,
+        updated_at: "2026-12-20T00:00:00Z",
+      },
+      onNavigateView: () => {},
+      onGoMachine: () => {},
+      projectionOverride: projection,
+    })
+  );
+  assert.ok(orgHtml.includes('value="org_demo_live"'));
 });

@@ -16,8 +16,9 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wpmmcc_protocol::{
-    CommandError, ErrorCode, FadeAction, FadeWorkspaceType, TunnelCaddyDeployReq,
-    TunnelReverseBindReq, TunnelRouteRecord, validate_tunnel_domain,
+    CommandError, ErrorCode, FadeAction, FadeWorkspaceType, ManagedContainerRecord,
+    TunnelCaddyDeployReq, TunnelDomainRoute, TunnelReverseBindReq, TunnelRouteRecord,
+    validate_tunnel_domain,
 };
 use wpmmcc_remote_deploy::caddy::{
     CaddyRouteSpec, LOOPBACK_CADDY_ADMIN_ADDR, build_caddy_admin_config, deploy_caddy_remote,
@@ -720,10 +721,160 @@ impl CommandBus {
             });
         }
 
+        // C-05: Sync `c.tunnel_domain` on matching `ManagedContainerRecord` in `containers.json`!
+        if let Some(ref cid) = req.container_id {
+            let clean_cid = cid.trim();
+            if !clean_cid.is_empty() {
+                let containers_file = store_dir.join("containers.json");
+                if let Ok(mut containers) = read_json_vec::<ManagedContainerRecord>(&containers_file)
+                    && let Some(c) = containers.iter_mut().find(|c| c.container_id == clean_cid)
+                {
+                    c.tunnel_domain = if req.enabled {
+                        Some(rec.tunnel_domain.clone())
+                    } else {
+                        None
+                    };
+                    c.updated_at = Utc::now().to_rfc3339();
+                    let _ = atomic_write_json(&containers_file, &containers);
+                }
+            }
+        }
+
         Ok(json!({
             "route": rec,
             "caddy_updated": caddy_updated,
             "reverse_tunnel_active": reverse_tunnel_active,
+        }))
+    }
+
+    /// C-05: Unbind and remove a public access route from `tunnel-routes-2d.json` / `tunnel-routes.json`,
+    /// closing any active SSH reverse tunnel, cleaning remote/local Caddy route best-effort,
+    /// and clearing `c.tunnel_domain` on any bound `ManagedContainerRecord`.
+    pub(crate) async fn handle_tunnel_reverse_unbind(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        route_id: &str,
+    ) -> Result<Value, CommandError> {
+        let clean_rid = route_id.trim();
+        if clean_rid.is_empty() {
+            return Err(CommandError {
+                code: ErrorCode::InvalidParams,
+                message: "route_id 不能为空".into(),
+                hint: String::new(),
+                retryable: false,
+            });
+        }
+        let reg = self.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&reg.active_workspace_id)
+            .to_string();
+        let ws = self.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            FadeAction::TunnelManage,
+            caller,
+            false,
+        )?;
+        let store_dir = self.v2_store_dir_for_ws(&ws.workspace_id)?;
+
+        let _ = self.reverse_tunnels.close_route(clean_rid).await;
+
+        let routes_2d_file = store_dir.join(TUNNEL_ROUTES_2D_FILE);
+        let mut routes_2d: Vec<TunnelRouteRecord> = read_json_vec(&routes_2d_file)?;
+        let mut removed_domain: Option<String> = None;
+        let mut removed_container_id: Option<String> = None;
+        let mut removed_2d = false;
+
+        if let Some(pos) = routes_2d.iter().position(|r| r.route_id == clean_rid) {
+            let removed = routes_2d.remove(pos);
+            removed_2d = true;
+            removed_domain = Some(removed.tunnel_domain.clone());
+            removed_container_id = removed.container_id.clone();
+
+            if removed.tunnel_mode == "ssh_reverse_caddy"
+                && !removed.target_host_id.is_empty()
+                && !removed.target_host_id.eq_ignore_ascii_case("local")
+                && let Ok((target, auth)) = self.resolve_remote_container_target(
+                    &store_dir.join("servers.json"),
+                    &removed.target_host_id,
+                )
+                && let Ok(mut ssh) = SshClientSession::connect(&target, &auth).await
+            {
+                let _ = remove_caddy_routes_remote(
+                    &mut ssh,
+                    Some(LOOPBACK_CADDY_ADMIN_ADDR),
+                    std::slice::from_ref(&removed.tunnel_domain),
+                )
+                .await;
+                ssh.close().await;
+            }
+            atomic_write_json(&routes_2d_file, &routes_2d).map_err(|e| CommandError {
+                code: ErrorCode::InternalError,
+                message: format!("更新 2D 隧道路由文件失败: {e}"),
+                hint: String::new(),
+                retryable: false,
+            })?;
+        }
+
+        let legacy_file = store_dir.join("tunnel-routes.json");
+        let mut legacy_routes: Vec<TunnelDomainRoute> = read_json_vec(&legacy_file)?;
+        let mut removed_legacy = false;
+        if let Some(pos) = legacy_routes.iter().position(|r| r.route_id == clean_rid) {
+            let removed = legacy_routes.remove(pos);
+            removed_legacy = true;
+            if removed_domain.is_none() {
+                removed_domain = Some(removed.public_hostname);
+            }
+            if removed_container_id.is_none() {
+                removed_container_id = removed.container_id;
+            }
+            atomic_write_json(&legacy_file, &legacy_routes).map_err(|e| CommandError {
+                code: ErrorCode::InternalError,
+                message: format!("更新隧道路由文件失败: {e}"),
+                hint: String::new(),
+                retryable: false,
+            })?;
+        }
+
+        if !removed_2d && !removed_legacy {
+            return Err(CommandError {
+                code: ErrorCode::InvalidParams,
+                message: format!("未找到隧道路由 `{clean_rid}`"),
+                hint: String::new(),
+                retryable: false,
+            });
+        }
+
+        let containers_file = store_dir.join("containers.json");
+        if let Ok(mut containers) = read_json_vec::<ManagedContainerRecord>(&containers_file) {
+            let mut changed = false;
+            for c in &mut containers {
+                let match_cid = removed_container_id
+                    .as_deref()
+                    .is_some_and(|cid| c.container_id == cid);
+                let match_dom = removed_domain
+                    .as_deref()
+                    .is_some_and(|dom| c.tunnel_domain.as_deref() == Some(dom));
+                if match_cid || match_dom {
+                    c.tunnel_domain = None;
+                    c.updated_at = Utc::now().to_rfc3339();
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = atomic_write_json(&containers_file, &containers);
+            }
+        }
+
+        Ok(json!({
+            "unbound": true,
+            "route_id": clean_rid,
+            "tunnel_domain": removed_domain,
+            "container_id": removed_container_id,
         }))
     }
 

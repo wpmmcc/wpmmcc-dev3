@@ -96,11 +96,22 @@ jobs:
       - name: Run Clippy strict lints (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build workspace binaries for tests and fast containerless E2E gates
-        run: cargo build --bins
+      - name: Build workspace binaries (including org-server & workflow-runner before core-bus tests)
+        run: |
+          cargo build --workspace --bins
+          test -x target/debug/wpmmcc-org-server
+          test -x target/debug/wpmmcc-workflow-runner
+
+      - name: Run Org Server, Workflow Runner & Phase 6.3 Backend Closure tests
+        run: |
+          cargo test -p wpmmcc-org-server -p wpmmcc-workflow-runner
+          cargo test -p wpmmcc-core-bus --test phase63_backend_closures
 
       - name: Run full Rust workspace tests (L3 firewall, sandbox, MCP tool audit)
         run: cargo test --workspace
+
+      - name: Run zero-mock 3-tier closed-loop E2E suite (Cloud API -> Org Server -> Workflow Runner -> Client)
+        run: python3 scripts/verify-three-tier-closed-loop-e2e.py --bin-dir target/debug
 
       - name: Run Web Portal API + download honesty unit tests
         run: node --test apps/web-portal/tests/api.test.mjs apps/web-portal/tests/desktop-download.test.mjs

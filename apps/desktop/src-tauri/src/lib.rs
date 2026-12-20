@@ -2897,6 +2897,8 @@ fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
         .typ::<PendingUpgradeVerification>()
         .typ::<UpgradeVerificationOutcome>()
         .typ::<UpdaterProgressEventDto>()
+        .typ::<wpmmcc_protocol::FadeApplication>()
+        .typ::<wpmmcc_protocol::DataConnectionTestResult>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -3490,6 +3492,84 @@ fn emit_updater_progress(
     );
 }
 
+/// Detect whether an updater error string indicates HTTP `410 Gone` / revoked release channel.
+pub fn is_updater_error_revoked_410(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("410 gone")
+        || lower.contains("status code 410")
+        || lower.contains("status: 410")
+        || lower.contains("http 410")
+        || lower.contains("(410")
+        || lower.contains("update_revoked")
+}
+
+/// Probe a concrete updater endpoint URL to determine whether it returned HTTP `410 Gone`
+/// (in case `tauri_plugin_updater` collapsed a 410 response into a generic fetch error).
+pub async fn probe_updater_url_is_410_gone(endpoint_url: &str) -> Option<String> {
+    let parsed = endpoint_url.trim().parse::<tauri::Url>().ok()?;
+    if parsed.scheme() == "http" && !is_loopback_updater_url(&parsed) {
+        return None;
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1800))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_updater_url(&parsed) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+    let resp = client.get(parsed.as_str()).send().await.ok()?;
+    if resp.status() == reqwest::StatusCode::GONE {
+        let body_txt = resp.text().await.unwrap_or_default();
+        let reason = serde_json::from_str::<serde_json::Value>(&body_txt)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("error"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "渠道版本已被发布方撤回（HTTP 410 Gone），已安全保留当前版本。".to_string());
+        return Some(reason);
+    }
+    None
+}
+
+async fn probe_configured_updater_endpoints_for_410(app: &tauri::AppHandle) -> Option<String> {
+    let current_ver = app.package_info().version.to_string();
+    let target = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = std::env::consts::ARCH;
+    let expand_tpl = |raw: &str| -> String {
+        raw.replace("{{current_version}}", &current_ver)
+            .replace("{{target}}", target)
+            .replace("{{arch}}", arch)
+    };
+    if let Some(custom_ep) = read_nonempty_env("WPMMCC_UPDATER_ENDPOINT") {
+        return probe_updater_url_is_410_gone(&expand_tpl(&custom_ep)).await;
+    }
+    if let Some(arr) = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+    {
+        for ep in arr {
+            if let Some(raw) = ep.as_str()
+                && let Some(reason) = probe_updater_url_is_410_gone(&expand_tpl(raw)).await
+            {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
 async fn desktop_updater_check_inner(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -3598,7 +3678,31 @@ async fn desktop_updater_check_inner(
             pending_upgrade,
         },
         Ok(Err(err)) => {
-            let detail = format!("来源不可达（无法判断是否为最新），已安全保留当前版本：{err}");
+            let err_str = err.to_string();
+            let revoked_reason = if is_updater_error_revoked_410(&err_str) {
+                Some(format!(
+                    "渠道更新版本已被发布方撤回（HTTP 410 Gone），已安全保留当前版本：{err_str}"
+                ))
+            } else {
+                probe_configured_updater_endpoints_for_410(app).await
+            };
+            if let Some(rev_detail) = revoked_reason {
+                state.shell_logger.log_line("WARN", "updater", &rev_detail);
+                return UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail: rev_detail.clone(),
+                    status: Some("revoked".to_string()),
+                    candidate: None,
+                    error_code: Some("UPDATE_REVOKED".to_string()),
+                    error_message: Some(rev_detail),
+                    checked_at: Some(now_rfc3339),
+                    pending_upgrade,
+                };
+            }
+            let detail = format!("来源不可达（无法判断是否为最新），已安全保留当前版本：{err_str}");
             state.shell_logger.log_line("ERROR", "updater", &detail);
             UpdateCheckDto {
                 current_version,
@@ -3992,7 +4096,22 @@ async fn desktop_updater_install_inner(
             }
         }
         Err(err) => {
-            let detail = format!("更新检查失败（来源不可达），已安全保留当前版本：{err}");
+            let err_str = err.to_string();
+            let revoked_reason = if is_updater_error_revoked_410(&err_str) {
+                Some(format!(
+                    "渠道更新版本已被发布方撤回（HTTP 410 Gone），已中止安装：{err_str}"
+                ))
+            } else {
+                probe_configured_updater_endpoints_for_410(app).await
+            };
+            let (code, detail) = if let Some(rev_detail) = revoked_reason {
+                ("UPDATE_REVOKED", rev_detail)
+            } else {
+                (
+                    "UPDATE_SOURCE_UNAVAILABLE",
+                    format!("更新检查失败（来源不可达），已安全保留当前版本：{err_str}"),
+                )
+            };
             state.shell_logger.log_line("ERROR", "updater", &detail);
             emit_updater_progress(app, "failed", expected_version.clone(), None, None, None, &detail);
             UpdateInstallDto {
@@ -4000,7 +4119,7 @@ async fn desktop_updater_install_inner(
                 version: None,
                 detail,
                 stage: Some("failed".to_string()),
-                error_code: Some("UPDATE_SOURCE_UNAVAILABLE".to_string()),
+                error_code: Some(code.to_string()),
                 expected_version,
                 actual_version: None,
                 expected_sha256,
@@ -6608,6 +6727,11 @@ mod tests {
     }
 
     #[test]
+    fn export_bindings() {
+        export_ts_bindings();
+    }
+
+    #[test]
     fn parses_valid_deeplink_auth_urls_and_rejects_malformed() {
         let valid = "wpmmcc://auth/callback?api_url=http%3A%2F%2F127.0.0.1%3A8787&email=dev%2B1%40example.com&token=wpt_abc123";
         let parsed = parse_deeplink_auth_url(valid).unwrap();
@@ -8530,5 +8654,55 @@ mod tests {
 
         owner2.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn updater_hardening_release_conf_disables_insecure_transport_and_classifies_410_revoked() {
+        let release_conf_raw = include_str!("../tauri.release.conf.json");
+        let release_conf: serde_json::Value = serde_json::from_str(release_conf_raw).unwrap();
+        assert_eq!(
+            release_conf["plugins"]["updater"]["dangerousInsecureTransportProtocol"],
+            serde_json::json!(false),
+            "tauri.release.conf.json MUST set dangerousInsecureTransportProtocol=false"
+        );
+
+        assert!(is_updater_error_revoked_410(
+            "HTTP status client error (410 Gone) for url (https://releases.wpmmcc.dev/desktop/darwin/aarch64/0.1.0)"
+        ));
+        assert!(is_updater_error_revoked_410("Failed with status code 410"));
+        assert!(!is_updater_error_revoked_410("HTTP status server error (503 Service Unavailable)"));
+
+        // Spin up a real loopback HTTP server returning 410 Gone and 503 Service Unavailable
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/revoked") {
+                        let body = r#"{"code":"UPDATE_REVOKED","detail":"Release v0.2.0 revoked due to hotfix"}"#;
+                        format!(
+                            "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let rev = probe_updater_url_is_410_gone(&format!("http://{addr}/revoked")).await;
+        assert_eq!(
+            rev.as_deref(),
+            Some("Release v0.2.0 revoked due to hotfix")
+        );
+        let unavail = probe_updater_url_is_410_gone(&format!("http://{addr}/down")).await;
+        assert!(unavail.is_none());
     }
 }

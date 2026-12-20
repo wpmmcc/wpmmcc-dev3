@@ -228,6 +228,7 @@ pub struct CloudState {
     pub http_client: reqwest::Client,
     pub expose_dev_tokens: bool,
     pub allow_mock_checkout_fallback: bool,
+    pub allow_mock_third_party: bool,
     pub reservation_reclaim_grace_secs: i64,
     pub metrics: Arc<CloudMetrics>,
 }
@@ -395,6 +396,10 @@ impl CloudState {
         let allow_mock_checkout_fallback = std::env::var("WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK")
             .ok()
             .is_some_and(|s| s.trim() == "1");
+        let allow_mock_third_party = allow_mock_checkout_fallback
+            || std::env::var("WPMMCC_ALLOW_MOCK_THIRD_PARTY")
+                .ok()
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "TRUE"));
         let reservation_reclaim_grace_secs =
             env_first_nonempty(&["WPMMCC_RELAY_RESERVATION_GRACE_SECS"])
                 .and_then(|s| s.parse::<i64>().ok())
@@ -467,6 +472,7 @@ impl CloudState {
             http_client,
             expose_dev_tokens,
             allow_mock_checkout_fallback,
+            allow_mock_third_party,
             reservation_reclaim_grace_secs,
             metrics: Arc::new(CloudMetrics::default()),
         })
@@ -720,7 +726,19 @@ impl CloudState {
 
     pub fn with_allow_mock_checkout_fallback(mut self, allow: bool) -> Self {
         self.allow_mock_checkout_fallback = allow;
+        if allow {
+            self.allow_mock_third_party = true;
+        }
         self
+    }
+
+    pub fn with_allow_mock_third_party(mut self, allow: bool) -> Self {
+        self.allow_mock_third_party = allow || self.allow_mock_checkout_fallback;
+        self
+    }
+
+    pub fn mock_checkout_enabled(&self) -> bool {
+        self.allow_mock_checkout_fallback || self.allow_mock_third_party
     }
 
     pub fn should_expose_dev_tokens(&self) -> bool {
@@ -1237,7 +1255,19 @@ pub fn build_router(state: CloudState) -> Router {
             get(release_distribution::get_public_manifest),
         )
         .route(
+            "/v1/releases/channel-revision",
+            get(release_distribution::get_channel_revision_manifest),
+        )
+        .route(
+            "/v1/releases/artifacts/{artifact_id}",
+            get(release_distribution::get_artifact_metadata),
+        )
+        .route(
             "/v1/releases/desktop/{target}/{arch}/{current_version}",
+            get(release_distribution::get_desktop_updater_check),
+        )
+        .route(
+            "/v1/releases/updater/desktop/{target}/{arch}/{current_version}",
             get(release_distribution::get_desktop_updater_check),
         )
         .route(
@@ -1251,6 +1281,10 @@ pub fn build_router(state: CloudState) -> Router {
         )
         .route(
             "/v1/releases/telemetry/delivery-events",
+            post(release_distribution::post_delivery_event),
+        )
+        .route(
+            "/v1/releases/telemetry/delivery",
             post(release_distribution::post_delivery_event),
         )
         .route(
@@ -1487,6 +1521,7 @@ async fn health(
         "ok": true,
         "service": "wpmmcc-cloud-api",
         "free_tier_requires_login": false,
+        "mock_checkout_enabled": state.mock_checkout_enabled(),
         "storage_backend": storage_backend,
         "object_store": object_store
     }))
@@ -17932,8 +17967,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 145, "expected 145 Axum route paths");
-        assert_eq!(router_ops.len(), 161, "expected 161 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 149, "expected 149 Axum route paths");
+        assert_eq!(router_ops.len(), 165, "expected 165 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")

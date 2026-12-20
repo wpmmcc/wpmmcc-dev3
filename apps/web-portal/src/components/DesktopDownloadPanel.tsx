@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
@@ -28,13 +28,16 @@ export interface DesktopReleaseArtifact {
   osRequirement?: string;
   packageNote?: string;
   filename: string;
+  original_filename?: string | null;
   downloadUrl?: string | null;
+  download_url?: string | null;
   sha256: string;
   sizeLabel: string;
   available: boolean;
   revoked?: boolean;
   status?: ArtifactAvailabilityStatus | string;
   revocationReason?: string | null;
+  revoke_reason?: string | null;
 }
 
 export interface OrgSystemReleaseArtifact {
@@ -43,13 +46,16 @@ export interface OrgSystemReleaseArtifact {
   deliveryType: "container_offline_bundle" | "native_binary";
   osRequirement: string;
   filename: string;
+  original_filename?: string | null;
   downloadUrl?: string | null;
+  download_url?: string | null;
   sha256: string;
   sizeLabel: string;
   available: boolean;
   revoked?: boolean;
   status?: ArtifactAvailabilityStatus | string;
   revocationReason?: string | null;
+  revoke_reason?: string | null;
 }
 
 /** Build-time base for signed installers (empty → same-origin /releases/). */
@@ -210,8 +216,53 @@ export function isArtifactClickableDownload(art: {
   return resolveArtifactStatus(art) === "downloadable";
 }
 
+export function resolveReleaseDownloadUrl(
+  apiBase: string | undefined,
+  rawUrl: string | null | undefined
+): string | null {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  const cleanApi = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
+  if (cleanApi && trimmed.startsWith("/v1/")) {
+    return `${cleanApi}${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function sanitizeInstallerFilename(
+  candidate: string | null | undefined,
+  fallbackFilename: string
+): string {
+  const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+  if (
+    !trimmed ||
+    trimmed.startsWith("download/") ||
+    /^\/?v1\/releases\/download\//i.test(trimmed)
+  ) {
+    return fallbackFilename;
+  }
+  if (trimmed.includes("/")) {
+    const tail = trimmed.split("/").filter(Boolean).pop() || "";
+    if (!tail || tail.startsWith("art_")) {
+      return fallbackFilename;
+    }
+    return tail;
+  }
+  if (trimmed.startsWith("art_")) {
+    return fallbackFilename;
+  }
+  return trimmed;
+}
+
 export function buildSha256VerifyCommand(targetId: string, filename: string): string {
-  const safeName = filename.trim() || "installer";
+  const fallbackName =
+    DESKTOP_ARTIFACTS_FALLBACK.find((a) => a.id === targetId)?.filename ??
+    ORG_SYSTEM_ARTIFACTS_FALLBACK.find((a) => a.id === targetId)?.filename ??
+    "installer";
+  const safeName = sanitizeInstallerFilename(filename, fallbackName);
   if (targetId.startsWith("win-")) {
     return `certutil -hashfile "${safeName}" SHA256`;
   }
@@ -221,23 +272,92 @@ export function buildSha256VerifyCommand(targetId: string, filename: string): st
   return `sha256sum "${safeName}"`;
 }
 
+function detectAppleSiliconViaWebGL(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    const canvas = document.createElement("canvas");
+    if (!canvas || typeof canvas.getContext !== "function") return false;
+    const gl =
+      (canvas.getContext("webgl") as WebGLRenderingContext | null) ||
+      (canvas.getContext("experimental-webgl") as WebGLRenderingContext | null);
+    if (!gl) return false;
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = String(
+      dbg
+        ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER)
+    ).toLowerCase();
+    return renderer.includes("apple m") || renderer.includes("apple gpu");
+  } catch {
+    return false;
+  }
+}
+
 export function guessTarget(): DesktopTargetId | null {
   if (typeof navigator === "undefined") return null;
-  const ua = navigator.userAgent.toLowerCase();
+  const ua = (navigator.userAgent || "").toLowerCase();
   const platform = (navigator.platform || "").toLowerCase();
+  const uaDataArch = (
+    (navigator as Navigator & { userAgentData?: { architecture?: string } }).userAgentData
+      ?.architecture || ""
+  ).toLowerCase();
   const isArm =
     ua.includes("arm64") ||
     ua.includes("aarch64") ||
-    platform.includes("arm");
+    platform.includes("arm") ||
+    uaDataArch.startsWith("arm");
   if (ua.includes("win")) return isArm ? "win-arm64" : "win-x64";
-  if (ua.includes("mac")) return isArm ? "darwin-arm64" : "darwin-x64";
+  if (ua.includes("mac")) {
+    if (isArm || detectAppleSiliconViaWebGL()) {
+      return "darwin-arm64";
+    }
+    return "darwin-x64";
+  }
   if (ua.includes("linux")) return isArm ? "linux-arm64" : "linux-x64";
   return null;
 }
 
+export async function detectHighEntropyTarget(): Promise<DesktopTargetId | null> {
+  if (typeof navigator === "undefined") return null;
+  const base = guessTarget();
+  const uaData = (
+    navigator as Navigator & {
+      userAgentData?: {
+        getHighEntropyValues?: (
+          hints: string[]
+        ) => Promise<{ architecture?: string; platform?: string }>;
+      };
+    }
+  ).userAgentData;
+  if (!uaData || typeof uaData.getHighEntropyValues !== "function") {
+    return base;
+  }
+  try {
+    const entropy = await uaData.getHighEntropyValues(["architecture", "platform"]);
+    const arch = (entropy?.architecture || "").toLowerCase();
+    if (!arch) return base;
+    const isArm = arch.startsWith("arm") || arch.includes("aarch64");
+    const ua = (navigator.userAgent || "").toLowerCase();
+    const plat = (entropy?.platform || "").toLowerCase();
+    if (plat.includes("mac") || ua.includes("mac")) {
+      return isArm ? "darwin-arm64" : "darwin-x64";
+    }
+    if (plat.includes("win") || ua.includes("win")) {
+      return isArm ? "win-arm64" : "win-x64";
+    }
+    if (plat.includes("linux") || ua.includes("linux")) {
+      return isArm ? "linux-arm64" : "linux-x64";
+    }
+  } catch {
+    // ignore permission/unsupported errors
+  }
+  return base;
+}
+
 export function mergeManifest(
   fallback: DesktopReleaseArtifact[],
-  remote: Partial<DesktopReleaseArtifact>[] | undefined
+  remote: Partial<DesktopReleaseArtifact>[] | undefined,
+  apiBase?: string
 ): DesktopReleaseArtifact[] {
   if (!Array.isArray(remote) || remote.length === 0) return fallback;
   return fallback.map((row) => {
@@ -246,10 +366,22 @@ export function mergeManifest(
     const isRevoked = Boolean(hit.revoked || hit.status === "revoked");
     const cleanSha = typeof hit.sha256 === "string" ? hit.sha256.trim() : "";
     const available = isRevoked ? false : Boolean(hit.available && cleanSha);
+    const rawDownloadUrl =
+      hit.download_url ??
+      hit.downloadUrl ??
+      (typeof hit.filename === "string" && hit.filename.startsWith("download/")
+        ? `/v1/releases/${hit.filename}`
+        : null) ??
+      row.downloadUrl ??
+      null;
+    const realFilename = sanitizeInstallerFilename(
+      hit.original_filename ?? hit.filename,
+      row.filename
+    );
     return {
       ...row,
-      filename: hit.filename || row.filename,
-      downloadUrl: hit.downloadUrl ?? row.downloadUrl ?? null,
+      filename: realFilename,
+      downloadUrl: resolveReleaseDownloadUrl(apiBase, rawDownloadUrl),
       sha256: cleanSha,
       sizeLabel: hit.sizeLabel || row.sizeLabel,
       osRequirement: hit.osRequirement || row.osRequirement,
@@ -257,7 +389,7 @@ export function mergeManifest(
       available,
       revoked: isRevoked,
       status: isRevoked ? "revoked" : available ? "downloadable" : "unpublished",
-      revocationReason: hit.revocationReason ?? null,
+      revocationReason: hit.revoke_reason ?? hit.revocationReason ?? null,
       label: hit.label || row.label,
     };
   });
@@ -265,7 +397,8 @@ export function mergeManifest(
 
 export function mergeOrgManifest(
   fallback: OrgSystemReleaseArtifact[],
-  remote: Partial<OrgSystemReleaseArtifact>[] | undefined
+  remote: Partial<OrgSystemReleaseArtifact>[] | undefined,
+  apiBase?: string
 ): OrgSystemReleaseArtifact[] {
   if (!Array.isArray(remote) || remote.length === 0) return fallback;
   return fallback.map((row) => {
@@ -274,17 +407,29 @@ export function mergeOrgManifest(
     const isRevoked = Boolean(hit.revoked || hit.status === "revoked");
     const cleanSha = typeof hit.sha256 === "string" ? hit.sha256.trim() : "";
     const available = isRevoked ? false : Boolean(hit.available && cleanSha);
+    const rawDownloadUrl =
+      hit.download_url ??
+      hit.downloadUrl ??
+      (typeof hit.filename === "string" && hit.filename.startsWith("download/")
+        ? `/v1/releases/${hit.filename}`
+        : null) ??
+      row.downloadUrl ??
+      null;
+    const realFilename = sanitizeInstallerFilename(
+      hit.original_filename ?? hit.filename,
+      row.filename
+    );
     return {
       ...row,
-      filename: hit.filename || row.filename,
-      downloadUrl: hit.downloadUrl ?? row.downloadUrl ?? null,
+      filename: realFilename,
+      downloadUrl: resolveReleaseDownloadUrl(apiBase, rawDownloadUrl),
       sha256: cleanSha,
       sizeLabel: hit.sizeLabel || row.sizeLabel,
       osRequirement: hit.osRequirement || row.osRequirement,
       available,
       revoked: isRevoked,
       status: isRevoked ? "revoked" : available ? "downloadable" : "unpublished",
-      revocationReason: hit.revocationReason ?? null,
+      revocationReason: hit.revoke_reason ?? hit.revocationReason ?? null,
       label: hit.label || row.label,
     };
   });
@@ -314,19 +459,48 @@ function renderStatusBadge(status: ArtifactAvailabilityStatus) {
   );
 }
 
+interface RemoteReleaseManifest {
+  version?: string;
+  publisher?: string;
+  available_count?: number;
+  org_available_count?: number;
+  artifacts?: Partial<DesktopReleaseArtifact>[];
+  org_artifacts?: Partial<OrgSystemReleaseArtifact>[];
+}
+
+function hasPublishedOrRevokedRelease(body: RemoteReleaseManifest | null): boolean {
+  if (!body) return false;
+  if ((body.available_count ?? 0) > 0 || (body.org_available_count ?? 0) > 0) {
+    return true;
+  }
+  const hasDesktop =
+    Array.isArray(body.artifacts) &&
+    body.artifacts.some((a) => Boolean(a && (a.available || a.revoked || a.status === "revoked")));
+  const hasOrg =
+    Array.isArray(body.org_artifacts) &&
+    body.org_artifacts.some((a) =>
+      Boolean(a && (a.available || a.revoked || a.status === "revoked"))
+    );
+  return hasDesktop || hasOrg;
+}
+
 interface DesktopDownloadPanelProps {
+  apiBase?: string;
   initialArtifacts?: DesktopReleaseArtifact[];
   initialOrgArtifacts?: OrgSystemReleaseArtifact[];
   initialSelectedTarget?: DesktopTargetId;
 }
 
 export default function DesktopDownloadPanel({
+  apiBase,
   initialArtifacts,
   initialOrgArtifacts,
   initialSelectedTarget,
 }: DesktopDownloadPanelProps = {}) {
-  const suggested = guessTarget();
+  const [suggested, setSuggested] = useState<DesktopTargetId | null>(() => guessTarget());
+  const userPickedTargetRef = useRef(false);
   const base = RELEASES_BASE.replace(/\/$/, "");
+  const cleanApiBase = typeof apiBase === "string" ? apiBase.trim().replace(/\/+$/, "") : "";
   const [artifacts, setArtifacts] = useState<DesktopReleaseArtifact[]>(
     initialArtifacts ?? DESKTOP_ARTIFACTS_FALLBACK
   );
@@ -343,41 +517,76 @@ export default function DesktopDownloadPanel({
   >(initialArtifacts ? "ok" : "loading");
 
   useEffect(() => {
-    if (initialArtifacts) return;
     let cancelled = false;
-    const url = `${base}/manifest.json`;
-    setManifestStatus("loading");
-    void fetch(url, { cache: "no-store" })
-      .then(async (resp) => {
-        if (!resp.ok) return null;
-        return (await resp.json()) as {
-          version?: string;
-          publisher?: string;
-          artifacts?: Partial<DesktopReleaseArtifact>[];
-          org_artifacts?: Partial<OrgSystemReleaseArtifact>[];
-        };
-      })
-      .then((body) => {
-        if (cancelled) return;
-        if (!body) {
-          setManifestStatus("missing");
-          return;
-        }
-        if (body.version) setManifestVersion(String(body.version));
-        if (body.publisher) setPublisher(String(body.publisher));
-        setArtifacts(mergeManifest(DESKTOP_ARTIFACTS_FALLBACK, body.artifacts));
-        if (Array.isArray(body.org_artifacts)) {
-          setOrgArtifacts(mergeOrgManifest(ORG_SYSTEM_ARTIFACTS_FALLBACK, body.org_artifacts));
-        }
-        setManifestStatus("ok");
-      })
-      .catch(() => {
-        if (!cancelled) setManifestStatus("missing");
-      });
+    void detectHighEntropyTarget().then((detected) => {
+      if (cancelled || !detected) return;
+      setSuggested(detected);
+      if (!initialSelectedTarget && !userPickedTargetRef.current) {
+        setSelectedTarget(detected);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [base, initialArtifacts]);
+  }, [initialSelectedTarget]);
+
+  useEffect(() => {
+    if (initialArtifacts) return;
+    let cancelled = false;
+    const fetchManifestJson = async (url: string): Promise<RemoteReleaseManifest | null> => {
+      try {
+        const resp = await fetch(url, { cache: "no-store" });
+        if (!resp.ok) return null;
+        return (await resp.json()) as RemoteReleaseManifest;
+      } catch {
+        return null;
+      }
+    };
+
+    setManifestStatus("loading");
+    void (async () => {
+      let chosen: RemoteReleaseManifest | null = null;
+      let effectiveApiBase: string | undefined = cleanApiBase || undefined;
+
+      if (cleanApiBase) {
+        const cloudBody = await fetchManifestJson(`${cleanApiBase}/v1/releases/manifest.json`);
+        if (hasPublishedOrRevokedRelease(cloudBody)) {
+          chosen = cloudBody;
+        } else {
+          const staticBody = await fetchManifestJson(`${base}/manifest.json`);
+          if (hasPublishedOrRevokedRelease(staticBody)) {
+            chosen = staticBody;
+            effectiveApiBase = undefined;
+          } else {
+            chosen = cloudBody ?? staticBody;
+            if (!cloudBody) effectiveApiBase = undefined;
+          }
+        }
+      } else {
+        chosen = await fetchManifestJson(`${base}/manifest.json`);
+        effectiveApiBase = undefined;
+      }
+
+      if (cancelled) return;
+      if (!chosen) {
+        setManifestStatus("missing");
+        return;
+      }
+      if (chosen.version) setManifestVersion(String(chosen.version));
+      if (chosen.publisher) setPublisher(String(chosen.publisher));
+      setArtifacts(mergeManifest(DESKTOP_ARTIFACTS_FALLBACK, chosen.artifacts, effectiveApiBase));
+      if (Array.isArray(chosen.org_artifacts)) {
+        setOrgArtifacts(
+          mergeOrgManifest(ORG_SYSTEM_ARTIFACTS_FALLBACK, chosen.org_artifacts, effectiveApiBase)
+        );
+      }
+      setManifestStatus("ok");
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [base, cleanApiBase, initialArtifacts]);
 
   const availableCount = useMemo(
     () => artifacts.filter((a) => isArtifactClickableDownload(a)).length,
@@ -449,16 +658,26 @@ export default function DesktopDownloadPanel({
           <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-2.5 text-[11px] text-sky-950">
             <div className="font-semibold">会员权益（Mock 可测）</div>
             <p className="mt-0.5 text-sky-900/80">
-              云模板 ACL、协作与流量包在账单区演练；第三方支付继续 Mock，不接真实商户。
+              组织节点授权与中继流量在账单区演练；第三方支付继续 Mock，不接真实商户。
             </p>
           </div>
-          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] text-amber-950">
-            <div className="font-semibold">签名安装包未开放</div>
-            <p className="mt-0.5 text-amber-900/80">
-              六平台签名/公证属生产门禁；下方 <code>available:false</code>{" "}
-              表示尚未提供，不是本机功能不可用。
-            </p>
-          </div>
+          {availableCount > 0 || orgAvailableCount > 0 ? (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-[11px] text-emerald-950">
+              <div className="font-semibold">官方签名安装包已就绪</div>
+              <p className="mt-0.5 text-emerald-900/80">
+                当前渠道已开放桌面客户端 {availableCount}/{artifacts.length} 平台与独立组织系统{" "}
+                {orgAvailableCount}/{orgArtifacts.length} 项离线交付包，请核对下方 SHA-256 后安装。
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] text-amber-950">
+              <div className="font-semibold">签名安装包未开放</div>
+              <p className="mt-0.5 text-amber-900/80">
+                六平台签名/公证属生产门禁；下方 <code>available:false</code>{" "}
+                表示尚未提供，不是本机功能不可用。
+              </p>
+            </div>
+          )}
         </div>
       </div>
 
@@ -506,7 +725,10 @@ export default function DesktopDownloadPanel({
                     key={art.id}
                     type="button"
                     data-testid={`download-arch-btn-${art.id}`}
-                    onClick={() => setSelectedTarget(art.id)}
+                    onClick={() => {
+                      userPickedTargetRef.current = true;
+                      setSelectedTarget(art.id);
+                    }}
                     className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
                       isSelected
                         ? "border-slate-900 bg-slate-900 text-white"

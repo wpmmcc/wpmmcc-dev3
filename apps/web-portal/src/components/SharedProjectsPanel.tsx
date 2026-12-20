@@ -61,7 +61,7 @@ export default function SharedProjectsPanel({
   onRefreshProjects,
   onNotify,
 }: Props) {
-  const [sharedName, setSharedName] = useState("电商项目协同组");
+  const [sharedName, setSharedName] = useState("");
   const [selectedSharedId, setSelectedSharedId] = useState("");
   const [inviteMemberEmail, setInviteMemberEmail] = useState("");
   const [busyCreate, setBusyCreate] = useState(false);
@@ -426,17 +426,20 @@ export default function SharedProjectsPanel({
     <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <Share2 className="h-4 w-4 text-emerald-600" />
-            <span>旧版官网共享项目</span>
+          <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+            <Share2 className="h-4 w-4 text-amber-600" />
+            <span>旧版官网共享项目（历史兼容留存视图）</span>
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+              Legacy Compatibility View
+            </span>
           </div>
           <p className="mt-0.5 text-[11px] text-slate-500">
-            仅适用于原官网共享记录。这里的邀请和权限不会创建独立组织后台的成员或授权。
+            本面板仅用于存量历史官网共享项目兼容维护；团队企业研发协作请使用自托管独立组织后台（org-server，按节点授权不限成员人数）。此处的历史记录与邀请不会创建独立组织后台成员或节点授权。
           </p>
         </div>
         {me && (
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700">
-            席位配额：{me.shared_projects_count} / {me.shared_projects_limit} 项目
+            历史存量共享项目：{me.shared_projects_count} 项
           </div>
         )}
       </div>
@@ -447,7 +450,7 @@ export default function SharedProjectsPanel({
           <input
             value={sharedName}
             onChange={(e) => setSharedName(e.target.value)}
-            placeholder="新建共享项目名称"
+            placeholder="输入历史兼容共享项目名称"
             className="min-w-44 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5"
           />
           <button
@@ -457,7 +460,7 @@ export default function SharedProjectsPanel({
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
           >
             <PlusCircle className="h-3.5 w-3.5" />
-            {busyCreate ? "创建中..." : "创建共享项目"}
+            {busyCreate ? "创建中..." : "创建兼容共享项目"}
           </button>
         </div>
 
@@ -471,7 +474,7 @@ export default function SharedProjectsPanel({
           <input
             value={inviteMemberEmail}
             onChange={(e) => setInviteMemberEmail(e.target.value)}
-            placeholder="受邀付费成员邮箱或 usr_ ID"
+            placeholder="受邀历史协作成员邮箱或 usr_ ID"
             className="min-w-40 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
           />
           <button

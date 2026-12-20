@@ -617,6 +617,66 @@ impl OrgServerState {
         })
     }
 
+    pub(super) fn pack_restore_set_tar_gz(
+        bundle_dir: &Path,
+        dest_tar_gz: &Path,
+    ) -> Result<(String, u64), String> {
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let out_file = open_opts
+            .open(dest_tar_gz)
+            .map_err(|e| format!("create restore-set tar.gz failed: {e}"))?;
+        let enc = flate2::write::GzEncoder::new(out_file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+
+        for name in ["manifest.json", "org-server.sqlite"] {
+            let p = bundle_dir.join(name);
+            if p.is_file() {
+                builder
+                    .append_path_with_name(&p, name)
+                    .map_err(|e| format!("pack {name} into tar.gz failed: {e}"))?;
+            }
+        }
+        let artifacts_dir = bundle_dir.join("artifacts");
+        if artifacts_dir.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&artifacts_dir)
+                .map_err(|e| format!("read artifacts dir failed: {e}"))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            entries.sort();
+            for art_path in entries {
+                if let Some(fname) = art_path.file_name().and_then(|s| s.to_str()) {
+                    builder
+                        .append_path_with_name(&art_path, format!("artifacts/{fname}"))
+                        .map_err(|e| format!("pack artifact {fname} failed: {e}"))?;
+                }
+            }
+        }
+        let enc = builder
+            .into_inner()
+            .map_err(|e| format!("finalize tar stream failed: {e}"))?;
+        let out_file = enc
+            .finish()
+            .map_err(|e| format!("finalize gzip stream failed: {e}"))?;
+        out_file
+            .sync_all()
+            .map_err(|e| format!("sync tar.gz failed: {e}"))?;
+        let size = out_file
+            .metadata()
+            .map_err(|e| format!("stat tar.gz failed: {e}"))?
+            .len();
+        drop(out_file);
+        let sha = digest(dest_tar_gz).map_err(|e| format!("hash tar.gz failed: {e}"))?;
+        Ok((sha, size))
+    }
+
     /// D06: Restore a Disaster Recovery Restore Set into a brand-new isolated directory,
     /// independently restoring `org-server.sqlite` + ALL `artifacts/<sha256>.pkg` into
     /// `<dest>/templates/objects/<sha256>.pkg`, remapping EVERY `storage_location` inside the

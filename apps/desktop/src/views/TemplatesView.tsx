@@ -57,6 +57,7 @@ import {
   dispatch,
   hasUiBridge,
   isTauriRuntime,
+  pickDirectory,
   pickFile,
   type AgentAdapterDto,
   type CloudTemplateItemDto,
@@ -514,7 +515,87 @@ export default function TemplatesView({
     onInstallTemplateToApps?.(item.entry.template_id);
   }
 
+  async function handleMaterializeOrgTemplate(params: {
+    templateId: string;
+    name: string;
+    version?: string | null;
+    mode: "install_app" | "create_project";
+  }) {
+    setBusy(true);
+    setNotice(null);
+    setIndustryInstallReport(null);
+    try {
+      let targetProjectDir: string | null = null;
+      if (params.mode === "create_project") {
+        targetProjectDir = await pickDirectory().catch(() => null);
+      }
+      const res = await dispatch(null, {
+        command: "org_template_materialize",
+        params: {
+          req: {
+            workspace_id: activeWorkspaceId,
+            template_id: params.templateId,
+            mode: params.mode,
+            version: params.version ?? null,
+            app_name: params.mode === "install_app" ? params.name : null,
+            target_host_id: params.mode === "install_app" ? "local" : null,
+            host_port: null,
+            target_project_dir: targetProjectDir,
+            project_name: params.mode === "create_project" ? params.name : null,
+            target_agents: [],
+          },
+        },
+      });
+      if (!res.ok) {
+        setNotice(formatHumanErrorText(res.error, lang));
+        return;
+      }
+      const dataObj = (res.data ?? {}) as {
+        application?: { app_id?: string };
+        project_root?: string;
+        project?: { project_dir?: string };
+      };
+      if (params.mode === "install_app") {
+        setNotice(t("orgTplInstalledAppOk", { name: params.name }));
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("wpmmcc:navigate-global", {
+              detail: {
+                view: "apps",
+                focusId: dataObj.application?.app_id ?? null,
+              },
+            })
+          );
+        }
+      } else {
+        const createdDir =
+          dataObj.project_root || dataObj.project?.project_dir || targetProjectDir || "";
+        onProjectsChanged();
+        setNotice(
+          t("orgTplCreatedProjectOk", {
+            name: params.name,
+            dir: createdDir || params.templateId,
+          })
+        );
+        if (createdDir) {
+          onSelectProjectDir(createdDir);
+        }
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function handleOpenTemplateInWizard(item: ExtendedFadeEvaluatedTemplateDto) {
+    if (resolveTemplateSourceOrigin(item) === "org_private") {
+      void handleMaterializeOrgTemplate({
+        templateId: item.entry.template_id,
+        name: item.entry.name,
+        version: item.entry.version,
+        mode: "create_project",
+      });
+      return;
+    }
     if (onUseTemplateInWizard) {
       const prefill: WizardTemplatePrefill & {
         templateVersion?: string;
@@ -661,6 +742,13 @@ export default function TemplatesView({
   const [installTargetAgents, setInstallTargetAgents] = useState<string[]>(["claude"]);
   const [installSampleWorkflow, setInstallSampleWorkflow] = useState(true);
   const [installRemoteConfirmed, setInstallRemoteConfirmed] = useState(false);
+  const [industryInstallReport, setIndustryInstallReport] = useState<{
+    solutionName: string;
+    appsCount: number;
+    skillsCount: number;
+    warnings: string[];
+    importedWorkflowId: string | null;
+  } | null>(null);
 
   const loadOss = useCallback(
     async (
@@ -808,10 +896,11 @@ export default function TemplatesView({
       }
     }
     setRemoteServers(hosts);
-    if (agRes?.ok && Array.isArray(agRes.data)) {
-      setAvailableAgents(
-        (agRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
-      );
+    if (agRes?.ok && agRes.data) {
+      const rawAg = Array.isArray(agRes.data)
+        ? (agRes.data as AgentAdapterDto[])
+        : ((agRes.data as { adapters?: AgentAdapterDto[] })?.adapters ?? []);
+      setAvailableAgents(rawAg.filter((a) => a.id !== "wpmmcc-mock-agent"));
     }
   }, []);
 
@@ -1141,6 +1230,7 @@ export default function TemplatesView({
     }
     setBusy(true);
     setNotice(null);
+    setIndustryInstallReport(null);
     try {
       const res = await dispatch(null, {
         command: "catalog_industry_solutions_install",
@@ -1165,14 +1255,32 @@ export default function TemplatesView({
         const d = (res.data ?? {}) as {
           installed_apps?: string[];
           mounted_skills?: string[];
+          warnings?: string[];
+          imported_workflow_id?: string | null;
         };
-        setNotice(
-          t("industrySolutionsInstallOk", {
-            name: installModalSol.name,
-            apps: d.installed_apps?.length ?? 0,
-            skills: d.mounted_skills?.length ?? 0,
-          })
-        );
+        const warnings = Array.isArray(d.warnings)
+          ? d.warnings.map((w) => String(w)).filter((w) => w.trim().length > 0)
+          : [];
+        const importedWorkflowId =
+          typeof d.imported_workflow_id === "string" && d.imported_workflow_id.trim()
+            ? d.imported_workflow_id.trim()
+            : null;
+        setIndustryInstallReport({
+          solutionName: installModalSol.name,
+          appsCount: d.installed_apps?.length ?? 0,
+          skillsCount: d.mounted_skills?.length ?? 0,
+          warnings,
+          importedWorkflowId,
+        });
+        if (warnings.length === 0) {
+          setNotice(
+            t("industrySolutionsInstallOk", {
+              name: installModalSol.name,
+              apps: d.installed_apps?.length ?? 0,
+              skills: d.mounted_skills?.length ?? 0,
+            })
+          );
+        }
         setInstallModalSol(null);
         await loadContainersAndTasks();
       }
@@ -1261,9 +1369,87 @@ export default function TemplatesView({
         </Button>
       </div>
 
+      {industryInstallReport && industryInstallReport.warnings.length > 0 && (
+        <div
+          data-testid="industry-solution-warnings-banner"
+          className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                {t("industrySolutionsInstallWarnTitle", {
+                  name: industryInstallReport.solutionName,
+                  count: industryInstallReport.warnings.length,
+                })}
+              </span>
+            </div>
+            {industryInstallReport.importedWorkflowId && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="industry-solution-open-workflow-btn"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent("wpmmcc:navigate-global", {
+                        detail: {
+                          view: "workflows",
+                          focusId: industryInstallReport.importedWorkflowId,
+                        },
+                      })
+                    );
+                  }
+                }}
+              >
+                <Workflow className="h-3.5 w-3.5" />
+                <span>
+                  {t("industrySolutionsOpenWorkflowBtn", {
+                    id: industryInstallReport.importedWorkflowId,
+                  })}
+                </span>
+              </Button>
+            )}
+          </div>
+          <ul className="list-disc space-y-0.5 pl-5 text-[11px] text-amber-900">
+            {industryInstallReport.warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {notice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
-          {notice}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+          <span>{notice}</span>
+          {industryInstallReport &&
+            industryInstallReport.warnings.length === 0 &&
+            industryInstallReport.importedWorkflowId && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="industry-solution-open-workflow-btn"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent("wpmmcc:navigate-global", {
+                        detail: {
+                          view: "workflows",
+                          focusId: industryInstallReport.importedWorkflowId,
+                        },
+                      })
+                    );
+                  }
+                }}
+              >
+                <Workflow className="h-3.5 w-3.5" />
+                <span>
+                  {t("industrySolutionsOpenWorkflowBtn", {
+                    id: industryInstallReport.importedWorkflowId,
+                  })}
+                </span>
+              </Button>
+            )}
         </div>
       )}
 
@@ -1789,7 +1975,7 @@ export default function TemplatesView({
                         </div>
                         {ot.summary && <p className="line-clamp-2 text-[11px] text-ink-600">{ot.summary}</p>}
                       </div>
-                      <div className="flex justify-end gap-1.5 pt-1">
+                      <div className="flex flex-wrap justify-end gap-1.5 pt-1">
                         <Button
                           size="sm"
                           variant="ghost"
@@ -1807,6 +1993,43 @@ export default function TemplatesView({
                           <Upload className="h-3 w-3" />
                           <span>{t("tplOrgSubmitNewVersionBtn")}</span>
                         </Button>
+                        {(ot.approved_internal || ot.review_status === "approved") && (
+                          <>
+                            <Button
+                              size="sm"
+                              data-testid={`org-tpl-install-app-btn-${ot.template_id}`}
+                              disabled={busy}
+                              onClick={() =>
+                                void handleMaterializeOrgTemplate({
+                                  templateId: ot.template_id,
+                                  name: ot.name,
+                                  version: ot.latest_version,
+                                  mode: "install_app",
+                                })
+                              }
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>{t("orgTplInstallToAppsBtn")}</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`org-tpl-create-project-btn-${ot.template_id}`}
+                              disabled={busy}
+                              onClick={() =>
+                                void handleMaterializeOrgTemplate({
+                                  templateId: ot.template_id,
+                                  name: ot.name,
+                                  version: ot.latest_version,
+                                  mode: "create_project",
+                                })
+                              }
+                            >
+                              <FolderPlus className="h-3.5 w-3.5" />
+                              <span>{t("orgTplCreateDevProjectBtn")}</span>
+                            </Button>
+                          </>
+                        )}
                       </div>
                     </div>
                   ))}

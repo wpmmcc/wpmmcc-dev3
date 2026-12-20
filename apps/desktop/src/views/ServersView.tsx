@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Container,
+  Globe,
   KeyRound,
+  Pencil,
   Plus,
   RefreshCw,
   Server,
@@ -13,8 +15,22 @@ import {
 } from "lucide-react";
 import RemoteDeployPanel from "../components/RemoteDeployPanel";
 import { RiskConfirmModal } from "../components/RiskConfirmModal";
+import {
+  fetchFadeWorkspaces,
+  type FadeWorkspaceDto,
+} from "../controllers/fadeWorkspaceController";
 import { useI18n } from "../i18n";
-import { dispatch } from "../services/bridge";
+import {
+  dispatch,
+  isMirrorPreset,
+  MIRROR_PRESET_I18N_KEYS,
+  MIRROR_PRESET_OPTIONS,
+  persistMirrorPreset,
+  readMirrorPreset,
+  subscribeMirrorPreset,
+  writeMirrorPreset,
+  type MirrorPreset,
+} from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
@@ -95,17 +111,24 @@ export function resolveServerProbeStages(s: Pick<ServerItem, "status" | "probe_s
 interface Props {
   projectDir?: string;
   refreshToken: number;
+  activeWorkspace?: FadeWorkspaceDto | null;
+  focusId?: string | null;
   onGoContainers?: () => void;
 }
 
 export default function ServersView({
   projectDir = "",
   refreshToken,
+  activeWorkspace = null,
+  focusId = null,
   onGoContainers,
 }: Props) {
   const { t, lang } = useI18n();
   const [servers, setServers] = useState<ServerItem[]>([]);
-  const [selectedServerId, setSelectedServerId] = useState<string | null>(null);
+  const [selectedServerId, setSelectedServerId] = useState<string | null>(focusId);
+  const [editingServerId, setEditingServerId] = useState<string | null>(null);
+  const [detectedWorkspace, setDetectedWorkspace] = useState<FadeWorkspaceDto | null>(null);
+  const [mirrorPreset, setMirrorPreset] = useState<MirrorPreset>(() => readMirrorPreset());
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [probingServerId, setProbingServerId] = useState<string | null>(null);
@@ -124,6 +147,77 @@ export default function ServersView({
   const [hostKeySha256, setHostKeySha256] = useState("");
   const [sshPassword, setSshPassword] = useState("");
   const [sshPrivkey, setSshPrivkey] = useState("");
+
+  const effectiveWorkspace = activeWorkspace ?? detectedWorkspace;
+  const isOrgWorkspace = effectiveWorkspace?.workspace_type === "organization";
+
+  useEffect(() => {
+    if (focusId) setSelectedServerId(focusId);
+  }, [focusId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusObj = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ stableId?: string; view?: string }>).detail;
+      if (detail?.stableId && (!detail.view || detail.view === "servers")) {
+        setSelectedServerId(detail.stableId);
+      }
+    };
+    window.addEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+    return () => window.removeEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+  }, []);
+
+  useEffect(() => {
+    return subscribeMirrorPreset(setMirrorPreset);
+  }, []);
+
+  useEffect(() => {
+    if (activeWorkspace) return;
+    void fetchFadeWorkspaces()
+      .then((rep) => {
+        const ws = rep?.workspaces.find((w) => w.workspace_id === rep.active_workspace_id) ?? null;
+        if (ws) setDetectedWorkspace(ws);
+      })
+      .catch(() => {});
+  }, [activeWorkspace, refreshToken]);
+
+  const handleMirrorPresetChange = (nextRaw: string) => {
+    if (!isMirrorPreset(nextRaw)) return;
+    setMirrorPreset(nextRaw);
+    writeMirrorPreset(nextRaw);
+    void persistMirrorPreset(nextRaw);
+  };
+
+  const handleStartEditServer = (srv: ServerItem) => {
+    setEditingServerId(srv.server_id);
+    setSelectedServerId(srv.server_id);
+    setName(srv.name);
+    setHost(srv.host);
+    setPort(srv.port || 22);
+    setSshUser(srv.ssh_user || "root");
+    setAuthMode(srv.auth_mode || "ssh_key");
+    setRuntimeKind(srv.runtime_kind || "docker");
+    setCredentialRef(srv.credential_ref ?? "");
+    setHostKeySha256("");
+    setSshPassword("");
+    setSshPrivkey("");
+    setErrorBanner(null);
+    setNotice(null);
+  };
+
+  const handleCancelEditServer = () => {
+    setEditingServerId(null);
+    setName("");
+    setHost("");
+    setPort(22);
+    setSshUser("");
+    setAuthMode("ssh_key");
+    setRuntimeKind("docker");
+    setCredentialRef("");
+    setHostKeySha256("");
+    setSshPassword("");
+    setSshPrivkey("");
+  };
 
   const loadServers = useCallback(async () => {
     setLoading(true);
@@ -157,7 +251,7 @@ export default function ServersView({
       const res = await dispatch(null, {
         command: "server_upsert",
         params: {
-          server_id: null,
+          server_id: editingServerId,
           name: name.trim(),
           host: host.trim(),
           port: Number(port) || 22,
@@ -179,8 +273,10 @@ export default function ServersView({
             ? t("srvFormSavedWithCredsMsg")
             : t("srvFormSavedProbeHintMsg")
         );
+        setEditingServerId(null);
         setName("");
         setHost("");
+        setPort(22);
         setSshUser("");
         setCredentialRef("");
         setHostKeySha256("");
@@ -273,7 +369,26 @@ export default function ServersView({
           title={t("v2ServersTitle")}
           desc={t("v2ServersDesc")}
           action={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-ink-50/70 px-2.5 py-1 text-xs text-ink-700">
+                <Globe className="h-3.5 w-3.5 text-accent" />
+                <span className="text-[11px] font-medium">{t("srvMirrorPresetLabel")}:</span>
+                <select
+                  data-testid="servers-mirror-preset-select"
+                  value={mirrorPreset}
+                  onChange={(e) => handleMirrorPresetChange(e.target.value)}
+                  className="rounded border border-ink-200 bg-white px-2 py-0.5 text-xs font-medium text-ink-900"
+                >
+                  {MIRROR_PRESET_OPTIONS.map((opt) => {
+                    const keyEntry = MIRROR_PRESET_I18N_KEYS.find((k) => k.value === opt);
+                    return (
+                      <option key={opt} value={opt}>
+                        {keyEntry ? t(keyEntry.key) : opt}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
               {onGoContainers && (
                 <Button size="sm" variant="secondary" onClick={onGoContainers}>
                   <Container className="h-3.5 w-3.5" />
@@ -335,6 +450,7 @@ export default function ServersView({
           </Field>
           <Field label={t("v2ServerAuthModeLabel")}>
             <select
+              data-testid="server-auth-mode-select"
               value={authMode}
               onChange={(e) => setAuthMode(e.target.value)}
               className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
@@ -342,6 +458,9 @@ export default function ServersView({
               <option value="ssh_key">SSH Key</option>
               <option value="ssh_agent">SSH Agent</option>
               <option value="vault_secret">Keyring / Vault</option>
+              {(isOrgWorkspace || authMode === "org_bastion") && (
+                <option value="org_bastion">{t("srvAuthModeOrgBastion")}</option>
+              )}
             </select>
           </Field>
           <Field label={t("v2ServerRuntimeLabel")}>
@@ -403,19 +522,44 @@ export default function ServersView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-100 px-4 py-3">
-          <div className="flex items-center gap-1.5 text-[11px] text-ink-500">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
             <KeyRound className="h-3.5 w-3.5 text-emerald-600" />
             <span>{t("srvUnifiedTargetHint")}</span>
+            {editingServerId && (
+              <Badge tone="warn">
+                {t("srvEditingBanner", {
+                  name: name || editingServerId,
+                  id: editingServerId,
+                })}
+              </Badge>
+            )}
           </div>
-          <Button
-            size="sm"
-            data-testid="server-add-submit-btn"
-            disabled={busy || !name.trim() || !host.trim()}
-            onClick={() => void handleAddServer()}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{t("v2AddServerBtn")}</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            {editingServerId && (
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="server-cancel-edit-btn"
+                disabled={busy}
+                onClick={handleCancelEditServer}
+              >
+                <span>{t("srvCancelEditBtn")}</span>
+              </Button>
+            )}
+            <Button
+              size="sm"
+              data-testid="server-add-submit-btn"
+              disabled={busy || !name.trim() || !host.trim()}
+              onClick={() => void handleAddServer()}
+            >
+              {editingServerId ? (
+                <Pencil className="h-3.5 w-3.5" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              <span>{editingServerId ? t("srvSaveEditBtn") : t("v2AddServerBtn")}</span>
+            </Button>
+          </div>
         </div>
 
         {errorBanner && (
@@ -488,6 +632,11 @@ export default function ServersView({
                       <span className="font-semibold text-ink-900">{s.name}</span>
                       <Badge tone={statusSummary.tone}>{statusSummary.label}</Badge>
                       <Badge tone="neutral">{s.runtime_kind}</Badge>
+                      {(s.auth_mode === "org_bastion" || s.probe_stages?.via_org_bastion) && (
+                        <span data-testid={`server-org-bastion-badge-${s.server_id}`}>
+                          <Badge tone="warn">{t("srvOrgBastionBadge")}</Badge>
+                        </span>
+                      )}
                       {verifiedOsArch && <Badge tone="accent">{verifiedOsArch}</Badge>}
                       {s.linked_target_id && (
                         <Badge tone="good">{`linked:${s.linked_target_id}`}</Badge>
@@ -532,6 +681,16 @@ export default function ServersView({
                     className="flex items-center gap-1.5"
                     onClick={(e) => e.stopPropagation()}
                   >
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`server-edit-btn-${s.server_id}`}
+                      disabled={busy || isProbing}
+                      onClick={() => handleStartEditServer(s)}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      <span>{t("srvEditBtn")}</span>
+                    </Button>
                     <Button
                       size="sm"
                       variant="secondary"

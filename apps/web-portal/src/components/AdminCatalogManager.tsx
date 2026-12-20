@@ -392,7 +392,9 @@ export default function AdminCatalogManager({
       );
       await Promise.all([loadCatalogs(true), loadReviewPool(reviewPage)]);
       onNotify(
-        `已通过供应链安检并晋升 ${item.source}#${item.ordinal} -> 官方目录 (${res.promoted_id} · sequence=${res.sequence})`,
+        res.status === "approved_pending_publish"
+          ? `已通过供应链安检并预批 ${item.source}#${item.ordinal} -> 官方目录 (${res.promoted_id} · 已批准待发布 v${res.approved_version ?? "1.0.0"}，请由发布员执行发布上架)`
+          : `已通过供应链安检并晋升 ${item.source}#${item.ordinal} -> 官方目录 (${res.promoted_id} · sequence=${res.sequence ?? "-"})`,
         "success"
       );
     } catch (err) {
@@ -809,12 +811,12 @@ export default function AdminCatalogManager({
                         <button
                           type="button"
                           data-testid={`admin-review-promote-${it.source}-${it.ordinal}`}
-                          disabled={reviewPoolBusy || it.disposition !== "pending"}
+                          disabled={reviewPoolBusy || it.disposition !== "pending" || !govCaps.canReview}
                           onClick={() => void handlePromoteReviewItem(it)}
                           className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3 w-3" />
-                          安全审核并晋升
+                          {isSuperAdmin ? "安全审核并直接晋升" : "独立审核通过（转待发布）"}
                         </button>
                       </td>
                     </tr>

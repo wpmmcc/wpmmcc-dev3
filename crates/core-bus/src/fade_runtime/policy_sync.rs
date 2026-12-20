@@ -30,8 +30,18 @@ async fn refresh(ws: &FadeWorkspace, token: Option<&String>) -> Refresh {
         return Refresh::Denied;
     };
     let base = url.trim_end_matches('/');
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none()).build() else {
+    let lower = base.to_ascii_lowercase();
+    let is_loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost");
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
         return Refresh::Denied;
     };
     let Ok(resp) = client.get(format!("{base}/v1/org/revocations/poll"))
@@ -152,7 +162,17 @@ impl CommandBus {
                     reg.offline_leases.remove(id);
                     ws.offline_lease_expires_at = None;
                 }
+                let latest_member = me.member.clone();
                 reg.member_grants.insert(id.to_owned(), me.member);
+                ws.updated_at = now;
+                reg.workspaces[index] = ws.clone();
+                self.save_fade_registry(reg)?;
+
+                // O-03.2: Best-effort auto-sync of Org Projects, Org MCP Gateway Connections & Org Bastion Hosts
+                let _ = self.sync_org_projects_for_ws(&ws, reg.org_tokens.get(id).map(String::as_str), &latest_member).await;
+                let _ = self.sync_org_mcp_gateway_connections_for_ws(id).await;
+                let _ = self.sync_org_bastion_servers_for_ws(id).await;
+                return Ok(json!({"revoked": false, "workspace": ws}));
             }
             Refresh::Denied => {
                 ws.connection_state = FadeConnectionState::DisconnectedLocked;

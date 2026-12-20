@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, Link2, RefreshCw } from "lucide-react";
+import {
+  fetchFadeWorkspaces,
+  type FadeWorkspaceDto,
+} from "../controllers/fadeWorkspaceController";
 import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
@@ -27,6 +31,7 @@ interface Props {
   projectId: string | null | undefined;
   refreshToken: number;
   runningServices: readonly RunningServiceSummaryDto[];
+  activeWorkspace?: FadeWorkspaceDto | null;
   onNavigateView: (view: ProjectViewId) => void;
   /** Prefer onGoGlobal; onGoMachine kept for older call sites. */
   onGoGlobal?: (view: GlobalViewId) => void;
@@ -121,6 +126,7 @@ export default function AssociatedResourcesPanel({
   projectId,
   refreshToken,
   runningServices,
+  activeWorkspace = null,
   onNavigateView,
   onGoGlobal,
   onGoMachine,
@@ -274,7 +280,7 @@ export default function AssociatedResourcesPanel({
             {t("assocResWorkbenchNote")}
           </p>
 
-          <OrgEnvAttachBlock projectDir={projectDir} />
+          <OrgEnvAttachBlock projectDir={projectDir} activeWorkspace={activeWorkspace} />
         </div>
       </Panel>
     </div>
@@ -282,19 +288,45 @@ export default function AssociatedResourcesPanel({
 }
 
 /** Phase 2: attach org env key names → remind Keyring + run p2p.env_check. */
-function OrgEnvAttachBlock({ projectDir }: { projectDir: string }) {
+function OrgEnvAttachBlock({
+  projectDir,
+  activeWorkspace,
+}: {
+  projectDir: string;
+  activeWorkspace?: FadeWorkspaceDto | null;
+}) {
   const { t } = useI18n();
-  const [orgId, setOrgId] = useState("");
+  const [orgId, setOrgId] = useState(() =>
+    activeWorkspace?.workspace_type === "organization"
+      ? activeWorkspace.organization_id || activeWorkspace.workspace_id
+      : ""
+  );
   const [keyNames, setKeyNames] = useState("DATABASE_URL,PGPASSWORD");
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    try {
-      setOrgId(window.localStorage.getItem("wpmmcc.current_org_id")?.trim() ?? "");
-    } catch {
-      setOrgId("");
+    if (activeWorkspace) {
+      setOrgId(
+        activeWorkspace.workspace_type === "organization"
+          ? activeWorkspace.organization_id || activeWorkspace.workspace_id
+          : ""
+      );
+      return;
     }
-  }, []);
+    let cancelled = false;
+    void fetchFadeWorkspaces()
+      .then((rep) => {
+        if (cancelled || !rep) return;
+        const activeWs = rep.workspaces.find((w) => w.workspace_id === rep.active_workspace_id);
+        if (activeWs?.workspace_type === "organization") {
+          setOrgId(activeWs.organization_id || activeWs.workspace_id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspace]);
 
   const attachAndCheck = async () => {
     const dir = projectDir.trim();

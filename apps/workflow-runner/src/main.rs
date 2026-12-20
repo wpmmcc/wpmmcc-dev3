@@ -23,11 +23,13 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use wpmmcc_protocol::{ErrorCode, WorkflowDefinition, WorkflowNode, WorkflowNodeKind, WorkflowRunRecord};
 use wpmmcc_workflow_engine::ssrf::{
-    UrlPolicy, build_ssrf_safe_http_client, validate_outbound_url,
+    UrlPolicy, build_ssrf_safe_http_client, resolve_and_check_ip, validate_outbound_url,
 };
 use wpmmcc_workflow_engine::{
-    ByoModelRuntimeSpec, NodeExecutionContext, WorkflowEngineError, WorkflowNodeExecutor,
-    execute_builtin_node, execute_workflow, validate_host_placement, validate_workflow_dag,
+    ByoModelRuntimeSpec, NodeExecutionContext, RuntimeDataConnectionSpec, WorkflowEngineError,
+    WorkflowNodeExecutor, execute_builtin_node, execute_byo_model_prompt,
+    execute_http_webhook_node, execute_workflow, redact_workflow_secrets,
+    render_skill_instructions, validate_host_placement, validate_workflow_dag,
     validate_workflow_urls,
 };
 
@@ -303,6 +305,47 @@ fn write_json_file_no_secrets<T: Serialize>(path: &Path, val: &T) -> std::io::Re
 struct RemoteNodeExecutor {
     org_server_url: Option<String>,
     org_auth_bearer: Option<String>,
+    data_dir: Option<PathBuf>,
+    runtime_data_connections: Vec<RuntimeDataConnectionSpec>,
+}
+
+fn is_mutating_mcp_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let is_mutating = [
+        "create", "write", "update", "delete", "remove", "put", "post", "patch", "upsert",
+        "send", "reply", "publish", "merge", "close", "archive", "trigger", "execute", "run",
+        "dispatch", "approve", "reject", "revoke", "invite", "set_", "add_", "assign", "deploy",
+        "cancel", "destroy", "drop", "insert", "mutate", "transition", "comment", "modify",
+        "edit", "upload", "import", "bind", "unbind", "grant", "sync", "push",
+    ]
+    .iter()
+    .any(|kw| {
+        lower == *kw
+            || lower.starts_with(&format!("{kw}_"))
+            || lower.starts_with(&format!("{kw}-"))
+            || lower.contains(&format!("_{kw}"))
+            || lower.contains(&format!("-{kw}"))
+            || lower.contains(&format!(".{kw}"))
+            || lower.contains(&format!("/{kw}"))
+    });
+    if is_mutating {
+        return true;
+    }
+    let is_pure_read = [
+        "get", "list", "search", "find", "fetch", "read", "query", "lookup", "describe",
+        "inspect", "status", "ping", "info", "preview", "verify", "health", "count", "view",
+        "show", "whoami", "check", "select",
+    ]
+    .iter()
+    .any(|kw| {
+        lower == *kw
+            || lower.starts_with(&format!("{kw}_"))
+            || lower.starts_with(&format!("{kw}-"))
+            || lower.contains(&format!("_{kw}"))
+            || lower.contains(&format!("-{kw}"))
+            || lower.contains(&format!(".{kw}"))
+    });
+    !is_pure_read
 }
 
 #[async_trait]
@@ -317,6 +360,7 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
             return Ok(res);
         }
 
+        let timeout_secs = u64::from(node.timeout_secs.unwrap_or(30).clamp(1, 300));
         match node.kind {
             WorkflowNodeKind::AppShortcut => Err(WorkflowEngineError::HostIncompatible(format!(
                 "app_shortcut node '{}' cannot execute inside remote workflow-runner",
@@ -329,39 +373,130 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                 )))
             }
             WorkflowNodeKind::AppDataConnection => {
-                let conn_id = interpolated_config
+                let raw_conn_id = interpolated_config
                     .get("connection_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let org_conn_id = interpolated_config
+                    .get("org_connection_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if raw_conn_id.is_none() && org_conn_id.is_none() {
+                    return Err(WorkflowEngineError::ValidationFailed(format!(
+                        "app_data_connection node '{}' missing config.connection_id",
+                        node.node_id
+                    )));
+                }
+                let tool_name = interpolated_config
+                    .get("tool_name")
+                    .or_else(|| interpolated_config.get("operation"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        WorkflowEngineError::ValidationFailed(format!(
-                            "app_data_connection node '{}' missing config.connection_id",
-                            node.node_id
-                        ))
-                    })?;
-                let org_url = self.org_server_url.as_deref().ok_or_else(|| {
-                    WorkflowEngineError::NodeExecutionFailed {
-                        code: ErrorCode::EnvUnavailable,
-                        message: "remote workflow-runner requires WPMMCC_ORG_SERVER_URL to proxy app_data_connection via org-server MCP gateway".to_string(),
+                    .unwrap_or("list");
+                let params_val = interpolated_config
+                    .get("params")
+                    .or_else(|| interpolated_config.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let rpc_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("wf_{}_{}", ctx.run_id, node.node_id),
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": params_val,
                     }
-                })?;
+                });
+
+                // 1) Transient Personal HTTP MCP DataConnection execution (zero local Vault/org-server requirement)
+                if org_conn_id.is_none()
+                    && let Some(cid) = raw_conn_id
+                    && let Some(rt_dc) = self
+                        .runtime_data_connections
+                        .iter()
+                        .find(|d| d.connection_id == cid || d.platform_id == cid)
+                {
+                    if rt_dc.granted_scopes.eq_ignore_ascii_case("read_only")
+                        && is_mutating_mcp_tool(tool_name)
+                    {
+                        return Err(WorkflowEngineError::NodeExecutionFailed {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: format!(
+                                "personal DataConnection '{}' is read_only and cannot execute mutating tool '{tool_name}'",
+                                rt_dc.connection_id
+                            ),
+                        });
+                    }
+                    let url = validate_outbound_url(
+                        &rt_dc.endpoint_url,
+                        UrlPolicy::ExplicitLocalOrLanAllowed,
+                    )?;
+                    resolve_and_check_ip(&url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
+                    let client = build_ssrf_safe_http_client(timeout_secs)?;
+                    let mut req = client.post(url).json(&rpc_body);
+                    let secrets = [rt_dc.secret_token.as_str()];
+                    if !rt_dc.secret_token.trim().is_empty() {
+                        if rt_dc.auth_mode.eq_ignore_ascii_case("api_key") {
+                            req = req.header("x-api-key", rt_dc.secret_token.trim());
+                        } else {
+                            req = req.bearer_auth(rt_dc.secret_token.trim());
+                        }
+                    }
+                    let resp = req.send().await.map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                        code: ErrorCode::EnvUnavailable,
+                        message: redact_workflow_secrets(
+                            &format!("personal HTTP MCP DataConnection call failed: {e}"),
+                            &secrets,
+                        ),
+                    })?;
+                    let status = resp.status();
+                    if status.is_redirection() {
+                        return Err(WorkflowEngineError::ValidationFailed(
+                            "WORKFLOW_SSRF_REDIRECT_BLOCKED: personal MCP endpoint redirected"
+                                .to_string(),
+                        ));
+                    }
+                    let resp_txt = resp.text().await.unwrap_or_default();
+                    let scrubbed_txt = redact_workflow_secrets(&resp_txt, &secrets);
+                    let body: Value =
+                        serde_json::from_str(&scrubbed_txt).unwrap_or_else(|_| json!({ "raw": scrubbed_txt }));
+                    if !status.is_success() {
+                        return Err(WorkflowEngineError::NodeExecutionFailed {
+                            code: ErrorCode::InternalError,
+                            message: format!("personal MCP HTTP {}: {}", status.as_u16(), body),
+                        });
+                    }
+                    return Ok(body);
+                }
+
+                // 2) Org MCP Gateway JSON-RPC 2.0 execution (prefer `org_connection_id` over `connection_id`)
+                let eff_conn_id = org_conn_id.or(raw_conn_id).expect("checked non-empty above");
+                let org_url = self
+                    .org_server_url
+                    .as_deref()
+                    .or_else(|| {
+                        interpolated_config
+                            .get("org_server_url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .ok_or_else(|| WorkflowEngineError::NodeExecutionFailed {
+                        code: ErrorCode::EnvUnavailable,
+                        message: "remote workflow-runner requires WPMMCC_ORG_SERVER_URL (or node config.org_server_url) to proxy app_data_connection via org-server MCP gateway".to_string(),
+                    })?;
                 let rpc_url_raw = format!(
                     "{}/v1/org/mcp-gateway/{}/rpc",
                     org_url.trim_end_matches('/'),
-                    conn_id
+                    eff_conn_id
                 );
                 let rpc_url =
                     validate_outbound_url(&rpc_url_raw, UrlPolicy::ExplicitLocalOrLanAllowed)?;
-                let client = build_ssrf_safe_http_client(
-                    u64::from(node.timeout_secs.unwrap_or(30).clamp(1, 300)),
-                )?;
-                let rpc_body = json!({
-                    "tool": interpolated_config.get("tool_name").or_else(|| interpolated_config.get("operation")),
-                    "params": interpolated_config.get("params").cloned().unwrap_or_else(|| json!({})),
-                    "caller_subject_type": "workflow",
-                    "caller_subject_id": ctx.workflow.workflow_id,
-                });
+                resolve_and_check_ip(&rpc_url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
+                let client = build_ssrf_safe_http_client(timeout_secs)?;
                 let mut req = client.post(rpc_url).json(&rpc_body);
                 if let Some(tok) = self.org_auth_bearer.as_deref() {
                     req = req.bearer_auth(tok);
@@ -385,17 +520,210 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                 }
                 Ok(body)
             }
-            WorkflowNodeKind::Skill => Ok(json!({
-                "skill_id": interpolated_config.get("skill_id").cloned().unwrap_or(Value::Null),
-                "applied": true,
-                "inputs": interpolated_config.get("inputs").cloned().unwrap_or_else(|| json!({})),
-            })),
-            WorkflowNodeKind::AppProjectOutput => Ok(json!({
-                "output_path": interpolated_config.get("output_path").cloned().unwrap_or(Value::Null),
-                "format": interpolated_config.get("format").cloned().unwrap_or_else(|| json!("json")),
-                "content": interpolated_config.get("content").cloned().unwrap_or(Value::Null),
-                "remote_runner": true,
-            })),
+            WorkflowNodeKind::Skill => {
+                let skill_id = interpolated_config
+                    .get("skill_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        WorkflowEngineError::ValidationFailed(format!(
+                            "skill node '{}' missing config.skill_id",
+                            node.node_id
+                        ))
+                    })?;
+                let inputs_val = interpolated_config
+                    .get("inputs")
+                    .cloned()
+                    .unwrap_or_else(|| ctx.inputs.clone());
+                let inline_md = node
+                    .config
+                    .get("skill_markdown")
+                    .or_else(|| node.config.get("skill_instructions"))
+                    .or_else(|| interpolated_config.get("skill_markdown"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let disk_md = if inline_md.is_none() {
+                    self.data_dir.as_ref().and_then(|dir| {
+                        let safe = sanitize_file_id(skill_id)?;
+                        let p1 = dir.join("skills").join(&safe).join("SKILL.md");
+                        let p2 = dir.join("skills").join(format!("{safe}.md"));
+                        fs::read_to_string(p1)
+                            .ok()
+                            .or_else(|| fs::read_to_string(p2).ok())
+                    })
+                } else {
+                    None
+                };
+                let raw_md = inline_md.or(disk_md);
+                let skill_loaded = raw_md.is_some();
+                let skill_name = interpolated_config
+                    .get("skill_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(skill_id)
+                    .to_string();
+                let base_md = raw_md.unwrap_or_else(|| format!("Skill: {skill_name} ({skill_id})"));
+                let rendered = render_skill_instructions(&base_md, &inputs_val);
+
+                let model_id_opt = interpolated_config
+                    .get("byo_model_id")
+                    .or_else(|| interpolated_config.get("byo_model_config_id"))
+                    .or_else(|| interpolated_config.get("model_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let output = if let Some(mid) = model_id_opt {
+                    let spec = ctx
+                        .byo_models
+                        .iter()
+                        .find(|m| m.config_id == mid || m.model == mid)
+                        .ok_or_else(|| {
+                            WorkflowEngineError::ValidationFailed(format!(
+                                "skill node '{}' references BYO model '{}' which is not configured",
+                                node.node_id, mid
+                            ))
+                        })?;
+                    let user_prompt = interpolated_config
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            serde_json::to_string(&inputs_val).unwrap_or_else(|_| "{}".to_string())
+                        });
+                    let txt = execute_byo_model_prompt(
+                        spec,
+                        &rendered,
+                        &user_prompt,
+                        interpolated_config.get("temperature").and_then(Value::as_f64),
+                        interpolated_config
+                            .get("max_tokens")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok()),
+                        timeout_secs,
+                    )
+                    .await?;
+                    Value::String(txt)
+                } else {
+                    json!({
+                        "rendered": rendered,
+                        "inputs": inputs_val,
+                    })
+                };
+
+                Ok(json!({
+                    "skill_id": skill_id,
+                    "applied": true,
+                    "skill_loaded": skill_loaded,
+                    "skill_name": skill_name,
+                    "rendered_instructions": rendered,
+                    "inputs": interpolated_config.get("inputs").cloned().unwrap_or_else(|| json!({})),
+                    "output": output,
+                }))
+            }
+            WorkflowNodeKind::AppProjectOutput => {
+                let inputs_val = interpolated_config
+                    .get("inputs")
+                    .or_else(|| interpolated_config.get("payload"))
+                    .cloned()
+                    .unwrap_or_else(|| ctx.inputs.clone());
+                let endpoint_opt = interpolated_config
+                    .get("endpoint_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let port = interpolated_config
+                            .get("host_port")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok())
+                            .filter(|&p| p > 0)?;
+                        let ep_path = interpolated_config
+                            .get("endpoint_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("/");
+                        let clean_path = ep_path.trim().trim_start_matches('/');
+                        Some(if clean_path.is_empty() {
+                            format!("http://127.0.0.1:{port}/")
+                        } else {
+                            format!("http://127.0.0.1:{port}/{clean_path}")
+                        })
+                    });
+
+                if let Some(raw_url) = endpoint_opt {
+                    let method = interpolated_config.get("method").and_then(Value::as_str);
+                    let headers = interpolated_config.get("headers").and_then(Value::as_object);
+                    let http_res = execute_http_webhook_node(
+                        &raw_url,
+                        method,
+                        headers,
+                        Some(&inputs_val),
+                        None,
+                        timeout_secs,
+                    )
+                    .await?;
+                    return Ok(json!({
+                        "app_id": interpolated_config.get("app_id").cloned().unwrap_or(Value::Null),
+                        "project_id": interpolated_config.get("project_id").cloned().unwrap_or(Value::Null),
+                        "endpoint_url": raw_url,
+                        "invoked": "http",
+                        "status": http_res["status"],
+                        "content": http_res["body"],
+                        "remote_runner": true,
+                    }));
+                }
+
+                let output_path = interpolated_config
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let mut resolved_content = interpolated_config
+                    .get("content")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let mut file_exists = false;
+                let mut size_bytes: Option<u64> = None;
+                if !output_path.is_empty() && !output_path.contains("..") {
+                    let candidate = PathBuf::from(output_path);
+                    let path_to_read = if candidate.is_file() {
+                        Some(candidate)
+                    } else {
+                        self.data_dir
+                            .as_ref()
+                            .map(|d| d.join(output_path))
+                            .filter(|p| p.is_file())
+                    };
+                    if let Some(p) = path_to_read
+                        && let Ok(meta) = fs::symlink_metadata(&p)
+                        && meta.is_file()
+                    {
+                        file_exists = true;
+                        size_bytes = Some(meta.len());
+                        if meta.len() <= 256 * 1024
+                            && let Ok(txt) = fs::read_to_string(&p)
+                        {
+                            resolved_content = serde_json::from_str::<Value>(&txt)
+                                .unwrap_or(Value::String(txt));
+                        }
+                    }
+                }
+                Ok(json!({
+                    "app_id": interpolated_config.get("app_id").cloned().unwrap_or(Value::Null),
+                    "project_id": interpolated_config.get("project_id").cloned().unwrap_or(Value::Null),
+                    "output_path": if output_path.is_empty() { Value::Null } else { json!(output_path) },
+                    "file_exists": file_exists,
+                    "size_bytes": size_bytes,
+                    "format": interpolated_config.get("format").cloned().unwrap_or_else(|| json!("json")),
+                    "content": resolved_content,
+                    "remote_runner": true,
+                }))
+            }
             WorkflowNodeKind::AppContainer | WorkflowNodeKind::ContainerAction => {
                 Err(WorkflowEngineError::HostIncompatible(format!(
                     "container node '{}' requires local/orchestrated core-bus Docker context",
@@ -424,6 +752,8 @@ struct ExecuteRunReq {
     trigger_kind: String,
     #[serde(default)]
     byo_models: Vec<ByoModelRuntimeSpec>,
+    #[serde(default)]
+    runtime_data_connections: Vec<RuntimeDataConnectionSpec>,
     #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
@@ -671,6 +1001,8 @@ async fn execute_run_handler(
     let executor = RemoteNodeExecutor {
         org_server_url: state.org_server_url.clone(),
         org_auth_bearer: req.org_auth_bearer.clone(),
+        data_dir: state.data_dir.clone(),
+        runtime_data_connections: req.runtime_data_connections.clone(),
     };
 
     if query.is_async() {
@@ -961,6 +1293,8 @@ async fn webhook_trigger_handler(
     let executor = RemoteNodeExecutor {
         org_server_url: state.org_server_url.clone(),
         org_auth_bearer: None,
+        data_dir: state.data_dir.clone(),
+        runtime_data_connections: Vec::new(),
     };
     let res = execute_workflow(
         &wf,
@@ -1450,6 +1784,276 @@ mod tests {
 
         sab_task.abort();
         hook_task.abort();
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn c04_3_org_mcp_gateway_jsonrpc_and_personal_runtime_data_connection_and_skill_byo() {
+        let captured_org_rpc: Arc<Mutex<Option<(String, String, Value)>>> =
+            Arc::new(Mutex::new(None));
+        let cap_org = captured_org_rpc.clone();
+        let org_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let org_addr = org_listener.local_addr().unwrap();
+        let org_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/v1/org/mcp-gateway/{conn_id}/rpc",
+                post(
+                    move |AxumPath(conn_id): AxumPath<String>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| {
+                        let slot = cap_org.clone();
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            *slot.lock().unwrap() = Some((conn_id.clone(), auth, body.clone()));
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "result": { "ok": true, "gateway_conn_id": conn_id }
+                            }))
+                        }
+                    },
+                ),
+            );
+            let _ = axum::serve(org_listener, app).await;
+        });
+
+        let personal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let personal_addr = personal_listener.local_addr().unwrap();
+        let personal_task = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/mcp",
+                    post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert_eq!(auth, "Bearer personal-secret-pat-999");
+                        assert_eq!(body["jsonrpc"], "2.0");
+                        assert_eq!(body["method"], "tools/call");
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": {
+                                "items": ["doc_1"],
+                                "leaked": "personal-secret-pat-999"
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(|Json(body): Json<Value>| async move {
+                        let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+                        assert!(sys.contains("Review Order #42"));
+                        Json(json!({
+                            "choices": [{
+                                "message": { "content": "Order #42 verified OK" }
+                            }]
+                        }))
+                    }),
+                );
+            let _ = axum::serve(personal_listener, app).await;
+        });
+
+        // Runner started WITHOUT WPMMCC_ORG_SERVER_URL env var!
+        let temp_root =
+            std::env::temp_dir().join(format!("wf-runner-c04-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&temp_root).unwrap();
+        let state = RunnerState::new(Some("runner-tok".into()), None, Some(temp_root.clone()), None);
+        let runner_addr = spawn_runner(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) Org MCP Gateway node prefers `org_connection_id` (`mcpgw_feishu_1`) over `connection_id` (`fapp_123`),
+        //    falls back to `config.org_server_url`, forwards `org_auth_bearer`, and sends JSON-RPC 2.0 `tools/call`!
+        let org_wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_org_mcp".into(),
+            workspace_id: "org_ws_1".into(),
+            name: "Org MCP WF".into(),
+            description: String::new(),
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "t".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "t".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "mcp".into(),
+                    kind: WorkflowNodeKind::AppDataConnection,
+                    label: "mcp".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "connection_id": "fapp_local_wrapper",
+                        "org_connection_id": "mcpgw_feishu_1",
+                        "org_server_url": format!("http://{org_addr}"),
+                        "tool_name": "read_docs",
+                        "params": { "doc_id": "d_100" }
+                    }),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                edge_id: "e1".into(),
+                source: "t".into(),
+                target: "mcp".into(),
+                source_handle: None,
+                condition_expr: None,
+            }],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        };
+
+        let org_res: Value = client
+            .post(format!("http://{runner_addr}/v1/runs/execute"))
+            .bearer_auth("runner-tok")
+            .json(&json!({
+                "workflow": org_wf,
+                "org_auth_bearer": "org-session-token-xyz",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(org_res["status"], json!("succeeded"));
+        let (called_conn, called_auth, called_rpc) =
+            captured_org_rpc.lock().unwrap().clone().expect("org rpc hit");
+        assert_eq!(called_conn, "mcpgw_feishu_1");
+        assert_eq!(called_auth, "Bearer org-session-token-xyz");
+        assert_eq!(called_rpc["jsonrpc"], json!("2.0"));
+        assert_eq!(called_rpc["method"], json!("tools/call"));
+        assert_eq!(called_rpc["params"]["name"], json!("read_docs"));
+        assert_eq!(called_rpc["params"]["arguments"]["doc_id"], json!("d_100"));
+
+        // 2) Personal HTTP DataConnection + Skill with BYO model execute without WPMMCC_ORG_SERVER_URL,
+        //    and secret token is scrubbed from persisted run logs!
+        let personal_wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_personal_dc_skill".into(),
+            workspace_id: "personal".into(),
+            name: "Personal DC + Skill".into(),
+            description: String::new(),
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "t".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "t".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "dc".into(),
+                    kind: WorkflowNodeKind::AppDataConnection,
+                    label: "dc".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "connection_id": "fapp_personal_gh",
+                        "tool_name": "list_repos",
+                        "params": {}
+                    }),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "sk".into(),
+                    kind: WorkflowNodeKind::Skill,
+                    label: "sk".into(),
+                    position_x: 200.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "skill_id": "sk_order_audit",
+                        "skill_markdown": "Review Order #{{order_id}}",
+                        "byo_model_id": "byo_1",
+                        "inputs": { "order_id": "42" }
+                    }),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    edge_id: "e1".into(),
+                    source: "t".into(),
+                    target: "dc".into(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+                WorkflowEdge {
+                    edge_id: "e2".into(),
+                    source: "dc".into(),
+                    target: "sk".into(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+            ],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        };
+
+        let p_res: Value = client
+            .post(format!("http://{runner_addr}/v1/runs/execute"))
+            .bearer_auth("runner-tok")
+            .json(&json!({
+                "workflow": personal_wf,
+                "runtime_data_connections": [{
+                    "connection_id": "fapp_personal_gh",
+                    "platform_id": "github",
+                    "endpoint_url": format!("http://{personal_addr}/mcp"),
+                    "auth_mode": "bearer_token",
+                    "secret_token": "personal-secret-pat-999",
+                    "granted_scopes": "read_only"
+                }],
+                "byo_models": [{
+                    "config_id": "byo_1",
+                    "provider_kind": "openai",
+                    "base_url": format!("http://{personal_addr}"),
+                    "model": "gpt-4o-mini",
+                    "api_key": "sk-byo-test-secret-123456"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p_res["status"], json!("succeeded"));
+        assert_eq!(p_res["final_output"]["applied"], json!(true));
+        assert_eq!(p_res["final_output"]["skill_loaded"], json!(true));
+        assert_eq!(
+            p_res["final_output"]["output"],
+            json!("Order #42 verified OK")
+        );
+
+        for entry in fs::read_dir(temp_root.join("runs")).unwrap().flatten() {
+            let txt = fs::read_to_string(entry.path()).unwrap();
+            assert!(!txt.contains("personal-secret-pat-999"));
+            assert!(!txt.contains("sk-byo-test-secret-123456"));
+        }
+
+        org_task.abort();
+        personal_task.abort();
         let _ = fs::remove_dir_all(&temp_root);
     }
 }

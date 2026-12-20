@@ -795,12 +795,27 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-struct S3EndpointCreds {
-    endpoint: String,
-    bucket: String,
-    region: String,
-    access_key_id: String,
-    secret_access_key: String,
+pub(crate) struct S3EndpointCreds {
+    pub(crate) endpoint: String,
+    pub(crate) bucket: String,
+    pub(crate) region: String,
+    pub(crate) access_key_id: String,
+    pub(crate) secret_access_key: String,
+}
+
+impl Drop for S3EndpointCreds {
+    fn drop(&mut self) {
+        crate::vault::wipe_string_in_place(&mut self.access_key_id);
+        crate::vault::wipe_string_in_place(&mut self.secret_access_key);
+    }
+}
+
+pub(crate) fn try_load_org_s3_creds_any(
+    state: &OrgServerState,
+    conn: &Connection,
+) -> Option<S3EndpointCreds> {
+    let policy = load_template_policy(conn).ok()?;
+    load_org_s3_creds(state, conn, &policy).ok()
 }
 
 fn load_org_s3_creds(
@@ -928,7 +943,7 @@ fn sign_sigv4_headers(
     (amz_date, auth)
 }
 
-async fn stream_file_to_s3(
+pub(crate) async fn stream_file_to_s3(
     creds: &S3EndpointCreds,
     object_key: &str,
     file_path: &Path,

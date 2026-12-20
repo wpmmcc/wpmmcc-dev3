@@ -1561,16 +1561,6 @@ pub async fn search_public_oss_catalog(
     State(state): State<CloudState>,
     Query(q): Query<PublicOssSearchQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let (ver, seq, all) = if let Some(pg) = &state.pg_store {
-        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
-        let all = pg.load_official_oss_rows(false).await?;
-        (ver, seq, all)
-    } else {
-        let conn = state.db.conn.lock().expect("db");
-        let (ver, seq, _) = read_catalog_meta(&conn)?;
-        let all = load_oss_rows(&conn, false)?;
-        (ver, seq, all)
-    };
     let kw = q
         .query
         .as_deref()
@@ -1581,6 +1571,33 @@ pub async fn search_public_oss_catalog(
     let pcat = q.primary_category.as_deref().or(q.category.as_deref()).unwrap_or("").trim();
     let dform = q.delivery_form.as_deref().unwrap_or("").trim();
     let tier_f = q.tier.as_deref().unwrap_or("").trim();
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(24).clamp(1, 100);
+    let categories: Vec<String> = VALID_PRIMARY_CATEGORIES.iter().map(|(_, l)| (*l).to_string()).collect();
+
+    if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let (total, items) = pg
+            .search_public_oss_catalog(&kw, pcat, dform, tier_f, page, page_size)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "catalog_version": ver,
+            "sequence": seq,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "categories": categories,
+            "items": items,
+        })));
+    }
+
+    let (ver, seq, all) = {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let all = load_oss_rows(&conn, false)?;
+        (ver, seq, all)
+    };
 
     let filtered: Vec<Value> = all
         .into_iter()
@@ -1601,11 +1618,8 @@ pub async fn search_public_oss_catalog(
         .collect();
 
     let total = filtered.len();
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(24).clamp(1, 100);
     let start = ((page - 1) as usize).saturating_mul(page_size as usize);
     let items: Vec<Value> = filtered.into_iter().skip(start).take(page_size as usize).collect();
-    let categories: Vec<String> = VALID_PRIMARY_CATEGORIES.iter().map(|(_, l)| (*l).to_string()).collect();
 
     Ok(Json(json!({
         "ok": true,
@@ -1642,16 +1656,6 @@ pub async fn search_public_skill_catalog(
     State(state): State<CloudState>,
     Query(q): Query<PublicSkillSearchQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let (ver, seq, all) = if let Some(pg) = &state.pg_store {
-        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
-        let all = pg.load_official_skill_rows(false).await?;
-        (ver, seq, all)
-    } else {
-        let conn = state.db.conn.lock().expect("db");
-        let (ver, seq, _) = read_catalog_meta(&conn)?;
-        let all = load_skill_rows(&conn, false)?;
-        (ver, seq, all)
-    };
     let kw = q
         .query
         .as_deref()
@@ -1661,6 +1665,33 @@ pub async fn search_public_skill_catalog(
         .to_ascii_lowercase();
     let pcat = q.primary_category.as_deref().or(q.category_id.as_deref()).unwrap_or("").trim();
     let kind_f = q.kind.as_deref().unwrap_or("").trim();
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(24).clamp(1, 100);
+    let categories: Vec<String> = VALID_PRIMARY_CATEGORIES.iter().map(|(_, l)| (*l).to_string()).collect();
+
+    if let Some(pg) = &state.pg_store {
+        let (ver, seq, _) = pg.read_official_catalog_meta().await?;
+        let (total, items) = pg
+            .search_public_skill_catalog(&kw, pcat, kind_f, page, page_size)
+            .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "catalog_version": ver,
+            "sequence": seq,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "categories": categories,
+            "items": items,
+        })));
+    }
+
+    let (ver, seq, all) = {
+        let conn = state.db.conn.lock().expect("db");
+        let (ver, seq, _) = read_catalog_meta(&conn)?;
+        let all = load_skill_rows(&conn, false)?;
+        (ver, seq, all)
+    };
 
     let filtered: Vec<Value> = all
         .into_iter()
@@ -1680,11 +1711,8 @@ pub async fn search_public_skill_catalog(
         .collect();
 
     let total = filtered.len();
-    let page = q.page.unwrap_or(1).max(1);
-    let page_size = q.page_size.unwrap_or(24).clamp(1, 100);
     let start = ((page - 1) as usize).saturating_mul(page_size as usize);
     let items: Vec<Value> = filtered.into_iter().skip(start).take(page_size as usize).collect();
-    let categories: Vec<String> = VALID_PRIMARY_CATEGORIES.iter().map(|(_, l)| (*l).to_string()).collect();
 
     Ok(Json(json!({
         "ok": true,
@@ -1986,6 +2014,10 @@ pub async fn admin_update_oss_status(
     let st = req.status.trim();
     if !matches!(st, "active" | "delisted") {
         return Err(CloudError::BadRequest("开源项目状态仅支持 active 或 delisted".into()));
+    }
+    if st == "active" {
+        ensure_publisher_has_independent_approval(&state, &admin_actor, "oss", &id.to_string())
+            .await?;
     }
     if let Some(pg) = &state.pg_store {
         let seq = pg
@@ -2361,6 +2393,10 @@ pub async fn admin_update_skill_status(
         return Err(CloudError::BadRequest(
             "Skill 状态仅支持 active / deprecated / quarantined_security".into(),
         ));
+    }
+    if st == "active" {
+        ensure_publisher_has_independent_approval(&state, &admin_actor, "skill", id.trim())
+            .await?;
     }
     if let Some(pg) = &state.pg_store {
         let seq = pg
@@ -2866,6 +2902,15 @@ pub async fn admin_publish_industry_solution(
         return Err(CloudError::BadRequest(
             "行业解决方案状态须为 active / draft / delisted".into(),
         ));
+    }
+    if st == "active" {
+        ensure_publisher_has_independent_approval(
+            &state,
+            &admin_actor,
+            "industry_solution",
+            id.trim(),
+        )
+        .await?;
     }
 
     if let Some(pg) = &state.pg_store {
@@ -3490,6 +3535,247 @@ fn update_catalog_item_state_sqlite(
     Ok(())
 }
 
+async fn load_catalog_item_snapshot_pg(
+    pg: &crate::pg_store::PgMirrorStore,
+    kind: &str,
+    id: &str,
+) -> Result<Option<CatalogItemSnapshot>, CloudError> {
+    match kind {
+        "oss" => {
+            let num_id = id
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| CloudError::BadRequest(format!("无效的开源项目 ID `{id}`")))?;
+            let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+                "SELECT name, url, primary_category, delivery_form, description, status
+                 FROM official_oss_catalog WHERE id = $1",
+            )
+            .bind(num_id)
+            .fetch_optional(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("读取 PG 开源项目快照失败: {e}")))?;
+            Ok(row.map(|(name, url, pcat, form, desc, st)| CatalogItemSnapshot {
+                canonical_id: num_id.to_string(),
+                status: st,
+                version: "1.0.0".to_string(),
+                digest_sha256: compute_oss_digest_sha256(&name, &url, &pcat, &form, &desc),
+            }))
+        }
+        "skill" => {
+            let row: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT id, lifecycle_state, content_sha256
+                 FROM official_skill_catalog WHERE id = $1 OR slug = $1",
+            )
+            .bind(id.trim())
+            .fetch_optional(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("读取 PG Skill 快照失败: {e}")))?;
+            Ok(row.map(|(cid, st, sha)| CatalogItemSnapshot {
+                canonical_id: cid,
+                status: st,
+                version: "1.0.0".to_string(),
+                digest_sha256: sha,
+            }))
+        }
+        "industry_solution" => {
+            let row: Option<(String, String, String, String, String, String, String)> =
+                sqlx::query_as(
+                    "SELECT solution_id, status, version, name, summary, oss_project_ids_json, skill_ids_json
+                     FROM official_industry_solutions WHERE solution_id = $1 OR slug = $1",
+                )
+                .bind(id.trim())
+                .fetch_optional(pg.pool())
+                .await
+                .map_err(|e| CloudError::Internal(format!("读取 PG 行业方案快照失败: {e}")))?;
+            Ok(row.map(|(cid, st, ver, name, summary, oss_j, sk_j)| {
+                let digest =
+                    compute_solution_digest_sha256(&cid, &ver, &name, &summary, &oss_j, &sk_j);
+                CatalogItemSnapshot {
+                    canonical_id: cid,
+                    status: st,
+                    version: ver,
+                    digest_sha256: digest,
+                }
+            }))
+        }
+        _ => Err(CloudError::BadRequest(format!("不支持的目录类型 `{kind}`"))),
+    }
+}
+
+async fn update_catalog_item_state_pg(
+    pg: &crate::pg_store::PgMirrorStore,
+    kind: &str,
+    canonical_id: &str,
+    next_status: &str,
+    actor: &str,
+    now: &str,
+) -> Result<(), CloudError> {
+    let changed = match kind {
+        "oss" => {
+            let num_id = canonical_id
+                .parse::<i64>()
+                .map_err(|_| CloudError::BadRequest("无效的开源项目 ID".into()))?;
+            sqlx::query(
+                "UPDATE official_oss_catalog SET status = $1, updated_by = $2, updated_at = $3 WHERE id = $4",
+            )
+            .bind(next_status)
+            .bind(actor)
+            .bind(now)
+            .bind(num_id)
+            .execute(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("更新 PG 开源项目状态失败: {e}")))?
+            .rows_affected()
+        }
+        "skill" => {
+            let can_pub = next_status == "active";
+            sqlx::query(
+                "UPDATE official_skill_catalog SET lifecycle_state = $1, can_publish = $2, updated_by = $3, updated_at = $4 WHERE id = $5",
+            )
+            .bind(next_status)
+            .bind(can_pub)
+            .bind(actor)
+            .bind(now)
+            .bind(canonical_id)
+            .execute(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("更新 PG Skill 状态失败: {e}")))?
+            .rows_affected()
+        }
+        "industry_solution" => sqlx::query(
+            "UPDATE official_industry_solutions SET status = $1, updated_by = $2, updated_at = $3 WHERE solution_id = $4",
+        )
+        .bind(next_status)
+        .bind(actor)
+        .bind(now)
+        .bind(canonical_id)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("更新 PG 行业方案状态失败: {e}")))?
+        .rows_affected(),
+        _ => return Err(CloudError::BadRequest(format!("不支持的目录类型 `{kind}`"))),
+    };
+    if changed == 0 {
+        return Err(CloudError::NotFound(format!(
+            "未找到官方目录条目 {kind}:{canonical_id}"
+        )));
+    }
+    Ok(())
+}
+
+async fn ensure_publisher_has_independent_approval(
+    state: &CloudState,
+    admin_actor: &AuthedCatalogActor,
+    kind: &str,
+    id: &str,
+) -> Result<(), CloudError> {
+    if admin_actor.role == CatalogGovernanceRole::SuperAdmin {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        let Some(snap) = load_catalog_item_snapshot_pg(pg, kind, id).await? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        if !matches!(snap.status.as_str(), "approved_pending_publish" | "active") {
+            return Err(CloudError::Forbidden(format!(
+                "三权分立门禁拦截：template_publisher 不得直接激活状态为 `{}` 的未审核条目，须先由 template_reviewer 独立审核通过",
+                snap.status
+            )));
+        }
+        let gov: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT submitted_by, reviewed_by FROM official_catalog_governance WHERE kind = $1 AND item_id = $2",
+        )
+        .bind(kind)
+        .bind(&snap.canonical_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取 PG 目录审核记录失败: {e}")))?;
+        match (snap.status.as_str(), gov) {
+            ("active", None) => Ok(()),
+            (_, None) => Err(CloudError::Forbidden(
+                "三权分立门禁拦截：缺少独立审核人记录，禁止直接激活".into(),
+            )),
+            (_, Some((sub_by, rev_by))) => {
+                let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    return Err(CloudError::Forbidden(
+                        "三权分立门禁拦截：缺少独立审核人签名，禁止直接激活".into(),
+                    ));
+                };
+                if reviewer.eq_ignore_ascii_case(&sub_by) {
+                    return Err(CloudError::SelfReviewForbidden(
+                        "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止激活".into(),
+                    ));
+                }
+                let _ = sqlx::query(
+                    "UPDATE official_catalog_governance
+                     SET published_by = $3, published_admin_id = $4, published_at = $5, updated_at = $5
+                     WHERE kind = $1 AND item_id = $2",
+                )
+                .bind(kind)
+                .bind(&snap.canonical_id)
+                .bind(&admin_actor.actor)
+                .bind(&admin_actor.admin_id)
+                .bind(&now)
+                .execute(pg.pool())
+                .await;
+                Ok(())
+            }
+        }
+    } else {
+        let conn = state.db.conn.lock().expect("db");
+        ensure_catalog_governance_table_sqlite(&conn)?;
+        let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, id)? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        if !matches!(snap.status.as_str(), "approved_pending_publish" | "active") {
+            return Err(CloudError::Forbidden(format!(
+                "三权分立门禁拦截：template_publisher 不得直接激活状态为 `{}` 的未审核条目，须先由 template_reviewer 独立审核通过",
+                snap.status
+            )));
+        }
+        let gov: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT submitted_by, reviewed_by FROM official_catalog_governance WHERE kind = ?1 AND item_id = ?2",
+                params![kind, snap.canonical_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match (snap.status.as_str(), gov) {
+            ("active", None) => Ok(()),
+            (_, None) => Err(CloudError::Forbidden(
+                "三权分立门禁拦截：缺少独立审核人记录，禁止直接激活".into(),
+            )),
+            (_, Some((sub_by, rev_by))) => {
+                let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    return Err(CloudError::Forbidden(
+                        "三权分立门禁拦截：缺少独立审核人签名，禁止直接激活".into(),
+                    ));
+                };
+                if reviewer.eq_ignore_ascii_case(&sub_by) {
+                    return Err(CloudError::SelfReviewForbidden(
+                        "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止激活".into(),
+                    ));
+                }
+                let _ = conn.execute(
+                    "UPDATE official_catalog_governance
+                     SET published_by = ?3, published_admin_id = ?4, published_at = ?5, updated_at = ?5
+                     WHERE kind = ?1 AND item_id = ?2",
+                    params![
+                        kind,
+                        snap.canonical_id,
+                        admin_actor.actor,
+                        admin_actor.admin_id,
+                        now
+                    ],
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `POST /v1/admin/official-catalog/{kind}/{id}/submit-review` (T08 Author stage).
 pub async fn admin_submit_official_catalog_for_review(
     State(state): State<CloudState>,
@@ -3505,13 +3791,38 @@ pub async fn admin_submit_official_catalog_for_review(
     let kind = normalize_catalog_kind(&raw_kind)?;
     let now = Utc::now().to_rfc3339();
 
-    if state.pg_store.is_some() {
-        return Err(CloudError::ServiceUnavailable(
-            "PostgreSQL 治理提审需使用同步迁移后的 SQLite/PG 账本".into(),
-        ));
-    }
-
-    let snap = {
+    let snap = if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        let Some(snap) = load_catalog_item_snapshot_pg(pg, kind, &id).await? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        if !matches!(snap.status.as_str(), "draft" | "rejected" | "pending_review") {
+            return Err(CloudError::Conflict(format!(
+                "当前状态 `{}` 不可提交审核，仅 draft 或 rejected 条目可提审",
+                snap.status
+            )));
+        }
+        update_catalog_item_state_pg(pg, kind, &snap.canonical_id, "pending_review", &authed.actor, &now)
+            .await?;
+        let _ = sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.governance.submit_review', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(&authed.actor)
+        .bind(format!("{kind}:{}", snap.canonical_id))
+        .bind(
+            json!({
+                "kind": kind,
+                "digest_sha256": snap.digest_sha256,
+                "version": snap.version
+            })
+            .to_string(),
+        )
+        .execute(pg.pool())
+        .await;
+        snap
+    } else {
         let conn = state.db.conn.lock().expect("db");
         ensure_catalog_governance_table_sqlite(&conn)?;
         let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, &id)? else {
@@ -3543,6 +3854,7 @@ pub async fn admin_submit_official_catalog_for_review(
         "ok": true,
         "kind": kind,
         "id": snap.canonical_id,
+        "item_id": snap.canonical_id,
         "status": "pending_review",
         "version": snap.version,
         "digest_sha256": snap.digest_sha256,
@@ -3582,12 +3894,109 @@ pub async fn admin_review_official_catalog_item(
     if action == "reject" && reason.is_empty() {
         return Err(CloudError::BadRequest("驳回目录条目必须填写明确原因".into()));
     }
-    if state.pg_store.is_some() {
-        return Err(CloudError::ServiceUnavailable(
-            "PostgreSQL 治理审核需使用同步迁移后的 SQLite/PG 账本".into(),
-        ));
-    }
     let now = Utc::now().to_rfc3339();
+
+    if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        let Some(snap) = load_catalog_item_snapshot_pg(pg, kind, &id).await? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        let gov: Option<(String, String)> = sqlx::query_as(
+            "SELECT submitted_by, submitted_admin_id FROM official_catalog_governance WHERE kind = $1 AND item_id = $2",
+        )
+        .bind(kind)
+        .bind(&snap.canonical_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取 PG 目录治理元数据失败: {e}")))?;
+        if let Some((ref sub_by, ref sub_id)) = gov
+            && (sub_by.eq_ignore_ascii_case(&authed.actor)
+                || (!sub_id.trim().is_empty()
+                    && sub_id == &authed.admin_id
+                    && authed.admin_id != "bootstrap"))
+        {
+            return Err(CloudError::SelfReviewForbidden(
+                "SELF_REVIEW_FORBIDDEN: 审核员不得审核本人提交的官方目录修订".into(),
+            ));
+        }
+        if action == "approve" && !matches!(snap.status.as_str(), "draft" | "pending_review") {
+            return Err(CloudError::Conflict(format!(
+                "当前状态 `{}` 不可执行审核通过，须为 draft 或 pending_review",
+                snap.status
+            )));
+        }
+        let (next_status, app_ver, app_sha, eff_reason) = if action == "approve" {
+            (
+                "approved_pending_publish",
+                Some(snap.version.as_str()),
+                Some(snap.digest_sha256.as_str()),
+                "",
+            )
+        } else {
+            ("rejected", None, None, reason.as_str())
+        };
+        update_catalog_item_state_pg(pg, kind, &snap.canonical_id, next_status, &authed.actor, &now)
+            .await?;
+        sqlx::query(
+            "INSERT INTO official_catalog_governance (
+                kind, item_id, submitted_by, submitted_admin_id, reviewed_by, reviewed_admin_id,
+                reviewed_at, approved_version, approved_sha256, rejection_reason, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $7)
+             ON CONFLICT (kind, item_id) DO UPDATE SET
+                reviewed_by = EXCLUDED.reviewed_by,
+                reviewed_admin_id = EXCLUDED.reviewed_admin_id,
+                reviewed_at = EXCLUDED.reviewed_at,
+                approved_version = EXCLUDED.approved_version,
+                approved_sha256 = EXCLUDED.approved_sha256,
+                rejection_reason = EXCLUDED.rejection_reason,
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(kind)
+        .bind(&snap.canonical_id)
+        .bind(gov.as_ref().map(|g| g.0.as_str()).unwrap_or("legacy_system"))
+        .bind(gov.as_ref().map(|g| g.1.as_str()).unwrap_or("legacy_system"))
+        .bind(&authed.actor)
+        .bind(&authed.admin_id)
+        .bind(&now)
+        .bind(app_ver)
+        .bind(app_sha)
+        .bind(eff_reason)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("保存 PG 目录审核记录失败: {e}")))?;
+        let _ = sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(&authed.actor)
+        .bind(format!("catalog.governance.review_{action}"))
+        .bind(format!("{kind}:{}", snap.canonical_id))
+        .bind(
+            json!({
+                "kind": kind,
+                "status": next_status,
+                "approved_version": app_ver,
+                "approved_sha256": app_sha,
+                "reason": eff_reason
+            })
+            .to_string(),
+        )
+        .execute(pg.pool())
+        .await;
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": kind,
+            "id": snap.canonical_id,
+            "item_id": snap.canonical_id,
+            "status": next_status,
+            "reviewed_by": authed.actor,
+            "approved_version": app_ver,
+            "approved_sha256": app_sha,
+            "rejection_reason": eff_reason,
+            "requires_publisher_release": action == "approve",
+        })));
+    }
 
     let conn = state.db.conn.lock().expect("db");
     ensure_catalog_governance_table_sqlite(&conn)?;
@@ -3680,6 +4089,7 @@ pub async fn admin_review_official_catalog_item(
         "ok": true,
         "kind": kind,
         "id": snap.canonical_id,
+        "item_id": snap.canonical_id,
         "status": next_status,
         "reviewed_by": authed.actor,
         "approved_version": app_ver,
@@ -3734,13 +4144,159 @@ pub async fn admin_publish_official_catalog_item(
             "目录发布动作仅支持 publish / delist / rollback".into(),
         ));
     }
-    if state.pg_store.is_some() {
-        return Err(CloudError::ServiceUnavailable(
-            "PostgreSQL 治理发布需使用同步迁移后的 SQLite/PG 账本".into(),
-        ));
-    }
     let reason = req.reason.as_deref().unwrap_or("").trim().to_string();
     let now = Utc::now().to_rfc3339();
+
+    if let Some(pg) = &state.pg_store {
+        ensure_catalog_governance_table_pg(pg).await?;
+        let Some(snap) = load_catalog_item_snapshot_pg(pg, kind, &id).await? else {
+            return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
+        };
+        if matches!(action.as_str(), "delist" | "rollback") {
+            let next_status = if kind == "skill" { "deprecated" } else { "delisted" };
+            update_catalog_item_state_pg(pg, kind, &snap.canonical_id, next_status, &authed.actor, &now)
+                .await?;
+            let seq = pg.bump_official_catalog_sequence(&now).await?;
+            let _ = sqlx::query(
+                "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+                 VALUES ($1, $2, $3, $4, $5, NOW())",
+            )
+            .bind(format!("aud_{}", Uuid::new_v4().simple()))
+            .bind(&authed.actor)
+            .bind(format!("catalog.governance.{action}"))
+            .bind(format!("{kind}:{}", snap.canonical_id))
+            .bind(
+                json!({
+                    "kind": kind,
+                    "status": next_status,
+                    "reason": reason,
+                    "sequence": seq
+                })
+                .to_string(),
+            )
+            .execute(pg.pool())
+            .await;
+            return Ok(Json(json!({
+                "ok": true,
+                "kind": kind,
+                "id": snap.canonical_id,
+                "item_id": snap.canonical_id,
+                "action": action,
+                "status": next_status,
+                "sequence": seq,
+                "published_by": authed.actor,
+            })));
+        }
+
+        let exp_sha = req
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let exp_ver = req
+            .expected_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if exp_sha.is_none() && exp_ver.is_none() {
+            return Err(CloudError::BadRequest(
+                "发布上架必须提供 expected_sha256 或 expected_version 以核验已批准修订".into(),
+            ));
+        }
+        if snap.status != "approved_pending_publish" {
+            return Err(CloudError::Conflict(format!(
+                "仅已通过独立审核 (approved_pending_publish) 的目录条目才可发布上架，当前状态为 `{}`",
+                snap.status
+            )));
+        }
+        type CatalogApprovalPgRow = (String, Option<String>, Option<String>, Option<String>);
+        let gov: Option<CatalogApprovalPgRow> = sqlx::query_as(
+            "SELECT submitted_by, reviewed_by, approved_version, approved_sha256
+             FROM official_catalog_governance WHERE kind = $1 AND item_id = $2",
+        )
+        .bind(kind)
+        .bind(&snap.canonical_id)
+        .fetch_optional(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("读取 PG 目录审核记录失败: {e}")))?;
+        let Some((sub_by, rev_by, app_ver, app_sha)) = gov else {
+            return Err(CloudError::Conflict("缺少独立审核记录，禁止发布上架".into()));
+        };
+        let Some(reviewer) = rev_by.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(CloudError::Conflict("缺少独立审核人签名，禁止发布上架".into()));
+        };
+        if reviewer.eq_ignore_ascii_case(&sub_by) {
+            return Err(CloudError::SelfReviewForbidden(
+                "SELF_REVIEW_FORBIDDEN: 审核人与提交人相同，禁止发布".into(),
+            ));
+        }
+        if let Some(want_sha) = exp_sha
+            && (!snap.digest_sha256.eq_ignore_ascii_case(want_sha)
+                || app_sha.as_deref().is_none_or(|a| !a.eq_ignore_ascii_case(want_sha)))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_DIGEST_MISMATCH: expected_sha256 与已批准修订摘要不一致".into(),
+            ));
+        }
+        if let Some(want_ver) = exp_ver
+            && (snap.version != want_ver || app_ver.as_deref() != Some(want_ver))
+        {
+            return Err(CloudError::Conflict(
+                "REVISION_VERSION_MISMATCH: expected_version 与已批准版本号不一致".into(),
+            ));
+        }
+        if kind == "industry_solution" {
+            pg.verify_industry_solution_active_refs(&snap.canonical_id).await?;
+        }
+        update_catalog_item_state_pg(pg, kind, &snap.canonical_id, "active", &authed.actor, &now)
+            .await?;
+        sqlx::query(
+            "UPDATE official_catalog_governance
+             SET published_by = $3, published_admin_id = $4, published_at = $5, updated_at = $5
+             WHERE kind = $1 AND item_id = $2",
+        )
+        .bind(kind)
+        .bind(&snap.canonical_id)
+        .bind(&authed.actor)
+        .bind(&authed.admin_id)
+        .bind(&now)
+        .execute(pg.pool())
+        .await
+        .map_err(|e| CloudError::Internal(format!("更新 PG 目录发布人记录失败: {e}")))?;
+        let seq = pg.bump_official_catalog_sequence(&now).await?;
+        let _ = sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, 'catalog.governance.publish', $3, $4, NOW())",
+        )
+        .bind(format!("aud_{}", Uuid::new_v4().simple()))
+        .bind(&authed.actor)
+        .bind(format!("{kind}:{}", snap.canonical_id))
+        .bind(
+            json!({
+                "kind": kind,
+                "version": snap.version,
+                "digest_sha256": snap.digest_sha256,
+                "submitted_by": sub_by,
+                "reviewed_by": reviewer,
+                "reason": reason,
+                "sequence": seq
+            })
+            .to_string(),
+        )
+        .execute(pg.pool())
+        .await;
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": kind,
+            "id": snap.canonical_id,
+            "item_id": snap.canonical_id,
+            "status": "active",
+            "version": snap.version,
+            "digest_sha256": snap.digest_sha256,
+            "sequence": seq,
+            "published_by": authed.actor,
+        })));
+    }
 
     let conn = state.db.conn.lock().expect("db");
     ensure_catalog_governance_table_sqlite(&conn)?;
@@ -3768,6 +4324,7 @@ pub async fn admin_publish_official_catalog_item(
             "ok": true,
             "kind": kind,
             "id": snap.canonical_id,
+            "item_id": snap.canonical_id,
             "action": action,
             "status": next_status,
             "sequence": seq,
@@ -3879,6 +4436,7 @@ pub async fn admin_publish_official_catalog_item(
         "ok": true,
         "kind": kind,
         "id": snap.canonical_id,
+        "item_id": snap.canonical_id,
         "status": "active",
         "version": snap.version,
         "digest_sha256": snap.digest_sha256,

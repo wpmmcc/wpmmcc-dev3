@@ -248,7 +248,7 @@ pub async fn checkout(
         ));
     }
     let provider = normalize_provider(req.provider.as_deref())?;
-    if provider == "sandbox" && !state.allow_mock_checkout_fallback {
+    if provider == "sandbox" && !state.mock_checkout_enabled() {
         return Err(CloudError::Forbidden("沙箱支付未启用".into()));
     }
 
@@ -688,7 +688,7 @@ async fn resolve_checkout_urls(
     }
 
     if matches!(provider, "stripe" | "alipay" | "wechat_pay")
-        && !state.allow_mock_checkout_fallback
+        && !state.mock_checkout_enabled()
     {
         tracing::warn!(
             order_id = %order_id,

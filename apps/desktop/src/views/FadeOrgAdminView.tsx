@@ -255,6 +255,17 @@ export function isAudienceScopeWidening(
   return false;
 }
 
+export function normalizeOrgStorageBackend(
+  raw?: string | null
+): "org_server_disk" | "org_s3_oss" {
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (clean === "org_s3_oss" || clean === "s3" || clean === "oss") {
+    return "org_s3_oss";
+  }
+  // Seamlessly normalize `"org_server"` and `"org_server_disk"`
+  return "org_server_disk";
+}
+
 export function buildRowReviewDraft(tpl: OrgTemplateQueueItemDto): RowReviewDraft {
   return {
     overrideAudience: false,
@@ -415,11 +426,8 @@ export default function FadeOrgAdminView({
               if (typeof info.max_template_bytes === "number" && info.max_template_bytes > 0) {
                 setPolicyMaxBytes(String(info.max_template_bytes));
               }
-              if (
-                info.storage_backend === "org_server_disk" ||
-                info.storage_backend === "org_s3_oss"
-              ) {
-                setPolicyBackend(info.storage_backend);
+              if (typeof info.storage_backend === "string" && info.storage_backend.trim()) {
+                setPolicyBackend(normalizeOrgStorageBackend(info.storage_backend));
               }
             }
           }
@@ -554,15 +562,16 @@ export default function FadeOrgAdminView({
           setReloadTick((n) => n + 1);
         }
       } else {
+        const normalizedBackend = normalizeOrgStorageBackend(pendingL3.storage_backend);
         const res = await dispatch(null, {
           command: "org_template_policy_update",
           params: {
             workspace_id: activeWorkspace.workspace_id,
             policy: {
               max_template_bytes: pendingL3.max_template_bytes,
-              storage_backend: pendingL3.storage_backend,
-              s3_bucket: pendingL3.storage_backend === "org_s3_oss" ? pendingL3.s3_bucket : null,
-              s3_prefix: pendingL3.storage_backend === "org_s3_oss" ? pendingL3.s3_prefix : null,
+              storage_backend: normalizedBackend,
+              s3_bucket: normalizedBackend === "org_s3_oss" ? pendingL3.s3_bucket : null,
+              s3_prefix: normalizedBackend === "org_s3_oss" ? pendingL3.s3_prefix : null,
             },
           },
         });
@@ -1008,7 +1017,7 @@ export default function FadeOrgAdminView({
                           })}
                         </div>
                         <div className="font-mono text-[10px] text-ink-500">
-                          {`${tpl.template_id} · ${tpl.resource_kind} · ${tpl.size_bytes ?? 0}B · ${tpl.storage_backend ?? "org_server_disk"}`}
+                          {`${tpl.template_id} · ${tpl.resource_kind} · ${tpl.size_bytes ?? 0}B · ${normalizeOrgStorageBackend(tpl.storage_backend)}`}
                         </div>
                       </div>
 

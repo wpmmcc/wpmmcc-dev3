@@ -17,8 +17,9 @@ pub use executor::{
     NodeExecutionContext, WorkflowNodeExecutor, execute_builtin_node, execute_workflow,
 };
 pub use http_nodes::{
-    ByoModelRuntimeSpec, execute_byo_model_decision, execute_http_webhook_node,
-    redact_workflow_secrets,
+    ByoModelRuntimeSpec, RuntimeDataConnectionSpec, execute_byo_model_decision,
+    execute_byo_model_prompt, execute_http_webhook_node, redact_workflow_secrets,
+    render_skill_instructions,
 };
 pub use schema::{parse_and_validate_ai_json, validate_json_against_schema};
 pub use ssrf::{UrlPolicy, validate_outbound_url, validate_workflow_urls};

@@ -597,6 +597,7 @@ impl OrgServerState {
             ensure_col(&tx, "org_templates", "published_signature_b64", "TEXT")?;
             ensure_col(&tx, "org_templates", "published_signer_public_key_b64", "TEXT")?;
             ensure_col(&tx, "org_templates", "metadata_revision", "INTEGER NOT NULL DEFAULT 1")?;
+            ensure_col(&tx, "org_singleton", "member_backup_enabled", "INTEGER NOT NULL DEFAULT 1")?;
             ensure_col(&tx, "org_templates", "filename", "TEXT")?;
 
             tx.execute_batch(
@@ -646,6 +647,8 @@ impl OrgServerState {
                  );",
             )
             .map_err(|e| format!("failed to apply phase3 additive schema: {e}"))?;
+            ensure_col(&tx, "org_restore_sets", "oss_uploaded", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_col(&tx, "org_restore_sets", "oss_object_key", "TEXT")?;
             tx.commit()
                 .map_err(|e| format!("failed to commit phase3 additive schema: {e}"))?;
         }
@@ -846,6 +849,7 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/departments", get(list_departments).post(create_department))
         .route("/v1/org/invitations", get(list_member_invitations).post(create_member_invitation))
         .route("/v1/org/invitations/accept", post(accept_member_invitation))
+        .route("/v1/org/invitations/{invite_code}/revoke", post(revoke_member_invitation))
         .route("/v1/org/members", get(list_members).post(create_member_direct))
         .route("/v1/org/members/{member_id}", get(get_member_detail))
         .route("/v1/org/members/{member_id}/grants", put(update_member_grants))
@@ -854,6 +858,8 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/members/{member_id}/reset-password", post(reset_member_password))
         .route("/v1/org/devices/register", post(register_device))
         .route("/v1/org/devices", get(list_devices))
+        .route("/v1/org/devices/{device_id}/policy", post(update_device_policy).put(update_device_policy))
+        .route("/v1/org/policy", get(get_org_policy).post(update_org_policy).put(update_org_policy))
         .route("/v1/org/policy/offline", post(configure_offline_policy))
         .route(
             "/v1/org/policy/member-cap",
@@ -904,6 +910,10 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/revocations", get(list_revocations).post(issue_revocation))
         .route("/v1/org/revocations/poll", get(poll_device_revocations))
         .route("/v1/org/revocations/{revocation_id}/receipt", post(report_revocation_receipt))
+        .route(
+            "/v1/org/revocations/{revocation_id}/handoff",
+            post(handoff::upload_handoff_http).layer(DefaultBodyLimit::max(128 << 20)),
+        )
         .route("/v1/org/revocations/{revocation_id}/handoff/assets", get(handoff::list_handoff_assets))
         .route("/v1/org/revocations/{revocation_id}/handoff/download", get(handoff::download_handoff_asset))
         .route("/v1/org/backups", get(list_org_backups).post(create_org_backup))
@@ -922,6 +932,7 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         )
         .route("/v1/org/backups/storage-config", get(backup_escrow::get_backup_storage_config))
         .route("/v1/org/backups/presign-upload", post(backup_escrow::presign_backup_upload))
+        .route("/v1/org/backups/presign-download", post(backup_escrow::presign_backup_download))
         .route("/v1/org/backups/escrow-wrap", post(backup_escrow::escrow_wrap_backup_dek))
         .route("/v1/org/backups/escrow-unwrap", post(backup_escrow::escrow_unwrap_backup_dek))
         .route("/v1/org/vault/secrets", get(vault::list_vault_secrets).post(vault::upsert_vault_secret))
@@ -929,6 +940,7 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/cf/grants", get(vault::list_cf_grants).post(vault::create_cf_grant))
         .route("/v1/org/cf/grants/{grant_id}", delete(vault::revoke_cf_grant))
         .route("/v1/org/cf/routes", get(vault::list_cf_routes).post(vault::provision_cf_route))
+        .route("/v1/org/cf/routes/{route_id}", delete(vault::revoke_cf_route))
         .route("/v1/org/bastion/grants", get(vault::list_host_grants).post(vault::create_host_grant))
         .route("/v1/org/bastion/grants/{grant_id}", delete(vault::revoke_host_grant))
         .route("/v1/org/bastion/probe", post(bastion::bastion_probe))
@@ -944,6 +956,18 @@ pub fn build_org_server_router(state: OrgServerState) -> Router {
         .route("/v1/org/git/grants/{grant_id}", delete(git_proxy::revoke_git_grant))
         .route("/v1/org/git/proxy/operate", post(git_proxy::proxy_git_operate))
         .route("/v1/org/git/proxy/verify-token", post(git_proxy::verify_git_proxy_token))
+        .route(
+            "/v1/org/git/http-proxy/{repo_id}/info/refs",
+            get(git_proxy::git_http_proxy_info_refs),
+        )
+        .route(
+            "/v1/org/git/http-proxy/{repo_id}/git-upload-pack",
+            post(git_proxy::git_http_proxy_upload_pack).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/org/git/http-proxy/{repo_id}/git-receive-pack",
+            post(git_proxy::git_http_proxy_receive_pack).layer(DefaultBodyLimit::disable()),
+        )
         .route(
             "/v1/org/git/merge-requests",
             get(git_proxy::list_git_merge_requests).post(git_proxy::create_git_merge_request),
@@ -1266,7 +1290,7 @@ async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse 
     let conn = state.conn.lock().expect("db");
     let Ok(row) = conn
         .query_row(
-            "SELECT organization_id, organization_name, internal_member_soft_cap, max_template_bytes, storage_backend FROM org_singleton WHERE singleton_id = 1",
+            "SELECT organization_id, organization_name, internal_member_soft_cap, max_template_bytes, storage_backend, COALESCE(member_backup_enabled, 1) != 0 FROM org_singleton WHERE singleton_id = 1",
             [],
             |r| {
                 Ok((
@@ -1275,6 +1299,7 @@ async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse 
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             },
         )
@@ -1323,6 +1348,7 @@ async fn get_org_info(State(state): State<OrgServerState>) -> impl IntoResponse 
         "active_members_count": member_count,
         "max_template_bytes": row.3,
         "storage_backend": row.4,
+        "member_backup_enabled": row.5,
         "offline_allowed": offline_allowed && lic_state != FadeLicenseState::ExpiredRestricted,
         "offline_lease_ttl_hours": ttl,
         "policy_version": version,
@@ -1903,6 +1929,39 @@ async fn logout_org_member(
     ok_json(json!({ "ok": true, "disconnected": true }))
 }
 
+pub const ALL_CONSOLE_FADE_ACTIONS: [FadeAction; 30] = [
+    FadeAction::ProjectCreate,
+    FadeAction::ProjectReadMeta,
+    FadeAction::ProjectSourceRead,
+    FadeAction::ProjectDevWrite,
+    FadeAction::ProjectTestPreview,
+    FadeAction::ProjectExport,
+    FadeAction::LocalRuntimeExec,
+    FadeAction::RemoteDeployStaging,
+    FadeAction::RemoteDeployProd,
+    FadeAction::HostManage,
+    FadeAction::AppOperate,
+    FadeAction::TemplateUsePublic,
+    FadeAction::TemplateUseOrgPrivate,
+    FadeAction::TemplateAuthorInternal,
+    FadeAction::TemplateApproveInternal,
+    FadeAction::AgentUse,
+    FadeAction::AgentExtensionInstall,
+    FadeAction::BackupCreate,
+    FadeAction::BackupRestore,
+    FadeAction::MemberAndDeviceManage,
+    FadeAction::PolicyConfigure,
+    FadeAction::LicenseRenew,
+    FadeAction::RevokeMemberOrDevice,
+    FadeAction::AuditRead,
+    FadeAction::BastionUse,
+    FadeAction::McpGatewayUse,
+    FadeAction::WorkflowManage,
+    FadeAction::WorkflowRun,
+    FadeAction::TunnelManage,
+    FadeAction::GitManage,
+];
+
 async fn get_current_member(
     State(state): State<OrgServerState>,
     headers: HeaderMap,
@@ -1915,24 +1974,57 @@ async fn get_current_member(
     let Ok((offline_allowed, ttl, pol_ver)) = offline_policy(&conn) else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "POLICY_INVALID", "无法核对离线策略");
     };
-    let console_actions: Vec<_> = [
-        FadeAction::MemberAndDeviceManage, FadeAction::PolicyConfigure, FadeAction::LicenseRenew,
-        FadeAction::RevokeMemberOrDevice, FadeAction::AuditRead, FadeAction::ProjectCreate,
-        FadeAction::ProjectReadMeta, FadeAction::HostManage, FadeAction::AppOperate,
-        FadeAction::RemoteDeployStaging, FadeAction::TemplateUseOrgPrivate,
-        FadeAction::TemplateAuthorInternal, FadeAction::TemplateApproveInternal,
-        FadeAction::BackupCreate, FadeAction::BackupRestore,
-        FadeAction::BastionUse, FadeAction::McpGatewayUse, FadeAction::TunnelManage,
-        FadeAction::GitManage,
-    ].into_iter().filter(|action| caller.member.has_action(*action)).collect();
+    let console_actions: Vec<_> = ALL_CONSOLE_FADE_ACTIONS
+        .into_iter()
+        .filter(|action| caller.member.has_action(*action))
+        .collect();
     let (_, lic_opt) = state.current_license_state(&conn);
-    let (org_name, cloud_unreach, internal_soft_cap, max_template_bytes, storage_backend): (Option<String>, i64, Option<i64>, i64, String) = conn
+    type OrgSingletonPolicyRow = (
+        Option<String>,
+        i64,
+        Option<i64>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+    let (
+        org_name,
+        cloud_unreach,
+        internal_soft_cap,
+        max_template_bytes,
+        storage_backend,
+        s3_bucket,
+        s3_prefix,
+        member_backup_enabled,
+    ): OrgSingletonPolicyRow = conn
         .query_row(
-            "SELECT organization_name, cloud_unreachable, internal_member_soft_cap, max_template_bytes, storage_backend FROM org_singleton WHERE singleton_id = 1",
+            "SELECT organization_name, cloud_unreachable, internal_member_soft_cap, max_template_bytes, storage_backend, s3_bucket, s3_prefix, COALESCE(member_backup_enabled, 1) != 0 FROM org_singleton WHERE singleton_id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
-        .unwrap_or((None, 0, None, 2_147_483_648, "org_server".to_string()));
+        .unwrap_or((
+            None,
+            0,
+            None,
+            2_147_483_648,
+            "org_server".to_string(),
+            None,
+            None,
+            true,
+        ));
     let active_members_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM org_members WHERE status = 'active'", [], |r| r.get(0))
         .unwrap_or(0);
@@ -1956,6 +2048,9 @@ async fn get_current_member(
         "active_members_count": active_members_count,
         "max_template_bytes": max_template_bytes,
         "storage_backend": storage_backend,
+        "s3_bucket": s3_bucket,
+        "s3_prefix": s3_prefix,
+        "member_backup_enabled": member_backup_enabled,
         "cloud_unreachable": cloud_unreach != 0,
         "offline_allowed": offline_allowed && caller.license_state != FadeLicenseState::ExpiredRestricted,
         "offline_lease_ttl_hours": ttl,
@@ -2094,7 +2189,9 @@ async fn list_member_invitations(
     let Ok(rows) = stmt.query_map([], |r| {
         let code: String = r.get(0)?;
         let prefix: String = code.chars().take(9).collect();
+        let invite_id = format!("sha256:{}", sha256_hex(code.as_bytes()));
         Ok(json!({
+            "invite_id": invite_id,
             "invite_code_preview": format!("{prefix}…"),
             "login_handle": r.get::<_, String>(1)?,
             "display_name": r.get::<_, String>(2)?,
@@ -2109,6 +2206,130 @@ async fn list_member_invitations(
     };
     let invitations: Vec<Value> = rows.filter_map(Result::ok).collect();
     ok_json(json!({ "ok": true, "invitations": invitations }))
+}
+
+async fn revoke_member_invitation(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(invite_ref): AxumPath<String>,
+) -> impl IntoResponse {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "INVITATION_STORAGE", "无法开启撤销邀请事务");
+    };
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if caller.member.has_action(FadeAction::RevokeMemberOrDevice) {
+        if let Err(r) = enforce_org_action(
+            &state,
+            &conn,
+            &caller,
+            FadeAction::RevokeMemberOrDevice,
+            false,
+        ) {
+            return r;
+        }
+    } else if let Err(r) = enforce_org_action(
+        &state,
+        &conn,
+        &caller,
+        FadeAction::MemberAndDeviceManage,
+        false,
+    ) {
+        return r;
+    }
+
+    let clean_ref = invite_ref.trim();
+    if clean_ref.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_INVITATION", "邀请标识不能为空");
+    }
+
+    let matched: Option<(String, String, String)> = if let Some(expected_sha) =
+        clean_ref.strip_prefix("sha256:")
+    {
+        let mut stmt = match conn.prepare(
+            "SELECT invite_code, login_handle, status FROM org_invitations",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INVITATION_STORAGE",
+                    e.to_string(),
+                );
+            }
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INVITATION_STORAGE",
+                    e.to_string(),
+                );
+            }
+        };
+        rows.filter_map(Result::ok)
+            .find(|(code, _, _)| sha256_hex(code.as_bytes()).eq_ignore_ascii_case(expected_sha))
+    } else {
+        conn.query_row(
+            "SELECT invite_code, login_handle, status FROM org_invitations WHERE invite_code = ?1",
+            params![clean_ref],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap_or(None)
+    };
+
+    let Some((actual_code, login_handle, cur_status)) = matched else {
+        return err_json(StatusCode::NOT_FOUND, "INVITE_NOT_FOUND", "组织邀请不存在");
+    };
+    if cur_status != "pending" {
+        return err_json(
+            StatusCode::CONFLICT,
+            "INVITE_NOT_PENDING",
+            format!("该邀请当前状态为 `{cur_status}`，无需或不可撤销"),
+        );
+    }
+
+    if !matches!(
+        conn.execute(
+            "UPDATE org_invitations SET status = 'revoked' WHERE invite_code = ?1 AND status = 'pending'",
+            params![actual_code],
+        ),
+        Ok(1)
+    ) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "INVITATION_STORAGE", "撤销邀请失败");
+    }
+
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        "member.invite_revoke",
+        &login_handle,
+        "allow",
+        "Revoked pending member invitation",
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "INVITATION_STORAGE", "提交撤销邀请事务失败");
+    }
+
+    ok_json(json!({
+        "ok": true,
+        "revoked": true,
+        "status": "revoked",
+        "login_handle": login_handle,
+    }))
 }
 
 async fn create_member_invitation(
@@ -2465,12 +2686,23 @@ async fn create_member_direct(
     ok_json(json!({ "ok": true, "member": grant }))
 }
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateMemberGrantsReq {
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub department_id: Option<Option<String>>,
     #[serde(default)]
     pub extra_actions: Option<Vec<FadeAction>>,
     #[serde(default)]
@@ -2570,6 +2802,24 @@ async fn update_member_grants(
         }
         grant.role = parsed;
     }
+    if let Some(dept_update) = req.department_id {
+        let clean_dept = dept_update
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref did) = clean_dept {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM org_departments WHERE department_id = ?1 AND organization_id = ?2)",
+                    params![did, caller.organization_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !exists {
+                return err_json(StatusCode::BAD_REQUEST, "INVALID_DEPARTMENT", "目标部门不存在");
+            }
+        }
+        grant.department_id = clean_dept;
+    }
     if let Some(v) = req.extra_actions {
         if caller.member.role != FadeOrgRole::Owner && v.iter().any(|a| !caller.member.has_action(*a)) {
             return err_json(StatusCode::FORBIDDEN, "ROLE_DENIED", "不能转授本人不具备的操作权限");
@@ -2606,8 +2856,15 @@ async fn update_member_grants(
     };
 
     if !matches!(conn.execute(
-        "UPDATE org_members SET role=?1,status=?2,grant_json=?3,updated_at=?4 WHERE member_id=?5",
-        params![grant.role.as_str(), grant.status, serde_json::to_string(&grant).unwrap(), grant.updated_at, target_member_id],
+        "UPDATE org_members SET role=?1,status=?2,department_id=?3,grant_json=?4,updated_at=?5 WHERE member_id=?6",
+        params![
+            grant.role.as_str(),
+            grant.status,
+            grant.department_id,
+            serde_json::to_string(&grant).unwrap(),
+            grant.updated_at,
+            target_member_id
+        ],
     ), Ok(1)) || !matches!(conn.execute(
         "UPDATE org_singleton SET policy_version=policy_version+1 WHERE singleton_id=1", [],
     ), Ok(1)) {
@@ -2945,6 +3202,256 @@ async fn list_devices(
         .filter_map(|s| serde_json::from_str(&s).ok())
         .collect();
     ok_json(json!({ "ok": true, "devices": devices }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateDevicePolicyReq {
+    #[serde(default)]
+    pub local_exec_authorized: Option<bool>,
+    #[serde(default)]
+    pub offline_lease_allowed: Option<bool>,
+    #[serde(default)]
+    pub offline_lease_ttl_hours: Option<u32>,
+}
+
+async fn update_device_policy(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(device_id): AxumPath<String>,
+    Json(req): Json<UpdateDevicePolicyReq>,
+) -> impl IntoResponse {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "无法开启设备策略事务");
+    };
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let req_action = if caller.member.has_action(FadeAction::PolicyConfigure) {
+        FadeAction::PolicyConfigure
+    } else {
+        FadeAction::MemberAndDeviceManage
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, req_action, false) {
+        return r;
+    }
+    if let Some(ttl) = req.offline_lease_ttl_hours
+        && ttl > MAX_OFFLINE_LEASE_TTL_HOURS
+    {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "OFFLINE_TTL_TOO_LONG",
+            format!("短期离线许可上限为 {MAX_OFFLINE_LEASE_TTL_HOURS} 小时"),
+        );
+    }
+
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT record_json FROM org_devices WHERE device_id = ?1",
+            params![device_id.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some(raw) = raw else {
+        return err_json(StatusCode::NOT_FOUND, "DEVICE_NOT_FOUND", "设备不存在");
+    };
+    let Ok(mut rec) = serde_json::from_str::<FadeDeviceRecord>(&raw) else {
+        return err_json(StatusCode::CONFLICT, "DEVICE_CORRUPT", "设备记录格式异常");
+    };
+    if rec.status != "active" {
+        return err_json(
+            StatusCode::CONFLICT,
+            "DEVICE_INACTIVE",
+            format!("设备状态为 `{}`，不可更新策略", rec.status),
+        );
+    }
+    if let Some(v) = req.local_exec_authorized {
+        rec.local_exec_authorized = v;
+    }
+    if let Some(v) = req.offline_lease_allowed {
+        rec.offline_lease_allowed = v;
+    }
+    if let Some(ttl) = req.offline_lease_ttl_hours {
+        rec.offline_lease_ttl_hours = ttl;
+    }
+    let now = state.now_rfc3339();
+    if !matches!(
+        conn.execute(
+            "UPDATE org_devices SET record_json = ?1, updated_at = ?2 WHERE device_id = ?3",
+            params![serde_json::to_string(&rec).unwrap(), now, rec.device_id],
+        ),
+        Ok(1)
+    ) || !matches!(
+        conn.execute(
+            "UPDATE org_singleton SET policy_version = policy_version + 1, updated_at = ?1 WHERE singleton_id = 1",
+            params![now],
+        ),
+        Ok(1)
+    ) {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "DEVICE_STORAGE", "保存设备策略失败");
+    }
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        "device.policy_update",
+        &rec.device_id,
+        "allow",
+        format!(
+            "local_exec_authorized={}, offline_lease_allowed={}, ttl_hours={}",
+            rec.local_exec_authorized, rec.offline_lease_allowed, rec.offline_lease_ttl_hours
+        ),
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "DEVICE_STORAGE", "提交设备策略事务失败");
+    }
+    ok_json(json!({ "ok": true, "device": rec }))
+}
+
+async fn get_org_policy(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Ok((offline_allowed, ttl, policy_version)) = offline_policy(&conn) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "POLICY_INVALID", "无法核对离线策略");
+    };
+    let (
+        internal_member_soft_cap,
+        max_template_bytes,
+        storage_backend,
+        s3_bucket,
+        s3_prefix,
+        member_backup_enabled,
+    ): (Option<i64>, i64, String, Option<String>, Option<String>, bool) = conn
+        .query_row(
+            "SELECT internal_member_soft_cap, max_template_bytes, storage_backend, s3_bucket, s3_prefix, COALESCE(member_backup_enabled, 1) != 0 FROM org_singleton WHERE singleton_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap_or((None, 2_147_483_648, "org_server".to_string(), None, None, true));
+
+    ok_json(json!({
+        "ok": true,
+        "org_instance_id": state.org_instance_id,
+        "organization_id": caller.organization_id,
+        "member_backup_enabled": member_backup_enabled,
+        "offline_allowed": offline_allowed && caller.license_state != FadeLicenseState::ExpiredRestricted,
+        "offline_lease_ttl_hours": ttl,
+        "internal_member_soft_cap": internal_member_soft_cap,
+        "max_template_bytes": max_template_bytes,
+        "storage_backend": storage_backend,
+        "s3_bucket": s3_bucket,
+        "s3_prefix": s3_prefix,
+        "policy_version": policy_version,
+    }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateOrgPolicyReq {
+    #[serde(default)]
+    pub member_backup_enabled: Option<bool>,
+    #[serde(default)]
+    pub offline_allowed: Option<bool>,
+    #[serde(default, alias = "ttl_hours")]
+    pub offline_lease_ttl_hours: Option<u32>,
+}
+
+async fn update_org_policy(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateOrgPolicyReq>,
+) -> impl IntoResponse {
+    let mut db = state.conn.lock().expect("db");
+    let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "无法开启组织策略事务");
+    };
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::PolicyConfigure, false) {
+        return r;
+    }
+
+    let Ok((cur_offline, cur_ttl, _)) = offline_policy(&conn) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "POLICY_INVALID", "无法读取当前离线策略");
+    };
+    let cur_member_backup: bool = conn
+        .query_row(
+            "SELECT COALESCE(member_backup_enabled, 1) != 0 FROM org_singleton WHERE singleton_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+
+    let next_ttl = req.offline_lease_ttl_hours.unwrap_or(cur_ttl);
+    if next_ttl > MAX_OFFLINE_LEASE_TTL_HOURS {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "OFFLINE_TTL_TOO_LONG",
+            format!("短期离线许可上限为 {MAX_OFFLINE_LEASE_TTL_HOURS} 小时，禁止永久离线授权"),
+        );
+    }
+    let next_offline = req.offline_allowed.unwrap_or(cur_offline) && next_ttl > 0;
+    let next_member_backup = req.member_backup_enabled.unwrap_or(cur_member_backup);
+    let now = state.now_rfc3339();
+
+    if conn
+        .execute(
+            "UPDATE org_singleton
+             SET member_backup_enabled = ?1,
+                 offline_allowed = ?2,
+                 offline_lease_ttl_hours = ?3,
+                 policy_version = policy_version + 1,
+                 updated_at = ?4
+             WHERE singleton_id = 1",
+            params![
+                i64::from(next_member_backup),
+                i64::from(next_offline),
+                next_ttl,
+                now
+            ],
+        )
+        .is_err()
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "保存组织策略失败");
+    }
+
+    let Ok((_, _, next_pol_ver)) = offline_policy(&conn) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "POLICY_INVALID", "核对策略版本失败");
+    };
+
+    if let Err(r) = state.write_audit_checked(
+        &conn,
+        &caller.member.member_id,
+        "policy.update",
+        &caller.organization_id,
+        "allow",
+        format!(
+            "member_backup_enabled={next_member_backup}, offline_allowed={next_offline}, ttl_hours={next_ttl}"
+        ),
+    ) {
+        return r;
+    }
+    if conn.commit().is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "ORG_STORAGE", "提交组织策略事务失败");
+    }
+
+    ok_json(json!({
+        "ok": true,
+        "member_backup_enabled": next_member_backup,
+        "offline_allowed": next_offline,
+        "offline_lease_ttl_hours": next_ttl,
+        "policy_version": next_pol_ver,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4739,21 +5246,47 @@ async fn create_org_backup(
     headers: HeaderMap,
     Json(req): Json<CreateOrgBackupReq>,
 ) -> impl IntoResponse {
-    let mut db = state.conn.lock().expect("db");
-    let caller = match authenticate_caller(&state, &db, &headers) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    // `B04`: Authorized admin backup IS permitted during license expiration!
-    if let Err(r) = enforce_org_action(&state, &db, &caller, FadeAction::BackupCreate, false) {
-        return r;
-    }
     let bid = format!("obak_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let now = state.now_rfc3339();
-    let Ok(snapshot) = state.create_snapshot(&db, &bid, &caller.organization_id) else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "BACKUP_FAILED", "组织快照创建或校验失败");
-    };
     let snap_dir = state.data_dir.join("snapshots").join(&bid);
+
+    let (caller, now, snapshot, s3_creds_opt) = {
+        let db = state.conn.lock().expect("db");
+        let caller = match authenticate_caller(&state, &db, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        // `B04`: Authorized admin backup IS permitted during license expiration!
+        if let Err(r) = enforce_org_action(&state, &db, &caller, FadeAction::BackupCreate, false) {
+            return r;
+        }
+        let now = state.now_rfc3339();
+        let Ok(snapshot) = state.create_snapshot(&db, &bid, &caller.organization_id) else {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "BACKUP_FAILED", "组织快照创建或校验失败");
+        };
+        let s3_creds = org_templates_stream::try_load_org_s3_creds_any(&state, &db);
+        (caller, now, snapshot, s3_creds)
+    };
+
+    let mut oss_uploaded = false;
+    let mut oss_object_key: Option<String> = None;
+    if let Some(s3_creds) = s3_creds_opt {
+        let obj_key = format!("org-system-snapshots/{bid}.db");
+        let db_path = snap_dir.join("org-server.sqlite");
+        if org_templates_stream::stream_file_to_s3(
+            &s3_creds,
+            &obj_key,
+            &db_path,
+            snapshot.size,
+            &snapshot.sha256,
+        )
+        .await
+        .is_ok()
+        {
+            oss_uploaded = true;
+            oss_object_key = Some(obj_key);
+        }
+    }
+
     let snap = json!({
         "schema_version": 1,
         "format": "sqlite",
@@ -4768,8 +5301,11 @@ async fn create_org_backup(
         "organization_id": caller.organization_id,
         "projects_count": snapshot.projects,
         "templates_count": snapshot.templates,
+        "oss_uploaded": oss_uploaded,
+        "oss_object_key": oss_object_key,
         "created_at": now,
     });
+    let mut db = state.conn.lock().expect("db");
     let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         let _ = std::fs::remove_dir_all(&snap_dir);
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "BACKUP_LEDGER_FAILED", "无法开启快照登记事务");
@@ -4788,7 +5324,7 @@ async fn create_org_backup(
         "backup.create",
         &bid,
         "allow",
-        format!("Created org backup `{bid}`"),
+        format!("Created org backup `{bid}` (oss_uploaded={oss_uploaded})"),
     ) {
         let _ = std::fs::remove_dir_all(&snap_dir);
         return r;
@@ -4800,6 +5336,8 @@ async fn create_org_backup(
     ok_json(json!({
         "ok": true,
         "backup": snap,
+        "oss_uploaded": oss_uploaded,
+        "oss_object_key": oss_object_key,
         "backup_kind": "database_snapshot",
         "includes_template_artifacts": false,
         "includes_vault_unseal_material": false,
@@ -4837,6 +5375,10 @@ async fn list_org_backups(
                     .or_insert_with(|| json!(false));
                 obj.entry("disaster_recovery_complete".to_string())
                     .or_insert_with(|| json!(false));
+                obj.entry("oss_uploaded".to_string())
+                    .or_insert_with(|| json!(false));
+                obj.entry("oss_object_key".to_string())
+                    .or_insert(Value::Null);
             }
             v
         })
@@ -4868,29 +5410,68 @@ async fn create_org_restore_set(
     body: Option<Json<CreateOrgRestoreSetReq>>,
 ) -> ApiResp {
     let req = body.map(|Json(v)| v).unwrap_or_default();
-    let mut db = state.conn.lock().expect("db");
-    let caller = match authenticate_caller(&state, &db, &headers) {
-        Ok(c) => c,
-        Err(r) => return r,
+    let set_id = format!("orset_{}", &Uuid::new_v4().simple().to_string()[..12]);
+
+    let (caller, bundle, now, s3_creds_opt) = {
+        let db = state.conn.lock().expect("db");
+        let caller = match authenticate_caller(&state, &db, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        if let Err(r) = enforce_org_action(&state, &db, &caller, FadeAction::BackupCreate, false) {
+            return r;
+        }
+        let bundle = match state.create_restore_set(&db, &set_id, &caller.organization_id) {
+            Ok(b) => b,
+            Err(e) => {
+                return err_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "RESTORE_SET_CREATE_FAILED",
+                    format!("创建灾备恢复集失败: {e}"),
+                );
+            }
+        };
+        let now = state.now_rfc3339();
+        let s3_creds = org_templates_stream::try_load_org_s3_creds_any(&state, &db);
+        (caller, bundle, now, s3_creds)
     };
-    if let Err(r) = enforce_org_action(&state, &db, &caller, FadeAction::BackupCreate, false) {
-        return r;
+
+    let mut oss_uploaded = false;
+    let mut oss_object_key: Option<String> = None;
+    if let Some(s3_creds) = s3_creds_opt {
+        let tar_tmp = state.data_dir.join(format!("tmp-rset-{set_id}.tar.gz"));
+        let bdir_for_pack = bundle.bundle_dir.clone();
+        let tar_for_pack = tar_tmp.clone();
+        let pack_res = tokio::task::spawn_blocking(move || {
+            OrgServerState::pack_restore_set_tar_gz(&bdir_for_pack, &tar_for_pack)
+        })
+        .await;
+        if let Ok(Ok((tar_sha, tar_size))) = pack_res {
+            let obj_key = format!("org-dr-restore-sets/{set_id}.tar.gz");
+            if org_templates_stream::stream_file_to_s3(
+                &s3_creds,
+                &obj_key,
+                &tar_tmp,
+                tar_size,
+                &tar_sha,
+            )
+            .await
+            .is_ok()
+            {
+                oss_uploaded = true;
+                oss_object_key = Some(obj_key);
+            }
+        }
+        let _ = std::fs::remove_file(&tar_tmp);
     }
 
-    let set_id = format!("orset_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let bundle = match state.create_restore_set(&db, &set_id, &caller.organization_id) {
-        Ok(b) => b,
-        Err(e) => {
-            return err_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "RESTORE_SET_CREATE_FAILED",
-                format!("创建灾备恢复集失败: {e}"),
-            );
-        }
-    };
-    let manifest_val = serde_json::to_value(&bundle.manifest).unwrap_or_else(|_| json!({}));
+    let mut manifest_val = serde_json::to_value(&bundle.manifest).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = manifest_val.as_object_mut() {
+        obj.insert("oss_uploaded".into(), json!(oss_uploaded));
+        obj.insert("oss_object_key".into(), json!(oss_object_key));
+    }
     let bundle_dir_str = bundle.bundle_dir.to_string_lossy().to_string();
-    let now = state.now_rfc3339();
+    let mut db = state.conn.lock().expect("db");
     let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         let _ = std::fs::remove_dir_all(&bundle.bundle_dir);
         return err_json(
@@ -4900,8 +5481,8 @@ async fn create_org_restore_set(
         );
     };
     if let Err(e) = tx.execute(
-        "INSERT INTO org_restore_sets (set_id, created_by, note, bundle_dir, manifest_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO org_restore_sets (set_id, created_by, note, bundle_dir, manifest_json, created_at, oss_uploaded, oss_object_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             set_id,
             caller.member.member_id,
@@ -4909,6 +5490,8 @@ async fn create_org_restore_set(
             bundle_dir_str,
             manifest_val.to_string(),
             now,
+            i64::from(oss_uploaded),
+            oss_object_key,
         ],
     ) {
         let _ = std::fs::remove_dir_all(&bundle.bundle_dir);
@@ -4925,7 +5508,7 @@ async fn create_org_restore_set(
         &set_id,
         "allow",
         format!(
-            "Created DR restore set `{set_id}` (artifacts={}, missing_source={})",
+            "Created DR restore set `{set_id}` (artifacts={}, missing_source={}, oss_uploaded={oss_uploaded})",
             bundle.manifest.artifacts.len(),
             bundle.manifest.missing_source_artifacts.len()
         ),
@@ -4946,6 +5529,8 @@ async fn create_org_restore_set(
         "set_id": set_id,
         "bundle_dir": bundle_dir_str,
         "manifest": manifest_val,
+        "oss_uploaded": oss_uploaded,
+        "oss_object_key": oss_object_key,
         "backup_kind": "disaster_recovery_restore_set",
         "includes_template_artifacts": true,
         "includes_vault_unseal_material": false,
@@ -4973,7 +5558,7 @@ async fn list_org_restore_sets(
         );
     }
     let mut stmt = match conn.prepare(
-        "SELECT set_id, note, bundle_dir, manifest_json, created_at
+        "SELECT set_id, note, bundle_dir, manifest_json, created_at, COALESCE(oss_uploaded, 0), oss_object_key
          FROM org_restore_sets ORDER BY created_at DESC",
     ) {
         Ok(s) => s,
@@ -4982,11 +5567,15 @@ async fn list_org_restore_sets(
     let sets: Vec<Value> = stmt
         .query_map([], |r| {
             let manifest_raw: String = r.get(3)?;
+            let oss_up: i64 = r.get(5)?;
+            let oss_key: Option<String> = r.get(6)?;
             Ok(json!({
                 "set_id": r.get::<_, String>(0)?,
                 "note": r.get::<_, String>(1)?,
                 "bundle_dir": r.get::<_, String>(2)?,
                 "manifest": serde_json::from_str::<Value>(&manifest_raw).unwrap_or_else(|_| json!({})),
+                "oss_uploaded": oss_up != 0,
+                "oss_object_key": oss_key,
                 "created_at": r.get::<_, String>(4)?,
             }))
         })

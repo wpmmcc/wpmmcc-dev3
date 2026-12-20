@@ -101,7 +101,7 @@ import {
   type FadeWorkspaceAlertDto,
   type FadeWorkspaceDto,
 } from "./controllers/fadeWorkspaceController";
-import { joinOsPath, normalizeProjectPath } from "./utils/paths";
+import { deriveFolderBasename, joinOsPath, normalizeProjectPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
   "hw.doctor",
@@ -397,6 +397,7 @@ export default function App() {
   const [connectOrgError, setConnectOrgError] = useState<HumanizedError | null>(null);
   const [connectOrgCopiedDetail, setConnectOrgCopiedDetail] = useState(false);
   const [appsPrefillTemplateId, setAppsPrefillTemplateId] = useState<string | null>(null);
+  const [focusedWorkspaceObjectId, setFocusedWorkspaceObjectId] = useState<string | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
   const handleVaultStatusChanged = useCallback((st: VaultStatusDto) => {
     setVaultStatus(st);
@@ -779,7 +780,7 @@ export default function App() {
           orgServerUrl: normalizedConnectOrgUrl,
           inviteCode: connectOrgInviteCode,
           loginHandle: connectOrgLogin,
-          displayName: connectOrgDisplayName,
+          displayName: connectOrgDisplayName.trim() || null,
           password: connectOrgPassword,
         });
         if (!res.ok) {
@@ -1073,9 +1074,46 @@ export default function App() {
         };
       }
     };
+    const validGlobalViews = new Set<GlobalViewId>([
+      "home",
+      "projects",
+      "apps",
+      "templates",
+      "workflows",
+      "agents",
+      "containers",
+      "servers",
+      "org_admin",
+      "tasks",
+      "settings",
+      "account",
+      "cli",
+    ]);
+    const onNavigateGlobal = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ view?: GlobalViewId; focusId?: string | null }>
+      ).detail;
+      const nextView = detail?.view;
+      if (nextView && validGlobalViews.has(nextView)) {
+        const fid = detail?.focusId?.trim() || null;
+        setFocusedWorkspaceObjectId(fid);
+        setContinuationModalOpen(false);
+        setLocation({ kind: "global", view: nextView });
+        if (fid) {
+          window.setTimeout(() => {
+            window.dispatchEvent(
+              new CustomEvent("wpmmcc:focus-workspace-object", {
+                detail: { stableId: fid, view: nextView },
+              })
+            );
+          }, 0);
+        }
+      }
+    };
     window.addEventListener("wpmmcc:vault-action-required", onVaultActionRequired);
     window.addEventListener("wpmmcc:deploy-continuation-open", onDeployContinuationOpen);
     window.addEventListener("wpmmcc:integrations-updated", onIntegrationsUpdated);
+    window.addEventListener("wpmmcc:navigate-global", onNavigateGlobal);
 
     // K30 / B5: NEVER auto-login silently! Always open ConfirmL3Modal showing target api_url.
     void subscribeCloudAuthCallback((payload) => {
@@ -1177,6 +1215,7 @@ export default function App() {
       window.removeEventListener("wpmmcc:vault-action-required", onVaultActionRequired);
       window.removeEventListener("wpmmcc:deploy-continuation-open", onDeployContinuationOpen);
       window.removeEventListener("wpmmcc:integrations-updated", onIntegrationsUpdated);
+      window.removeEventListener("wpmmcc:navigate-global", onNavigateGlobal);
       workspaceRequest.current += 1;
       projectRequest.current += 1;
       if (unlistenBus) unlistenBus();
@@ -1331,10 +1370,51 @@ export default function App() {
     }
   };
 
+  const handleOpenExistingLocalDirectory = async (
+    rawTargetDir: string,
+    view: ProjectViewId = "overview"
+  ) => {
+    const target = rawTargetDir.trim();
+    if (!target) return;
+    const statusRes = await dispatch(target, {
+      command: "brief_get",
+      params: { include_standards: false, include_open_issues: false },
+    }).catch(() => null);
+    const missingProject =
+      statusRes !== null &&
+      !statusRes.ok &&
+      (statusRes.error?.code === "PROJECT_NOT_FOUND" ||
+        String(statusRes.error?.message ?? "").includes("wpmmcc.json"));
+    if (missingProject) {
+      const derivedName = deriveFolderBasename(target);
+      const initRes = await dispatch(null, {
+        command: "project_init",
+        params: {
+          dir: target,
+          name: derivedName,
+          profile: "web",
+          overwrite: true,
+        },
+      });
+      if (!initRes.ok) {
+        setDiagReport(null);
+        setDiagMessage(formatHumanErrorText(initRes.error ?? "PROJECT_NOT_FOUND", locale));
+        return;
+      }
+      setDiagReport(null);
+      setDiagMessage(t("wizardImportExistingAutoInitDone", { dest: target }));
+      await loadProjects();
+    } else if (statusRes?.ok) {
+      await dispatch(target, { command: "project_reindex" }).catch(() => null);
+      await loadProjects();
+    }
+    openProjectDir(target, view);
+  };
+
   const handleBrowseProject = async () => {
     const picked = await pickDirectory();
     if (picked) {
-      openProjectDir(picked, "overview");
+      await handleOpenExistingLocalDirectory(picked, "overview");
     }
   };
 
@@ -1553,6 +1633,8 @@ export default function App() {
 
   const handleSelectWorkspaceSearchHit = (hit: WorkspaceSearchHitDto) => {
     setSearchOpen(false);
+    setFocusedWorkspaceObjectId(hit.stable_id);
+    let targetGlobalView: GlobalViewId | null = null;
     switch (hit.object_type) {
       case "project": {
         const matched = workspaceProjects.find(
@@ -1561,31 +1643,54 @@ export default function App() {
         if (matched?.root_path) {
           openProjectDir(matched.root_path, "overview");
         } else {
+          targetGlobalView = "projects";
           setLocation({ kind: "global", view: "projects" });
         }
         break;
       }
       case "application":
+        targetGlobalView = "apps";
         setLocation({ kind: "global", view: "apps" });
         break;
       case "container":
+        targetGlobalView = "containers";
         setLocation({ kind: "global", view: "containers" });
         break;
       case "template":
+        targetGlobalView = "templates";
         setLocation({ kind: "global", view: "templates" });
         break;
       case "agent":
+        targetGlobalView = "agents";
         setLocation({ kind: "global", view: "agents" });
         break;
       case "server":
+        targetGlobalView = "servers";
         setLocation({ kind: "global", view: "servers" });
         break;
       case "task":
+        targetGlobalView = "tasks";
         setLocation({ kind: "global", view: "tasks" });
         break;
       case "workflow":
+        targetGlobalView = "workflows";
         setLocation({ kind: "global", view: "workflows" });
         break;
+    }
+    if (typeof window !== "undefined") {
+      const emitFocus = () => {
+        window.dispatchEvent(
+          new CustomEvent("wpmmcc:focus-workspace-object", {
+            detail: {
+              stableId: hit.stable_id,
+              objectType: hit.object_type,
+              view: targetGlobalView,
+            },
+          })
+        );
+      };
+      emitFocus();
+      window.setTimeout(emitFocus, 0);
     }
   };
 
@@ -1995,6 +2100,8 @@ export default function App() {
                 onClearPrefillTemplate={() => setAppsPrefillTemplateId(null)}
                 onProjectsChanged={() => void loadProjects()}
                 onOpenProjectDir={(dir) => openProjectDir(dir, "overview")}
+                projects={workspaceProjects}
+                focusId={focusedWorkspaceObjectId}
               />
             )}
 
@@ -2062,6 +2169,7 @@ export default function App() {
                 key={activeFadeWorkspace.workspace_id}
                 activeWorkspace={activeFadeWorkspace}
                 refreshToken={refreshToken}
+                focusId={focusedWorkspaceObjectId}
               />
             )}
 
@@ -2069,6 +2177,9 @@ export default function App() {
               <ContainersView
                 key={activeFadeWorkspace.workspace_id}
                 projects={workspaceProjects}
+                activeProjectDir={projectDir}
+                activeWorkspace={activeFadeWorkspace}
+                focusId={focusedWorkspaceObjectId}
                 refreshToken={refreshToken}
                 dockerStatus={hwReport?.docker_status ?? null}
                 onCreateProject={() => {
@@ -2092,6 +2203,8 @@ export default function App() {
                 key={activeFadeWorkspace.workspace_id}
                 projectDir={projectDir}
                 refreshToken={refreshToken}
+                activeWorkspace={activeFadeWorkspace}
+                focusId={focusedWorkspaceObjectId}
                 onGoContainers={() => setLocation({ kind: "global", view: "containers" })}
               />
             )}
@@ -2153,6 +2266,7 @@ export default function App() {
                 renderDiagSummary={(rep) => <DiagnosticsExportSummary report={rep} />}
                 vaultStatus={vaultStatus}
                 onVaultStatusChanged={handleVaultStatusChanged}
+                activeWorkspace={activeFadeWorkspace}
               />
             )}
 
@@ -2163,6 +2277,7 @@ export default function App() {
             view={location.view}
             projectDir={projectDir}
             activeProject={activeProject}
+            activeWorkspace={activeFadeWorkspace}
             refreshToken={refreshToken}
             profileInfo={profileInfo}
             hwReport={hwReport}
@@ -2583,6 +2698,12 @@ export default function App() {
                   <div className="pt-1 text-[11px] font-medium text-ink-600">
                     {t("fadeWsInviteStep2Label")}
                   </div>
+                  <div
+                    data-testid="connect-org-invite-governed-hint"
+                    className="rounded-lg border border-sky-200 bg-sky-50/80 px-2.5 py-1.5 text-[11px] text-sky-900"
+                  >
+                    {t("fadeWsInviteHandleGovernedHint")}
+                  </div>
                   <input
                     data-testid="connect-org-invite-code-input"
                     type="text"
@@ -2596,7 +2717,7 @@ export default function App() {
                     type="text"
                     value={connectOrgLogin}
                     onChange={(e) => setConnectOrgLogin(e.target.value)}
-                    placeholder={t("fadeWsLoginHandlePlaceholder")}
+                    placeholder={t("fadeWsLoginHandleInvitePlaceholder")}
                     className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
                   />
                   <input
@@ -2604,7 +2725,7 @@ export default function App() {
                     type="text"
                     value={connectOrgDisplayName}
                     onChange={(e) => setConnectOrgDisplayName(e.target.value)}
-                    placeholder={t("fadeWsDisplayNamePlaceholder")}
+                    placeholder={t("fadeWsDisplayNameOptionalPlaceholder")}
                     className="w-full rounded-lg border border-ink-200 px-3 py-2 text-xs"
                   />
                   <input

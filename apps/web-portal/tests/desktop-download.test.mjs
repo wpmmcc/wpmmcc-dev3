@@ -387,3 +387,102 @@ test("O05: FadeOrgInstanceLicensePanel honestly separates indexed / downloadable
   assert.ok(panelSrc.includes("已撤回"));
   assert.ok(panelSrc.includes("未发布"));
 });
+
+test("W-02: DesktopDownloadPanel maps Cloud API snake_case download_url/original_filename/revoke_reason, resolves apiBase, and never uses download/art_... in SHA-256 command", () => {
+  const mod = loadTsxModule("src/components/DesktopDownloadPanel.tsx");
+  const {
+    default: DesktopDownloadPanel,
+    DESKTOP_ARTIFACTS_FALLBACK,
+    ORG_SYSTEM_ARTIFACTS_FALLBACK,
+    buildSha256VerifyCommand,
+    mergeManifest,
+    mergeOrgManifest,
+  } = mod;
+
+  const sha = "f".repeat(64);
+  const mergedDesktop = mergeManifest(
+    DESKTOP_ARTIFACTS_FALLBACK,
+    [
+      {
+        id: "darwin-arm64",
+        filename: "download/art_1234567890abcdef",
+        original_filename: "wpmmcc-dev_1.2.0_aarch64.dmg",
+        download_url: "/v1/releases/download/art_1234567890abcdef",
+        sha256: sha,
+        sizeLabel: "91.20 MiB",
+        available: true,
+        status: "published",
+      },
+      {
+        id: "win-x64",
+        filename: "wpmmcc-dev_win-x64.exe",
+        sha256: "",
+        available: false,
+        status: "revoked",
+        revoke_reason: "证书链轮换紧急撤回",
+      },
+    ],
+    "https://api.portal.test:8443/"
+  );
+
+  const arm = mergedDesktop.find((a) => a.id === "darwin-arm64");
+  const win = mergedDesktop.find((a) => a.id === "win-x64");
+  assert.equal(arm.filename, "wpmmcc-dev_1.2.0_aarch64.dmg");
+  assert.equal(
+    arm.downloadUrl,
+    "https://api.portal.test:8443/v1/releases/download/art_1234567890abcdef"
+  );
+  assert.equal(
+    buildSha256VerifyCommand("darwin-arm64", arm.filename),
+    'shasum -a 256 "wpmmcc-dev_1.2.0_aarch64.dmg"'
+  );
+  assert.equal(
+    buildSha256VerifyCommand("darwin-arm64", "download/art_1234567890abcdef"),
+    'shasum -a 256 "wpmmcc-dev_darwin-arm64.dmg"'
+  );
+  assert.equal(win.status, "revoked");
+  assert.equal(win.revocationReason, "证书链轮换紧急撤回");
+
+  const mergedOrg = mergeOrgManifest(
+    ORG_SYSTEM_ARTIFACTS_FALLBACK,
+    [
+      {
+        id: "org-container-amd64",
+        filename: "download/art_org999",
+        original_filename: "wpmmcc-org-server_1.2.0_oci-amd64.tar.zst",
+        download_url: "/v1/releases/download/art_org999",
+        sha256: sha,
+        sizeLabel: "148.00 MiB",
+        available: true,
+        status: "published",
+      },
+    ],
+    "https://api.portal.test:8443"
+  );
+  assert.equal(mergedOrg[0].available, true);
+  assert.equal(
+    mergedOrg[0].downloadUrl,
+    "https://api.portal.test:8443/v1/releases/download/art_org999"
+  );
+
+  const htmlReady = renderToStaticMarkup(
+    React.createElement(DesktopDownloadPanel, {
+      apiBase: "https://api.portal.test:8443",
+      initialArtifacts: mergedDesktop,
+      initialOrgArtifacts: mergedOrg,
+      initialSelectedTarget: "darwin-arm64",
+    })
+  );
+  assert.ok(htmlReady.includes("官方签名安装包已就绪"));
+  assert.ok(
+    htmlReady.includes(
+      'href="https://api.portal.test:8443/v1/releases/download/art_1234567890abcdef"'
+    )
+  );
+  assert.ok(
+    htmlReady.includes(
+      'href="https://api.portal.test:8443/v1/releases/download/art_org999"'
+    )
+  );
+  assert.equal(htmlReady.includes("download/art_1234567890abcdef&quot;"), false);
+});

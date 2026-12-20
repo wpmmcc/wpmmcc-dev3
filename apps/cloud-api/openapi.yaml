@@ -4988,6 +4988,92 @@ paths:
         "503":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/releases/channel-revision:
+    get:
+      tags: [System]
+      summary: Get active channel revision manifest for R2 edge release worker (no raw object_key exposure)
+      operationId: getReleaseChannelRevisionManifest
+      parameters:
+        - name: component
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: channel
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: target
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active channel revision manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  channel_revision:
+                    type: integer
+                  version:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "410":
+          description: Channel revision revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/artifacts/{artifact_id}:
+    get:
+      tags: [System]
+      summary: Get published release artifact metadata for R2 edge worker object streaming
+      operationId: getPublicReleaseArtifactMetadata
+      parameters:
+        - name: artifact_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Published artifact metadata including validated artifacts/ object_key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  artifact_id:
+                    type: string
+                  status:
+                    type: string
+                  sha256:
+                    type: string
+                  filename:
+                    type: string
+                  object_key:
+                    type: string
+                  size_bytes:
+                    type: integer
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "410":
+          description: Artifact revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /v1/releases/desktop/{target}/{arch}/{current_version}:
     get:
       tags: [System]
@@ -5012,6 +5098,52 @@ paths:
       responses:
         "200":
           description: Update available metadata with candidate SHA-256, signature, revision_seq, and expires_at (204 returned when up to date)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                  sha256:
+                    type: string
+                  signature:
+                    type: string
+                  url:
+                    type: string
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "410":
+          description: Active release channel or artifact revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/updater/desktop/{target}/{arch}/{current_version}:
+    get:
+      tags: [System]
+      summary: Tauri desktop updater check endpoint (R2 edge worker upstream alias returning absolute download URL)
+      operationId: getDesktopUpdaterCheckWorkerAlias
+      parameters:
+        - name: target
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: arch
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: current_version
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Update available metadata with absolute download URL, SHA-256, and signature
           content:
             application/json:
               schema:
@@ -5096,6 +5228,49 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/releases/telemetry/delivery:
+    post:
+      tags: [System]
+      summary: Ingest R2 edge worker byte-range delivery observation (alias for delivery-events supporting status/status_code)
+      operationId: postReleaseDeliveryTelemetryWorkerAlias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                event_id:
+                  type: string
+                session_id:
+                  type: string
+                artifact_id:
+                  type: string
+                entity_etag:
+                  type: string
+                status:
+                  type: integer
+                range_start:
+                  type: integer
+                range_end:
+                  type: integer
+                total_bytes:
+                  type: integer
+      responses:
+        "200":
+          description: Delivery observation accepted and merged
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
 
   /v1/releases/telemetry/delivery-events:
     post:

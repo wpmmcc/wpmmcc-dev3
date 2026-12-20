@@ -1253,12 +1253,236 @@ class Phase2DE2ERunner:
             f"{org_url}/v1/org/git/merge-requests/{mr_id}/approve",
             method="POST",
             token=admin_tok,
-            json_body={"approve": True, "execute_merge": True, "note": "Approved by maintainer"},
+            json_body={
+                "approve": True,
+                "execute_merge": True,
+                "upstream_timeout_ms": 1500,
+                "note": "Approved by maintainer",
+            },
         )
+        adm_mr_obj = adm_app.get("merge_request") or adm_app
         assert_true(
-            st_adm_app == 200 and (adm_app.get("merge_request") or adm_app).get("status") == "merged",
-            f"Admin MR approve+merge failed: {st_adm_app} {adm_app}",
+            st_adm_app in (200, 502, 504)
+            and adm_app.get("merged_verified") is False
+            and adm_mr_obj.get("status") in ("approved", "unverified_pending_reconcile"),
+            f"Expected F02 honest unverified status when upstream is unreachable/unconfigured: {st_adm_app} {adm_app}",
         )
+
+        # If repo points to unreachable https://gitea.example.invalid and PR number is supplied, verify unverified_pending_reconcile + merged_verified=False
+        if not args.gitea_url:
+            st_mr_unr, _, mr_unr = http_json(
+                f"{org_url}/v1/org/git/merge-requests",
+                method="POST",
+                token=dev_tok,
+                json_body={
+                    "repo_id": repo_id,
+                    "title": "P2D Unreachable Upstream PR",
+                    "description": "Verify F02 honest timeout/unreachable status",
+                    "source_branch": "feat/p2d-unreach",
+                    "target_branch": "main",
+                    "upstream_pr_number": 42,
+                },
+            )
+            assert_true(st_mr_unr in (200, 201), f"create unreachable MR failed: {st_mr_unr} {mr_unr}")
+            mr_unr_id = str((mr_unr.get("merge_request") or mr_unr).get("mr_id"))
+            st_unr_app, _, unr_app = http_json(
+                f"{org_url}/v1/org/git/merge-requests/{mr_unr_id}/approve",
+                method="POST",
+                token=admin_tok,
+                json_body={
+                    "approve": True,
+                    "execute_merge": True,
+                    "upstream_timeout_ms": 1500,
+                    "note": "Attempt merge against unreachable host",
+                },
+            )
+            unr_mr_obj = unr_app.get("merge_request") or unr_app
+            assert_true(
+                st_unr_app in (502, 504)
+                and unr_app.get("merged_verified") is False
+                and unr_mr_obj.get("status") in ("approved", "unverified_pending_reconcile"),
+                f"Expected merged_verified=False & unverified_pending_reconcile on unreachable upstream: {st_unr_app} {unr_app}",
+            )
+
+        # Real local git bare-repo + loopback Gitea upstream merge -> verifies merged_verified == True & status == "merged_verified"
+        import http.server
+
+        bare_dir = self.tmp_root / "p2d-verified-bare.git"
+        seed_work = self.tmp_root / "p2d-verified-seed"
+        merge_work = self.tmp_root / "p2d-verified-merge-work"
+        seed_work.mkdir(parents=True, exist_ok=True)
+        git_clean_env = isolated_env(self.home_dir, {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"})
+
+        def _git(cwd: Path, gargs: list[str]) -> str:
+            res = subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", *gargs],
+                cwd=cwd,
+                env=git_clean_env,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            return res.stdout.strip()
+
+        subprocess.run(
+            ["git", "init", "--bare", "--initial-branch=main", str(bare_dir)],
+            env=git_clean_env,
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        _git(seed_work, ["init", "-b", "main"])
+        _git(seed_work, ["config", "user.email", "p2d@org.local"])
+        _git(seed_work, ["config", "user.name", "P2D Seed"])
+        (seed_work / "README.md").write_text("# P2D Bare Repo\n", encoding="utf-8")
+        _git(seed_work, ["add", "README.md"])
+        _git(seed_work, ["commit", "-m", "initial main"])
+        _git(seed_work, ["push", str(bare_dir), "main:main"])
+        _git(seed_work, ["checkout", "-b", "feat/p2d-verified"])
+        (seed_work / "feature.txt").write_text("verified-upstream-merge\n", encoding="utf-8")
+        _git(seed_work, ["add", "feature.txt"])
+        _git(seed_work, ["commit", "-m", "feat commit"])
+        feat_head_sha = _git(seed_work, ["rev-parse", "HEAD"])
+        _git(seed_work, ["push", str(bare_dir), "feat/p2d-verified:feat/p2d-verified"])
+
+        pr_state: dict[str, Any] = {"merged": False, "merge_commit_sha": ""}
+
+        class _LocalBareGiteaHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *largs: Any) -> None:
+                return
+
+            def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                if n > 0:
+                    _ = self.rfile.read(n)
+                auth_hdr = self.headers.get("Authorization", "")
+                if upstream_pat not in auth_hdr:
+                    self._send_json(401, {"message": "unauthorized"})
+                    return
+                if self.path.rstrip("/") == "/api/v1/repos/org/verified-core/pulls/1/merge":
+                    if merge_work.exists():
+                        shutil.rmtree(merge_work, ignore_errors=True)
+                    _git(self.server_tmp, ["clone", str(bare_dir), str(merge_work)])  # type: ignore[attr-defined]
+                    _git(merge_work, ["config", "user.email", "merger@org.local"])
+                    _git(merge_work, ["config", "user.name", "Org Merger"])
+                    _git(merge_work, ["checkout", "main"])
+                    _git(merge_work, ["merge", "--no-ff", "origin/feat/p2d-verified", "-m", "Merge PR #1"])
+                    _git(merge_work, ["push", "origin", "main:main"])
+                    sha = _git(bare_dir, ["rev-parse", "refs/heads/main"])
+                    pr_state["merged"] = True
+                    pr_state["merge_commit_sha"] = sha
+                    self._send_json(200, {"sha": sha, "merged": True})
+                    return
+                self._send_json(404, {"message": "not found"})
+
+            def do_GET(self) -> None:  # noqa: N802
+                auth_hdr = self.headers.get("Authorization", "")
+                if upstream_pat not in auth_hdr:
+                    self._send_json(401, {"message": "unauthorized"})
+                    return
+                p = self.path.split("?", 1)[0].rstrip("/")
+                if p == "/api/v1/repos/org/verified-core/pulls/1":
+                    self._send_json(
+                        200,
+                        {
+                            "number": 1,
+                            "merged": pr_state["merged"],
+                            "merge_commit_sha": pr_state["merge_commit_sha"] or None,
+                            "head": {"sha": feat_head_sha},
+                        },
+                    )
+                    return
+                if p.startswith("/api/v1/repos/org/verified-core/branches/"):
+                    br_name = urllib.parse.unquote(p.rsplit("/", 1)[-1])
+                    sha = _git(bare_dir, ["rev-parse", f"refs/heads/{br_name}"])
+                    self._send_json(200, {"name": br_name, "commit": {"id": sha, "sha": sha}})
+                    return
+                self._send_json(404, {"message": "not found"})
+
+        _LocalBareGiteaHandler.server_tmp = self.tmp_root  # type: ignore[attr-defined]
+        local_git_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LocalBareGiteaHandler)
+        local_git_port = int(local_git_srv.server_address[1])
+        threading.Thread(target=local_git_srv.serve_forever, daemon=True).start()
+        try:
+            local_gitea_base = f"http://127.0.0.1:{local_git_port}"
+            st_vrepo, _, vrepo_res = http_json(
+                f"{org_url}/v1/org/git/repos",
+                method="POST",
+                token=admin_tok,
+                json_body={
+                    "provider_kind": "self_hosted_gitea",
+                    "platform": "gitea",
+                    "repo_name": "org/verified-core",
+                    "remote_url": f"{local_gitea_base}/org/verified-core.git",
+                    "upstream_url": f"{local_gitea_base}/api/v1",
+                    "default_branch": "main",
+                    "protected_branches": ["main"],
+                    "require_merge_approval": True,
+                    "vault_secret_id": sec_id,
+                },
+            )
+            assert_true(st_vrepo in (200, 201), f"create verified local repo failed: {st_vrepo} {vrepo_res}")
+            vrepo_id = str((vrepo_res.get("repo") or vrepo_res).get("repo_id"))
+
+            st_vg, _, _ = http_json(
+                f"{org_url}/v1/org/git/grants",
+                method="POST",
+                token=admin_tok,
+                json_body={
+                    "repo_id": vrepo_id,
+                    "member_id": dev_id,
+                    "access_mode": "write",
+                    "branch_protection": True,
+                    "require_merge_approval": True,
+                    "can_approve_merge": False,
+                },
+            )
+            assert_true(st_vg in (200, 201), f"grant verified local repo failed: {st_vg}")
+
+            st_vmr, _, vmr_res = http_json(
+                f"{org_url}/v1/org/git/merge-requests",
+                method="POST",
+                token=dev_tok,
+                json_body={
+                    "repo_id": vrepo_id,
+                    "title": "P2D Verified Bare Repo Merge",
+                    "description": "Real local bare git merge + F02 readback verification",
+                    "source_branch": "feat/p2d-verified",
+                    "target_branch": "main",
+                    "source_commit_sha": feat_head_sha,
+                    "upstream_pr_number": 1,
+                },
+            )
+            assert_true(st_vmr in (200, 201), f"create verified MR failed: {st_vmr} {vmr_res}")
+            vmr_id = str((vmr_res.get("merge_request") or vmr_res).get("mr_id"))
+
+            st_vapp, _, vapp = http_json(
+                f"{org_url}/v1/org/git/merge-requests/{vmr_id}/approve",
+                method="POST",
+                token=admin_tok,
+                json_body={"approve": True, "execute_merge": True, "note": "Verified bare merge"},
+            )
+            vmr_after = vapp.get("merge_request") or vapp
+            bare_main_after = _git(bare_dir, ["rev-parse", "refs/heads/main"])
+            assert_true(
+                st_vapp == 200
+                and vapp.get("merged_verified") is True
+                and vmr_after.get("status") == "merged_verified"
+                and vapp.get("merged_commit_sha") == bare_main_after,
+                f"Expected merged_verified=True & status=merged_verified on local bare repo: {st_vapp} {vapp}",
+            )
+        finally:
+            local_git_srv.shutdown()
+            local_git_srv.server_close()
 
         # Immediate proxy token revocation on member revocation
         st_vt0, _, _ = http_json(

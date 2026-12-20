@@ -4505,6 +4505,8 @@ pub enum CommandRequest {
         target_dir: Option<String>,
         #[serde(default)]
         prefer_remote_download: Option<bool>,
+        #[serde(default)]
+        passphrase: Option<String>,
     },
     FadeWorkspaceList,
     FadeWorkspaceProbeOrgInfo {
@@ -4670,6 +4672,8 @@ pub enum CommandRequest {
     },
     // --- Phase 2A Contracts (4-Type App, Master-Password Vault, Task Center, Git Deploy Continuation) ---
     FadeAppRegisterTyped {
+        #[serde(default)]
+        app_id: Option<String>,
         workspace_id: String,
         app_name: String,
         app_type: FadeAppType,
@@ -4925,6 +4929,31 @@ pub enum CommandRequest {
     ProjectDocList {
         #[serde(default)]
         doc_kind: Option<String>,
+    },
+    // --- Phase 6.3 Closure Contracts (C-05, O-01) ---
+    TunnelReverseUnbind {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        route_id: String,
+    },
+    DataConnectionTest {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        connection_id: String,
+    },
+    FadeAppShortcutLaunch {
+        workspace_id: String,
+        app_id: String,
+    },
+    ProjectResourceBindingsGet {
+        #[serde(default)]
+        project_dir: Option<String>,
+    },
+    ProjectResourceBindingsSave {
+        bindings: ProjectResourceBindingsDto,
+    },
+    OrgTemplateMaterialize {
+        req: OrgTemplateMaterializeReq,
     },
 }
 
@@ -5279,6 +5308,12 @@ const DESC_ORG_TEMPLATE_POLICY_UPDATE: CommandDescriptor = desc("org.template.po
 const DESC_WORKSPACE_OBJECT_SEARCH: CommandDescriptor = desc("workspace.object_search", PermissionLevel::L0Read, None, "wpmmcc.cmd.workspace_object_search.v2", "wpmmcc.res.workspace_object_search.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_DOC_READ: CommandDescriptor = desc("project.doc.read", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_doc_read.v2", "wpmmcc.res.project_doc.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_DOC_LIST: CommandDescriptor = desc("project.doc.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_doc_list.v2", "wpmmcc.res.project_doc_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TUNNEL_REVERSE_UNBIND: CommandDescriptor = desc("tunnel.reverse.unbind", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.tunnel_reverse_unbind.v2", "wpmmcc.res.tunnel_unbind.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_TEST: CommandDescriptor = desc("data_connection.test", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.data_connection_test.v2", "wpmmcc.res.data_connection_test.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_FADE_APP_SHORTCUT_LAUNCH: CommandDescriptor = desc("fade.app.shortcut_launch", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_app_shortcut_launch.v2", "wpmmcc.res.fade_app_shortcut_launch.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_PROJECT_RESOURCE_BINDINGS_GET: CommandDescriptor = desc("project.resource_bindings.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_resource_bindings_get.v2", "wpmmcc.res.project_resource_bindings.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_RESOURCE_BINDINGS_SAVE: CommandDescriptor = desc("project.resource_bindings.save", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_resource_bindings_save.v2", "wpmmcc.res.project_resource_bindings.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_MATERIALIZE: CommandDescriptor = desc("org.template.materialize", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.org_template_materialize.v2", "wpmmcc.res.org_template_materialize.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5531,6 +5566,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_WORKSPACE_OBJECT_SEARCH,
     DESC_PROJECT_DOC_READ,
     DESC_PROJECT_DOC_LIST,
+    DESC_TUNNEL_REVERSE_UNBIND,
+    DESC_DATA_CONNECTION_TEST,
+    DESC_FADE_APP_SHORTCUT_LAUNCH,
+    DESC_PROJECT_RESOURCE_BINDINGS_GET,
+    DESC_PROJECT_RESOURCE_BINDINGS_SAVE,
+    DESC_ORG_TEMPLATE_MATERIALIZE,
 ];
 
 impl CommandRequest {
@@ -5790,6 +5831,12 @@ impl CommandRequest {
             Self::WorkspaceObjectSearch { .. } => &DESC_WORKSPACE_OBJECT_SEARCH,
             Self::ProjectDocRead { .. } => &DESC_PROJECT_DOC_READ,
             Self::ProjectDocList { .. } => &DESC_PROJECT_DOC_LIST,
+            Self::TunnelReverseUnbind { .. } => &DESC_TUNNEL_REVERSE_UNBIND,
+            Self::DataConnectionTest { .. } => &DESC_DATA_CONNECTION_TEST,
+            Self::FadeAppShortcutLaunch { .. } => &DESC_FADE_APP_SHORTCUT_LAUNCH,
+            Self::ProjectResourceBindingsGet { .. } => &DESC_PROJECT_RESOURCE_BINDINGS_GET,
+            Self::ProjectResourceBindingsSave { .. } => &DESC_PROJECT_RESOURCE_BINDINGS_SAVE,
+            Self::OrgTemplateMaterialize { .. } => &DESC_ORG_TEMPLATE_MATERIALIZE,
         }
     }
 
@@ -5895,7 +5942,8 @@ impl CommandRequest {
             | Self::BackupPlanList { .. }
             | Self::WorkspaceObjectSearch { .. }
             | Self::ProjectDocRead { .. }
-            | Self::ProjectDocList { .. } => PermissionLevel::L0Read,
+            | Self::ProjectDocList { .. }
+            | Self::ProjectResourceBindingsGet { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -5925,6 +5973,15 @@ impl CommandRequest {
             }
             Self::TunnelReverseBind { req }
                 if req.target_host_id.trim() != "local" =>
+            {
+                PermissionLevel::L3HumanOnly
+            }
+            Self::OrgTemplateMaterialize { req }
+                if req.mode.trim().eq_ignore_ascii_case("install_app")
+                    && req
+                        .target_host_id
+                        .as_deref()
+                        .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local") =>
             {
                 PermissionLevel::L3HumanOnly
             }
@@ -5998,7 +6055,9 @@ impl CommandRequest {
             | Self::WorkflowRunCancel { .. }
             | Self::ByoModelConfigUpsert { .. }
             | Self::BackupPlanUpsert { .. }
-            | Self::OrgTemplateSubmit { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::OrgTemplateSubmit { .. }
+            | Self::DataConnectionTest { .. }
+            | Self::ProjectResourceBindingsSave { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -6048,6 +6107,9 @@ impl CommandRequest {
             | Self::WorkflowTrigger { .. }
             | Self::WorkflowRunnerDeploy { .. }
             | Self::TunnelReverseBind { .. }
+            | Self::TunnelReverseUnbind { .. }
+            | Self::FadeAppShortcutLaunch { .. }
+            | Self::OrgTemplateMaterialize { .. }
             | Self::BackupPlanRun { .. }
             | Self::GitRepoOperate { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
@@ -6535,7 +6597,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 249);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 255);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7333,6 +7395,7 @@ mod tests {
                 backup_id: "bak_1".into(),
                 target_dir: None,
                 prefer_remote_download: None,
+                passphrase: None,
             },
             CommandRequest::FadeWorkspaceList,
             CommandRequest::FadeWorkspaceProbeOrgInfo {
@@ -7443,6 +7506,7 @@ mod tests {
                 output_path: "/tmp/out.tar.zst".into(),
             },
             CommandRequest::FadeAppRegisterTyped {
+                app_id: None,
                 workspace_id: "personal".into(),
                 app_name: "GitHub MCP".into(),
                 app_type: FadeAppType::DataConnection,
@@ -7675,6 +7739,7 @@ mod tests {
                     retention_count: Some(7),
                     encrypt: true,
                     enabled: true,
+                    storage_mode: None,
                 },
             },
             CommandRequest::BackupPlanList { workspace_id: None },
@@ -7760,6 +7825,38 @@ mod tests {
             },
             CommandRequest::ProjectDocList {
                 doc_kind: None,
+            },
+            CommandRequest::TunnelReverseUnbind {
+                workspace_id: None,
+                route_id: "tun2d_1".into(),
+            },
+            CommandRequest::DataConnectionTest {
+                workspace_id: None,
+                connection_id: "fapp_1".into(),
+            },
+            CommandRequest::FadeAppShortcutLaunch {
+                workspace_id: "personal".into(),
+                app_id: "fapp_sc_1".into(),
+            },
+            CommandRequest::ProjectResourceBindingsGet {
+                project_dir: None,
+            },
+            CommandRequest::ProjectResourceBindingsSave {
+                bindings: ProjectResourceBindingsDto::default(),
+            },
+            CommandRequest::OrgTemplateMaterialize {
+                req: OrgTemplateMaterializeReq {
+                    workspace_id: "org_ws_1_1".into(),
+                    template_id: "otpl_1".into(),
+                    mode: "install_app".into(),
+                    version: Some("1.0.0".into()),
+                    app_name: Some("Org App".into()),
+                    target_host_id: Some("local".into()),
+                    host_port: Some(18090),
+                    target_project_dir: None,
+                    project_name: None,
+                    target_agents: vec![],
+                },
             },
         ];
 

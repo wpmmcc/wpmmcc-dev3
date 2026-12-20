@@ -1239,6 +1239,7 @@ impl CommandBus {
                     | CommandRequest::ByoModelConfigList { .. }
                     | CommandRequest::ByoModelConfigUpsert { .. }
                     | CommandRequest::TunnelReverseBind { .. }
+                    | CommandRequest::TunnelReverseUnbind { .. }
                     | CommandRequest::TunnelCaddyDeploy { .. }
                     | CommandRequest::BackupPlanUpsert { .. }
                     | CommandRequest::BackupPlanList { .. }
@@ -1248,6 +1249,11 @@ impl CommandBus {
                     | CommandRequest::OrgTemplateSubmit { .. }
                     | CommandRequest::OrgTemplateReview { .. }
                     | CommandRequest::OrgTemplatePolicyUpdate { .. }
+                    | CommandRequest::OrgTemplateMaterialize { .. }
+                    | CommandRequest::DataConnectionTest { .. }
+                    | CommandRequest::FadeAppShortcutLaunch { .. }
+                    | CommandRequest::ProjectResourceBindingsGet { .. }
+                    | CommandRequest::ProjectResourceBindingsSave { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -2839,7 +2845,8 @@ impl CommandBus {
             | CommandRequest::DataConnectionGrant { .. }
             | CommandRequest::SimulationModeGet
             | CommandRequest::SimulationModeSet { .. }
-            | CommandRequest::DataConnectionInvoke { .. }) => {
+            | CommandRequest::DataConnectionInvoke { .. }
+            | CommandRequest::DataConnectionTest { .. }) => {
                 return match Box::pin(self.handle_data_connection_command(caller, dc_req)).await {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
@@ -5790,6 +5797,7 @@ impl CommandBus {
                     | CommandRequest::ByoModelConfigList { .. }
                     | CommandRequest::ByoModelConfigUpsert { .. }
                     | CommandRequest::TunnelReverseBind { .. }
+                    | CommandRequest::TunnelReverseUnbind { .. }
                     | CommandRequest::TunnelCaddyDeploy { .. }
                     | CommandRequest::BackupPlanUpsert { .. }
                     | CommandRequest::BackupPlanList { .. }
@@ -5798,7 +5806,12 @@ impl CommandBus {
                     | CommandRequest::GitOrgGiteaDeploy { .. }
                     | CommandRequest::OrgTemplateSubmit { .. }
                     | CommandRequest::OrgTemplateReview { .. }
-                    | CommandRequest::OrgTemplatePolicyUpdate { .. } => unreachable!(),
+                    | CommandRequest::OrgTemplatePolicyUpdate { .. }
+                    | CommandRequest::OrgTemplateMaterialize { .. }
+                    | CommandRequest::DataConnectionTest { .. }
+                    | CommandRequest::FadeAppShortcutLaunch { .. }
+                    | CommandRequest::ProjectResourceBindingsGet { .. }
+                    | CommandRequest::ProjectResourceBindingsSave { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -7657,14 +7670,70 @@ impl CommandBus {
             && let Ok(plan) = wpmmcc_remote_deploy::config::load_remote_plan(project_root)
             && let Ok(prof) = wpmmcc_remote_deploy::resolve_active_profile(&plan, profile_name)
         {
+            let clean_ver = version
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1.0.0");
+            let bundle_compose = wpmmcc_delivery::prepare_release_bundle_with_docker(
+                project_root,
+                project,
+                clean_ver,
+                None,
+            )
+            .ok()
+            .and_then(|prep_val| {
+                let bdir = prep_val["bundle_dir"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        project_root
+                            .join("releases")
+                            .join(format!("v{}", clean_ver.trim_start_matches('v')))
+                    });
+                fs::read_to_string(bdir.join("deploy/docker-compose.prod.yml")).ok()
+            });
+            let recipe_opt = wpmmcc_env_providers::load_workspace_recipe(project_root).ok();
+
             let mut steps = Vec::new();
             for b in &prof.bindings {
+                let svc_spec = recipe_opt
+                    .as_ref()
+                    .and_then(|r| r.services.iter().find(|s| s.id == b.service_id));
+                let svc_compose = bundle_compose
+                    .clone()
+                    .or_else(|| {
+                        svc_spec
+                            .and_then(|s| s.compose_file.as_deref())
+                            .and_then(|cf| fs::read_to_string(project_root.join(cf)).ok())
+                    })
+                    .or_else(|| {
+                        [
+                            "deploy/docker-compose.prod.yml",
+                            "deploy/docker-compose.yml",
+                            "docker-compose.yml",
+                            "compose.yml",
+                        ]
+                        .into_iter()
+                        .find_map(|rel| fs::read_to_string(project_root.join(rel)).ok())
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let port = svc_spec.and_then(|s| s.port).unwrap_or(8080);
+                        format!(
+                            "services:\n  {svc}:\n    image: wpmmcc/{slug}-{svc}:{ver}\n    restart: unless-stopped\n    security_opt:\n      - no-new-privileges:true\n    ports:\n      - \"127.0.0.1:{port}:{port}\"\n",
+                            svc = b.service_id,
+                            slug = project.slug,
+                            ver = clean_ver.trim_start_matches('v'),
+                            port = port,
+                        )
+                    });
                 let req = wpmmcc_protocol::OrgBastionExecRequest {
                     host_id: b.target_id.clone(),
                     action: "deploy".to_string(),
                     container_id: None,
                     compose_action: Some("up".to_string()),
-                    compose_yaml: None,
+                    compose_yaml: Some(svc_compose),
                     service_name: Some(b.service_id.clone()),
                     tail_lines: None,
                 };
@@ -10901,12 +10970,8 @@ impl CommandBus {
         } else {
             None
         };
-        let is_org_privileged = member_grant.is_some_and(|g| {
-            matches!(
-                g.role,
-                wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
-            )
-        });
+        let is_org_owner =
+            member_grant.is_some_and(|g| g.role == wpmmcc_protocol::FadeOrgRole::Owner);
 
         let mut degraded_sources: Vec<serde_json::Value> = Vec::new();
         let mut groups: Vec<serde_json::Value> = Vec::new();
@@ -10920,9 +10985,7 @@ impl CommandBus {
                     let mut seen_ids = std::collections::BTreeSet::new();
                     for p in &part.projects {
                         if let Some(mg) = member_grant
-                            && !is_org_privileged
-                            && !mg.granted_project_ids.is_empty()
-                            && !mg.granted_project_ids.contains(&p.envelope.asset_id)
+                            && !wpmmcc_protocol::member_can_view_org_project(mg, &p.envelope.asset_id)
                         {
                             continue;
                         }
@@ -11026,9 +11089,7 @@ impl CommandBus {
                 "application" => {
                     for app in &part.applications {
                         if let Some(mg) = member_grant
-                            && !is_org_privileged
-                            && !mg.granted_app_ids.is_empty()
-                            && !mg.granted_app_ids.contains(&app.app_id)
+                            && !wpmmcc_protocol::member_can_view_org_app(mg, app)
                         {
                             continue;
                         }
@@ -11100,16 +11161,14 @@ impl CommandBus {
                         Ok(containers) => {
                             for c in containers {
                                 if let Some(mg) = member_grant
-                                    && !is_org_privileged
+                                    && !is_org_owner
                                 {
                                     if let Some(ref aid) = c.app_id
-                                        && !mg.granted_app_ids.is_empty()
                                         && !mg.granted_app_ids.contains(aid)
                                     {
                                         continue;
                                     }
                                     if let Some(ref pid) = c.project_id
-                                        && !mg.granted_project_ids.is_empty()
                                         && !mg.granted_project_ids.contains(pid)
                                     {
                                         continue;
@@ -11521,7 +11580,7 @@ impl CommandBus {
                         Ok(servers) => {
                             for s in servers {
                                 if let Some(mg) = member_grant
-                                    && !is_org_privileged
+                                    && !is_org_owner
                                     && !mg.granted_host_ids.is_empty()
                                     && !mg.granted_host_ids.contains(&s.server_id)
                                 {
@@ -11606,16 +11665,14 @@ impl CommandBus {
                         Ok(tasks) => {
                             for t in tasks {
                                 if let Some(mg) = member_grant
-                                    && !is_org_privileged
+                                    && !is_org_owner
                                 {
                                     if !t.project_id.is_empty()
-                                        && !mg.granted_project_ids.is_empty()
                                         && !mg.granted_project_ids.contains(&t.project_id)
                                     {
                                         continue;
                                     }
                                     if let Some(ref aid) = t.app_id
-                                        && !mg.granted_app_ids.is_empty()
                                         && !mg.granted_app_ids.contains(aid)
                                     {
                                         continue;

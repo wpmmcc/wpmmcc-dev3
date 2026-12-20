@@ -7,7 +7,7 @@ import {
 import { useI18n } from "../i18n";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
-import { dispatch, pickFile } from "../services/bridge";
+import { dispatch, pickFile, type AgentAdapterDto } from "../services/bridge";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
 
 interface SkillItem {
@@ -35,6 +35,7 @@ interface OrgTemplateSkillDraft {
   name: string;
   resource_kind: string;
   latest_version: string;
+  approved_internal?: boolean;
   review_status?: string;
   visibility?: string;
   summary?: string;
@@ -74,6 +75,13 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
   >("all_members");
   const [draftDeptIds, setDraftDeptIds] = useState("");
   const [draftMemberIds, setDraftMemberIds] = useState("");
+  const [agentChoices, setAgentChoices] = useState<Array<{ id: string; label: string }>>([
+    { id: "claude-code", label: "Claude Code" },
+    { id: "codex", label: "OpenAI Codex" },
+    { id: "gemini-cli", label: "Gemini CLI" },
+    { id: "cursor", label: "Cursor" },
+  ]);
+  const [selectedTargetAgents, setSelectedTargetAgents] = useState<string[]>(["claude-code"]);
 
   const load = useCallback(async () => {
     setError(null);
@@ -156,7 +164,80 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
   useEffect(() => {
     void load();
     void loadOrgSkills();
+    void dispatch(null, { command: "agent_scan" })
+      .then((agRes) => {
+        if (!agRes.ok || !agRes.data) return;
+        const raw = Array.isArray(agRes.data)
+          ? (agRes.data as AgentAdapterDto[])
+          : ((agRes.data as { adapters?: AgentAdapterDto[] })?.adapters ?? []);
+        const byId = new Map<string, string>();
+        for (const item of raw) {
+          const id = String(
+            (item as unknown as { agent_id?: string }).agent_id ?? item.id ?? ""
+          ).trim();
+          if (!id || id === "wpmmcc-mock-agent" || byId.has(id)) continue;
+          const label = String(
+            (item as unknown as { display_name?: string }).display_name ?? item.name ?? id
+          );
+          byId.set(id, label);
+        }
+        if (byId.size > 0) {
+          const list = Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
+          setAgentChoices(list);
+          setSelectedTargetAgents((prev) =>
+            prev.some((id) => byId.has(id))
+              ? prev.filter((id) => byId.has(id))
+              : [list[0].id]
+          );
+        }
+      })
+      .catch(() => {});
   }, [load, loadOrgSkills, refreshToken]);
+
+  const toggleTargetAgent = (agentId: string) => {
+    setSelectedTargetAgents((prev) =>
+      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId]
+    );
+  };
+
+  const handleMountOrgPrivateSkill = async (tsk: OrgTemplateSkillDraft) => {
+    if (!effectiveWorkspace || effectiveWorkspace.workspace_type !== "organization") return;
+    if (selectedTargetAgents.length === 0) return;
+    setBusyId(tsk.template_id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await dispatch(projectDir.trim() || null, {
+        command: "org_template_materialize",
+        params: {
+          req: {
+            workspace_id: effectiveWorkspace.workspace_id,
+            template_id: tsk.template_id,
+            mode: "mount_skill",
+            version: tsk.latest_version || null,
+            app_name: null,
+            target_host_id: null,
+            host_port: null,
+            target_project_dir: projectDir.trim() || null,
+            project_name: null,
+            target_agents: selectedTargetAgents,
+          },
+        },
+      });
+      if (!res.ok) {
+        setError(formatHumanErrorText(res.error ?? t("v2OpFailed"), locale));
+      } else {
+        setNotice(
+          t("orgSkillMountedOk", {
+            name: tsk.name,
+            agents: selectedTargetAgents.join(", "),
+          })
+        );
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const importSkill = async (skillId: string, scope: "user" | "project") => {
     setBusyId(skillId);
@@ -405,39 +486,78 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
                 )}
 
                 {orgTemplateSkills.length > 0 ? (
-                  <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
-                    {orgTemplateSkills.map((tsk) => (
-                      <div
-                        key={tsk.template_id}
-                        data-testid={`org-template-skill-${tsk.template_id}`}
-                        className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 pb-2 last:border-b-0 last:pb-0"
-                      >
-                        <div className="space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-ink-900">{tsk.name}</span>
-                            <Badge tone="warn">
-                              <span data-testid={`skill-scope-badge-this-org-${tsk.template_id}`}>
-                                {t("tplScopeThisOrgBadge")}
-                              </span>
-                            </Badge>
-                            <Badge tone="neutral">{`${tsk.resource_kind} · v${tsk.latest_version}`}</Badge>
-                            {tsk.review_status && (
-                              <Badge tone={tsk.review_status === "approved" ? "good" : "warn"}>
-                                {tsk.review_status}
+                  <div className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                    <div
+                      data-testid="org-skills-target-agents-bar"
+                      className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200/80 bg-white/80 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="font-semibold text-ink-800">
+                        {t("orgSkillTargetAgentsLabel")}:
+                      </span>
+                      {agentChoices.map((ag) => (
+                        <label key={ag.id} className="inline-flex cursor-pointer items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={selectedTargetAgents.includes(ag.id)}
+                            onChange={() => toggleTargetAgent(ag.id)}
+                          />
+                          <span>{ag.label}</span>
+                        </label>
+                      ))}
+                    </div>
+
+                    {orgTemplateSkills.map((tsk) => {
+                      const isApproved =
+                        tsk.approved_internal === true || tsk.review_status === "approved";
+                      return (
+                        <div
+                          key={tsk.template_id}
+                          data-testid={`org-template-skill-${tsk.template_id}`}
+                          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 pb-2 last:border-b-0 last:pb-0"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-ink-900">{tsk.name}</span>
+                              <Badge tone="warn">
+                                <span data-testid={`skill-scope-badge-this-org-${tsk.template_id}`}>
+                                  {t("tplScopeThisOrgBadge")}
+                                </span>
                               </Badge>
+                              <Badge tone="neutral">{`${tsk.resource_kind} · v${tsk.latest_version}`}</Badge>
+                              {(tsk.review_status || tsk.approved_internal) && (
+                                <Badge tone={isApproved ? "good" : "warn"}>
+                                  {tsk.review_status ?? (isApproved ? "approved" : "pending_review")}
+                                </Badge>
+                              )}
+                            </div>
+                            {tsk.summary && (
+                              <p className="text-[11px] text-ink-600">{tsk.summary}</p>
                             )}
                           </div>
-                          {tsk.summary && (
-                            <p className="text-[11px] text-ink-600">{tsk.summary}</p>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            {tsk.visibility && (
+                              <span className="font-mono text-[10px] text-ink-500">
+                                {tsk.visibility}
+                              </span>
+                            )}
+                            {isApproved && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                data-testid={`org-skill-mount-btn-${tsk.template_id}`}
+                                disabled={
+                                  busyId === tsk.template_id || selectedTargetAgents.length === 0
+                                }
+                                onClick={() => void handleMountOrgPrivateSkill(tsk)}
+                              >
+                                <Sparkles className="h-3.5 w-3.5" />
+                                <span>{t("orgSkillMountBtn")}</span>
+                              </Button>
+                            )}
+                          </div>
                         </div>
-                        {tsk.visibility && (
-                          <span className="font-mono text-[10px] text-ink-500">
-                            {tsk.visibility}
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   !orgCatalogError && <p className="text-ink-500">{t("orgSkillsEmpty")}</p>

@@ -37,17 +37,18 @@ use wpmmcc_remote_deploy::config::{StoredRemoteTarget, load_targets_store};
 use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
 use wpmmcc_workflow_engine::ssrf::build_ssrf_safe_http_client;
 use wpmmcc_workflow_engine::{
-    ByoModelRuntimeSpec, NodeExecutionContext, UrlPolicy, WorkflowEngineError,
-    WorkflowNodeExecutor, compatible_hosts_for_workflow, execute_builtin_node, execute_workflow,
-    parse_and_validate_ai_json, validate_host_placement, validate_outbound_url,
-    validate_workflow_dag, validate_workflow_urls,
+    ByoModelRuntimeSpec, NodeExecutionContext, RuntimeDataConnectionSpec, UrlPolicy,
+    WorkflowEngineError, WorkflowNodeExecutor, compatible_hosts_for_workflow,
+    execute_builtin_node, execute_byo_model_prompt, execute_http_webhook_node, execute_workflow,
+    parse_and_validate_ai_json, redact_workflow_secrets, render_skill_instructions,
+    validate_host_placement, validate_outbound_url, validate_workflow_dag, validate_workflow_urls,
 };
 
 use crate::fade_runtime::PersistedFadeRegistry;
 use crate::{CallerContext, CommandBus};
 
 const BYO_MODELS_SECRET_NS: &str = "__byo_models__";
-const WORKFLOW_RUNNERS_SECRET_NS: &str = "__workflow_runners__";
+pub(crate) const WORKFLOW_RUNNERS_SECRET_NS: &str = "__workflow_runners__";
 const DEFAULT_RUNNER_IMAGE: &str = "wpmmcc/workflow-runner:0.1.0";
 
 #[derive(Clone)]
@@ -338,37 +339,16 @@ impl<'a> WorkflowNodeExecutor for BusWorkflowNodeExecutor<'a> {
                 self.execute_container_node(node, interpolated_config).await
             }
             WorkflowNodeKind::AppShortcut => {
-                self.execute_shortcut_node(node, interpolated_config)
+                self.execute_shortcut_node(node, interpolated_config, timeout_secs)
+                    .await
             }
             WorkflowNodeKind::Skill => {
-                let skill_id = interpolated_config
-                    .get("skill_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        WorkflowEngineError::ValidationFailed(format!(
-                            "skill node '{}' missing config.skill_id",
-                            node.node_id
-                        ))
-                    })?;
-                Ok(json!({
-                    "skill_id": skill_id,
-                    "applied": true,
-                    "inputs": interpolated_config.get("inputs").cloned().unwrap_or_else(|| json!({})),
-                }))
+                self.execute_skill_node(node, interpolated_config, ctx, timeout_secs)
+                    .await
             }
             WorkflowNodeKind::AppProjectOutput => {
-                let output_path = interpolated_config
-                    .get("output_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                Ok(json!({
-                    "project_id": interpolated_config.get("project_id").cloned().unwrap_or(Value::Null),
-                    "output_path": output_path,
-                    "format": interpolated_config.get("format").cloned().unwrap_or_else(|| json!("json")),
-                    "content": interpolated_config.get("content").cloned().unwrap_or(Value::Null),
-                }))
+                self.execute_project_output_node(node, interpolated_config, ctx, timeout_secs)
+                    .await
             }
             _ => Err(WorkflowEngineError::NodeExecutionFailed {
                 code: ErrorCode::InternalError,
@@ -734,13 +714,15 @@ impl BusWorkflowNodeExecutor<'_> {
             })
     }
 
-    fn execute_shortcut_node(
+    async fn execute_shortcut_node(
         &self,
         node: &WorkflowNode,
         cfg: &Value,
+        timeout_secs: u64,
     ) -> Result<Value, WorkflowEngineError> {
         let shortcut_id = cfg
             .get("shortcut_id")
+            .or_else(|| cfg.get("app_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -765,11 +747,533 @@ impl BusWorkflowNodeExecutor<'_> {
                 code: ErrorCode::ValidationFailed,
                 message: format!("shortcut app '{shortcut_id}' not found in workspace"),
             })?;
+
+        let extra_args: Vec<String> = cfg
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(ref spec) = app.shortcut_spec {
+            let tk = spec.target_kind.trim().to_ascii_lowercase();
+            let target_trimmed = spec.target.trim();
+            if tk == "external_url"
+                || tk == "http_url"
+                || target_trimmed.starts_with("http://")
+                || target_trimmed.starts_with("https://")
+            {
+                let invoke_http = cfg
+                    .get("invoke_http")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if invoke_http {
+                    let method = cfg.get("method").and_then(Value::as_str).or(Some("GET"));
+                    let headers = cfg.get("headers").and_then(Value::as_object);
+                    let payload = cfg.get("payload").or_else(|| cfg.get("inputs"));
+                    let http_res = execute_http_webhook_node(
+                        target_trimmed,
+                        method,
+                        headers,
+                        payload,
+                        None,
+                        timeout_secs,
+                    )
+                    .await?;
+                    return Ok(json!({
+                        "shortcut_id": shortcut_id,
+                        "app_id": app.app_id,
+                        "resolved": true,
+                        "target_kind": spec.target_kind,
+                        "target": target_trimmed,
+                        "invoked": "http",
+                        "status": http_res["status"],
+                        "output": http_res["body"],
+                        "args": cfg.get("args").cloned().unwrap_or_else(|| json!([])),
+                    }));
+                } else {
+                    validate_outbound_url(target_trimmed, UrlPolicy::ExplicitLocalOrLanAllowed)?;
+                    return Ok(json!({
+                        "shortcut_id": shortcut_id,
+                        "app_id": app.app_id,
+                        "resolved": true,
+                        "target_kind": spec.target_kind,
+                        "target": target_trimmed,
+                        "invoked": "skipped",
+                        "args": cfg.get("args").cloned().unwrap_or_else(|| json!([])),
+                    }));
+                }
+            }
+
+            if matches!(tk.as_str(), "local_binary" | "system_app")
+                && cfg.get("execute").and_then(Value::as_bool) == Some(true)
+            {
+                let mut cmd = build_tokio_agent_command(Path::new(target_trimmed));
+                sanitize_child_env(&mut cmd, &BTreeMap::new());
+                cmd.kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                for a in &spec.args {
+                    cmd.arg(a);
+                }
+                for a in &extra_args {
+                    cmd.arg(a);
+                }
+                if let Some(wdir) = cfg
+                    .get("working_dir")
+                    .and_then(Value::as_str)
+                    .or(spec.working_dir.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let p = Path::new(wdir);
+                    if p.is_dir() {
+                        cmd.current_dir(p);
+                    }
+                }
+                let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+                    .await
+                    .map_err(|_| WorkflowEngineError::NodeExecutionFailed {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "shortcut '{}' execution timed out after {timeout_secs}s",
+                            app.name
+                        ),
+                    })?
+                    .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
+                        code: ErrorCode::EnvUnavailable,
+                        message: format!("failed to spawn shortcut '{}': {e}", app.name),
+                    })?;
+                let stdout = redact_workflow_secrets(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &[],
+                );
+                let stderr = redact_workflow_secrets(
+                    &String::from_utf8_lossy(&out.stderr),
+                    &[],
+                );
+                let code = out.status.code().unwrap_or(-1);
+                if !out.status.success()
+                    && cfg.get("allow_nonzero_exit").and_then(Value::as_bool) != Some(true)
+                {
+                    return Err(WorkflowEngineError::NodeExecutionFailed {
+                        code: ErrorCode::InternalError,
+                        message: format!(
+                            "shortcut '{}' exited with {code}: {}",
+                            app.name,
+                            if stderr.trim().is_empty() {
+                                stdout.trim()
+                            } else {
+                                stderr.trim()
+                            }
+                        ),
+                    });
+                }
+                return Ok(json!({
+                    "shortcut_id": shortcut_id,
+                    "app_id": app.app_id,
+                    "resolved": true,
+                    "executed": true,
+                    "target_kind": spec.target_kind,
+                    "exit_code": code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "args": cfg.get("args").cloned().unwrap_or_else(|| json!([])),
+                }));
+            }
+        }
+
         Ok(json!({
             "shortcut_id": shortcut_id,
             "app_id": app.app_id,
             "resolved": true,
+            "executed": false,
             "args": cfg.get("args").cloned().unwrap_or_else(|| json!([])),
+        }))
+    }
+
+    async fn execute_skill_node(
+        &self,
+        node: &WorkflowNode,
+        cfg: &Value,
+        ctx: &NodeExecutionContext<'_>,
+        timeout_secs: u64,
+    ) -> Result<Value, WorkflowEngineError> {
+        let skill_id = cfg
+            .get("skill_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkflowEngineError::ValidationFailed(format!(
+                    "skill node '{}' missing config.skill_id",
+                    node.node_id
+                ))
+            })?;
+        let inputs_val = cfg
+            .get("inputs")
+            .cloned()
+            .unwrap_or_else(|| ctx.inputs.clone());
+
+        let inline_md = node
+            .config
+            .get("skill_markdown")
+            .or_else(|| node.config.get("skill_instructions"))
+            .or_else(|| cfg.get("skill_markdown"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|md| (skill_id.to_string(), md.to_string()));
+        let resolved_skill = inline_md
+            .or_else(|| self.bus.lookup_installed_skill_markdown(self.ws_id, skill_id));
+        let skill_loaded = resolved_skill.is_some();
+        let (skill_name, raw_md) = resolved_skill
+            .unwrap_or_else(|| (skill_id.to_string(), format!("Skill: {skill_id}")));
+        let rendered = render_skill_instructions(&raw_md, &inputs_val);
+
+        let byo_id_opt = cfg
+            .get("byo_model_id")
+            .or_else(|| cfg.get("byo_model_config_id"))
+            .or_else(|| cfg.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let output = if let Some(mid) = byo_id_opt {
+            let spec = ctx
+                .byo_models
+                .iter()
+                .find(|m| m.config_id == mid || m.model == mid)
+                .ok_or_else(|| {
+                    WorkflowEngineError::ValidationFailed(format!(
+                        "skill node '{}' references BYO model '{}' which is not configured",
+                        node.node_id, mid
+                    ))
+                })?;
+            let user_prompt = cfg
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    serde_json::to_string(&inputs_val).unwrap_or_else(|_| "{}".to_string())
+                });
+            let txt = execute_byo_model_prompt(
+                spec,
+                &rendered,
+                &user_prompt,
+                cfg.get("temperature").and_then(Value::as_f64),
+                cfg.get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                timeout_secs,
+            )
+            .await?;
+            Value::String(txt)
+        } else if let Some(agent_id) = cfg
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let canonical = canonical_agent_id(agent_id);
+            let home_dir = if cfg!(test) {
+                self.bus.profile.data_dir.clone()
+            } else {
+                dirs::home_dir().unwrap_or_else(|| self.bus.profile.data_dir.clone())
+            };
+            let adapters_override = self.bus.profile.resolve_registry_asset("agent-adapters.json");
+            let override_opt = adapters_override.is_file().then_some(adapters_override.as_path());
+            let preflight = probe_agent_execution_preflight(canonical, &home_dir, override_opt);
+            if cfg.get("invoke_agent").and_then(Value::as_bool) != Some(false)
+                && preflight.task_execution_supported
+                && preflight.cli_path.is_some()
+            {
+                let out = self
+                    .run_headless_agent_cli(
+                        agent_id,
+                        &rendered,
+                        cfg.get("working_dir").and_then(Value::as_str),
+                        false,
+                        timeout_secs,
+                    )
+                    .await?;
+                Value::String(out)
+            } else {
+                json!({
+                    "mode": "prepared_agent_prompt",
+                    "agent_id": agent_id,
+                    "prompt": rendered,
+                })
+            }
+        } else {
+            json!({
+                "rendered": rendered,
+                "inputs": inputs_val,
+            })
+        };
+
+        Ok(json!({
+            "skill_id": skill_id,
+            "applied": true,
+            "skill_loaded": skill_loaded,
+            "skill_name": skill_name,
+            "rendered_instructions": rendered,
+            "inputs": cfg.get("inputs").cloned().unwrap_or_else(|| json!({})),
+            "output": output,
+        }))
+    }
+
+    async fn execute_project_output_node(
+        &self,
+        _node: &WorkflowNode,
+        cfg: &Value,
+        ctx: &NodeExecutionContext<'_>,
+        timeout_secs: u64,
+    ) -> Result<Value, WorkflowEngineError> {
+        let app_id_opt = cfg
+            .get("app_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let project_id_opt = cfg
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let output_path_raw = cfg
+            .get("output_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let inputs_val = cfg
+            .get("inputs")
+            .or_else(|| cfg.get("payload"))
+            .cloned()
+            .unwrap_or_else(|| ctx.inputs.clone());
+
+        let part = self
+            .bus
+            .load_workspace_partition(self.ws_id)
+            .ok();
+
+        let matched_app = part.as_ref().and_then(|p| {
+            p.applications.iter().find(|a| {
+                (app_id_opt.is_some() && Some(a.app_id.as_str()) == app_id_opt)
+                    || (project_id_opt.is_some()
+                        && a.source_project_id.as_deref() == project_id_opt)
+            })
+        });
+
+        let running_dep = matched_app.and_then(|app| {
+            part.as_ref().and_then(|p| {
+                p.deployments.iter().find(|d| {
+                    d.app_id == app.app_id
+                        && d.host_port > 0
+                        && d.runtime_state == "runtime_running"
+                })
+            })
+        });
+
+        // 1) Running HTTP deployment invocation (SSRF-safe call to `http://127.0.0.1:{host_port}/{path}`)
+        let explicit_url = cfg
+            .get("endpoint_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let port_for_http = cfg
+            .get("host_port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .or_else(|| running_dep.map(|d| d.host_port));
+
+        let wants_http = explicit_url.is_some()
+            || cfg.get("endpoint_path").is_some()
+            || cfg.get("invoke_http").and_then(Value::as_bool) == Some(true)
+            || port_for_http.is_some_and(|port| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_millis(200),
+                )
+                .is_ok()
+            });
+
+        if wants_http
+            && let Some(target_url) = explicit_url.or_else(|| {
+                let port = port_for_http?;
+                let ep_path = cfg
+                    .get("endpoint_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/");
+                let clean = ep_path.trim().trim_start_matches('/');
+                Some(if clean.is_empty() {
+                    format!("http://127.0.0.1:{port}/")
+                } else {
+                    format!("http://127.0.0.1:{port}/{clean}")
+                })
+            })
+        {
+            let default_method = if inputs_val.is_null() || inputs_val == json!({}) {
+                "GET"
+            } else {
+                "POST"
+            };
+            let method = cfg
+                .get("method")
+                .and_then(Value::as_str)
+                .or(Some(default_method));
+            let headers = cfg.get("headers").and_then(Value::as_object);
+            let http_res = execute_http_webhook_node(
+                &target_url,
+                method,
+                headers,
+                Some(&inputs_val),
+                None,
+                timeout_secs,
+            )
+            .await?;
+            return Ok(json!({
+                "app_id": matched_app.map(|a| json!(a.app_id)).unwrap_or_else(|| cfg.get("app_id").cloned().unwrap_or(Value::Null)),
+                "project_id": matched_app.and_then(|a| a.source_project_id.clone()).map(|s| json!(s)).unwrap_or_else(|| cfg.get("project_id").cloned().unwrap_or(Value::Null)),
+                "output_path": output_path_raw,
+                "endpoint_url": target_url,
+                "invoked": "http",
+                "status": http_res["status"],
+                "format": cfg.get("format").cloned().unwrap_or_else(|| json!("json")),
+                "content": http_res["body"],
+            }));
+        }
+
+        // 2) Disk output file or packaged `.tar.gz` release archive inspection
+        let proj_root_opt: Option<PathBuf> = matched_app
+            .and_then(|a| a.source_project_root_path.as_deref())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let pid = project_id_opt
+                    .or_else(|| matched_app.and_then(|a| a.source_project_id.as_deref()))?;
+                part.as_ref()?
+                    .projects
+                    .iter()
+                    .find(|p| p.envelope.asset_id == pid)
+                    .map(|p| PathBuf::from(&p.project_dir))
+            });
+
+        if !output_path_raw.is_empty() && !output_path_raw.contains("..") {
+            let direct = PathBuf::from(output_path_raw);
+            let candidate = if direct.is_file() {
+                Some(direct)
+            } else {
+                proj_root_opt
+                    .as_ref()
+                    .map(|r| r.join(output_path_raw))
+                    .filter(|p| p.is_file())
+            };
+            if let Some(file_path) = candidate
+                && let Ok(meta) = fs::symlink_metadata(&file_path)
+                && meta.is_file()
+            {
+                let bytes = fs::read(&file_path).unwrap_or_default();
+                let mut hasher = Sha256::new();
+                hasher.update(&bytes);
+                let sha = format!("{:x}", hasher.finalize());
+                let content_val = if bytes.len() <= 256 * 1024
+                    && let Ok(txt) = String::from_utf8(bytes.clone())
+                {
+                    serde_json::from_str::<Value>(&txt).unwrap_or(Value::String(txt))
+                } else {
+                    cfg.get("content").cloned().unwrap_or(Value::Null)
+                };
+                return Ok(json!({
+                    "app_id": matched_app.map(|a| json!(a.app_id)).unwrap_or_else(|| cfg.get("app_id").cloned().unwrap_or(Value::Null)),
+                    "project_id": matched_app.and_then(|a| a.source_project_id.clone()).map(|s| json!(s)).unwrap_or_else(|| cfg.get("project_id").cloned().unwrap_or(Value::Null)),
+                    "output_path": file_path.to_string_lossy(),
+                    "format": cfg.get("format").cloned().unwrap_or_else(|| json!("json")),
+                    "content": content_val,
+                    "metadata": {
+                        "source": "disk_file",
+                        "size_bytes": meta.len(),
+                        "sha256": sha,
+                    }
+                }));
+            }
+        }
+
+        if let Some(app) = matched_app
+            && let Some(archive_str) = app.source_archive_path.as_deref()
+        {
+            let archive_path = Path::new(archive_str);
+            if archive_path.is_file()
+                && let Ok(archive_bytes) = fs::read(archive_path)
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(&archive_bytes);
+                let archive_sha = format!("{:x}", hasher.finalize());
+                let gz = flate2::read::GzDecoder::new(archive_bytes.as_slice());
+                let mut tar_a = tar::Archive::new(gz);
+                let mut files = Vec::new();
+                let mut extracted_content: Option<Value> = None;
+                let wanted = output_path_raw.trim_start_matches("./");
+                if let Ok(entries) = tar_a.entries() {
+                    for entry in entries.flatten() {
+                        let mut entry = entry;
+                        if let Ok(p) = entry.path() {
+                            let rel = p.to_string_lossy().to_string();
+                            files.push(rel.clone());
+                            if !wanted.is_empty() && rel == wanted {
+                                use std::io::Read as _;
+                                let mut buf = Vec::new();
+                                if entry.read_to_end(&mut buf).is_ok()
+                                    && buf.len() <= 256 * 1024
+                                    && let Ok(txt) = String::from_utf8(buf)
+                                {
+                                    extracted_content = Some(
+                                        serde_json::from_str::<Value>(&txt)
+                                            .unwrap_or(Value::String(txt)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let active_rel = app.active_release_id.as_deref().and_then(|rid| {
+                    part.as_ref().and_then(|p| {
+                        p.releases
+                            .iter()
+                            .find(|r| r.release_id == rid)
+                            .map(|r| r.version.clone())
+                    })
+                });
+                return Ok(json!({
+                    "app_id": app.app_id,
+                    "project_id": app.source_project_id,
+                    "output_path": output_path_raw,
+                    "format": cfg.get("format").cloned().unwrap_or_else(|| json!("json")),
+                    "content": extracted_content.unwrap_or_else(|| json!({ "files": files })),
+                    "metadata": {
+                        "source": "release_archive",
+                        "archive_path": archive_str,
+                        "archive_size_bytes": archive_bytes.len(),
+                        "archive_sha256": archive_sha,
+                        "active_version": active_rel,
+                        "files_count": files.len(),
+                    }
+                }));
+            }
+        }
+
+        Ok(json!({
+            "app_id": cfg.get("app_id").cloned().unwrap_or(Value::Null),
+            "project_id": cfg.get("project_id").cloned().unwrap_or(Value::Null),
+            "output_path": output_path_raw,
+            "format": cfg.get("format").cloned().unwrap_or_else(|| json!("json")),
+            "content": cfg.get("content").cloned().unwrap_or(Value::Null),
         }))
     }
 }
@@ -791,6 +1295,99 @@ fn build_tokio_agent_command(bin_path: &Path) -> tokio::process::Command {
 }
 
 impl CommandBus {
+    /// Resolve installed or built-in skill `(skill_name, skill_markdown)` for workflow `Skill` nodes (`C-02.3`).
+    pub(crate) fn lookup_installed_skill_markdown(
+        &self,
+        ws_id: &str,
+        skill_id: &str,
+    ) -> Option<(String, String)> {
+        let needle = skill_id.trim();
+        if needle.is_empty() || needle.contains("..") {
+            return None;
+        }
+        let slug_tail = needle.rsplit('/').next().unwrap_or(needle);
+
+        // 1) Workspace-scoped and membership-scoped `mounted-skills` directories
+        let mut search_roots = Vec::new();
+        if let Ok(ws_store) = self.v2_store_dir_for_ws(ws_id) {
+            search_roots.push(ws_store.join("mounted-skills"));
+        }
+        search_roots.push(self.membership_plugins_dir().join("mounted-skills"));
+        search_roots.push(self.profile.data_dir.join(".agents").join("skills"));
+
+        for root in search_roots {
+            for cand_name in [needle, slug_tail] {
+                let p1 = root.join(cand_name).join("SKILL.md");
+                if p1.is_file()
+                    && let Ok(md) = fs::read_to_string(&p1)
+                    && !md.trim().is_empty()
+                {
+                    return Some((cand_name.to_string(), md));
+                }
+                let p2 = root.join(format!("{cand_name}.md"));
+                if p2.is_file()
+                    && let Ok(md) = fs::read_to_string(&p2)
+                    && !md.trim().is_empty()
+                {
+                    return Some((cand_name.to_string(), md));
+                }
+            }
+            let ledger_path = root.join("ledger.json");
+            if ledger_path.is_file()
+                && let Ok(raw) = fs::read_to_string(&ledger_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(exts) = val.get("extensions").and_then(Value::as_array)
+            {
+                for ext in exts {
+                    let ext_id = ext.get("extension_id").and_then(Value::as_str).unwrap_or("");
+                    let slug = ext.get("slug").and_then(Value::as_str).unwrap_or("");
+                    if (ext_id == needle || slug == needle || slug == slug_tail)
+                        && let Some(paths) = ext.get("mounted_paths").and_then(Value::as_array)
+                    {
+                        for mp in paths.iter().filter_map(Value::as_str) {
+                            let p = Path::new(mp);
+                            let md_file = if p.is_dir() {
+                                p.join("SKILL.md")
+                            } else {
+                                p.to_path_buf()
+                            };
+                            if md_file.is_file()
+                                && let Ok(md) = fs::read_to_string(&md_file)
+                                && !md.trim().is_empty()
+                            {
+                                let name = if slug.is_empty() { needle } else { slug };
+                                return Some((name.to_string(), md));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Built-in official skills catalog (`official_skills.rs`)
+        if let Ok(official) = crate::official_skills::load_catalog()
+            && let Some(item) = official
+                .skills
+                .iter()
+                .find(|s| s.id == needle || s.id == slug_tail)
+        {
+            return Some((item.name.clone(), crate::official_skills::skill_markdown(item)));
+        }
+
+        // 3) Cached cloud-api skill catalog snapshot
+        if let Some(snap) = self.load_cached_official_catalog()
+            && let Some(sk) = snap
+                .skill_items
+                .iter()
+                .find(|s| s.id == needle || s.slug == needle || s.slug == slug_tail)
+            && !sk.skill_markdown.trim().is_empty()
+        {
+            return Some((sk.name.clone(), sk.skill_markdown.clone()));
+        }
+
+        None
+    }
+
     fn workflow_store_dir(&self, ws_id: &str) -> Result<PathBuf, CommandError> {
         let dir = self.v2_store_dir_for_ws(ws_id)?.join("workflows");
         fs::create_dir_all(&dir).map_err(|e| {
@@ -1186,14 +1783,24 @@ impl CommandBus {
         let needed_ids: Vec<String> = def
             .nodes
             .iter()
-            .filter(|n| n.kind == WorkflowNodeKind::ByoModelDecision)
-            .filter_map(|n| {
-                n.config
+            .filter_map(|n| match n.kind {
+                WorkflowNodeKind::ByoModelDecision => n
+                    .config
                     .get("byo_model_config_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+                    .map(ToString::to_string),
+                WorkflowNodeKind::Skill => n
+                    .config
+                    .get("byo_model_id")
+                    .or_else(|| n.config.get("byo_model_config_id"))
+                    .or_else(|| n.config.get("model_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                _ => None,
             })
             .collect();
         if needed_ids.is_empty() {
@@ -1203,10 +1810,16 @@ impl CommandBus {
         let secrets = self.effective_secrets();
         let mut specs = Vec::new();
         for cid in needed_ids {
-            if specs.iter().any(|s: &ByoModelRuntimeSpec| s.config_id == cid) {
+            if specs
+                .iter()
+                .any(|s: &ByoModelRuntimeSpec| s.config_id == cid || s.model == cid)
+            {
                 continue;
             }
-            let cfg = configs.iter().find(|c| c.config_id == cid).ok_or_else(|| {
+            let cfg = configs
+                .iter()
+                .find(|c| c.config_id == cid || c.model == cid)
+                .ok_or_else(|| {
                 wf_err(
                     ErrorCode::ValidationFailed,
                     format!("BYO model config `{cid}` 不存在，请先配置自定义模型端点"),
@@ -2345,11 +2958,129 @@ impl CommandBus {
         let url = validate_outbound_url(&url_raw, UrlPolicy::ExplicitLocalOrLanAllowed)
             .map_err(engine_err_to_cmd)?;
         let client = build_ssrf_safe_http_client(300).map_err(engine_err_to_cmd)?;
+
+        // C-04.3: Resolve active workspace org bearer token + enrich AppDataConnection / Skill nodes
+        // for remote runner execution without persisting secrets!
+        let reg_opt = self.load_fade_registry().ok();
+        let ws_opt = reg_opt
+            .as_ref()
+            .and_then(|r| r.workspaces.iter().find(|w| w.workspace_id == ws_id).cloned());
+        let org_auth_bearer: Option<String> = if ws_opt
+            .as_ref()
+            .is_some_and(|w| w.workspace_type == FadeWorkspaceType::Organization)
+        {
+            reg_opt
+                .as_ref()
+                .and_then(|r| r.org_tokens.get(ws_id).cloned())
+                .or_else(|| {
+                    self.effective_secrets()
+                        .get_membership_secret(ws_id, "org_bearer_token")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+
+        let part_opt = self.load_workspace_partition(ws_id).ok();
+        let mut enriched_wf = wf.clone();
+        let mut runtime_data_connections: Vec<RuntimeDataConnectionSpec> = Vec::new();
+
+        for node in &mut enriched_wf.nodes {
+            match node.kind {
+                WorkflowNodeKind::AppDataConnection => {
+                    let conn_id_opt = node
+                        .config
+                        .get("connection_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let (Some(conn_id), Some(part)) = (conn_id_opt, part_opt.as_ref())
+                        && let Some(app) = part.applications.iter().find(|a| {
+                            a.app_id == conn_id
+                                || a.data_connection_spec
+                                    .as_ref()
+                                    .and_then(|s| s.org_connection_id.as_deref())
+                                    == Some(conn_id.as_str())
+                        })
+                        && let Some(ref spec) = app.data_connection_spec
+                    {
+                        if spec.source_scope == "org_gateway" || spec.org_connection_id.is_some() {
+                            if let Some(obj) = node.config.as_object_mut() {
+                                if let Some(ref org_cid) = spec.org_connection_id
+                                    && !org_cid.trim().is_empty()
+                                {
+                                    obj.insert("org_connection_id".to_string(), json!(org_cid));
+                                }
+                                if !obj.contains_key("org_server_url")
+                                    && let Some(org_url) = ws_opt
+                                        .as_ref()
+                                        .and_then(|w| w.org_server_url.as_deref())
+                                        .filter(|s| !s.trim().is_empty())
+                                {
+                                    obj.insert("org_server_url".to_string(), json!(org_url));
+                                }
+                            }
+                        } else if spec.transport_kind == "official_remote_http"
+                            && let Some(ref ep) = spec.endpoint_url
+                            && !ep.trim().is_empty()
+                        {
+                            let secret_tok = spec
+                                .credential_ref
+                                .as_deref()
+                                .and_then(|cref| {
+                                    self.effective_secrets()
+                                        .get("__data_connections__", ws_id, cref)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .unwrap_or_default();
+                            if !runtime_data_connections
+                                .iter()
+                                .any(|d| d.connection_id == conn_id)
+                            {
+                                runtime_data_connections.push(RuntimeDataConnectionSpec {
+                                    connection_id: conn_id,
+                                    platform_id: spec.platform_id.clone(),
+                                    endpoint_url: ep.trim().to_string(),
+                                    auth_mode: spec.auth_mode.clone(),
+                                    secret_token: secret_tok,
+                                    granted_scopes: spec.granted_scopes.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                WorkflowNodeKind::Skill => {
+                    if node.config.get("skill_markdown").is_none()
+                        && let Some(sid) = node
+                            .config
+                            .get("skill_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                        && let Some((sk_name, sk_md)) =
+                            self.lookup_installed_skill_markdown(ws_id, &sid)
+                        && let Some(obj) = node.config.as_object_mut()
+                    {
+                        obj.insert("skill_name".to_string(), json!(sk_name));
+                        obj.insert("skill_markdown".to_string(), json!(sk_md));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let body = json!({
-            "workflow": wf,
+            "workflow": enriched_wf,
             "inputs": inputs,
             "trigger_kind": trigger_kind,
             "byo_models": byo_specs,
+            "runtime_data_connections": runtime_data_connections,
+            "org_auth_bearer": org_auth_bearer,
             "run_id": run_id,
             "definition_sha256": definition_sha256,
             "revision_id": revision_id,

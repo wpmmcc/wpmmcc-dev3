@@ -83,6 +83,7 @@ export interface FadeApplicationDto {
   origin_kind: "direct_template" | "project_release" | string;
   source_template_id?: string | null;
   source_project_id?: string | null;
+  source_project_root_path?: string | null;
   source_archive_path?: string | null;
   has_source_code: boolean;
   license_spdx: string;

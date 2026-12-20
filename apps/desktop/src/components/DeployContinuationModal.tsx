@@ -144,10 +144,11 @@ export default function DeployContinuationModal({
 
     let cancelled = false;
     void dispatch(null, { command: "agent_scan" }).then((res) => {
-      if (cancelled || !res.ok || !Array.isArray(res.data)) return;
-      const list = (res.data as AgentAdapterDto[]).filter(
-        (a) => a.id !== "wpmmcc-mock-agent"
-      );
+      if (cancelled || !res.ok || !res.data) return;
+      const raw = Array.isArray(res.data)
+        ? (res.data as AgentAdapterDto[])
+        : ((res.data as { adapters?: AgentAdapterDto[] })?.adapters ?? []);
+      const list = raw.filter((a) => a.id !== "wpmmcc-mock-agent");
       setAdapters(list);
       const preferred =
         (autoHandedOffAgent && list.find((a) => a.id === autoHandedOffAgent)?.id) ||
@@ -165,6 +166,23 @@ export default function DeployContinuationModal({
       cancelled = true;
     };
   }, [open, ticket, autoHandedOffAgent, refreshTaskStatus]);
+
+  const awaitingRecipeSubmission = Boolean(
+    open &&
+      ticket &&
+      !verifyResult?.verified &&
+      adeSnap?.status !== "review_needed" &&
+      tplSnap?.status !== "waiting_rules" &&
+      !tplSnap?.synthesized_compose_path
+  );
+
+  useEffect(() => {
+    if (!awaitingRecipeSubmission) return;
+    const timer = window.setInterval(() => {
+      void refreshTaskStatus();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [awaitingRecipeSubmission, refreshTaskStatus]);
 
   if (!open || !ticket) return null;
 
@@ -600,6 +618,23 @@ export default function DeployContinuationModal({
               >
                 <ClipboardCheck className="h-3.5 w-3.5" />
                 <span>{t("deployContVerifyRedeployBtn")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="deploy-cont-open-tasks-btn"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent("wpmmcc:navigate-global", {
+                        detail: { view: "tasks", focusId: ticket.task_id },
+                      })
+                    );
+                  }
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100"
+              >
+                <span>{t("deployContOpenTasksBtn")}</span>
               </button>
             </div>
 

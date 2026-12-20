@@ -127,8 +127,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("模拟结算仅允许回环监听".into());
     }
     tracing::info!(
-        "wpmmcc-cloud-api listening on {} (relay pubkey: {}, community template pubkey: {}, official template pubkey: {}, registry pubkey: {})",
+        "wpmmcc-cloud-api listening on {} (mock_checkout_enabled: {}, relay pubkey: {}, community template pubkey: {}, official template pubkey: {}, registry pubkey: {})",
         cli.listen,
+        state.mock_checkout_enabled(),
         state.relay_public_key_b64(),
         state.template_public_key_b64(),
         state.official_template_public_key_b64(),

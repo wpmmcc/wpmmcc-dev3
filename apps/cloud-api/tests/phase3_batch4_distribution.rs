@@ -2106,3 +2106,357 @@ async fn v18_d04_privacy_first_optin_personal_telemetry() {
     assert_eq!(stats["totals"]["optin_first_launch"], 1);
     assert_eq!(stats["totals"]["optin_upgraded"], 2);
 }
+
+#[tokio::test]
+async fn w02_r2_worker_upstream_routes_absolute_updater_url_and_org_artifacts_manifest() {
+    let srv = spawn_server("w02-r2-worker-alignment").await;
+    let client = http_client_no_redirect();
+
+    let (_b_id, builder_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w02-builder@wpmmcc.dev",
+        "BuilderPass!2026",
+        "release_builder",
+    )
+    .await;
+    let (_v_id, verifier_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w02-verifier@wpmmcc.dev",
+        "VerifierPass!2026",
+        "release_verifier",
+    )
+    .await;
+    let (_p_id, publisher_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w02-publisher@wpmmcc.dev",
+        "PublisherPass!2026",
+        "release_publisher",
+    )
+    .await;
+
+    // 1. Create & verify desktop_client 1.5.0 (installer + updater for darwin-arm64) + unpromoted candidate
+    let desk_rel_id = create_release(
+        &client,
+        &srv.base,
+        &builder_tok,
+        "desktop_client",
+        "1.5.0",
+        "b150",
+    )
+    .await;
+    let dmg_bytes = make_dmg_bytes(96, 0x42);
+    let dmg_art = upload_artifact(
+        &client,
+        &srv.base,
+        &builder_tok,
+        &desk_rel_id,
+        "installer",
+        "darwin-arm64",
+        "dmg",
+        "wpmmcc-dev_1.5.0_darwin-arm64.dmg",
+        &dmg_bytes,
+        "sig_dmg_150_0123456789abcdef",
+        "rel-key-w02",
+    )
+    .await;
+    let dmg_id = dmg_art["artifact"]["artifact_id"].as_str().unwrap().to_string();
+
+    let upd_bytes = make_gzip_bytes(64, 0x55);
+    let upd_art = upload_artifact(
+        &client,
+        &srv.base,
+        &builder_tok,
+        &desk_rel_id,
+        "updater",
+        "darwin-arm64",
+        "tauri_updater",
+        "wpmmcc-dev_1.5.0_darwin-arm64.app.tar.gz",
+        &upd_bytes,
+        "sig_upd_150_0123456789abcdef",
+        "rel-key-w02",
+    )
+    .await;
+    let upd_id = upd_art["artifact"]["artifact_id"].as_str().unwrap().to_string();
+
+    // Also upload an unverified candidate for linux-x64 to ensure /v1/releases/artifacts/{id} returns 404
+    let cand_bytes = make_deb_bytes(48, 0x31);
+    let cand_art = upload_artifact(
+        &client,
+        &srv.base,
+        &builder_tok,
+        &desk_rel_id,
+        "installer",
+        "linux-x64",
+        "deb",
+        "wpmmcc-dev_1.5.0_linux-x64.deb",
+        &cand_bytes,
+        "sig_cand_150_0123456789abcdef",
+        "rel-key-w02",
+    )
+    .await;
+    let cand_id = cand_art["artifact"]["artifact_id"].as_str().unwrap().to_string();
+
+    for aid in [&dmg_id, &upd_id] {
+        let vr = client
+            .post(format!("{}/v1/admin/releases/artifacts/{aid}/verify", srv.base))
+            .bearer_auth(&verifier_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vr.status(), StatusCode::OK);
+    }
+
+    // Candidate artifact MUST return 404 on public Worker metadata route
+    let cand_meta_resp = client
+        .get(format!("{}/v1/releases/artifacts/{cand_id}", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cand_meta_resp.status(), StatusCode::NOT_FOUND);
+
+    // Promote desktop_client darwin-arm64 on BOTH stable and preview channels
+    for ch in ["stable", "preview"] {
+        let pr = client
+            .post(format!("{}/v1/admin/releases/channels/promote", srv.base))
+            .bearer_auth(&publisher_tok)
+            .json(&json!({
+                "component": "desktop_client",
+                "channel": ch,
+                "target_key": "darwin-arm64",
+                "release_id": desk_rel_id,
+                "artifact_id": dmg_id,
+                "updater_artifact_id": upd_id,
+                "expected_previous_revision_seq": 0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pr.status(), StatusCode::OK);
+    }
+
+    // 2. Create, verify, and promote org_server 1.5.0 (offline_bundle + native installer for linux-x64)
+    let org_rel_id = create_release(
+        &client,
+        &srv.base,
+        &builder_tok,
+        "org_server",
+        "1.5.0",
+        "b150",
+    )
+    .await;
+    let org_oci_bytes = make_gzip_bytes(112, 0x66);
+    let org_oci_art = upload_artifact(
+        &client,
+        &srv.base,
+        &builder_tok,
+        &org_rel_id,
+        "offline_bundle",
+        "linux-x64",
+        "offline_bundle",
+        "wpmmcc-org-server_1.5.0_oci-amd64.tar.gz",
+        &org_oci_bytes,
+        "sig_org_oci_0123456789abcdef",
+        "rel-key-w02",
+    )
+    .await;
+    let org_oci_id = org_oci_art["artifact"]["artifact_id"].as_str().unwrap().to_string();
+
+    let org_bin_bytes = make_gzip_bytes(88, 0x77);
+    let org_bin_art = upload_artifact(
+        &client,
+        &srv.base,
+        &builder_tok,
+        &org_rel_id,
+        "installer",
+        "linux-x64",
+        "tar_gz",
+        "wpmmcc-org-server_1.5.0_linux-x64.tar.gz",
+        &org_bin_bytes,
+        "sig_org_bin_0123456789abcdef",
+        "rel-key-w02",
+    )
+    .await;
+    let org_bin_id = org_bin_art["artifact"]["artifact_id"].as_str().unwrap().to_string();
+
+    for aid in [&org_oci_id, &org_bin_id] {
+        let vr = client
+            .post(format!("{}/v1/admin/releases/artifacts/{aid}/verify", srv.base))
+            .bearer_auth(&verifier_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vr.status(), StatusCode::OK);
+    }
+
+    let pr_org = client
+        .post(format!("{}/v1/admin/releases/channels/promote", srv.base))
+        .bearer_auth(&publisher_tok)
+        .json(&json!({
+            "component": "org_server",
+            "channel": "stable",
+            "target_key": "linux-x64",
+            "release_id": org_rel_id,
+            "artifact_id": org_oci_id,
+            "expected_previous_revision_seq": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_org.status(), StatusCode::OK);
+
+    // 3. Verify GET /v1/releases/channel-revision (stable + beta->preview alias, zero object_key leak)
+    let ch_rev: Value = client
+        .get(format!(
+            "{}/v1/releases/channel-revision?component=desktop_client&channel=stable&target=darwin-arm64",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch_rev["status"], "published");
+    assert_eq!(ch_rev["channel_revision"], 1);
+    assert_eq!(ch_rev["version"], "1.5.0");
+    assert!(
+        !serde_json::to_string(&ch_rev).unwrap().contains("object_key"),
+        "channel-revision manifest must never leak raw object_key"
+    );
+
+    let beta_rev = client
+        .get(format!(
+            "{}/v1/releases/channel-revision?component=desktop_client&channel=beta&target=darwin-arm64",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(beta_rev.status(), StatusCode::OK);
+
+    // 4. Verify GET /v1/releases/artifacts/{artifact_id} returns artifacts/... object_key
+    let art_meta: Value = client
+        .get(format!("{}/v1/releases/artifacts/{dmg_id}", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(art_meta["status"], "published");
+    assert_eq!(art_meta["filename"], "wpmmcc-dev_1.5.0_darwin-arm64.dmg");
+    let obj_key = art_meta["object_key"].as_str().unwrap();
+    assert!(
+        obj_key.starts_with("artifacts/"),
+        "expected promoted object_key under artifacts/, got {obj_key}"
+    );
+
+    // 5. Verify Worker updater alias `/v1/releases/updater/desktop/macos/arm64/1.0.0` returns ABSOLUTE URL
+    let upd_check: Value = client
+        .get(format!(
+            "{}/v1/releases/updater/desktop/macos/arm64/1.0.0",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd_check["version"], "1.5.0");
+    let abs_url = upd_check["url"].as_str().unwrap();
+    assert!(
+        abs_url.starts_with("http://") || abs_url.starts_with("https://"),
+        "updater url must be absolute for tauri-plugin-updater, got {abs_url}"
+    );
+    reqwest::Url::parse(abs_url).expect("valid absolute URL");
+
+    // 6. Verify `/v1/releases/manifest.json` includes `org_artifacts` with both OCI bundle & native binary
+    let pub_manifest: Value = client
+        .get(format!("{}/v1/releases/manifest.json", srv.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_manifest["org_available_count"], 2);
+    let org_arts = pub_manifest["org_artifacts"].as_array().unwrap();
+    assert_eq!(org_arts.len(), 4);
+    let oci_slot = org_arts.iter().find(|a| a["id"] == "org-container-amd64").unwrap();
+    let bin_slot = org_arts.iter().find(|a| a["id"] == "org-native-linux-x64").unwrap();
+    assert_eq!(oci_slot["available"], true);
+    assert_eq!(oci_slot["original_filename"], "wpmmcc-org-server_1.5.0_oci-amd64.tar.gz");
+    assert_eq!(bin_slot["available"], true);
+    assert_eq!(bin_slot["original_filename"], "wpmmcc-org-server_1.5.0_linux-x64.tar.gz");
+
+    // 7. Verify Worker telemetry alias `/v1/releases/telemetry/delivery` accepts `status` + null `session_id` + `offline_bundle`
+    let entity_etag = format!("\"{}\"", sha256_hex(&org_oci_bytes));
+    let tel_res = client
+        .post(format!("{}/v1/releases/telemetry/delivery", srv.base))
+        .bearer_auth("test-internal-secret-batch4")
+        .json(&json!({
+            "event_id": "evt_worker_direct_001",
+            "session_id": Value::Null,
+            "artifact_id": org_oci_id,
+            "entity_etag": entity_etag,
+            "source": "offline_bundle",
+            "status": 200,
+            "range_start": 0,
+            "range_end": (org_oci_bytes.len() as i64) - 1,
+            "total_bytes": org_oci_bytes.len() as i64,
+            "observed_at": "2026-12-20T09:00:00Z"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tel_res.status(), StatusCode::OK);
+    let tel_json: Value = tel_res.json().await.unwrap();
+    assert_eq!(tel_json["completed_now"], true);
+
+    // 8. Revoking channel transitions BOTH `/v1/releases/channel-revision` AND `/v1/releases/artifacts/{id}` to 410 GONE
+    let rev_res = client
+        .post(format!("{}/v1/admin/releases/channels/revoke", srv.base))
+        .bearer_auth(&publisher_tok)
+        .json(&json!({
+            "component": "desktop_client",
+            "channel": "stable",
+            "target_key": "darwin-arm64",
+            "revoke_reason": "w02 revocation test",
+            "revoke_artifact": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_res.status(), StatusCode::OK);
+
+    let ch_gone = client
+        .get(format!(
+            "{}/v1/releases/channel-revision?component=desktop_client&channel=stable&target=darwin-arm64",
+            srv.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_gone.status(), StatusCode::GONE);
+
+    let art_gone = client
+        .get(format!("{}/v1/releases/artifacts/{dmg_id}", srv.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(art_gone.status(), StatusCode::GONE);
+}

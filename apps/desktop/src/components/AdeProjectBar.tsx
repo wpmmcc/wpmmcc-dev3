@@ -14,7 +14,7 @@ import {
   Send,
 } from "lucide-react";
 import { translate, useI18n } from "../i18n";
-import { dispatch, type IndexedProjectDto } from "../services/bridge";
+import { dispatch, type AgentAdapterDto, type IndexedProjectDto } from "../services/bridge";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
 
@@ -160,6 +160,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
   const [itemId, setItemId] = useState("TASK-101");
   const [title, setTitle] = useState("");
   const [agentId, setAgentId] = useState("claude-code");
+  const [scannedAgents, setScannedAgents] = useState<Array<{ id: string; label: string }>>([]);
   const [envStage, setEnvStage] = useState("dev");
   const [rules, setRules] = useState("");
   const [simulateFailover, setSimulateFailover] = useState(false);
@@ -204,6 +205,44 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
       void loadAssignments();
     }
   }, [loadAssignments, projectDir, refreshToken]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void dispatch(projectDir || null, { command: "agent_scan" })
+      .then((agRes) => {
+        if (cancelled || !agRes.ok || !agRes.data) return;
+        const raw = Array.isArray(agRes.data)
+          ? (agRes.data as AgentAdapterDto[])
+          : ((agRes.data as { adapters?: AgentAdapterDto[] })?.adapters ?? []);
+        const byId = new Map<string, string>();
+        for (const item of raw) {
+          const id = String(
+            (item as unknown as { agent_id?: string }).agent_id ?? item.id ?? ""
+          ).trim();
+          if (!id || id === "wpmmcc-mock-agent" || byId.has(id)) continue;
+          const label = String(
+            (item as unknown as { display_name?: string }).display_name ?? item.name ?? id
+          );
+          byId.set(id, label);
+        }
+        const defaults: Array<[string, string]> = [
+          ["claude-code", "Claude Code"],
+          ["codex", "OpenAI Codex"],
+          ["gemini-cli", "Gemini CLI"],
+          ["cursor", "Cursor"],
+        ];
+        for (const [id, label] of defaults) {
+          if (!byId.has(id)) byId.set(id, label);
+        }
+        const list = Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
+        setScannedAgents(list);
+        setAgentId((prev) => (list.some((a) => a.id === prev) ? prev : list[0]?.id ?? prev));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDir, refreshToken]);
 
   const refreshDiffLockSnapshot = useCallback(
     async (assignmentId: string) => {
@@ -534,14 +573,24 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         </div>
         <Field label="Agent">
           <select
+            data-testid="ade-project-bar-agent-select"
             value={agentId}
             onChange={(e) => setAgentId(e.target.value)}
             className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
           >
-            <option value="claude-code">Claude Code</option>
-            <option value="codex">OpenAI Codex</option>
-            <option value="gemini-cli">Gemini CLI</option>
-            <option value="cursor">Cursor</option>
+            {(scannedAgents.length > 0
+              ? scannedAgents
+              : [
+                  { id: "claude-code", label: "Claude Code" },
+                  { id: "codex", label: "OpenAI Codex" },
+                  { id: "gemini-cli", label: "Gemini CLI" },
+                  { id: "cursor", label: "Cursor" },
+                ]
+            ).map((ag) => (
+              <option key={ag.id} value={ag.id}>
+                {ag.label}
+              </option>
+            ))}
           </select>
         </Field>
         <Field label={t("v2EnvStageLabel")}>

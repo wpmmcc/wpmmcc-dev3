@@ -327,6 +327,7 @@ async fn p2a_four_app_types_workflow_descriptors_and_kanban_summary() {
     let regs = vec![
         CommandRequest::FadeAppRegisterTyped {
             workspace_id: "personal".into(),
+            app_id: None,
             app_name: "Service App".into(),
             app_type: FadeAppType::ContainerService,
             shortcut_spec: None,
@@ -339,6 +340,7 @@ async fn p2a_four_app_types_workflow_descriptors_and_kanban_summary() {
         },
         CommandRequest::FadeAppRegisterTyped {
             workspace_id: "personal".into(),
+            app_id: None,
             app_name: "Docs Shortcut".into(),
             app_type: FadeAppType::Shortcut,
             shortcut_spec: Some(AppShortcutSpec {
@@ -358,6 +360,7 @@ async fn p2a_four_app_types_workflow_descriptors_and_kanban_summary() {
         },
         CommandRequest::FadeAppRegisterTyped {
             workspace_id: "personal".into(),
+            app_id: None,
             app_name: "GitHub Connector".into(),
             app_type: FadeAppType::DataConnection,
             shortcut_spec: None,
@@ -380,6 +383,7 @@ async fn p2a_four_app_types_workflow_descriptors_and_kanban_summary() {
         },
         CommandRequest::FadeAppRegisterTyped {
             workspace_id: "personal".into(),
+            app_id: None,
             app_name: "Built Web Output".into(),
             app_type: FadeAppType::ProjectOutput,
             shortcut_spec: None,
@@ -407,6 +411,7 @@ async fn p2a_four_app_types_workflow_descriptors_and_kanban_summary() {
             None,
             CommandRequest::FadeAppRegisterTyped {
                 workspace_id: "personal".into(),
+                app_id: None,
                 app_name: "Remote Blocked".into(),
                 app_type: FadeAppType::ContainerService,
                 shortcut_spec: None,
@@ -762,10 +767,35 @@ async fn p2a_mcp_v22_contract_and_git_deploy_continuation_l3_gate() {
         )
         .await;
     assert!(human_confirm.ok, "{:?}", human_confirm.error);
+    let confirmed_data = human_confirm.data.as_ref().unwrap();
     assert_eq!(
-        human_confirm.data.as_ref().unwrap()["application"]["app_type"],
+        confirmed_data["application"]["app_type"],
         "container_service"
     );
+    assert!(confirmed_data["deployment"]["deployment_id"].as_str().is_some());
+    assert!(confirmed_data["container_id"].as_str().is_some());
+    if let Some(confirmed_app_id) = confirmed_data["application"]["app_id"].as_str() {
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: "personal".into(),
+                    action: "uninstall".into(),
+                    app_id: confirmed_app_id.to_string(),
+                    deployment_id: None,
+                    release_id: None,
+                    target_host_id: Some("local".into()),
+                    host_port: None,
+                    driver_kind: None,
+                    backup_id: None,
+                    delete_volumes: Some(true),
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                },
+            )
+            .await;
+    }
 }
 
 #[derive(Clone)]

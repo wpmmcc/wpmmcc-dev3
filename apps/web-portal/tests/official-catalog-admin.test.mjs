@@ -60,7 +60,65 @@ test("Official Cloud Catalog 2-D Taxonomy & Admin Governance API Helpers", async
       "https://api.wpmmcc.dev/v1/admin/catalog/skills/sk_mcp_postgres/status"
     );
     assert.equal(calls[2].headers.Authorization, "Bearer adm_session_bearer_tok");
+
+    await api.fetchPublicOssCatalog("https://api.wpmmcc.dev", {
+      query: "dify",
+      primary_category: "ai-agents",
+      page: 1,
+      page_size: 24,
+    });
+    assert.equal(
+      calls[3].url,
+      "https://api.wpmmcc.dev/v1/catalog/oss?query=dify&primary_category=ai-agents&page=1&page_size=24"
+    );
+
+    await api.fetchPublicSkillCatalog("https://api.wpmmcc.dev", {
+      query: "postgres",
+      kind: "mcp_stdio",
+      page: 1,
+      page_size: 24,
+    });
+    assert.equal(
+      calls[4].url,
+      "https://api.wpmmcc.dev/v1/catalog/skills?query=postgres&kind=mcp_stdio&page=1&page_size=24"
+    );
+
+    await api.adminListReleases("https://api.wpmmcc.dev", "adm_release_tok", {
+      component: "desktop_client",
+      channel: "stable",
+    });
+    assert.equal(
+      calls[5].url,
+      "https://api.wpmmcc.dev/v1/admin/releases?component=desktop_client&channel=stable"
+    );
+    assert.equal(calls[5].headers.Authorization, "Bearer adm_release_tok");
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("W-03: TemplateMarketPanel exposes 行业解决方案 sub-menu and AdminConsolePanel exposes Releases 3-role tab", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+  const marketSrc = readFileSync(join(root, "src/components/TemplateMarketPanel.tsx"), "utf8");
+  assert.match(marketSrc, /data-testid="template-market-subview-switcher"/);
+  assert.match(marketSrc, /data-testid="template-subview-templates"/);
+  assert.match(marketSrc, /data-testid="template-subview-industry-solutions"/);
+  assert.match(marketSrc, /data-testid="template-subview-oss-skills"/);
+  assert.match(marketSrc, /行业解决方案（18 大常规行业）/);
+  assert.match(marketSrc, /ossLookup\.get/);
+  assert.match(marketSrc, /skillLookup\.get/);
+
+  const ecoSrc = readFileSync(join(root, "src/components/EcosystemCatalogPanel.tsx"), "utf8");
+  assert.match(ecoSrc, /ossLookup\.get/);
+  assert.match(ecoSrc, /skillLookup\.get/);
+
+  const adminSrc = readFileSync(join(root, "src/components/AdminConsolePanel.tsx"), "utf8");
+  assert.match(adminSrc, /版本分发治理 \(Releases\)/);
+  assert.match(adminSrc, /release_builder/);
+  assert.match(adminSrc, /release_verifier/);
+  assert.match(adminSrc, /release_publisher/);
 });

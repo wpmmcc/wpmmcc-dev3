@@ -95,6 +95,35 @@ test("O01/F08: checkoutFadeOrgInstance posts pure node license (org_instance_ann
       org_public_key_b64: "public",
       activation_signature_b64: "proof",
     });
+    await checkoutFadeOrgInstance(
+      "https://api.portal.test:8443",
+      "wpm_tok",
+      "oinst_new",
+      "stripe",
+      {
+        periodYears: 1,
+        licenseAction: "purchase",
+      }
+    );
+    const purchaseBody = JSON.parse(calls[2].init.body);
+    assert.equal(purchaseBody.license_action, "new");
+    assert.equal(purchaseBody.provider, "stripe");
+
+    await checkoutFadeOrgInstance(
+      "https://api.portal.test:8443",
+      "wpm_tok",
+      "oinst_target",
+      "alipay",
+      {
+        periodYears: 1,
+        licenseAction: "migrate",
+        sourceOrgInstanceId: "oinst_old",
+      }
+    );
+    const migrateBody = JSON.parse(calls[3].init.body);
+    assert.equal(migrateBody.license_action, "migrate");
+    assert.equal(migrateBody.source_org_instance_id, "oinst_old");
+    assert.equal(migrateBody.provider, "alipay");
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -179,6 +208,8 @@ test("O01/O02/B03/T09: Pure node UI removes seat selector/add-on UI, cleans conf
   assert.ok(panelSrc.includes("ORG_LICENSE_V2_FEATURE_LABELS"));
   assert.ok(panelSrc.includes("购买者无默认组织成员身份"));
   assert.ok(panelSrc.includes("refundFadeOrgInstanceOrder"));
+  assert.ok(panelSrc.includes("下载许可证 .json"));
+  assert.ok(panelSrc.includes("source_org_instance_id"));
   assert.doesNotMatch(
     panelSrc,
     /SEAT_PRESETS|seatCountInput|fade-org-seat-count-input|checkoutFadeOrgInstanceSeats|增购席位|\$500|¥3,600|value="stripe"/

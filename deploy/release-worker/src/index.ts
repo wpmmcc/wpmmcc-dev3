@@ -103,6 +103,7 @@ export interface DeliveryObservation {
   entity_etag: string;
   source: string;
   status: 200 | 206;
+  status_code?: 200 | 206;
   range_start: number;
   range_end: number;
   total_bytes: number;
@@ -145,7 +146,7 @@ interface ResolvedByteRange {
 }
 
 const ALLOWED_COMPONENTS = new Set(["desktop_client", "org_server"]);
-const ALLOWED_CHANNELS = new Set(["stable", "beta", "lts"]);
+const ALLOWED_CHANNELS = new Set(["stable", "preview", "beta", "lts"]);
 const ALLOWED_MANIFEST_TARGETS = new Set([
   "win-x64",
   "win-arm64",
@@ -154,7 +155,14 @@ const ALLOWED_MANIFEST_TARGETS = new Set([
   "linux-x64",
   "linux-arm64",
 ]);
-const ALLOWED_SOURCES = new Set(["portal", "updater", "mirror", "offline_bundle", "direct"]);
+const ALLOWED_SOURCES = new Set([
+  "portal",
+  "updater",
+  "mirror",
+  "offline",
+  "offline_bundle",
+  "direct",
+]);
 
 /** Explicit target/arch allowlist table (D02): unknown combinations are rejected with 400. */
 const DESKTOP_TARGET_MAP: Record<string, NormalizedTarget> = {
@@ -1598,7 +1606,7 @@ async function handleFileDelivery(
     }
   }
 
-  const sessionId = sanitizeSessionId(url.searchParams.get("sid"));
+  const sessionId = sanitizeSessionId(url.searchParams.get("sid")) ?? `direct_${generateId(env)}`;
   const source = sanitizeSource(url.searchParams.get("source"));
 
   const buildDeliveryHeaders = (
@@ -1644,6 +1652,7 @@ async function handleFileDelivery(
       entity_etag: strongEtag,
       source,
       status,
+      status_code: status,
       range_start: rangeStart,
       range_end: rangeEnd,
       total_bytes: totalBytes,

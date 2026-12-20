@@ -848,11 +848,12 @@ async function downloadVerifiedTemplate(item, explicitVersion = "") {
 }
 
 // O03: 4-Column Member Asset Grant Editor
-function renderMemberGrantEditor(container, me, originalMember, assetsData, devicesList, onSaved, onClose) {
+function renderMemberGrantEditor(container, me, originalMember, assetsData, devicesList, departmentsList, onSaved, onClose) {
   const isOwner = me.member.role === "owner";
   const callerActionSet = new Set(me.console_actions || []);
   const state = {
     role: originalMember.role,
+    departmentId: originalMember.department_id || "",
     extra: new Set(originalMember.extra_actions || []),
     denied: new Set(originalMember.denied_actions || []),
     projects: new Set(originalMember.granted_project_ids || []),
@@ -881,15 +882,24 @@ function renderMemberGrantEditor(container, me, originalMember, assetsData, devi
   const roleSel = select("grant_role", roleOptions);
   roleSel.id = "grant-role-select";
   roleSel.value = state.role;
+  const deptOptions = [["", "未分配"], ...(departmentsList || []).map(d => [d.department_id, `${d.name} (${d.department_id})`])];
+  if (state.departmentId && !deptOptions.some(([id]) => id === state.departmentId)) {
+    deptOptions.push([state.departmentId, state.departmentId]);
+  }
+  const deptSel = select("grant_department_id", deptOptions);
+  deptSel.id = "grant-department-select";
+  deptSel.value = state.departmentId;
   const hdrControls = element("div");
   hdrControls.className = "controls";
   const roleLabel = element("label", "基础角色模板");
   roleLabel.append(roleSel);
+  const deptLabel = element("label", "所属部门");
+  deptLabel.append(deptSel);
   const closeBtn = element("button", "关闭编辑器");
   closeBtn.type = "button";
   closeBtn.className = "secondary";
   closeBtn.onclick = () => onClose();
-  hdrControls.append(roleLabel, closeBtn);
+  hdrControls.append(roleLabel, deptLabel, closeBtn);
   hdr.append(titleWrap, hdrControls);
   root.append(hdr);
 
@@ -1253,6 +1263,11 @@ function renderMemberGrantEditor(container, me, originalMember, assetsData, devi
       diffs.push(["-", `角色：${originalMember.role}`]);
       diffs.push(["+", `角色：${state.role}`]);
     }
+    const origDept = originalMember.department_id || "";
+    if (state.departmentId !== origDept) {
+      diffs.push(["-", `部门：${origDept || "未分配"}`]);
+      diffs.push(["+", `部门：${state.departmentId || "未分配"}`]);
+    }
     const diffSet = (label, prevArr, nextSet) => {
       const prev = new Set(prevArr || []);
       for (const v of nextSet) if (!prev.has(v)) diffs.push(["+", `${label}：${v}`]);
@@ -1332,6 +1347,7 @@ function renderMemberGrantEditor(container, me, originalMember, assetsData, devi
       if (!cleanReason) throw new Error("请填写本次权限变更的原因");
       const payload = {
         role: state.role,
+        department_id: state.departmentId || null,
         extra_actions: [...state.extra],
         denied_actions: [...state.denied],
         granted_project_ids: [...state.projects],
@@ -1366,6 +1382,10 @@ function renderMemberGrantEditor(container, me, originalMember, assetsData, devi
     renderCol2();
     renderCol4();
   };
+  deptSel.onchange = () => {
+    state.departmentId = deptSel.value;
+    renderCol4();
+  };
 
   renderCol1();
   renderCol2();
@@ -1375,9 +1395,9 @@ function renderMemberGrantEditor(container, me, originalMember, assetsData, devi
 }
 
 const tabs = [
-  ["members", "成员与授权", "member_and_device_manage", { display_name: "成员", login_handle: "账号", role: "角色", status: "状态", policy_version: "策略版本" }],
+  ["members", "成员与授权", "member_and_device_manage", { display_name: "成员", login_handle: "账号", department_id: "部门", role: "角色", status: "状态", policy_version: "策略版本" }],
   ["departments", "部门", "member_and_device_manage", { name: "部门", department_id: "编号" }],
-  ["devices", "设备", "member_and_device_manage", { device_label: "设备", member_id: "成员编号", platform_os: "平台", status: "状态" }],
+  ["devices", "设备", "member_and_device_manage", { device_label: "设备", device_id: "设备编号", member_id: "成员编号", platform_os: "平台", local_exec_authorized: "允许本机运行", offline_lease_allowed: "允许离线租约", status: "状态" }],
   ["projects", "资产与项目", "project_read_meta", { asset_type: "类型", display_name: "名称", asset_id: "编号", host_or_version: "主机/版本", remote_only: "仅远程", export_allowed: "允许导出" }],
   ["templates", "组织模板审核与策略", "template_use_org_private", { name: "模板", published_version: "已发布版", latest_version: "最新修订", visibility: "可见范围", review_status: "审核状态" }],
   ["git-governance", "Git 治理与 Gitea", "git_manage", { repo_name: "仓库名称", platform: "平台", provider_kind: "来源", default_branch: "默认分支", protected_branches: "受保护分支", require_merge_approval: "合并审批", remote_url: "仓库地址" }],
@@ -1508,6 +1528,7 @@ async function refresh(requested = current, opts = {}) {
       ["云端连通状态", me.cloud_unreachable ? "失联宽限中" : "正常"],
       ["当前活跃成员数", `${me.active_members_count ?? 0}（内部软上限：${me.internal_member_soft_cap ?? "未设置 / 不限"}）`],
       ["组织模板上限", `${me.max_template_bytes ?? 2147483648} 字节 (${me.storage_backend || "org_server"})`],
+      ["成员个人备份至组织存储", me.member_backup_enabled !== false ? "已开启" : "已关闭"],
       ["离线工作策略", me.offline_allowed ? `允许（${me.offline_lease_ttl_hours} 小时）` : "已禁用"],
       ["策略版本", String(me.policy_version)],
       ["组织实例公钥", me.org_public_key_b64 || "—"],
@@ -1619,14 +1640,15 @@ async function refresh(requested = current, opts = {}) {
         ["byo_model", "BYO 模型 (byo_model)"],
       ]);
       const authSel = select("auth_kind", [
-        ["ssh_privkey", "SSH 私钥"],
-        ["ssh_password", "SSH 密码"],
-        ["api_token", "API Token / 密钥"],
+        ["ssh_privkey", "SSH 私钥 (ssh_privkey)"],
+        ["ssh_password", "SSH 密码 (ssh_password)"],
       ]);
       const targetInput = element("input");
-      targetInput.placeholder = "例如 host_prod 或 s5";
+      targetInput.placeholder = "例如 host_prod / org_minio / feishu_mcp";
       const labelInput = element("input");
-      labelInput.placeholder = "例如 生产节点 s5";
+      labelInput.placeholder = "例如 生产节点 s5 / 组织 S3 存储";
+
+      // host_ssh fields
       const fpInput = element("input");
       fpInput.placeholder = "host_ssh 必填: SHA256:...";
       const sshHostInput = element("input");
@@ -1638,16 +1660,54 @@ async function refresh(requested = current, opts = {}) {
       sshPortInput.placeholder = "22";
       const sshUserInput = element("input");
       sshUserInput.placeholder = "root";
-      const secretInput = element("textarea");
-      secretInput.required = true;
-      secretInput.dataset.secret = "1";
-      secretInput.placeholder = "粘贴 SSH 私钥 PEM、SSH 密码或平台 Token（提交后立即清空，绝不明文回显）";
       const passInput = element("input");
       passInput.type = "password";
       passInput.autocomplete = "new-password";
       passInput.placeholder = "可选：SSH 私钥口令";
 
-      actionForm("vault-secret-form", [
+      // storage_s3 fields
+      const s3EndpointInput = element("input");
+      s3EndpointInput.placeholder = "例如 https://s3.example.com 或 http://127.0.0.1:9000";
+      const s3RegionInput = element("input");
+      s3RegionInput.value = "us-east-1";
+      s3RegionInput.defaultValue = "us-east-1";
+      const s3BucketInput = element("input");
+      s3BucketInput.placeholder = "例如 org-backups";
+      const s3PrefixInput = element("input");
+      s3PrefixInput.placeholder = "可选对象前缀，例如 fade-org";
+      const s3AddrStyleSel = select("s3_addressing_style", [
+        ["path_style", "Path Style (path_style · MinIO/自建推荐)"],
+        ["virtual_hosted", "Virtual Hosted (virtual_hosted)"],
+      ]);
+      const s3AkInput = element("input");
+      s3AkInput.placeholder = "Access Key ID（同时写入元数据摘要与密文域）";
+
+      // cf_tunnel fields
+      const cfAccountInput = element("input");
+      cfAccountInput.placeholder = "Cloudflare Account ID";
+      const cfTunnelInput = element("input");
+      cfTunnelInput.placeholder = "Cloudflare Tunnel ID";
+      const cfZoneInput = element("input");
+      cfZoneInput.placeholder = "可选：Cloudflare Zone ID";
+      const cfApiBaseInput = element("input");
+      cfApiBaseInput.placeholder = "可选：自定义 CF API 地址（默认 https://api.cloudflare.com/client/v4）";
+
+      // mcp_platform fields
+      const mcpHeaderNameInput = element("input");
+      mcpHeaderNameInput.value = "x-api-key";
+      mcpHeaderNameInput.defaultValue = "x-api-key";
+      mcpHeaderNameInput.placeholder = "默认 x-api-key";
+
+      // git_platform / byo_model fields
+      const baseUrlInput = element("input");
+      baseUrlInput.placeholder = "可选：平台或模型 API Base URL";
+
+      const secretInput = element("textarea");
+      secretInput.required = true;
+      secretInput.dataset.secret = "1";
+      secretInput.placeholder = "粘贴 SSH 私钥 PEM、SSH 密码、S3 Secret Access Key 或平台 Token（提交后立即清空，绝不明文回显）";
+
+      const vaultForm = actionForm("vault-secret-form", [
         ["scope_kind", "作用域", scopeSel],
         ["target_id", "目标编号", targetInput],
         ["label", "显示标签", labelInput, true],
@@ -1656,33 +1716,146 @@ async function refresh(requested = current, opts = {}) {
         ["ssh_host", "SSH 主机地址", sshHostInput, true],
         ["ssh_port", "SSH 端口", sshPortInput, true],
         ["ssh_user", "SSH 用户名", sshUserInput, true],
-        ["secret_value", "凭据明文（加密写入，不可回读）", secretInput],
+        ["s3_endpoint", "S3 Endpoint URL", s3EndpointInput, true],
+        ["s3_region", "S3 Region", s3RegionInput, true],
+        ["s3_bucket", "S3 Bucket", s3BucketInput, true],
+        ["s3_prefix", "S3 前缀 (可选)", s3PrefixInput, true],
+        ["s3_addressing_style", "S3 寻址风格", s3AddrStyleSel, true],
+        ["s3_access_key_id", "S3 Access Key ID", s3AkInput, true],
+        ["cf_account_id", "CF Account ID", cfAccountInput, true],
+        ["cf_tunnel_id", "CF Tunnel ID", cfTunnelInput, true],
+        ["cf_zone_id", "CF Zone ID (可选)", cfZoneInput, true],
+        ["cf_api_base_url", "CF API Base URL (可选)", cfApiBaseInput, true],
+        ["header_name", "API Key 请求头名称", mcpHeaderNameInput, true],
+        ["base_url", "平台/模型 Base URL (可选)", baseUrlInput, true],
+        ["secret_value", "凭据明文 / Secret Key（加密写入，不可回读）", secretInput],
         ["ssh_passphrase", "私钥口令（可选）", passInput, true],
       ], "加密写入 / 轮换凭据", async body => {
+        const scope = body.scope_kind;
         const secretFields = {};
-        if (body.scope_kind === "host_ssh") {
-          if (body.auth_kind === "ssh_password") secretFields.ssh_password = body.secret_value;
+        const metadata = {};
+        if (body.label?.trim()) metadata.label = body.label.trim();
+
+        if (scope === "host_ssh") {
+          const ak = body.auth_kind === "ssh_password" ? "ssh_password" : "ssh_privkey";
+          metadata.auth_kind = ak;
+          if (ak === "ssh_password") secretFields.ssh_password = body.secret_value;
           else secretFields.ssh_privkey = body.secret_value;
           if (body.ssh_passphrase) secretFields.ssh_passphrase = body.ssh_passphrase;
+          if (body.host_key_sha256?.trim()) metadata.host_key_sha256 = body.host_key_sha256.trim();
+          if (body.ssh_host?.trim()) metadata.host = body.ssh_host.trim();
+          if (body.ssh_port?.trim()) metadata.port = body.ssh_port.trim();
+          if (body.ssh_user?.trim()) metadata.username = body.ssh_user.trim();
+        } else if (scope === "storage_s3") {
+          const ep = String(body.s3_endpoint || "").trim();
+          const bkt = String(body.s3_bucket || "").trim();
+          const akId = String(body.s3_access_key_id || "").trim();
+          if (!ep || !bkt || !akId) {
+            throw new Error("storage_s3 凭据必须填写 S3 Endpoint、Bucket 与 Access Key ID");
+          }
+          metadata.auth_kind = "s3_access_key";
+          metadata.endpoint = ep;
+          metadata.region = String(body.s3_region || "").trim() || "us-east-1";
+          metadata.bucket = bkt;
+          if (body.s3_prefix?.trim()) metadata.prefix = body.s3_prefix.trim();
+          metadata.addressing_style = body.s3_addressing_style === "virtual_hosted" ? "virtual_hosted" : "path_style";
+          metadata.access_key_id = akId;
+          secretFields.access_key_id = akId;
+          secretFields.secret_access_key = body.secret_value;
+          secretFields.api_token = body.secret_value;
+        } else if (scope === "cf_tunnel") {
+          metadata.auth_kind = "api_token";
+          if (body.cf_account_id?.trim()) metadata.account_id = body.cf_account_id.trim();
+          if (body.cf_tunnel_id?.trim()) metadata.tunnel_id = body.cf_tunnel_id.trim();
+          if (body.cf_zone_id?.trim()) metadata.zone_id = body.cf_zone_id.trim();
+          if (body.cf_api_base_url?.trim()) metadata.api_base_url = body.cf_api_base_url.trim();
+          secretFields.api_token = body.secret_value;
+        } else if (scope === "mcp_platform") {
+          const ak = body.auth_kind === "api_key" ? "api_key" : "api_token";
+          metadata.auth_kind = ak;
+          const hdrName = String(body.header_name || "").trim() || "x-api-key";
+          if (ak === "api_key") {
+            metadata.header_name = hdrName;
+            secretFields.api_key = body.secret_value;
+          } else {
+            if (body.header_name?.trim()) metadata.header_name = hdrName;
+            secretFields.api_token = body.secret_value;
+            secretFields.bearer_token = body.secret_value;
+          }
         } else {
+          // git_platform / byo_model
+          metadata.auth_kind = "api_token";
+          if (body.base_url?.trim()) metadata.base_url = body.base_url.trim();
           secretFields.api_token = body.secret_value;
         }
-        const metadata = { auth_kind: body.auth_kind };
-        if (body.label?.trim()) metadata.label = body.label.trim();
-        if (body.host_key_sha256?.trim()) metadata.host_key_sha256 = body.host_key_sha256.trim();
-        if (body.ssh_host?.trim()) metadata.host = body.ssh_host.trim();
-        if (body.ssh_port?.trim()) metadata.port = body.ssh_port.trim();
-        if (body.ssh_user?.trim()) metadata.username = body.ssh_user.trim();
+
         await api("vault/secrets", {
-          scope_kind: body.scope_kind,
+          scope_kind: scope,
           target_id: body.target_id.trim(),
           secret_fields: secretFields,
           metadata,
         });
-        $("#vault-secret-form").reset();
+        vaultForm.reset();
+        syncVaultScopeInputs();
         await refresh("vault");
         return "凭据已使用 ChaCha20-Poly1305 加密写入组织保险库。";
       });
+
+      const setAuthOptions = (opts, keepVal) => {
+        authSel.replaceChildren();
+        for (const [v, l] of opts) authSel.add(new Option(l, v));
+        if (opts.some(([v]) => v === keepVal)) authSel.value = keepVal;
+      };
+      const toggleVaultField = (ctrl, visible, req = false) => {
+        const lbl = ctrl.closest("label");
+        if (lbl) lbl.hidden = !visible;
+        ctrl.disabled = !visible;
+        ctrl.required = visible && req;
+      };
+      const syncVaultScopeInputs = () => {
+        const sc = scopeSel.value;
+        const prevAuth = authSel.value;
+        if (sc === "host_ssh") {
+          setAuthOptions([["ssh_privkey", "SSH 私钥 (ssh_privkey)"], ["ssh_password", "SSH 密码 (ssh_password)"]], prevAuth);
+          toggleVaultField(authSel, true);
+        } else if (sc === "mcp_platform") {
+          setAuthOptions([["api_token", "Bearer Token (api_token)"], ["api_key", "API Key Header (api_key)"]], prevAuth);
+          toggleVaultField(authSel, true);
+        } else {
+          setAuthOptions([["api_token", "API Token / Secret"]], "api_token");
+          toggleVaultField(authSel, false);
+        }
+
+        const isSsh = sc === "host_ssh";
+        toggleVaultField(fpInput, isSsh, true);
+        toggleVaultField(sshHostInput, isSsh);
+        toggleVaultField(sshPortInput, isSsh);
+        toggleVaultField(sshUserInput, isSsh);
+        toggleVaultField(passInput, isSsh && authSel.value !== "ssh_password");
+
+        const isS3 = sc === "storage_s3";
+        toggleVaultField(s3EndpointInput, isS3, true);
+        toggleVaultField(s3RegionInput, isS3);
+        toggleVaultField(s3BucketInput, isS3, true);
+        toggleVaultField(s3PrefixInput, isS3);
+        toggleVaultField(s3AddrStyleSel, isS3);
+        toggleVaultField(s3AkInput, isS3, true);
+
+        const isCf = sc === "cf_tunnel";
+        toggleVaultField(cfAccountInput, isCf);
+        toggleVaultField(cfTunnelInput, isCf);
+        toggleVaultField(cfZoneInput, isCf);
+        toggleVaultField(cfApiBaseInput, isCf);
+
+        const isMcp = sc === "mcp_platform";
+        toggleVaultField(mcpHeaderNameInput, isMcp && authSel.value === "api_key");
+
+        const hasBaseUrl = sc === "git_platform" || sc === "byo_model";
+        toggleVaultField(baseUrlInput, hasBaseUrl);
+      };
+      scopeSel.onchange = syncVaultScopeInputs;
+      authSel.onchange = syncVaultScopeInputs;
+      syncVaultScopeInputs();
     }
 
     const vaultData = await api("vault/secrets");
@@ -1722,8 +1895,8 @@ async function refresh(requested = current, opts = {}) {
       const hostInput = element("input");
       hostInput.placeholder = "例如 host_prod 或 *";
       const actInput = element("input");
-      actInput.defaultValue = "probe,exec,deploy,logs";
-      actInput.value = "probe,exec,deploy,logs";
+      actInput.defaultValue = "probe,exec,deploy,logs,tunnel";
+      actInput.value = "probe,exec,deploy,logs,tunnel";
       const portsInput = element("input");
       portsInput.placeholder = "可选，如 8000-8999,443";
       const domainsInput = element("input");
@@ -2080,10 +2253,42 @@ async function refresh(requested = current, opts = {}) {
     return loadFirstAuditPage();
   }
 
+  const appendMemberBackupPolicyToggle = targetTab => {
+    const statusBar = element("div");
+    statusBar.className = "summary-bar";
+    const enabled = me.member_backup_enabled !== false;
+    const stBadge = element(
+      "span",
+      enabled
+        ? "成员个人数据备份至组织存储：已开启 (member_backup_enabled = true)"
+        : "成员个人数据备份至组织存储：已关闭 (member_backup_enabled = false)",
+    );
+    stBadge.className = enabled ? "badge allow" : "badge warn";
+    statusBar.append(stBadge);
+    $("#rows").append(statusBar);
+
+    if (can("policy_configure") && !restricted) {
+      const toggleSel = select("member_backup_enabled", [
+        ["true", "开启：允许成员备份个人数据至组织存储"],
+        ["false", "关闭：禁止成员备份个人数据至组织存储"],
+      ]);
+      toggleSel.value = enabled ? "true" : "false";
+      actionForm("member-backup-policy-form", [
+        ["member_backup_enabled", "成员个人备份至组织存储策略", toggleSel],
+      ], "保存成员备份开关", async body => {
+        await api("policy", {
+          member_backup_enabled: body.member_backup_enabled === "true",
+        }, "POST");
+        return refresh(targetTab);
+      });
+    }
+  };
+
   // D06: Honest split between SQLite Database Snapshots vs Complete DR Restore Sets
   if (key === "backups") {
     $("#section-subtitle").textContent = "清晰区分「数据库快照（仅 SQLite，不含外置模板包）」与「完整灾备恢复集（Restore Set，含模板包与缺件核验）」。";
     $("#section-subtitle").hidden = false;
+    appendMemberBackupPolicyToggle("backups");
 
     const [snapsRes, rsetsRes] = await Promise.all([
       api("backups").catch(() => ({ backups: [] })),
@@ -2210,8 +2415,14 @@ async function refresh(requested = current, opts = {}) {
     if (isAdminOrOwner && can("policy_configure") && !restricted) {
       const provSel = select("provider_kind", [["external_git", "外部 Git (external_git)"], ["self_hosted_gitea", "自托管 Gitea (self_hosted_gitea)"]]);
       const platSel = select("platform", [["gitea", "Gitea"], ["github", "GitHub"], ["gitlab", "GitLab"], ["gitee", "Gitee"]]);
+      const defBranchInput = element("input");
+      defBranchInput.value = "main";
+      defBranchInput.defaultValue = "main";
+      const upstreamUrlInput = element("input");
+      upstreamUrlInput.placeholder = "可选：上游 API/仓库地址 (upstream_url)";
       const protInput = element("input");
       protInput.value = "main,master";
+      protInput.defaultValue = "main,master";
       const reqAppSel = select("require_merge_approval", [["true", "必须审阅批准"], ["false", "允许直接合并"]]);
       const vsInput = element("input");
       vsInput.placeholder = "可选：git_platform 凭据编号";
@@ -2220,6 +2431,8 @@ async function refresh(requested = current, opts = {}) {
         ["provider_kind", "仓库来源", provSel],
         ["platform", "Git 平台", platSel],
         ["remote_url", "远端仓库 HTTPS URL"],
+        ["upstream_url", "上游仓库/API URL（可选）", upstreamUrlInput, true],
+        ["default_branch", "默认分支", defBranchInput],
         ["protected_branches", "受保护分支（逗号分隔）", protInput],
         ["require_merge_approval", "合并审批策略", reqAppSel],
         ["vault_secret_id", "保险库凭据编号", vsInput, true],
@@ -2230,6 +2443,8 @@ async function refresh(requested = current, opts = {}) {
           provider_kind: body.provider_kind,
           platform: body.platform,
           remote_url: body.remote_url.trim(),
+          upstream_url: body.upstream_url?.trim() || undefined,
+          default_branch: body.default_branch?.trim() || "main",
           protected_branches: splitCsv(body.protected_branches),
           require_merge_approval: body.require_merge_approval === "true",
           vault_secret_id: body.vault_secret_id?.trim() || undefined,
@@ -2241,6 +2456,7 @@ async function refresh(requested = current, opts = {}) {
       const subjSel = select("subject_type", [["member", "成员 (member)"], ["department", "部门 (department)"]]);
       const modeSel = select("access_mode", [["read", "只读 (read)"], ["write", "读写 (write)"], ["maintainer", "维护者 (maintainer)"]]);
       const bpSel = select("branch_protection", [["true", "启用分支保护"], ["false", "不限制"]]);
+      const grantReqAppSel = select("require_merge_approval", [["true", "必须审阅批准"], ["false", "允许直接合并"]]);
       const approveSel = select("can_approve_merge", [["false", "不可审批 MR"], ["true", "允许审批 MR"]]);
       actionForm("git-grant-form", [
         ["repo_id", "仓库编号 (repo_id)"],
@@ -2248,6 +2464,7 @@ async function refresh(requested = current, opts = {}) {
         ["subject_id", "成员或部门编号"],
         ["access_mode", "权限模式", modeSel],
         ["branch_protection", "分支保护", bpSel],
+        ["require_merge_approval", "合并审批要求", grantReqAppSel],
         ["can_approve_merge", "合并审批权限", approveSel],
       ], "授予 Git 权限", async body => {
         await api("git/grants", {
@@ -2256,6 +2473,7 @@ async function refresh(requested = current, opts = {}) {
           subject_id: body.subject_id.trim(),
           access_mode: body.access_mode,
           branch_protection: body.branch_protection === "true",
+          require_merge_approval: body.require_merge_approval === "true",
           can_approve_merge: body.can_approve_merge === "true",
         });
         $("#git-grant-form").reset();
@@ -2265,9 +2483,11 @@ async function refresh(requested = current, opts = {}) {
       const httpPortInput = element("input");
       httpPortInput.type = "number";
       httpPortInput.value = "3000";
+      httpPortInput.defaultValue = "3000";
       const sshPortInput = element("input");
       sshPortInput.type = "number";
       sshPortInput.value = "2222";
+      sshPortInput.defaultValue = "2222";
       const dryRunSel = select("dry_run", [["false", "真实 SSH 堡垒机部署"], ["true", "仅校验演练 (dry_run)"]]);
       actionForm("gitea-deploy-form", [
         ["host_id", "目标主机编号 (host_id)"],
@@ -2282,6 +2502,40 @@ async function refresh(requested = current, opts = {}) {
           dry_run: body.dry_run === "true",
         });
         result(`MIT Gitea (${res.image}) 部署结果：host=${res.host_id}, root_url=${res.root_url}`);
+        return refresh("git-governance");
+      });
+    }
+
+    if (!restricted && (can("git_manage") || isAdminOrOwner)) {
+      const targetBrInput = element("input");
+      targetBrInput.value = "main";
+      targetBrInput.defaultValue = "main";
+      const prNumInput = element("input");
+      prNumInput.type = "number";
+      prNumInput.min = "1";
+      prNumInput.placeholder = "可选：上游 PR 编号";
+      const mrDescInput = element("input");
+      mrDescInput.placeholder = "可选：变更摘要";
+      actionForm("git-mr-form", [
+        ["repo_id", "仓库编号 (repo_id)"],
+        ["title", "合并请求标题"],
+        ["source_branch", "源分支 (source_branch)"],
+        ["target_branch", "目标分支 (target_branch)", targetBrInput],
+        ["upstream_pr_number", "上游 PR 编号（可选）", prNumInput, true],
+        ["description", "变更说明（可选）", mrDescInput, true],
+      ], "创建合并请求", async body => {
+        const payload = {
+          repo_id: body.repo_id.trim(),
+          title: body.title.trim(),
+          source_branch: body.source_branch.trim(),
+          target_branch: body.target_branch.trim(),
+          description: body.description?.trim() || "",
+        };
+        if (String(body.upstream_pr_number || "").trim()) {
+          payload.upstream_pr_number = Number(body.upstream_pr_number);
+        }
+        await api("git/merge-requests", payload);
+        $("#git-mr-form").reset();
         return refresh("git-governance");
       });
     }
@@ -2339,27 +2593,71 @@ async function refresh(requested = current, opts = {}) {
       $("#rows").append(gt);
     }
 
+    const submitMrDecision = async (mrId, approvePayload) => {
+      try {
+        await api(`git/merge-requests/${encodeURIComponent(mrId)}/approve`, approvePayload);
+      } catch (err) {
+        if (err.payload?.code === "ORG_GIT_SELF_APPROVAL_DENIED" && isAdminOrOwner) {
+          const reason = prompt("受保护分支作者自审需管理员紧急例外授权，请输入紧急审批原因（至少 4 个字符）：");
+          if (!reason || reason.trim().length < 4) throw err;
+          await api(`git/merge-requests/${encodeURIComponent(mrId)}/approve`, {
+            ...approvePayload,
+            emergency_override: true,
+            emergency_reason: reason.trim(),
+          });
+        } else {
+          throw err;
+        }
+      }
+      return refresh("git-governance");
+    };
+
     $("#rows").append(element("h3", `合并请求 Merge Requests (${mrs.length})`));
     if (mrs.length) {
       const mt = element("table");
       mt.id = "git-mrs-table";
       const mh = mt.createTHead().insertRow();
-      for (const label of ["MR 编号", "仓库", "标题", "分支", "作者", "状态", "审批人", "操作"]) mh.append(element("th", label));
+      for (const label of [
+        "MR 编号", "仓库", "标题", "分支", "作者", "状态", "审批人",
+        "上游 PR", "合并提交 (merged_commit_sha)", "上游核验", "合并错误", "操作",
+      ]) mh.append(element("th", label));
       const mtb = mt.createTBody();
       for (const mr of mrs) {
         const row = mtb.insertRow();
+        row.dataset.mrId = mr.mr_id;
         for (const val of [
-          mr.mr_id, mr.repo_id, mr.title, `${mr.source_branch} -> ${mr.target_branch}`,
-          mr.author_member_id, mr.status, mr.approved_by_member_id || "—",
+          mr.mr_id,
+          mr.repo_id,
+          mr.title,
+          `${mr.source_branch} -> ${mr.target_branch}`,
+          mr.author_member_id,
+          mr.status,
+          mr.approved_by_member_id || "—",
+          mr.upstream_pr_number != null ? `#${mr.upstream_pr_number}` : "—",
+          mr.merged_commit_sha || "—",
+          mr.upstream_merge_verified ? "已核验 (true)" : "未核验 (false)",
+          mr.merge_error || "—",
         ]) row.insertCell().textContent = val ?? "—";
         const act = element("div");
         act.className = "controls";
-        if (mr.status === "open" && !restricted) {
-          act.append(button("审批并合并", () => reload(`git/merge-requests/${encodeURIComponent(mr.mr_id)}/approve`, { approve: true, execute_merge: true })));
+        if ((mr.status === "pending" || mr.status === "open") && !restricted) {
+          const appMergeBtn = button("审批并合并", () => submitMrDecision(mr.mr_id, { approve: true, execute_merge: true }));
+          appMergeBtn.dataset.action = "approve-and-merge";
+          const appOnlyBtn = button("仅审批", () => submitMrDecision(mr.mr_id, { approve: true, execute_merge: false }), false, true);
+          appOnlyBtn.dataset.action = "approve-only";
+          const rejBtn = button("驳回", () => submitMrDecision(mr.mr_id, { approve: false }), true);
+          rejBtn.dataset.action = "reject-mr";
+          act.append(appMergeBtn, appOnlyBtn, rejBtn);
+        } else if ((mr.status === "approved" || mr.status === "unverified_pending_reconcile") && !restricted) {
+          const retryBtn = button("重试上游合并", () => submitMrDecision(mr.mr_id, { approve: true, execute_merge: true }));
+          retryBtn.dataset.action = "retry-merge";
+          act.append(retryBtn);
         }
         row.insertCell().append(act);
       }
       $("#rows").append(mt);
+    } else {
+      $("#rows").append(element("p", "暂无合并请求记录"));
     }
     return `共 ${repos.length} 个 Git 仓库，${grants.length} 条授权，${mrs.length} 条合并请求`;
   }
@@ -2460,18 +2758,44 @@ async function refresh(requested = current, opts = {}) {
 
     $("#rows").append(element("h3", `CF 路由 (${cfRoutes.length}) & 服务器反向隧道 (${tuns.length})`));
     const mergedRoutes = [
-      ...cfRoutes.map(r => ["CF", r.route_id, r.hostname, r.target_url, r.member_id, r.status]),
-      ...tuns.map(r => ["Bastion+Caddy", r.route_id, r.tunnel_domain, `${r.host_id}:${r.remote_bind_port}`, r.member_id, r.status]),
+      ...cfRoutes.map(r => ({ kind: "CF", route_id: r.route_id, domain: r.hostname, target: r.target_url, member_id: r.member_id, status: r.status, revoked_at: r.revoked_at })),
+      ...tuns.map(r => ({ kind: "Bastion+Caddy", route_id: r.route_id, domain: r.tunnel_domain, target: `${r.host_id}:${r.remote_bind_port}`, member_id: r.member_id, status: r.status, revoked_at: r.revoked_at })),
     ];
     if (mergedRoutes.length) {
       const rt = element("table");
       rt.id = "tunnel-routes-table";
       const rh = rt.createTHead().insertRow();
-      for (const label of ["类型", "路由编号", "公网域名", "目标/端口", "成员", "状态"]) rh.append(element("th", label));
+      for (const label of ["类型", "路由编号", "公网域名", "目标/端口", "成员", "状态", "操作"]) rh.append(element("th", label));
       const rtb = rt.createTBody();
       for (const r of mergedRoutes) {
         const row = rtb.insertRow();
-        for (const val of r) row.insertCell().textContent = val ?? "—";
+        row.dataset.routeId = r.route_id;
+        for (const val of [r.kind, r.route_id, r.domain, r.target, r.member_id, r.status]) {
+          row.insertCell().textContent = val ?? "—";
+        }
+        const act = element("div");
+        act.className = "controls";
+        const canRevokeRoute = r.status !== "revoked" && !r.revoked_at && (isAdminOrOwner || r.member_id === me.member.member_id);
+        if (canRevokeRoute) {
+          if (r.kind === "CF") {
+            const btn = button("撤销路由", async () => {
+              if (!confirm(`确认撤销 CF 隧道路由 ${r.route_id} (${r.domain})？`)) return "已取消。";
+              await api(`cf/routes/${encodeURIComponent(r.route_id)}`, undefined, "DELETE");
+              return refresh("cf-tunnels");
+            }, true);
+            btn.dataset.action = "revoke-cf-route";
+            act.append(btn);
+          } else {
+            const btn = button("撤销隧道", async () => {
+              if (!confirm(`确认撤销反向隧道及回环 Caddy 路由 ${r.route_id} (${r.domain})？`)) return "已取消。";
+              await api(`bastion/tunnels/${encodeURIComponent(r.route_id)}`, undefined, "DELETE");
+              return refresh("cf-tunnels");
+            }, true);
+            btn.dataset.action = "revoke-bastion-tunnel";
+            act.append(btn);
+          }
+        }
+        row.insertCell().append(act);
       }
       $("#rows").append(rt);
     }
@@ -2481,6 +2805,7 @@ async function refresh(requested = current, opts = {}) {
   if (key === "backup-escrow") {
     $("#section-subtitle").textContent = "组织备份托管台账：成员在组织内上传的加密备份归属组织所有，离职撤权后组织仍保有完整访问与解密权。";
     $("#section-subtitle").hidden = false;
+    appendMemberBackupPolicyToggle("backup-escrow");
     if (isAdminOrOwner || can("host_manage")) {
       try {
         const cfg = await api("backups/storage-config");
@@ -2501,9 +2826,23 @@ async function refresh(requested = current, opts = {}) {
         }
       } catch {}
     }
-    const ledgerData = await api("backups/ledger");
-    const records = ledgerData.records || [];
-    if (records.length) {
+    let records = [];
+    let ledgerBlockedReason = "";
+    try {
+      const ledgerData = await api("backups/ledger");
+      records = ledgerData.records || [];
+    } catch (err) {
+      if (err.payload?.code === "ORG_MEMBER_BACKUP_DISABLED") {
+        ledgerBlockedReason = err.message;
+      } else {
+        throw err;
+      }
+    }
+    if (ledgerBlockedReason) {
+      const warn = element("div", ledgerBlockedReason);
+      warn.className = "callout warn";
+      $("#rows").append(warn);
+    } else if (records.length) {
       const t = element("table");
       t.id = "backup-ledger-table";
       const h = t.createTHead().insertRow();
@@ -2523,13 +2862,28 @@ async function refresh(requested = current, opts = {}) {
     return `共 ${records.length} 条组织托管备份记录`;
   }
 
-  const data = await api(key);
-  const items = data[key.replace("-", "_")] || [];
+  const tplPageLimit = opts.templatesLimit || "20";
+  const data = key === "templates"
+    ? await api(`templates?limit=${encodeURIComponent(tplPageLimit)}`)
+    : await api(key);
+  const items = [...(data[key.replace("-", "_")] || [])];
+  let tplNextCursor = key === "templates" ? (data.next_cursor || null) : null;
+  let tplHasMore = key === "templates" ? Boolean(data.has_more) : false;
+  let tplTotalVisible = key === "templates" ? (data.total_visible ?? items.length) : items.length;
   let invitations = [];
+  let memberDepts = [];
+  let memberDeptMap = new Map();
   let memberRevocationMap = new Map();
   if (key === "members") {
     const invRes = await api("invitations");
     invitations = invRes.invitations || [];
+    try {
+      const deptRes = await api("departments");
+      memberDepts = deptRes.departments || [];
+      for (const d of memberDepts) {
+        memberDeptMap.set(d.department_id, `${d.name} (${d.department_id})`);
+      }
+    } catch {}
     if (can("audit_read")) {
       try {
         const revRes = await api("revocations");
@@ -2561,8 +2915,7 @@ async function refresh(requested = current, opts = {}) {
   }
 
   if (key === "members" && !restricted) {
-    const { departments } = await api("departments");
-    const depts = departments.map(d => [d.department_id, d.name]);
+    const depts = memberDepts.map(d => [d.department_id, d.name]);
     actionForm("invite", [["login_handle", "成员账号"], ["display_name", "姓名"],
       ["department_id", "部门", select("department_id", [["", "未分配"], ...depts])],
       ["role", "角色", select("role", roles)]], "生成邀请", async body => {
@@ -2608,19 +2961,34 @@ async function refresh(requested = current, opts = {}) {
     }
 
     if (!restricted && can("policy_configure")) {
+      let curPolicy = null;
+      try {
+        curPolicy = (await api("templates/policy")).policy;
+      } catch {}
       const maxBytesInput = element("input");
       maxBytesInput.type = "number";
       maxBytesInput.min = "1";
-      maxBytesInput.value = String(me.max_template_bytes ?? 2147483648);
+      maxBytesInput.value = String(curPolicy?.max_template_bytes ?? me.max_template_bytes ?? 2147483648);
       const backendSel = select("storage_backend", [["org_server", "组织服务器磁盘 (org_server)"], ["org_s3_oss", "组织 S3/OSS 对象存储 (org_s3_oss)"]]);
-      backendSel.value = me.storage_backend === "org_s3_oss" ? "org_s3_oss" : "org_server";
+      const effBackend = curPolicy?.storage_backend ?? me.storage_backend;
+      backendSel.value = effBackend === "org_s3_oss" ? "org_s3_oss" : "org_server";
+      const s3BucketPolicyInput = element("input");
+      s3BucketPolicyInput.placeholder = "可选：覆盖 S3 Bucket";
+      s3BucketPolicyInput.value = curPolicy?.s3_bucket ?? me.s3_bucket ?? "";
+      const s3PrefixPolicyInput = element("input");
+      s3PrefixPolicyInput.placeholder = "可选：对象前缀（默认 org-templates）";
+      s3PrefixPolicyInput.value = curPolicy?.s3_prefix ?? me.s3_prefix ?? "";
       actionForm("template-policy-form", [
         ["max_template_bytes", "单模板上限（字节，默认 2 GiB = 2147483648）", maxBytesInput],
         ["storage_backend", "存储后端", backendSel],
+        ["s3_bucket", "S3 Bucket（可选）", s3BucketPolicyInput, true],
+        ["s3_prefix", "S3 对象前缀（可选）", s3PrefixPolicyInput, true],
       ], "保存模板存储策略", async body => {
         await api("templates/policy", {
           max_template_bytes: Number(body.max_template_bytes),
           storage_backend: body.storage_backend,
+          s3_bucket: String(body.s3_bucket || "").trim(),
+          s3_prefix: String(body.s3_prefix || "").trim(),
         }, "PUT");
         return refresh("templates");
       });
@@ -2807,6 +3175,7 @@ async function refresh(requested = current, opts = {}) {
       freshMemberRes.member,
       assetsRes,
       devicesRes.devices || [],
+      memberDepts,
       async savedMember => {
         activeGrantEditorMemberId = savedMember.member_id;
         await refresh("members");
@@ -2820,13 +3189,15 @@ async function refresh(requested = current, opts = {}) {
 
   const table = element("table");
   if (key === "members") table.id = "members-table";
+  if (key === "devices") table.id = "devices-table";
   if (key === "templates") table.id = "templates-table";
   const head = table.createTHead().insertRow();
   for (const label of [...Object.values(columns), "操作"]) head.append(element("th", label));
   const tbody = table.createTBody();
-  for (const item of items) {
+  const appendRowItem = item => {
     const row = tbody.insertRow();
     if (key === "members") row.dataset.memberId = item.member_id;
+    if (key === "devices") row.dataset.deviceId = item.device_id;
     if (key === "templates") row.dataset.templateId = item.template_id;
     for (const name of Object.keys(columns)) {
       if (key === "revocations" && name === "state") {
@@ -2855,6 +3226,12 @@ async function refresh(requested = current, opts = {}) {
           .join("; ");
         ul.append(element("li", `移交批次: ${batchCount}${batchSummary ? ` · ${batchSummary}` : ""}`));
         cell.append(ul);
+        continue;
+      }
+      if (key === "members" && name === "department_id") {
+        row.insertCell().textContent = item.department_id
+          ? (memberDeptMap.get(item.department_id) || item.department_id)
+          : "未分配";
         continue;
       }
       if (key === "members" && name === "status") {
@@ -2939,6 +3316,34 @@ async function refresh(requested = current, opts = {}) {
       actions.append(resumeBtn);
     }
 
+    if (key === "devices" && item.status === "active" && !restricted && (can("member_and_device_manage") || can("policy_configure"))) {
+      const execBtn = button(
+        item.local_exec_authorized ? "禁止本机运行" : "允许本机运行",
+        async () => {
+          await api(`devices/${encodeURIComponent(item.device_id)}/policy`, {
+            local_exec_authorized: !item.local_exec_authorized,
+          });
+          return refresh("devices");
+        },
+        false,
+        true,
+      );
+      execBtn.dataset.action = "toggle-device-local-exec";
+      const leaseBtn = button(
+        item.offline_lease_allowed ? "禁止离线租约" : "允许离线租约",
+        async () => {
+          await api(`devices/${encodeURIComponent(item.device_id)}/policy`, {
+            offline_lease_allowed: !item.offline_lease_allowed,
+          });
+          return refresh("devices");
+        },
+        false,
+        true,
+      );
+      leaseBtn.dataset.action = "toggle-device-offline-lease";
+      actions.append(execBtn, leaseBtn);
+    }
+
     if (["members", "devices"].includes(key) && manageableActive && can("revoke_member_or_device")) {
       const device = key === "devices";
       const revBtn = button(device ? "撤销设备" : "永久撤权", async () => {
@@ -2987,8 +3392,51 @@ async function refresh(requested = current, opts = {}) {
         actions.append(button(`恢复 ${asset.original_path} [${kindTag}]`, () => downloadHandoffAsset(item.revocation_id, asset), false, true));
       }
     }
-  }
+  };
+  for (const item of items) appendRowItem(item);
   $("#rows").append(items.length ? table : element("p", "暂无记录"));
+
+  if (key === "templates") {
+    const pagerHost = element("div");
+    pagerHost.id = "templates-pagination-host";
+    const seenTemplateIds = new Set(items.map(t => t.template_id));
+    const renderTemplatesPager = () => {
+      pagerHost.replaceChildren();
+      const pager = element("div");
+      pager.className = "pagination-bar";
+      const limitSel = select("templates_limit", [["2", "每页 2 条"], ["5", "每页 5 条"], ["10", "每页 10 条"], ["20", "每页 20 条"], ["50", "每页 50 条"]]);
+      limitSel.id = "templates-page-limit";
+      limitSel.value = String(tplPageLimit);
+      limitSel.onchange = () => run(() => refresh("templates", { templatesLimit: limitSel.value }));
+      pager.append(
+        element("span", `显示 ${items.length} / ${tplTotalVisible} 个可见组织模板`),
+        limitSel,
+      );
+      if (tplHasMore && tplNextCursor) {
+        const moreBtn = button("加载更多", async () => {
+          const next = await api(`templates?limit=${encodeURIComponent(tplPageLimit)}&cursor=${encodeURIComponent(tplNextCursor)}`);
+          const nextRows = next.templates || [];
+          for (const t of nextRows) {
+            if (!seenTemplateIds.has(t.template_id)) {
+              seenTemplateIds.add(t.template_id);
+              items.push(t);
+              appendRowItem(t);
+            }
+          }
+          tplTotalVisible = next.total_visible ?? items.length;
+          tplNextCursor = next.next_cursor || null;
+          tplHasMore = Boolean(next.has_more);
+          renderTemplatesPager();
+          return `已追加加载，当前显示 ${items.length} / ${tplTotalVisible} 个组织模板`;
+        }, false, true);
+        moreBtn.id = "templates-load-more";
+        pager.append(moreBtn);
+      }
+      pagerHost.append(pager);
+    };
+    renderTemplatesPager();
+    $("#rows").append(pagerHost);
+  }
 
   if (key === "members" && activeGrantEditorMemberId) {
     const target = items.find(m => m.member_id === activeGrantEditorMemberId && m.status === "active");
@@ -3005,13 +3453,26 @@ async function refresh(requested = current, opts = {}) {
       const invTable = element("table");
       invTable.id = "invitations-table";
       const invHead = invTable.createTHead().insertRow();
-      for (const label of ["账号", "姓名", "角色", "状态", "邀请码前缀", "创建时间"]) invHead.append(element("th", label));
+      for (const label of ["账号", "姓名", "部门", "角色", "状态", "邀请码前缀", "创建时间", "操作"]) invHead.append(element("th", label));
       const invBody = invTable.createTBody();
       for (const inv of invitations) {
         const row = invBody.insertRow();
-        for (const val of [inv.login_handle, inv.display_name, inv.role, inv.status, inv.invite_code_preview, inv.created_at]) {
+        const deptDisp = inv.department_id ? (memberDeptMap.get(inv.department_id) || inv.department_id) : "未分配";
+        for (const val of [inv.login_handle, inv.display_name, deptDisp, inv.role, inv.status, inv.invite_code_preview, inv.created_at]) {
           row.insertCell().textContent = val ?? "—";
         }
+        const invAct = element("div");
+        invAct.className = "controls";
+        if (inv.status === "pending" && inv.invite_id && (can("member_and_device_manage") || can("revoke_member_or_device"))) {
+          const revInvBtn = button("撤销邀请", async () => {
+            if (!confirm(`确认撤销给 ${inv.login_handle} 的待接受邀请？`)) return "已取消。";
+            await api(`invitations/${encodeURIComponent(inv.invite_id)}/revoke`, {});
+            return refresh("members");
+          }, true);
+          revInvBtn.dataset.action = "revoke-invitation";
+          invAct.append(revInvBtn);
+        }
+        row.insertCell().append(invAct);
       }
       $("#rows").append(invTable);
     } else {

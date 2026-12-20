@@ -11,6 +11,7 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
+  Rocket,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -51,6 +52,7 @@ import {
 } from "../api";
 import { getPrimaryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../templateTaxonomy";
 import AdminCatalogManager from "./AdminCatalogManager";
+import AdminReleaseManager from "./AdminReleaseManager";
 import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
@@ -59,14 +61,24 @@ interface Props {
   onRefreshTemplates?: () => Promise<void>;
 }
 
-type AdminTab = "overview" | "templates" | "catalog" | "users" | "orders" | "audit";
+type AdminTab =
+  | "overview"
+  | "templates"
+  | "catalog"
+  | "releases"
+  | "users"
+  | "orders"
+  | "audit";
 type AdminAuthMode = "bootstrap" | "session";
 type AdminRole =
   | "super_admin"
   | "billing_admin"
   | "template_author"
   | "template_reviewer"
-  | "template_publisher";
+  | "template_publisher"
+  | "release_builder"
+  | "release_verifier"
+  | "release_publisher";
 
 interface AdminMeResponse {
   ok: boolean;
@@ -88,6 +100,7 @@ interface AdminLoginResponse {
 interface AdminRoleCapabilities {
   canOverview: boolean;
   canTemplates: boolean;
+  canReleases: boolean;
   canUsersRead: boolean;
   canUsersGrant: boolean;
   canUsersBan: boolean;
@@ -103,6 +116,7 @@ export function getAdminRoleCapabilities(
     return {
       canOverview: true,
       canTemplates: true,
+      canReleases: true,
       canUsersRead: true,
       canUsersGrant: true,
       canUsersBan: true,
@@ -114,6 +128,7 @@ export function getAdminRoleCapabilities(
     return {
       canOverview: true,
       canTemplates: false,
+      canReleases: false,
       canUsersRead: true,
       canUsersGrant: true,
       canUsersBan: false,
@@ -129,6 +144,23 @@ export function getAdminRoleCapabilities(
     return {
       canOverview: true,
       canTemplates: true,
+      canReleases: false,
+      canUsersRead: false,
+      canUsersGrant: false,
+      canUsersBan: false,
+      canOrders: false,
+      canAuditLogs: false,
+    };
+  }
+  if (
+    normalized === "release_builder" ||
+    normalized === "release_verifier" ||
+    normalized === "release_publisher"
+  ) {
+    return {
+      canOverview: false,
+      canTemplates: false,
+      canReleases: true,
       canUsersRead: false,
       canUsersGrant: false,
       canUsersBan: false,
@@ -139,6 +171,7 @@ export function getAdminRoleCapabilities(
   return {
     canOverview: false,
     canTemplates: false,
+    canReleases: false,
     canUsersRead: false,
     canUsersGrant: false,
     canUsersBan: false,
@@ -259,6 +292,8 @@ function isTabPermitted(tab: AdminTab, caps: AdminRoleCapabilities): boolean {
     case "templates":
     case "catalog":
       return caps.canTemplates;
+    case "releases":
+      return caps.canReleases;
     case "users":
       return caps.canUsersRead;
     case "orders":
@@ -524,12 +559,21 @@ export default function AdminConsolePanel({
       setAdminActor(meResp.email);
       setAdminRole(meResp.role);
 
-      if (!roleCaps.canOverview) {
+      const hasAnyAdminCapability =
+        roleCaps.canOverview ||
+        roleCaps.canTemplates ||
+        roleCaps.canReleases ||
+        roleCaps.canUsersRead ||
+        roleCaps.canOrders ||
+        roleCaps.canAuditLogs;
+      if (!hasAnyAdminCapability) {
         throw new Error(`未识别的管理员角色权限：${meResp.role}`);
       }
 
       const [ovResp, tplResp, usrResp, ordResp, logResp] = await Promise.all([
-        adminGet<AdminOverviewResponse>("/v1/admin/overview", ctx),
+        roleCaps.canOverview
+          ? adminGet<AdminOverviewResponse>("/v1/admin/overview", ctx).catch(() => null)
+          : Promise.resolve(null),
         roleCaps.canTemplates
           ? adminGet<{ ok?: boolean; templates?: AdminTemplateItem[] }>(
               "/v1/admin/templates",
@@ -557,7 +601,7 @@ export default function AdminConsolePanel({
           : Promise.resolve(null),
       ]);
 
-      setOverview(ovResp.overview ?? ovResp.stats ?? ovResp);
+      setOverview(ovResp ? ovResp.overview ?? ovResp.stats ?? ovResp : null);
       setTemplates(
         tplResp && Array.isArray(tplResp.templates) ? tplResp.templates : []
       );
@@ -568,7 +612,13 @@ export default function AdminConsolePanel({
       const logsList = logResp ? logResp.logs ?? logResp.audit_logs ?? [] : [];
       setAuditLogs(Array.isArray(logsList) ? logsList : []);
       if (!isTabPermitted(activeTab, roleCaps)) {
-        setActiveTab("overview");
+        setActiveTab(
+          roleCaps.canOverview
+            ? "overview"
+            : roleCaps.canReleases
+            ? "releases"
+            : "templates"
+        );
       }
       setUnlocked(true);
       if (!silent) {
@@ -1176,6 +1226,12 @@ export default function AdminConsolePanel({
                     label: "开源与 Skill 官方目录",
                     icon: BookOpen,
                     allowed: caps.canTemplates,
+                  },
+                  {
+                    id: "releases" as const,
+                    label: "版本分发治理 (Releases)",
+                    icon: Rocket,
+                    allowed: caps.canReleases,
                   },
                   {
                     id: "users" as const,
@@ -2113,6 +2169,20 @@ export default function AdminConsolePanel({
           {/* 6. Official Curated Open-Source & Agent Skills Remote Catalog Governance */}
           {activeTab === "catalog" && caps.canTemplates && (
             <AdminCatalogManager
+              apiBase={apiBase}
+              adminAuth={
+                authMode === "session" && sessionToken
+                  ? sessionToken
+                  : currentCreds
+              }
+              adminRole={adminRole}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* 7. Official Software Release Distribution 3-Role Governance (/v1/admin/releases) */}
+          {activeTab === "releases" && caps.canReleases && (
+            <AdminReleaseManager
               apiBase={apiBase}
               adminAuth={
                 authMode === "session" && sessionToken

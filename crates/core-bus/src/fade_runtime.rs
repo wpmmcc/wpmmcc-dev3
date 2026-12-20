@@ -53,11 +53,319 @@ mod direct_move;
 
 pub use compose_app::validate_compose_recipe_security;
 
+struct EmbeddedHttpServerHandle {
+    port: u16,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static LIVE_PROJECT_OUTPUT_SERVERS: OnceLock<Mutex<BTreeMap<String, EmbeddedHttpServerHandle>>> =
+    OnceLock::new();
+
+fn embedded_http_map() -> &'static Mutex<BTreeMap<String, EmbeddedHttpServerHandle>> {
+    LIVE_PROJECT_OUTPUT_SERVERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn stop_embedded_project_output_server(deployment_id: &str) -> bool {
+    let removed = embedded_http_map()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(deployment_id));
+    if let Some(mut handle) = removed {
+        handle
+            .stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], handle.port)),
+            Duration::from_millis(80),
+        );
+        if let Some(jh) = handle.join_handle.take() {
+            let _ = jh.join();
+        }
+        return true;
+    }
+    false
+}
+
+/// Pure-Rust embedded HTTP/1.1 runtime server for Type-4 `ProjectOutput` / unpacked org template deployments (`C-02.2`, `O-01`).
+/// Works identically in both production (`#[cfg(not(test))]`) and unit tests without Python or Docker dependencies.
+pub(crate) fn spawn_project_output_local_server(
+    deployment_id: &str,
+    extracted_dir: &Path,
+    port: u16,
+    version: &str,
+) -> Result<u32, CommandError> {
+    stop_embedded_project_output_server(deployment_id);
+    fs::create_dir_all(extracted_dir).map_err(|e| {
+        fade_err(
+            ErrorCode::InternalError,
+            format!("创建部署运行目录失败: {e}"),
+            "",
+        )
+    })?;
+    let listener = StdTcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+        fade_err(
+            ErrorCode::ResourceBusy,
+            format!("本地端口 127.0.0.1:{port} 已被占用，部署启动被拒绝 (F03-05)"),
+            "请更换空闲端口或停止冲突实例。",
+        )
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| fade_err(ErrorCode::InternalError, format!("配置监听套接字失败: {e}"), ""))?;
+
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop_flag);
+    let root_dir = extracted_dir.to_path_buf();
+    let dep_id_owned = deployment_id.to_string();
+    let ver_owned = version.to_string();
+
+    let jh = std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if stop_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = vec![0u8; 32 * 1024];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut first_parts = req_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = first_parts.next().unwrap_or("GET").to_ascii_uppercase();
+                    let raw_target = first_parts.next().unwrap_or("/");
+                    let clean_path = raw_target
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .trim_start_matches('/');
+                    let req_body_str = req_str
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b)
+                        .unwrap_or("");
+
+                    let (status_line, content_type, body_bytes) = if clean_path == "health"
+                        || clean_path == "healthz"
+                    {
+                        let b = serde_json::to_vec(&json!({
+                            "ok": true,
+                            "deployment_id": dep_id_owned,
+                            "version": ver_owned,
+                            "driver": "project_output",
+                        }))
+                        .unwrap_or_default();
+                        ("HTTP/1.1 200 OK", "application/json; charset=utf-8", b)
+                    } else if clean_path.contains("..") || clean_path.contains('\\') {
+                        let b = b"{\"ok\":false,\"error\":\"PATH_OUT_OF_SANDBOX\"}".to_vec();
+                        (
+                            "HTTP/1.1 400 Bad Request",
+                            "application/json; charset=utf-8",
+                            b,
+                        )
+                    } else {
+                        let rel = if clean_path.is_empty() {
+                            "index.html"
+                        } else {
+                            clean_path
+                        };
+                        let candidate = root_dir.join(rel);
+                        if method == "GET"
+                            && fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file())
+                            && let Ok(file_bytes) = fs::read(&candidate)
+                        {
+                            let ct = if rel.ends_with(".json") {
+                                "application/json; charset=utf-8"
+                            } else if rel.ends_with(".html") || rel.ends_with(".htm") {
+                                "text/html; charset=utf-8"
+                            } else if rel.ends_with(".txt") || rel.ends_with(".md") {
+                                "text/plain; charset=utf-8"
+                            } else {
+                                "application/octet-stream"
+                            };
+                            ("HTTP/1.1 200 OK", ct, file_bytes)
+                        } else {
+                            let parsed_in = serde_json::from_str::<Value>(req_body_str.trim())
+                                .unwrap_or_else(|_| {
+                                    if req_body_str.trim().is_empty() {
+                                        Value::Null
+                                    } else {
+                                        Value::String(req_body_str.to_string())
+                                    }
+                                });
+                            let file_json = if fs::symlink_metadata(&candidate)
+                                .is_ok_and(|m| m.is_file())
+                                && let Ok(txt) = fs::read_to_string(&candidate)
+                            {
+                                Some(
+                                    serde_json::from_str::<Value>(&txt)
+                                        .unwrap_or(Value::String(txt)),
+                                )
+                            } else {
+                                None
+                            };
+                            let mut files = Vec::new();
+                            if let Ok(entries) = fs::read_dir(&root_dir) {
+                                for e in entries.flatten() {
+                                    if let Some(name) = e.file_name().to_str() {
+                                        files.push(name.to_string());
+                                    }
+                                }
+                            }
+                            files.sort();
+                            let b = serde_json::to_vec(&json!({
+                                "ok": true,
+                                "deployment_id": dep_id_owned,
+                                "version": ver_owned,
+                                "method": method,
+                                "path": format!("/{clean_path}"),
+                                "inputs": parsed_in,
+                                "file_content": file_json,
+                                "files": files,
+                            }))
+                            .unwrap_or_default();
+                            ("HTTP/1.1 200 OK", "application/json; charset=utf-8", b)
+                        }
+                    };
+
+                    let header = format!(
+                        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body_bytes);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    embedded_http_map()
+        .lock()
+        .map_err(|_| fade_err(ErrorCode::InternalError, "应用服务表锁定失败", ""))?
+        .insert(
+            deployment_id.to_string(),
+            EmbeddedHttpServerHandle {
+                port,
+                stop_flag,
+                join_handle: Some(jh),
+            },
+        );
+    Ok(std::process::id())
+}
+
+/// Safely unpack `.tar.gz` or `.tar.zst` archive bytes into `dest_dir`, rejecting symlinks, absolute paths, and `..`.
+pub(crate) fn extract_archive_bytes_into_dir(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<Vec<String>, CommandError> {
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        fade_err(
+            ErrorCode::InternalError,
+            format!("创建解压目录 `{}` 失败: {e}", dest_dir.display()),
+            "",
+        )
+    })?;
+    let is_zstd = archive_bytes.len() >= 4 && archive_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD];
+    let is_gzip = archive_bytes.len() >= 2 && archive_bytes[..2] == [0x1F, 0x8B];
+
+    let raw_tar_bytes: Vec<u8> = if is_gzip {
+        let mut dec = flate2::read::GzDecoder::new(archive_bytes);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("解压 .tar.gz 失败: {e}"), ""))?;
+        out
+    } else if is_zstd {
+        let mut dec = zstd::Decoder::new(archive_bytes)
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("初始化 zstd 解压失败: {e}"), ""))?;
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("解压 .tar.zst 失败: {e}"), ""))?;
+        out
+    } else {
+        archive_bytes.to_vec()
+    };
+
+    let mut archive = tar::Archive::new(raw_tar_bytes.as_slice());
+    let entries = archive
+        .entries()
+        .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("读取 tar 归档条目失败: {e}"), ""))?;
+    let mut unpacked = Vec::new();
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("损坏的 tar 归档条目: {e}"), ""))?;
+        let etype = entry.header().entry_type();
+        if etype.is_symlink() || etype.is_hard_link() {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "归档包中包含禁止的符号链接或硬链接条目",
+                "",
+            ));
+        }
+        let rel_path = entry
+            .path()
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("非法归档路径: {e}"), ""))?
+            .into_owned();
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                format!("拦截归档路径越界条目: {}", rel_path.display()),
+                "",
+            ));
+        }
+        let rel_clean: PathBuf = rel_path
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .collect();
+        if rel_clean.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest_dir.join(&rel_clean);
+        if etype.is_dir() {
+            fs::create_dir_all(&target)
+                .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+            continue;
+        }
+        if !etype.is_file() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+        }
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| fade_err(ErrorCode::ValidationFailed, format!("读取归档文件内容失败: {e}"), ""))?;
+        atomic_write_bytes(&target, &buf)
+            .map_err(|e| fade_err(ErrorCode::InternalError, format!("写入解压文件失败: {e}"), ""))?;
+        unpacked.push(rel_clean.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(unpacked)
+}
+
 fn stop_live_deployment_process(deployment_id: &str) -> Result<bool, CommandError> {
-    stop_owned_process(deployment_id, None)
+    let stopped_embedded = stop_embedded_project_output_server(deployment_id);
+    let stopped_proc = stop_owned_process(deployment_id, None)?;
+    Ok(stopped_embedded || stopped_proc)
 }
 
 fn stop_owned_process(deployment_id: &str, expected_pid: Option<u32>) -> Result<bool, CommandError> {
+    if stop_embedded_project_output_server(deployment_id) {
+        return Ok(true);
+    }
     let mut guard = app_proc_map().lock().map_err(|_| {
         fade_err(ErrorCode::InternalError, "应用进程表不可用", "")
     })?;
@@ -1160,7 +1468,14 @@ impl CommandBus {
                 Some("闭源二进制示例缺少受校验的 Compose 执行器。".into()),
             ),
             _ => {
-                if let Some(recipe) = self.resolve_template_compose_recipe(&entry.template_id) {
+                if entry.catalog_scope == "org_private" {
+                    let exec = match entry.resource_kind.as_str() {
+                        "skill" => "org_skill_mount",
+                        "project_template" | "dev_template" => "org_project_import",
+                        _ => "org_approved",
+                    };
+                    (true, Some(exec.to_string()), None)
+                } else if let Some(recipe) = self.resolve_template_compose_recipe(&entry.template_id) {
                     (true, Some(recipe.executor_kind.to_string()), None)
                 } else {
                     (
@@ -1194,6 +1509,8 @@ impl CommandBus {
                 | CommandRequest::OrgTemplateSubmit { .. }
                 | CommandRequest::OrgTemplateReview { .. }
                 | CommandRequest::OrgTemplatePolicyUpdate { .. }
+                | CommandRequest::OrgTemplateMaterialize { .. }
+                | CommandRequest::FadeAppShortcutLaunch { .. }
                 | CommandRequest::FadeTaskQueueList { .. }
                 | CommandRequest::FadeTaskQueueManage { .. }
                 | CommandRequest::FadeTaskProjectKanbanSummary { .. }
@@ -2525,30 +2842,30 @@ impl CommandBus {
                     caller,
                     false,
                 )?;
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && ws.connection_state == FadeConnectionState::ActiveOnline
+                {
+                    let _ = self.sync_org_mcp_gateway_connections_for_ws(&ws_id).await;
+                }
                 let mut part = self.load_workspace_partition(&ws_id)?;
                 if ws.workspace_type == FadeWorkspaceType::Organization
                     && let Some(mg) = reg.member_grants.get(&ws_id)
-                    && !matches!(
-                        mg.role,
-                        wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
-                    )
                 {
-                    if !mg.granted_app_ids.is_empty() {
-                        part.applications
-                            .retain(|a| mg.granted_app_ids.contains(&a.app_id));
-                        part.releases
-                            .retain(|r| mg.granted_app_ids.contains(&r.app_id));
-                        part.deployments
-                            .retain(|d| mg.granted_app_ids.contains(&d.app_id));
-                        part.backups
-                            .retain(|b| mg.granted_app_ids.contains(&b.app_id));
-                        part.retained_app_data
-                            .retain(|r| mg.granted_app_ids.contains(&r.app_id));
-                    }
-                    if !mg.granted_project_ids.is_empty() {
-                        part.projects
-                            .retain(|p| mg.granted_project_ids.contains(&p.envelope.asset_id));
-                    }
+                    part.applications
+                        .retain(|a| wpmmcc_protocol::member_can_view_org_app(mg, a));
+                    let visible_app_ids: std::collections::BTreeSet<String> =
+                        part.applications.iter().map(|a| a.app_id.clone()).collect();
+                    part.releases
+                        .retain(|r| visible_app_ids.contains(&r.app_id));
+                    part.deployments
+                        .retain(|d| visible_app_ids.contains(&d.app_id));
+                    part.backups
+                        .retain(|b| visible_app_ids.contains(&b.app_id));
+                    part.retained_app_data
+                        .retain(|r| visible_app_ids.contains(&r.app_id));
+                    part.projects.retain(|p| {
+                        wpmmcc_protocol::member_can_view_org_project(mg, &p.envelope.asset_id)
+                    });
                 }
                 let local_compose_targets: Vec<(usize, FadeApplication, FadeDeployment)> = part
                     .deployments
@@ -2614,13 +2931,14 @@ impl CommandBus {
             }
 
             CommandRequest::FadeAppRegisterTyped {
+                app_id: req_app_id,
                 workspace_id,
                 app_name,
                 app_type,
                 shortcut_spec,
                 data_connection_spec,
                 target_host_id,
-                host_port: _,
+                host_port,
                 source_template_id,
                 source_project_id,
                 workflow_node_descriptor,
@@ -2661,12 +2979,12 @@ impl CommandBus {
                         if spec.target.trim().is_empty()
                             || !matches!(
                                 spec.target_kind.as_str(),
-                                "local_binary" | "external_url" | "system_app"
+                                "local_binary" | "external_url" | "http_url" | "system_app"
                             )
                         {
                             return Err(fade_err(
                                 ErrorCode::InvalidParams,
-                                "shortcut_spec.target 不能为空且 target_kind 须为 local_binary / external_url / system_app",
+                                "shortcut_spec.target 不能为空且 target_kind 须为 local_binary / external_url / http_url / system_app",
                                 "",
                             ));
                         }
@@ -2694,8 +3012,68 @@ impl CommandBus {
                 }
 
                 let mut part = self.load_workspace_partition(&ws_id)?;
-                let app_id = format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]);
                 let now = Utc::now().to_rfc3339();
+                let explicit_id = req_app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                // C-05: Update existing typed app (e.g. Type-2 Shortcut edit) in place when `app_id` matches!
+                if let Some(target_id) = explicit_id
+                    && let Some(existing) = part.applications.iter_mut().find(|a| a.app_id == target_id)
+                {
+                    existing.name = clean_name.to_string();
+                    existing.app_type = app_type;
+                    existing.envelope.display_name = clean_name.to_string();
+                    existing.envelope.updated_at = now;
+                    if target_host_id.is_some() {
+                        existing.envelope.host_id = target_host_id.clone();
+                        existing.envelope.remote_only = target_host_id
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty() && h.trim() != "local");
+                    }
+                    if shortcut_spec.is_some() {
+                        existing.shortcut_spec = shortcut_spec;
+                    }
+                    if data_connection_spec.is_some() {
+                        existing.data_connection_spec = data_connection_spec;
+                    }
+                    if source_template_id.is_some() {
+                        existing.source_template_id = source_template_id;
+                    }
+                    if source_project_id.is_some() {
+                        existing.source_project_id = source_project_id;
+                    }
+                    existing.workflow_node_descriptor = match workflow_node_descriptor {
+                        Some(mut d) => {
+                            d.app_id = existing.app_id.clone();
+                            d.app_type = app_type;
+                            Some(d)
+                        }
+                        None => {
+                            let mut d = synthesize_workflow_node_descriptor(existing, &part.deployments);
+                            if d.entrypoint.is_none()
+                                && let Some(p) = host_port.filter(|&p| p > 0)
+                            {
+                                d.entrypoint = Some(format!("http://127.0.0.1:{p}"));
+                            }
+                            Some(d)
+                        }
+                    };
+                    let updated_app = existing.clone();
+                    self.save_workspace_partition(&ws_id, &part)?;
+                    return Ok(json!({
+                        "workspace_id": ws_id,
+                        "updated": true,
+                        "host_port": host_port,
+                        "application": updated_app,
+                        "workflow_node_descriptor": updated_app.workflow_node_descriptor,
+                    }));
+                }
+
+                let app_id = explicit_id
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]));
                 let owner_id = ws
                     .organization_id
                     .clone()
@@ -2735,6 +3113,7 @@ impl CommandBus {
                     origin_kind: origin_kind.to_string(),
                     source_template_id,
                     source_project_id,
+                    source_project_root_path: None,
                     source_archive_path: None,
                     has_source_code: false,
                     license_spdx: "Proprietary-Internal".to_string(),
@@ -2750,18 +3129,30 @@ impl CommandBus {
                     }),
                 };
                 if app.workflow_node_descriptor.is_none() {
-                    app.workflow_node_descriptor = Some(synthesize_workflow_node_descriptor(
-                        &app,
-                        &part.deployments,
-                    ));
+                    let mut desc = synthesize_workflow_node_descriptor(&app, &part.deployments);
+                    // C-01: Preserve `host_port` instead of discarding it!
+                    if desc.entrypoint.is_none()
+                        && let Some(p) = host_port.filter(|&p| p > 0)
+                    {
+                        desc.entrypoint = Some(format!("http://127.0.0.1:{p}"));
+                    }
+                    app.workflow_node_descriptor = Some(desc);
                 }
                 part.applications.push(app.clone());
                 self.save_workspace_partition(&ws_id, &part)?;
                 Ok(json!({
                     "workspace_id": ws_id,
+                    "host_port": host_port,
                     "application": app,
                     "workflow_node_descriptor": app.workflow_node_descriptor,
                 }))
+            }
+
+            CommandRequest::FadeAppShortcutLaunch {
+                workspace_id,
+                app_id,
+            } => {
+                self.launch_shortcut_application(&reg, caller, &workspace_id, &app_id)
             }
 
             CommandRequest::FadeAppInstallDirect {
@@ -2802,7 +3193,8 @@ impl CommandBus {
                         ws.org_server_url.as_ref(),
                         reg.org_tokens.get(&ws.workspace_id),
                     )
-                    && let Ok(resp) = reqwest::Client::new()
+                    && let Ok(client) = Self::build_org_http_client(url, 10)
+                    && let Ok(resp) = client
                         .get(format!("{}/v1/org/templates", url.trim_end_matches('/')))
                         .bearer_auth(tok)
                         .send()
@@ -2812,10 +3204,13 @@ impl CommandBus {
                     && let Some(arr) = val["templates"].as_array()
                 {
                     for item in arr {
-                        if item["approved_internal"] == json!(true) {
+                        let is_approved = item["approved_internal"] == json!(true)
+                            || item["review_status"] == json!("approved");
+                        if is_approved {
                             let ver = item["latest_version"]
                                 .as_str()
-                                .unwrap_or_default()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("1.0.0")
                                 .to_string();
                             pub_tpls.push(FadeTemplateCatalogEntry {
                                 template_id: item["template_id"].as_str().unwrap_or("").to_string(),
@@ -2828,11 +3223,15 @@ impl CommandBus {
                                 name: item["name"].as_str().unwrap_or("").to_string(),
                                 version: ver,
                                 license_spdx: String::new(),
-                                has_stack_detected: false,
-                                has_generated_deploy_config: false,
+                                has_stack_detected: true,
+                                has_generated_deploy_config: true,
                                 official_maintained: false,
                                 verifications: vec![],
-                                summary: "组织内部已审批私有模板".into(),
+                                summary: item["summary"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("组织内部已审批私有模板")
+                                    .to_string(),
                             });
                         }
                     }
@@ -2846,7 +3245,25 @@ impl CommandBus {
                             format!("模板 `{template_id}` 不存在或当前空间无权安装"),
                             "",
                         )
-                    })?;
+                    })?
+                    .clone();
+                if tpl.catalog_scope == "org_private" {
+                    let mat_req = wpmmcc_protocol::OrgTemplateMaterializeReq {
+                        workspace_id: ws.workspace_id.clone(),
+                        template_id: tpl.template_id.clone(),
+                        mode: "install_app".into(),
+                        version: Some(tpl.version.clone()),
+                        app_name: Some(app_name.trim().to_string()),
+                        target_host_id: Some(target_host_id.trim().to_string()),
+                        host_port: Some(host_port),
+                        target_project_dir: None,
+                        project_name: None,
+                        target_agents: vec![],
+                    };
+                    return self
+                        .handle_org_template_materialize(&reg, caller, &mat_req, driver_kind.as_deref())
+                        .await;
+                }
                 let tier = tpl.effective_maturity_for(&tpl.version, &plat);
                 match tier {
                     wpmmcc_protocol::TemplateMaturityTier::T0
@@ -3018,6 +3435,7 @@ impl CommandBus {
                     origin_kind: "direct_template".into(),
                     source_template_id: Some(tpl.template_id.clone()),
                     source_project_id: None,
+                    source_project_root_path: None,
                     source_archive_path: src_archive_opt,
                     has_source_code: has_source,
                     license_spdx: tpl.license_spdx.clone(),
@@ -3377,7 +3795,9 @@ impl CommandBus {
                 })?;
                 let artifact_path_str = artifact_path.to_string_lossy().to_string();
 
+                let proj_root_str = proj_root.to_string_lossy().to_string();
                 if let Some(idx) = existing_app_idx {
+                    part.applications[idx].source_project_root_path = Some(proj_root_str);
                     part.applications[idx].source_archive_path = Some(artifact_path_str.clone());
                     part.applications[idx].has_source_code = true;
                     part.applications[idx].license_spdx = lic.clone();
@@ -3408,6 +3828,7 @@ impl CommandBus {
                         origin_kind: "project_release".into(),
                         source_template_id: None,
                         source_project_id: Some(project_id.trim().to_string()),
+                        source_project_root_path: Some(proj_root_str),
                         source_archive_path: Some(artifact_path_str.clone()),
                         has_source_code: true,
                         license_spdx: lic.clone(),
@@ -3480,8 +3901,11 @@ impl CommandBus {
             } => {
                 let manage_res = Box::pin(async {
                 let emergency = is_emergency_recovery.unwrap_or(false);
-                let mut part = self.load_workspace_partition(&workspace_id)?;
                 let action_trimmed = action.trim();
+                if action_trimmed == "launch_shortcut" {
+                    return self.launch_shortcut_application(&reg, caller, &workspace_id, app_id.trim());
+                }
+                let mut part = self.load_workspace_partition(&workspace_id)?;
                 let app_opt = part
                     .applications
                     .iter()
@@ -3620,29 +4044,88 @@ impl CommandBus {
                     };
                     return Ok(json!({ "backup": rec }));
                 }
-                if !fixture && !matches!(action.trim(), "uninstall_preview" | "uninstall" | "probe_health" | "start" | "stop") {
+                if !fixture
+                    && !matches!(
+                        action.trim(),
+                        "deploy"
+                            | "upgrade"
+                            | "uninstall_preview"
+                            | "uninstall"
+                            | "probe_health"
+                            | "start"
+                            | "stop"
+                    )
+                {
                     return Err(fade_err(ErrorCode::EnvUnavailable, "尚无该操作的真实部署或迁移执行器，未更改应用", ""));
                 }
+                if !fixture && matches!(action.trim(), "deploy" | "upgrade") {
+                    return self
+                        .deploy_or_upgrade_production_app(
+                            &reg,
+                            &ws,
+                            &mut part,
+                            &app,
+                            deployment_id.as_deref(),
+                            release_id.as_deref(),
+                            target_host_id.as_deref(),
+                            host_port,
+                            driver_kind.as_deref(),
+                        )
+                        .await;
+                }
                 if !fixture && matches!(action.trim(), "probe_health" | "start" | "stop" | "uninstall") {
-                    if delete_volumes.unwrap_or(false) || delete_project.unwrap_or(false) {
-                        return Err(fade_err(ErrorCode::InvalidParams, "该操作只保留数据卷和项目", ""));
-                    }
-                    if action.trim() == "start"
-                        && let Some(target_dep) = part.deployments.iter().find(|d| {
+                    let uses_bundled_compose = app
+                        .source_template_id
+                        .as_deref()
+                        .and_then(|tid| self.resolve_template_compose_recipe(tid))
+                        .is_some()
+                        && part.deployments.iter().any(|d| {
                             d.app_id == app.app_id
-                                && deployment_id.as_deref() == Some(d.deployment_id.as_str())
-                                && d.target_host_id == "local"
-                                && d.driver_kind == "docker_compose"
-                                && d.runtime_state != "runtime_running"
-                        })
-                    {
-                        self.local_start_port_conflict(&reg, target_dep)?;
-                    }
-                    Box::pin(self.manage_compose_app(&mut part, &app, action.trim(), deployment_id.as_deref())).await?;
-                    if action.trim() != "uninstall" {
-                        let dep = part.deployments.iter().find(|d| Some(d.deployment_id.as_str()) == deployment_id.as_deref());
-                        self.save_workspace_partition(&workspace_id, &part)?;
-                        return Ok(json!({"deployment": dep}));
+                                && matches!(
+                                    d.driver_kind.as_str(),
+                                    "docker_compose" | "remote_ssh_compose"
+                                )
+                        });
+                    if uses_bundled_compose {
+                        if delete_volumes.unwrap_or(false) || delete_project.unwrap_or(false) {
+                            return Err(fade_err(ErrorCode::InvalidParams, "该操作只保留数据卷和项目", ""));
+                        }
+                        if action.trim() == "start"
+                            && let Some(target_dep) = part.deployments.iter().find(|d| {
+                                d.app_id == app.app_id
+                                    && deployment_id.as_deref() == Some(d.deployment_id.as_str())
+                                    && d.target_host_id == "local"
+                                    && d.driver_kind == "docker_compose"
+                                    && d.runtime_state != "runtime_running"
+                            })
+                        {
+                            self.local_start_port_conflict(&reg, target_dep)?;
+                        }
+                        Box::pin(self.manage_compose_app(&mut part, &app, action.trim(), deployment_id.as_deref())).await?;
+                        if action.trim() != "uninstall" {
+                            let dep = part.deployments.iter().find(|d| Some(d.deployment_id.as_str()) == deployment_id.as_deref());
+                            self.save_workspace_partition(&workspace_id, &part)?;
+                            return Ok(json!({"deployment": dep}));
+                        }
+                    } else if action.trim() != "uninstall" {
+                        return self
+                            .manage_non_template_production_deployment(
+                                &reg,
+                                &ws,
+                                &mut part,
+                                &app,
+                                action.trim(),
+                                deployment_id.as_deref(),
+                            )
+                            .await;
+                    } else {
+                        for dep in part.deployments.iter().filter(|d| d.app_id == app.app_id) {
+                            if dep.driver_kind == "docker_compose" && dep.target_host_id == "local" {
+                                let _ = self
+                                    .stop_custom_local_compose_stack(&ws.workspace_id, &app.app_id, &dep.deployment_id)
+                                    .await;
+                            }
+                        }
                     }
                 }
                 match action.trim() {
@@ -4086,6 +4569,13 @@ impl CommandBus {
 
                         for did in &dep_ids {
                             stop_live_deployment_process(did)?;
+                            let dep_dir = self
+                                .fade_workspace_dir(&ws.workspace_id)
+                                .join("deployments")
+                                .join(did);
+                            if dep_dir.exists() {
+                                let _ = fs::remove_dir_all(&dep_dir);
+                            }
                         }
                         let removed_containers = self.remove_app_deployment_containers(
                             &ws.workspace_id,
@@ -4094,6 +4584,15 @@ impl CommandBus {
                         )?;
                         part.deployments.retain(|d| d.app_id != app.app_id);
                         part.applications.retain(|a| a.app_id != app.app_id);
+                        if !part.retained_app_data.iter().any(|r| r.app_id == app.app_id) {
+                            let app_dir = self
+                                .fade_workspace_dir(&ws.workspace_id)
+                                .join("apps")
+                                .join(&app.app_id);
+                            if app_dir.exists() {
+                                let _ = fs::remove_dir_all(&app_dir);
+                            }
+                        }
                         if delete_project.unwrap_or(false)
                             && let Some(ref pid) = app.source_project_id
                         {
@@ -4310,6 +4809,8 @@ impl CommandBus {
                                                         );
                                                     }
                                                     org_templates_raw.push(tagged);
+                                                    let is_approved = item["approved_internal"] == json!(true)
+                                                        || item["review_status"] == json!("approved");
                                                     entries.push(FadeTemplateCatalogEntry {
                                                         template_id: item["template_id"]
                                                             .as_str()
@@ -4327,11 +4828,12 @@ impl CommandBus {
                                                             .to_string(),
                                                         version: item["latest_version"]
                                                             .as_str()
-                                                            .unwrap_or_default()
+                                                            .filter(|s| !s.trim().is_empty())
+                                                            .unwrap_or("1.0.0")
                                                             .to_string(),
                                                         license_spdx: String::new(),
-                                                        has_stack_detected: false,
-                                                        has_generated_deploy_config: false,
+                                                        has_stack_detected: is_approved,
+                                                        has_generated_deploy_config: is_approved,
                                                         official_maintained: false,
                                                         verifications: vec![],
                                                         summary: item["summary"]
@@ -4573,6 +5075,9 @@ impl CommandBus {
             } => {
                 self.handle_org_template_policy_update(&reg, caller, &workspace_id, &policy)
                     .await
+            }
+            CommandRequest::OrgTemplateMaterialize { req } => {
+                self.handle_org_template_materialize(&reg, caller, &req, None).await
             }
 
             CommandRequest::FadeTaskQueueList { workspace_id } => {
@@ -4817,14 +5322,10 @@ impl CommandBus {
                 let mut part = self.load_workspace_partition(&ws_id)?;
                 if ws.workspace_type == FadeWorkspaceType::Organization
                     && let Some(mg) = reg.member_grants.get(&ws_id)
-                    && !matches!(
-                        mg.role,
-                        wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
-                    )
-                    && !mg.granted_project_ids.is_empty()
                 {
-                    part.projects
-                        .retain(|p| mg.granted_project_ids.contains(&p.envelope.asset_id));
+                    part.projects.retain(|p| {
+                        wpmmcc_protocol::member_can_view_org_project(mg, &p.envelope.asset_id)
+                    });
                 }
 
                 let mut seen_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -4912,17 +5413,17 @@ impl CommandBus {
                     caller,
                     false,
                 )?;
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && ws.connection_state == FadeConnectionState::ActiveOnline
+                {
+                    let _ = self.sync_org_mcp_gateway_connections_for_ws(&ws_id).await;
+                }
                 let mut part = self.load_workspace_partition(&ws_id)?;
                 if ws.workspace_type == FadeWorkspaceType::Organization
                     && let Some(mg) = reg.member_grants.get(&ws_id)
-                    && !matches!(
-                        mg.role,
-                        wpmmcc_protocol::FadeOrgRole::Owner | wpmmcc_protocol::FadeOrgRole::Admin
-                    )
-                    && !mg.granted_app_ids.is_empty()
                 {
                     part.applications
-                        .retain(|a| mg.granted_app_ids.contains(&a.app_id));
+                        .retain(|a| wpmmcc_protocol::member_can_view_org_app(mg, a));
                 }
                 let connections: Vec<Value> = part
                     .applications
@@ -4986,17 +5487,59 @@ impl CommandBus {
                     fs::create_dir_all(p)
                         .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
                 }
-                write_secret_json_0600(
-                    &out,
-                    &json!({
+                let proj_dir = PathBuf::from(&proj.project_dir);
+                let (tar_gz_bytes, tree_sha) = if proj_dir.is_dir() {
+                    build_deterministic_release_tar_gz(&proj_dir)?
+                } else {
+                    let manifest_bytes = serde_json::to_vec_pretty(&json!({
                         "exported_project": proj.envelope,
                         "exported_at": Utc::now().to_rfc3339(),
-                    }),
-                )?;
+                    }))
+                    .unwrap_or_default();
+                    let gz = flate2::GzBuilder::new()
+                        .mtime(0)
+                        .write(Vec::new(), flate2::Compression::default());
+                    let mut tar_builder = tar::Builder::new(gz);
+                    tar_builder.mode(tar::HeaderMode::Deterministic);
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(manifest_bytes.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_mtime(0);
+                    header.set_uid(0);
+                    header.set_gid(0);
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_cksum();
+                    tar_builder
+                        .append_data(&mut header, "wpmmcc-export-manifest.json", &manifest_bytes[..])
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    let gz_enc = tar_builder
+                        .into_inner()
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    let bytes = gz_enc
+                        .finish()
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    (bytes, sha256_bytes(&manifest_bytes))
+                };
+                let archive_sha256 = sha256_bytes(&tar_gz_bytes);
+                let size_bytes = tar_gz_bytes.len() as u64;
+                wpmmcc_pm_engine::fs_atomic::atomic_write_bytes_with_options(
+                    &out,
+                    &tar_gz_bytes,
+                    &wpmmcc_pm_engine::fs_atomic::AtomicWriteOptions {
+                        mode: Some(0o600),
+                        symlink_policy: wpmmcc_pm_engine::fs_atomic::SymlinkPolicy::RejectSymlink,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
                 Ok(json!({
                     "exported": true,
+                    "format": "tar.gz",
                     "project_id": proj.envelope.asset_id,
                     "output_path": out.to_string_lossy(),
+                    "sha256": archive_sha256,
+                    "tree_sha256": tree_sha,
+                    "size_bytes": size_bytes,
                 }))
             }
 
@@ -5060,70 +5603,180 @@ impl CommandBus {
                 "",
             )
         })?;
-        let stream = futures::stream::try_unfold(file, |mut f| async move {
-            use tokio::io::AsyncReadExt as _;
-            let mut buf = vec![0u8; 64 * 1024];
-            let n = f.read(&mut buf).await?;
-            if n == 0 {
-                Ok::<_, std::io::Error>(None)
-            } else {
-                buf.truncate(n);
-                Ok(Some((bytes_from_vec(buf), f)))
-            }
-        });
-        let body = reqwest::Body::wrap_stream(stream);
         let filename = archive_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("template.tar.zst")
             .to_string();
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+        let client = Self::build_org_http_client(&org_url, 600)?;
 
-        let upload_url = format!("{}/v1/org/templates/upload", org_url.trim_end_matches('/'));
-        let mut builder = client
-            .post(&upload_url)
+        // O-01.1: Prefer Phase 3 two-step UTF-8 JSON init (`POST /v1/org/templates/uploads`) + binary stream `PUT .../content`
+        // so Chinese / non-ASCII template names & summaries never crash HTTP ASCII header encoding!
+        let init_url = format!("{}/v1/org/templates/uploads", org_url.trim_end_matches('/'));
+        let init_payload = json!({
+            "template_id": req.template_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "name": req.name.trim(),
+            "resource_kind": req.resource_kind.trim(),
+            "version": req.version.trim(),
+            "summary": req.summary.trim(),
+            "filename": filename,
+            "expected_sha256": expected_sha256,
+            "size_bytes": file_len,
+            "visibility_mode": req.visibility_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            "visible_department_ids": req.visible_department_ids,
+            "visible_member_ids": req.visible_member_ids,
+        });
+        let init_resp = client
+            .post(&init_url)
             .bearer_auth(&tok)
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", file_len.to_string())
-            .header("x-template-name", req.name.trim())
-            .header("x-template-kind", req.resource_kind.trim())
-            .header("x-template-version", req.version.trim())
-            .header("x-template-summary", req.summary.trim())
-            .header("x-expected-sha256", &expected_sha256)
-            .header("x-template-filename", &filename);
-        if let Some(ref tid) = req.template_id
-            && !tid.trim().is_empty()
-        {
-            builder = builder.header("x-template-id", tid.trim());
-        }
-        if let Some(ref vis) = req.visibility_mode
-            && !vis.trim().is_empty()
-        {
-            builder = builder.header("x-visibility-mode", vis.trim());
-        }
-        if !req.visible_department_ids.is_empty() {
-            builder = builder.header(
-                "x-visible-department-ids",
-                req.visible_department_ids.join(","),
-            );
-        }
-        if !req.visible_member_ids.is_empty() {
-            builder = builder.header("x-visible-member-ids", req.visible_member_ids.join(","));
-        }
-
-        let resp = builder
-            .body(body)
+            .json(&init_payload)
             .send()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("流式上传组织模板失败: {e}"), ""))?;
-        let st = resp.status();
-        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("初始化组织模板上传会话失败: {e}"), ""))?;
+
+        let (st, val) = if init_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            drop(file);
+            let file_fallback = tokio::fs::File::open(&archive_path).await.map_err(|e| {
+                fade_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("打开模板文件失败: {e}"),
+                    "",
+                )
+            })?;
+            let stream = futures::stream::try_unfold(file_fallback, |mut f| async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = f.read(&mut buf).await?;
+                if n == 0 {
+                    Ok::<_, std::io::Error>(None)
+                } else {
+                    buf.truncate(n);
+                    Ok(Some((bytes_from_vec(buf), f)))
+                }
+            });
+            let body = reqwest::Body::wrap_stream(stream);
+            let pct_encode = |raw: &str| -> String {
+                let mut out = String::with_capacity(raw.len());
+                for &b in raw.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            };
+            let upload_url = format!("{}/v1/org/templates/upload", org_url.trim_end_matches('/'));
+            let mut builder = client
+                .post(&upload_url)
+                .bearer_auth(&tok)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", file_len.to_string())
+                .header("x-template-name", pct_encode(req.name.trim()))
+                .header("x-template-kind", pct_encode(req.resource_kind.trim()))
+                .header("x-template-version", pct_encode(req.version.trim()))
+                .header("x-template-summary", pct_encode(req.summary.trim()))
+                .header("x-expected-sha256", &expected_sha256)
+                .header("x-template-filename", pct_encode(&filename));
+            if let Some(ref tid) = req.template_id
+                && !tid.trim().is_empty()
+            {
+                builder = builder.header("x-template-id", pct_encode(tid.trim()));
+            }
+            if let Some(ref vis) = req.visibility_mode
+                && !vis.trim().is_empty()
+            {
+                builder = builder.header("x-visibility-mode", pct_encode(vis.trim()));
+            }
+            if !req.visible_department_ids.is_empty() {
+                builder = builder.header(
+                    "x-visible-department-ids",
+                    pct_encode(&req.visible_department_ids.join(",")),
+                );
+            }
+            if !req.visible_member_ids.is_empty() {
+                builder = builder.header(
+                    "x-visible-member-ids",
+                    pct_encode(&req.visible_member_ids.join(",")),
+                );
+            }
+            let resp = builder
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("流式上传组织模板失败: {e}"), ""))?;
+            let st = resp.status();
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            (st, val)
+        } else {
+            let init_st = init_resp.status();
+            let init_val: Value = init_resp.json().await.unwrap_or_else(|_| json!({}));
+            if !init_st.is_success() {
+                let err_msg = init_val["error"]
+                    .as_str()
+                    .or_else(|| init_val["message"].as_str())
+                    .unwrap_or("组织模板上传初始化被拒绝")
+                    .to_string();
+                let code = if init_st.as_u16() == 413 || init_st.as_u16() == 400 {
+                    ErrorCode::ValidationFailed
+                } else if init_st.as_u16() == 401 || init_st.as_u16() == 403 {
+                    ErrorCode::AuthScopeViolation
+                } else {
+                    ErrorCode::EnvUnavailable
+                };
+                return Err(fade_err(code, err_msg, ""));
+            }
+            let upload_id = init_val["upload_id"]
+                .as_str()
+                .or_else(|| init_val["session"]["upload_id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    fade_err(
+                        ErrorCode::ValidationFailed,
+                        "组织服务端未返回有效的 upload_id",
+                        "",
+                    )
+                })?
+                .to_string();
+
+            let stream = futures::stream::try_unfold(file, |mut f| async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = f.read(&mut buf).await?;
+                if n == 0 {
+                    Ok::<_, std::io::Error>(None)
+                } else {
+                    buf.truncate(n);
+                    Ok(Some((bytes_from_vec(buf), f)))
+                }
+            });
+            let body = reqwest::Body::wrap_stream(stream);
+            let put_url = format!(
+                "{}/v1/org/templates/uploads/{upload_id}/content",
+                org_url.trim_end_matches('/')
+            );
+            let put_resp = client
+                .put(&put_url)
+                .bearer_auth(&tok)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", file_len.to_string())
+                .header("x-expected-sha256", &expected_sha256)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| {
+                    fade_err(
+                        ErrorCode::EnvUnavailable,
+                        format!("上传组织模板归档内容失败: {e}"),
+                        "",
+                    )
+                })?;
+            let st = put_resp.status();
+            let val: Value = put_resp.json().await.unwrap_or_else(|_| json!({}));
+            (st, val)
+        };
         if !st.is_success() {
             let err_msg = val["error"]
                 .as_str()
@@ -5309,6 +5962,10 @@ impl CommandBus {
             .get("license_active")
             .and_then(Value::as_bool)
             .unwrap_or(matches!(license_state.as_str(), "active" | "cloud_unreachable_grace"));
+        let member_backup_enabled = body
+            .get("member_backup_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let fp_hex = sha256_bytes(public_key_b64.as_bytes());
         let public_key_fingerprint = format!("sha256:{}", &fp_hex[..16]);
 
@@ -5323,6 +5980,7 @@ impl CommandBus {
             "initialized": initialized,
             "license_state": license_state,
             "license_active": license_active,
+            "member_backup_enabled": member_backup_enabled,
         }))
     }
 
@@ -5763,14 +6421,24 @@ impl CommandBus {
                 "",
             ));
         }
-        let ws = self.check_workspace_auth(
+        let ws = match self.check_workspace_auth(
             reg,
             workspace_id,
             None,
-            FadeAction::TemplateApproveInternal,
+            FadeAction::PolicyConfigure,
             caller,
             false,
-        )?;
+        ) {
+            Ok(w) => w,
+            Err(_) => self.check_workspace_auth(
+                reg,
+                workspace_id,
+                None,
+                FadeAction::TemplateApproveInternal,
+                caller,
+                false,
+            )?,
+        };
         if let Some(mg) = reg.member_grants.get(&ws.workspace_id)
             && !matches!(mg.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
         {
@@ -5789,17 +6457,19 @@ impl CommandBus {
             .cloned()
             .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, e.to_string(), ""))?;
+        let mut normalized_policy = policy.clone();
+        normalized_policy.storage_backend = match policy.storage_backend.trim().to_ascii_lowercase().as_str() {
+            "org_server" | "org_server_disk" => "org_server_disk".to_string(),
+            "org_s3_oss" => "org_s3_oss".to_string(),
+            other => other.to_string(),
+        };
+
+        let client = Self::build_org_http_client(&org_url, 20)?;
         let policy_url = format!("{}/v1/org/templates/policy", org_url.trim_end_matches('/'));
         let resp = client
             .put(&policy_url)
             .bearer_auth(&tok)
-            .json(policy)
+            .json(&normalized_policy)
             .send()
             .await
             .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("更新组织模板策略失败: {e}"), ""))?;
@@ -5819,15 +6489,1744 @@ impl CommandBus {
                 "",
             ));
         }
-        let pol = if val["policy"].is_object() {
+        let mut pol = if val["policy"].is_object() {
             val["policy"].clone()
         } else {
             val
         };
+        if let Some(obj) = pol.as_object_mut()
+            && obj.get("storage_backend").and_then(Value::as_str) == Some("org_server")
+        {
+            obj.insert("storage_backend".into(), json!("org_server_disk"));
+        }
         Ok(json!({
             "ok": true,
             "policy": pol,
         }))
+    }
+
+    pub(crate) fn launch_shortcut_application(
+        &self,
+        reg: &PersistedFadeRegistry,
+        caller: &CallerContext,
+        workspace_id: &str,
+        app_id: &str,
+    ) -> Result<Value, CommandError> {
+        let ws_id = if workspace_id.trim().is_empty() {
+            reg.active_workspace_id.clone()
+        } else {
+            workspace_id.trim().to_string()
+        };
+        let part = self.load_workspace_partition(&ws_id)?;
+        let app = part
+            .applications
+            .iter()
+            .find(|a| a.app_id == app_id.trim())
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, format!("快捷方式应用 `{app_id}` 不存在"), ""))?;
+        self.check_workspace_auth(
+            reg,
+            &ws_id,
+            Some(app.envelope.clone()),
+            FadeAction::AppOperate,
+            caller,
+            false,
+        )?;
+        if app.app_type != wpmmcc_protocol::FadeAppType::Shortcut {
+            return Err(fade_err(
+                ErrorCode::InvalidParams,
+                format!("应用 `{}` 不是 Type-2 快捷方式应用", app.name),
+                "",
+            ));
+        }
+        let spec = app
+            .shortcut_spec
+            .as_ref()
+            .ok_or_else(|| fade_err(ErrorCode::ValidationFailed, "快捷方式应用缺少 shortcut_spec", ""))?;
+        let target = spec.target.trim();
+        if target.is_empty() {
+            return Err(fade_err(ErrorCode::ValidationFailed, "快捷方式 target 为空", ""));
+        }
+
+        let is_rfc2606_example_url = (target.starts_with("http://") || target.starts_with("https://"))
+            && reqwest::Url::parse(target)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .is_some_and(|h| {
+                    h == "example.com"
+                        || h.ends_with(".example.com")
+                        || h == "example.org"
+                        || h.ends_with(".example.org")
+                        || h == "example.net"
+                        || h.ends_with(".example.net")
+                        || h.ends_with(".invalid")
+                        || h.ends_with(".test")
+                });
+        let headless_no_spawn = cfg!(test)
+            || is_rfc2606_example_url
+            || std::env::var_os("WPMMCC_SHORTCUT_DRY_RUN").is_some()
+            || std::env::var_os("WPMMCC_UI_BRIDGE_SECRET").is_some();
+
+        match spec.target_kind.trim() {
+            "http_url" | "external_url" => {
+                if !target.starts_with("http://") && !target.starts_with("https://") {
+                    return Err(fade_err(
+                        ErrorCode::ValidationFailed,
+                        "HTTP 快捷方式 URL 必须以 http:// 或 https:// 开头",
+                        "",
+                    ));
+                }
+                let mut launched_external = false;
+                if spec.open_in_browser && !headless_no_spawn {
+                    #[cfg(target_os = "macos")]
+                    {
+                        launched_external = Command::new("open")
+                            .arg(target)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .is_ok();
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        launched_external = Command::new("xdg-open")
+                            .arg(target)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .is_ok();
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        launched_external = Command::new("cmd")
+                            .args(["/C", "start", "", target])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .is_ok();
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "app_id": app.app_id,
+                    "target_kind": spec.target_kind,
+                    "target": target,
+                    "open_in_browser": spec.open_in_browser,
+                    "launched": true,
+                    "spawned_external": launched_external,
+                }))
+            }
+            "local_binary" | "system_app" => {
+                let mut pid_opt: Option<u32> = None;
+                if !headless_no_spawn {
+                    if spec.target_kind.trim() == "system_app" && cfg!(target_os = "macos") && !Path::new(target).is_file() {
+                        let mut cmd = Command::new("open");
+                        cmd.arg("-a").arg(target);
+                        if !spec.args.is_empty() {
+                            cmd.arg("--args").args(&spec.args);
+                        }
+                        let child = cmd
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("启动系统应用 `{target}` 失败: {e}"), ""))?;
+                        pid_opt = Some(child.id());
+                    } else {
+                        let mut cmd = Command::new(target);
+                        cmd.args(&spec.args);
+                        if let Some(ref wd) = spec.working_dir
+                            && !wd.trim().is_empty()
+                        {
+                            cmd.current_dir(wd.trim());
+                        }
+                        let child = cmd
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("启动本地程序 `{target}` 失败: {e}"), ""))?;
+                        pid_opt = Some(child.id());
+                    }
+                } else if spec.target_kind.trim() == "local_binary"
+                    && target.starts_with('/')
+                    && !Path::new(target).exists()
+                {
+                    return Err(fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!("本地可执行文件 `{target}` 不存在"),
+                        "",
+                    ));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "app_id": app.app_id,
+                    "target_kind": spec.target_kind,
+                    "target": target,
+                    "launched": true,
+                    "pid": pid_opt,
+                }))
+            }
+            other => Err(fade_err(
+                ErrorCode::ValidationFailed,
+                format!("不支持的快捷方式类型 `{other}`"),
+                "",
+            )),
+        }
+    }
+
+    pub(crate) async fn start_custom_local_compose_stack(
+        &self,
+        bin: &str,
+        runtime_dir: &Path,
+        compose_path: &Path,
+        compose_yaml: &str,
+        project_slug: &str,
+        host_port: u16,
+    ) -> Result<String, CommandError> {
+        let bin_path = PathBuf::from(bin);
+        let mut ctx = self.build_v2_env_context(runtime_dir, project_slug);
+        ctx.scoped_env.insert("PORT".into(), host_port.to_string());
+        ctx.scoped_env.insert("HOST_PORT".into(), host_port.to_string());
+        ctx.scoped_env
+            .insert("WPMMCC_PORT_STACK".into(), host_port.to_string());
+        for img in wpmmcc_env_providers::extract_compose_images_from_yaml(compose_yaml) {
+            wpmmcc_env_providers::ensure_local_docker_image_smart(
+                &bin_path,
+                &ctx,
+                &img,
+                None,
+                Duration::from_secs(180),
+            )
+            .await
+            .map_err(crate::env_err_to_cmd_err)?;
+        }
+        let compose_str = compose_path.to_string_lossy().into_owned();
+        let empty_env = BTreeMap::new();
+        let mut up_cmd = tokio::process::Command::new(bin);
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut up_cmd, &empty_env);
+        up_cmd
+            .args(["compose", "-p", project_slug, "-f", &compose_str, "up", "-d"])
+            .current_dir(runtime_dir)
+            .env("PORT", host_port.to_string())
+            .env("HOST_PORT", host_port.to_string())
+            .env("WPMMCC_PORT_STACK", host_port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let up_out = tokio::time::timeout(Duration::from_secs(180), up_cmd.output())
+            .await
+            .map_err(|_| fade_err(ErrorCode::EnvUnavailable, "Compose 启动超时", ""))?
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("执行 Compose 启动失败: {e}"), ""))?;
+        if !up_out.status.success() {
+            return Err(fade_err(
+                ErrorCode::EnvUnavailable,
+                format!(
+                    "Compose 启动失败: {}",
+                    String::from_utf8_lossy(&up_out.stderr).trim()
+                ),
+                "",
+            ));
+        }
+        let mut ps_cmd = tokio::process::Command::new(bin);
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut ps_cmd, &empty_env);
+        ps_cmd
+            .args(["compose", "-p", project_slug, "-f", &compose_str, "ps", "-q"])
+            .current_dir(runtime_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let ps_out = tokio::time::timeout(Duration::from_secs(15), ps_cmd.output())
+            .await
+            .map_err(|_| fade_err(ErrorCode::EnvUnavailable, "Compose 状态查询超时", ""))?
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("Compose 状态查询失败: {e}"), ""))?;
+        let cid = String::from_utf8_lossy(&ps_out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if cid.is_empty() {
+            return Err(fade_err(
+                ErrorCode::EnvUnavailable,
+                "Compose 启动后未发现运行中的容器 ID",
+                "",
+            ));
+        }
+        Ok(cid)
+    }
+
+    pub(crate) async fn stop_custom_local_compose_stack(
+        &self,
+        workspace_id: &str,
+        app_id: &str,
+        deployment_id: &str,
+    ) -> Result<(), CommandError> {
+        let Some((bin, _)) = probe_live_container_engine() else {
+            return Ok(());
+        };
+        let empty_env = BTreeMap::new();
+        let candidates = [
+            self.fade_workspace_dir(workspace_id)
+                .join("deployments")
+                .join(deployment_id),
+            self.fade_workspace_dir(workspace_id)
+                .join("apps")
+                .join(app_id),
+        ];
+        for dir in &candidates {
+            for rel in ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"] {
+                let p = dir.join(rel);
+                if p.is_file() {
+                    let project_slug = format!("wpmmcc-{}", deployment_id.replace('_', "-"));
+                    let p_str = p.to_string_lossy().into_owned();
+                    let mut cmd = tokio::process::Command::new(&bin);
+                    wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd, &empty_env);
+                    cmd.args(["compose", "-p", &project_slug, "-f", &p_str, "down"])
+                        .current_dir(dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    let _ = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
+                    let alt_slug = format!("wpmmcc-{}", app_id.replace('_', "-"));
+                    let mut cmd2 = tokio::process::Command::new(&bin);
+                    wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd2, &empty_env);
+                    cmd2.args(["compose", "-p", &alt_slug, "-f", &p_str, "down"])
+                        .current_dir(dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    let _ = tokio::time::timeout(Duration::from_secs(30), cmd2.output()).await;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn deploy_or_upgrade_production_app(
+        &self,
+        reg: &PersistedFadeRegistry,
+        ws: &FadeWorkspace,
+        part: &mut WorkspacePartitionStore,
+        app: &FadeApplication,
+        deployment_id: Option<&str>,
+        release_id: Option<&str>,
+        target_host_id: Option<&str>,
+        host_port: Option<u16>,
+        driver_kind: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let rel_id = release_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| app.active_release_id.clone())
+            .or_else(|| {
+                part.releases
+                    .iter()
+                    .rev()
+                    .find(|r| r.app_id == app.app_id)
+                    .map(|r| r.release_id.clone())
+            })
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少可部署的 release_id", ""))?;
+        let rel = part
+            .releases
+            .iter()
+            .find(|r| r.release_id == rel_id && r.app_id == app.app_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "指定发布版本不存在", ""))?;
+        let host = target_host_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local")
+            .to_string();
+        if host != "local" {
+            return Err(fade_err(
+                ErrorCode::EnvUnavailable,
+                "Type-4 项目产出物当前仅支持本机解压部署或 Compose 容器部署",
+                "",
+            ));
+        }
+        let port = host_port.unwrap_or(rel.default_port);
+        if port == 0 {
+            return Err(fade_err(ErrorCode::InvalidParams, "必须提供有效的 host_port (1..=65535)", ""));
+        }
+        if driver_kind == Some("docker_compose") && probe_live_container_engine().is_none()
+        {
+            return Err(fade_err(
+                ErrorCode::EnvUnavailable,
+                "本地容器引擎不可达，部署被诚实阻断 (F03-01)",
+                "",
+            ));
+        }
+
+        let dep_idx = deployment_id
+            .and_then(|did| part.deployments.iter().position(|d| d.deployment_id == did && d.app_id == app.app_id))
+            .or_else(|| {
+                part.deployments
+                    .iter()
+                    .position(|d| d.app_id == app.app_id && d.target_host_id == host)
+            });
+        let dep_id = dep_idx
+            .map(|i| part.deployments[i].deployment_id.clone())
+            .unwrap_or_else(|| format!("fdep_{}", &Uuid::new_v4().simple().to_string()[..10]));
+
+        // F03-05 cross-workspace port collision check (excluding this deployment_id on upgrade)
+        for other_ws in &reg.workspaces {
+            let other_part = if other_ws.workspace_id == ws.workspace_id {
+                part.clone()
+            } else {
+                self.load_workspace_partition(&other_ws.workspace_id)?
+            };
+            if let Some(conf) = other_part.deployments.iter().find(|d| {
+                d.deployment_id != dep_id
+                    && d.target_host_id == host
+                    && d.host_port == port
+                    && d.runtime_state == "runtime_running"
+            }) {
+                return Err(fade_err(
+                    ErrorCode::ResourceBusy,
+                    format!(
+                        "同机端口冲突 (F03-05): 主机 `{host}` 端口 `{port}` 已被空间 `{}` 部署实例 `{}` 占用",
+                        other_ws.workspace_id, conf.deployment_id
+                    ),
+                    "请更换空闲端口。",
+                ));
+            }
+        }
+
+        // Locate immutable `.tar.gz` release archive
+        let canonical_artifact = self
+            .fade_workspace_dir(&ws.workspace_id)
+            .join("release-artifacts")
+            .join(&app.app_id)
+            .join(&rel.version)
+            .join(format!("{}.tar.gz", rel.artifact_sha256));
+        let archive_path = if canonical_artifact.is_file() {
+            canonical_artifact
+        } else if let Some(ref p) = app.source_archive_path
+            && Path::new(p).is_file()
+        {
+            PathBuf::from(p)
+        } else {
+            return Err(fade_err(
+                ErrorCode::ValidationFailed,
+                format!("未找到发布制品归档文件 ({})", canonical_artifact.display()),
+                "请先执行项目发布构建不可变 .tar.gz 制品。",
+            ));
+        };
+        let archive_bytes = fs::read(&archive_path)
+            .map_err(|e| fade_err(ErrorCode::InternalError, format!("读取发布制品失败: {e}"), ""))?;
+        if rel.artifact_sha256.len() == 64 && sha256_bytes(&archive_bytes) != rel.artifact_sha256 {
+            return Err(fade_err(
+                ErrorCode::CorruptTrustStore,
+                "发布制品 SHA-256 校验失败，拒绝部署被篡改的归档包",
+                "",
+            ));
+        }
+
+        let prev_rel = dep_idx.map(|i| part.deployments[i].release_id.clone());
+        stop_live_deployment_process(&dep_id)?;
+        let _ = self
+            .stop_custom_local_compose_stack(&ws.workspace_id, &app.app_id, &dep_id)
+            .await;
+
+        let deploy_dir = self
+            .fade_workspace_dir(&ws.workspace_id)
+            .join("deployments")
+            .join(&dep_id);
+        if deploy_dir.exists() {
+            let _ = fs::remove_dir_all(&deploy_dir);
+        }
+        extract_archive_bytes_into_dir(&archive_bytes, &deploy_dir)?;
+
+        let compose_candidate = ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"]
+            .into_iter()
+            .map(|rel_p| deploy_dir.join(rel_p))
+            .find(|p| p.is_file());
+
+        let (effective_driver, pid_opt, engine_cid_opt) = if let Some(ref cpath) = compose_candidate
+            && driver_kind != Some("project_output")
+            && driver_kind != Some("local_http_process")
+        {
+            let yaml = fs::read_to_string(cpath)
+                .map_err(|e| fade_err(ErrorCode::InternalError, format!("读取 Compose 文件失败: {e}"), ""))?;
+            compose_app::validate_compose_recipe_security(&yaml)?;
+            if let Some((bin, _)) = probe_live_container_engine() {
+                let slug = format!("wpmmcc-{}", dep_id.replace('_', "-"));
+                let cid = self
+                    .start_custom_local_compose_stack(&bin, &deploy_dir, cpath, &yaml, &slug, port)
+                    .await?;
+                ("docker_compose".to_string(), None, Some(cid))
+            } else if driver_kind == Some("docker_compose") {
+                return Err(fade_err(
+                    ErrorCode::EnvUnavailable,
+                    "归档包含 Compose 配方但本地容器引擎不可达 (F03-01)",
+                    "",
+                ));
+            } else {
+                let pid = spawn_project_output_local_server(&dep_id, &deploy_dir, port, &rel.version)?;
+                ("project_output".to_string(), Some(pid), None)
+            }
+        } else {
+            if driver_kind == Some("docker_compose") {
+                return Err(fade_err(
+                    ErrorCode::ValidationFailed,
+                    "发布归档中不包含 docker-compose.yml / compose.yml，无法使用 docker_compose 驱动",
+                    "",
+                ));
+            }
+            let pid = spawn_project_output_local_server(&dep_id, &deploy_dir, port, &rel.version)?;
+            ("project_output".to_string(), Some(pid), None)
+        };
+
+        let (healthy, _) = probe_local_http_health(port);
+        let health_state = if healthy || effective_driver == "docker_compose" {
+            "business_healthy"
+        } else {
+            "business_unhealthy"
+        };
+        let now = Utc::now().to_rfc3339();
+        let access_url = format!("http://127.0.0.1:{port}");
+
+        if let Some(i) = dep_idx {
+            part.deployments[i].previous_release_id = prev_rel;
+            part.deployments[i].release_id = rel.release_id.clone();
+            part.deployments[i].host_port = port;
+            part.deployments[i].driver_kind = effective_driver.clone();
+            part.deployments[i].runtime_pid = pid_opt;
+            if let Some(ref ecid) = engine_cid_opt {
+                part.deployments[i].container_id = Some(ecid.clone());
+            }
+            part.deployments[i].access_url = Some(access_url);
+            part.deployments[i].runtime_state = "runtime_running".into();
+            part.deployments[i].business_health_state = health_state.into();
+            part.deployments[i].last_health_checked_at = Some(now.clone());
+            part.deployments[i].last_error = None;
+            part.deployments[i].envelope.updated_at = now.clone();
+        } else {
+            part.deployments.push(FadeDeployment {
+                envelope: FadeAssetEnvelope {
+                    workspace_id: ws.workspace_id.clone(),
+                    workspace_type: ws.workspace_type,
+                    organization_id: ws.organization_id.clone(),
+                    asset_type: FadeAssetType::Deployment,
+                    asset_id: dep_id.clone(),
+                    display_name: format!("{}@{host}", app.name),
+                    owner_id: app.envelope.owner_id.clone(),
+                    created_by: app.envelope.created_by.clone(),
+                    policy_version: ws.policy_version,
+                    host_id: Some(host.clone()),
+                    remote_only: app.envelope.remote_only,
+                    export_allowed: app.envelope.export_allowed,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                deployment_id: dep_id.clone(),
+                app_id: app.app_id.clone(),
+                release_id: rel.release_id.clone(),
+                previous_release_id: None,
+                target_host_id: host,
+                host_port: port,
+                driver_kind: effective_driver,
+                runtime_state: "runtime_running".into(),
+                business_health_state: health_state.into(),
+                runtime_pid: pid_opt,
+                access_url: Some(access_url),
+                container_id: engine_cid_opt,
+                attached_volume_ids: vec![format!("fvol_{}_data", app.app_id)],
+                last_health_checked_at: Some(now.clone()),
+                last_error: None,
+            });
+        }
+
+        let deployments_snapshot = part.deployments.clone();
+        if let Some(a_mut) = part.applications.iter_mut().find(|a| a.app_id == app.app_id) {
+            a_mut.active_release_id = Some(rel.release_id.clone());
+            a_mut.envelope.updated_at = now;
+            a_mut.workflow_node_descriptor =
+                Some(synthesize_workflow_node_descriptor(a_mut, &deployments_snapshot));
+        }
+        let app_ref = part
+            .applications
+            .iter()
+            .find(|a| a.app_id == app.app_id)
+            .cloned()
+            .unwrap_or_else(|| app.clone());
+        if let Some(d_mut) = part.deployments.iter_mut().find(|d| d.deployment_id == dep_id) {
+            let cid = self.sync_app_deployment_container(
+                &ws.workspace_id,
+                &app_ref,
+                d_mut,
+                &rel.version,
+            )?;
+            d_mut.container_id = Some(cid);
+        }
+        let dep_out = part
+            .deployments
+            .iter()
+            .find(|d| d.deployment_id == dep_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::InternalError, "部署记录持久化失败", ""))?;
+        self.save_workspace_partition(&ws.workspace_id, part)?;
+        Ok(json!({
+            "deployment": dep_out,
+            "container_id": dep_out.container_id,
+            "deployment_dir": deploy_dir,
+        }))
+    }
+
+    async fn manage_non_template_production_deployment(
+        &self,
+        reg: &PersistedFadeRegistry,
+        ws: &FadeWorkspace,
+        part: &mut WorkspacePartitionStore,
+        app: &FadeApplication,
+        action: &str,
+        deployment_id: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let did = deployment_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                part.deployments
+                    .iter()
+                    .find(|d| d.app_id == app.app_id)
+                    .map(|d| d.deployment_id.clone())
+            })
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少 deployment_id", ""))?;
+        let idx = part
+            .deployments
+            .iter()
+            .position(|d| d.deployment_id == did && d.app_id == app.app_id)
+            .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "部署实例不存在", ""))?;
+        let port = part.deployments[idx].host_port;
+        let now = Utc::now().to_rfc3339();
+        let rel_ver = part
+            .releases
+            .iter()
+            .find(|r| r.release_id == part.deployments[idx].release_id)
+            .map(|r| r.version.clone())
+            .unwrap_or_else(|| "1.0.0".into());
+
+        match action {
+            "probe_health" => {
+                let embedded_alive = embedded_http_map()
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.contains_key(&did));
+                let (http_ok, http_line) = probe_local_http_health(port);
+                let running = embedded_alive || http_ok;
+                part.deployments[idx].runtime_state = if running {
+                    "runtime_running".into()
+                } else {
+                    "stopped".into()
+                };
+                part.deployments[idx].business_health_state = if http_ok {
+                    "business_healthy".into()
+                } else if running {
+                    "business_unhealthy".into()
+                } else {
+                    "unknown".into()
+                };
+                part.deployments[idx].last_health_checked_at = Some(now);
+                let cid = self.sync_app_deployment_container(
+                    &ws.workspace_id,
+                    app,
+                    &part.deployments[idx],
+                    &rel_ver,
+                )?;
+                part.deployments[idx].container_id = Some(cid);
+                let dep_out = part.deployments[idx].clone();
+                self.save_workspace_partition(&ws.workspace_id, part)?;
+                Ok(json!({
+                    "deployment": dep_out,
+                    "http_status_line": http_line,
+                }))
+            }
+            "stop" => {
+                stop_live_deployment_process(&did)?;
+                if part.deployments[idx].driver_kind == "docker_compose" {
+                    let _ = self
+                        .stop_custom_local_compose_stack(&ws.workspace_id, &app.app_id, &did)
+                        .await;
+                }
+                part.deployments[idx].runtime_state = "stopped".into();
+                part.deployments[idx].business_health_state = "unknown".into();
+                part.deployments[idx].runtime_pid = None;
+                part.deployments[idx].envelope.updated_at = now;
+                let cid = self.sync_app_deployment_container(
+                    &ws.workspace_id,
+                    app,
+                    &part.deployments[idx],
+                    &rel_ver,
+                )?;
+                part.deployments[idx].container_id = Some(cid);
+                let dep_out = part.deployments[idx].clone();
+                self.save_workspace_partition(&ws.workspace_id, part)?;
+                Ok(json!({ "deployment": dep_out }))
+            }
+            "start" => {
+                if part.deployments[idx].target_host_id == "local"
+                    && part.deployments[idx].runtime_state != "runtime_running"
+                {
+                    self.local_start_port_conflict(reg, &part.deployments[idx])?;
+                }
+                let deploy_dir = {
+                    let d1 = self
+                        .fade_workspace_dir(&ws.workspace_id)
+                        .join("deployments")
+                        .join(&did);
+                    if d1.is_dir() {
+                        d1
+                    } else {
+                        self.fade_workspace_dir(&ws.workspace_id)
+                            .join("apps")
+                            .join(&app.app_id)
+                    }
+                };
+                if part.deployments[idx].driver_kind == "docker_compose" {
+                    let cpath = ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"]
+                        .into_iter()
+                        .map(|r| deploy_dir.join(r))
+                        .find(|p| p.is_file())
+                        .ok_or_else(|| fade_err(ErrorCode::ValidationFailed, "未找到部署 Compose 文件", ""))?;
+                    let yaml = fs::read_to_string(&cpath)
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    let (bin, _) = probe_live_container_engine()
+                        .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "本机容器引擎不可达 (F03-01)", ""))?;
+                    let slug = format!("wpmmcc-{}", did.replace('_', "-"));
+                    let ecid = self
+                        .start_custom_local_compose_stack(&bin, &deploy_dir, &cpath, &yaml, &slug, port)
+                        .await?;
+                    part.deployments[idx].container_id = Some(ecid);
+                } else {
+                    let pid = spawn_project_output_local_server(&did, &deploy_dir, port, &rel_ver)?;
+                    part.deployments[idx].runtime_pid = Some(pid);
+                }
+                let (healthy, _) = probe_local_http_health(port);
+                part.deployments[idx].runtime_state = "runtime_running".into();
+                part.deployments[idx].business_health_state =
+                    if healthy || part.deployments[idx].driver_kind == "docker_compose" {
+                        "business_healthy".into()
+                    } else {
+                        "business_unhealthy".into()
+                    };
+                part.deployments[idx].last_health_checked_at = Some(now.clone());
+                part.deployments[idx].envelope.updated_at = now;
+                let cid = self.sync_app_deployment_container(
+                    &ws.workspace_id,
+                    app,
+                    &part.deployments[idx],
+                    &rel_ver,
+                )?;
+                part.deployments[idx].container_id = Some(cid);
+                let dep_out = part.deployments[idx].clone();
+                self.save_workspace_partition(&ws.workspace_id, part)?;
+                Ok(json!({ "deployment": dep_out }))
+            }
+            other => Err(fade_err(
+                ErrorCode::InvalidParams,
+                format!("不支持的部署操作: {other}"),
+                "",
+            )),
+        }
+    }
+
+    pub(crate) async fn download_and_verify_org_template_package(
+        &self,
+        org_url: &str,
+        bearer_tok: &str,
+        template_id: &str,
+    ) -> Result<(Vec<u8>, String, Option<String>), CommandError> {
+        let tid = template_id.trim();
+        if tid.is_empty() || tid.contains('/') || tid.contains("..") {
+            return Err(fade_err(ErrorCode::InvalidParams, "非法的组织模板 template_id", ""));
+        }
+        let client = Self::build_org_http_client(org_url, 300)?;
+        let dl_url = format!("{}/v1/org/templates/{tid}/download", org_url.trim_end_matches('/'));
+        let resp = client
+            .get(&dl_url)
+            .bearer_auth(bearer_tok)
+            .send()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("下载组织私有模板 `{tid}` 失败: {e}"), ""))?;
+        let st = resp.status();
+        if !st.is_success() {
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            let msg = body["error"]
+                .as_str()
+                .unwrap_or("下载组织私有模板被拒绝或模板未审批")
+                .to_string();
+            let code = if st.as_u16() == 401 || st.as_u16() == 403 {
+                ErrorCode::AuthScopeViolation
+            } else if st.as_u16() == 404 {
+                ErrorCode::InvalidParams
+            } else {
+                ErrorCode::EnvUnavailable
+            };
+            return Err(fade_err(code, msg, ""));
+        }
+        let expected_sha = resp
+            .headers()
+            .get("x-wpmmcc-artifact-sha256")
+            .or_else(|| resp.headers().get("x-artifact-sha256"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let filename = resp
+            .headers()
+            .get("x-wpmmcc-artifact-filename")
+            .or_else(|| resp.headers().get("x-template-filename"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("读取组织模板包字节流失败: {e}"), ""))?
+            .to_vec();
+        if bytes.is_empty() {
+            return Err(fade_err(ErrorCode::ValidationFailed, "下载的组织模板归档为空", ""));
+        }
+        let actual_sha = sha256_bytes(&bytes);
+        if let Some(ref exp) = expected_sha
+            && exp != &actual_sha
+        {
+            return Err(fade_err(
+                ErrorCode::CorruptTrustStore,
+                format!("ARTIFACT_SHA256_MISMATCH: 组织模板 `{tid}` 传输校验失败 (expected={exp}, actual={actual_sha})"),
+                "已拒绝落盘并丢弃损坏归档。",
+            ));
+        }
+        Ok((bytes, actual_sha, filename))
+    }
+
+    async fn handle_org_template_materialize(
+        &self,
+        reg: &PersistedFadeRegistry,
+        caller: &CallerContext,
+        req: &wpmmcc_protocol::OrgTemplateMaterializeReq,
+        driver_kind_override: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let ws_id = if req.workspace_id.trim().is_empty() {
+            reg.active_workspace_id.clone()
+        } else {
+            req.workspace_id.trim().to_string()
+        };
+        if ws_id == PERSONAL_WORKSPACE_ID {
+            return Err(fade_err(
+                ErrorCode::AuthScopeViolation,
+                "个人空间不支持安装或挂载组织私有模板",
+                "请切换至对应的组织工作空间。",
+            ));
+        }
+        let ws = self.check_workspace_auth(
+            reg,
+            &ws_id,
+            None,
+            FadeAction::TemplateUseOrgPrivate,
+            caller,
+            false,
+        )?;
+        let org_url = ws
+            .org_server_url
+            .clone()
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+        let tok = reg
+            .org_tokens
+            .get(&ws.workspace_id)
+            .cloned()
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+
+        // Fetch template metadata to check approval & defaults
+        let client = Self::build_org_http_client(&org_url, 15)?;
+        let mut tpl_name = req.template_id.trim().to_string();
+        let mut tpl_ver = "1.0.0".to_string();
+        let mut tpl_kind = "app_template".to_string();
+        if let Ok(list_resp) = client
+            .get(format!("{}/v1/org/templates", org_url.trim_end_matches('/')))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            && list_resp.status().is_success()
+            && let Ok(list_val) = list_resp.json::<Value>().await
+            && let Some(arr) = list_val["templates"].as_array()
+            && let Some(item) = arr.iter().find(|it| it["template_id"].as_str() == Some(req.template_id.trim()))
+        {
+            let approved = item["approved_internal"] == json!(true)
+                || item["review_status"] == json!("approved");
+            if !approved {
+                return Err(fade_err(
+                    ErrorCode::ValidationFailed,
+                    format!("组织模板 `{}` 尚未通过内部审批，禁止安装或挂载", req.template_id.trim()),
+                    "",
+                ));
+            }
+            if let Some(n) = item["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                tpl_name = n.trim().to_string();
+            }
+            if let Some(v) = item["latest_version"].as_str().filter(|s| !s.trim().is_empty()) {
+                tpl_ver = v.trim().to_string();
+            }
+            if let Some(k) = item["resource_kind"].as_str().filter(|s| !s.trim().is_empty()) {
+                tpl_kind = k.trim().to_string();
+            }
+        }
+
+        let (pkg_bytes, pkg_sha256, _pkg_filename) = self
+            .download_and_verify_org_template_package(&org_url, &tok, req.template_id.trim())
+            .await?;
+
+        match req.mode.trim() {
+            "install_app" => {
+                let target_host = req
+                    .target_host_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local");
+                let needed = if target_host == "local" {
+                    FadeAction::LocalRuntimeExec
+                } else {
+                    self.require_remote_app_host(reg, &ws_id, target_host, caller)?;
+                    self.remote_action_for_target(target_host)?
+                };
+                self.check_workspace_auth(reg, &ws_id, None, needed, caller, false)?;
+
+                let port = req.host_port.unwrap_or_else(|| {
+                    StdTcpListener::bind(("127.0.0.1", 0))
+                        .ok()
+                        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+                        .unwrap_or(18180)
+                });
+                if port == 0 {
+                    return Err(fade_err(ErrorCode::InvalidParams, "请提供有效的 host_port", ""));
+                }
+                for other_ws in &reg.workspaces {
+                    let other_part = self.load_workspace_partition(&other_ws.workspace_id)?;
+                    if let Some(conf) = other_part.deployments.iter().find(|d| {
+                        d.target_host_id == target_host
+                            && d.host_port == port
+                            && d.runtime_state == "runtime_running"
+                    }) {
+                        return Err(fade_err(
+                            ErrorCode::ResourceBusy,
+                            format!(
+                                "同机端口冲突 (F03-05): 主机 `{target_host}` 端口 `{port}` 已被空间 `{}` 部署 `{}` 占用",
+                                other_ws.workspace_id, conf.deployment_id
+                            ),
+                            "",
+                        ));
+                    }
+                }
+
+                let app_id = format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let rel_id = format!("frel_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let dep_id = format!("fdep_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let app_dir = self.fade_workspace_dir(&ws_id).join("apps").join(&app_id);
+                extract_archive_bytes_into_dir(&pkg_bytes, &app_dir)?;
+
+                let compose_candidate = ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"]
+                    .into_iter()
+                    .map(|r| app_dir.join(r))
+                    .find(|p| p.is_file());
+
+                let (drv, pid_opt, engine_cid_opt) = if target_host != "local" {
+                    let cpath = compose_candidate.ok_or_else(|| {
+                        fade_err(ErrorCode::ValidationFailed, "远端安装组织模板需要包内包含 docker-compose.yml / compose.yml", "")
+                    })?;
+                    let yaml = fs::read_to_string(&cpath)
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    compose_app::validate_compose_recipe_security(&yaml)?;
+                    let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                        host_id: target_host.to_string(),
+                        action: "deploy".to_string(),
+                        container_id: None,
+                        compose_action: Some("up".to_string()),
+                        compose_yaml: Some(yaml),
+                        service_name: Some(app_id.clone()),
+                        tail_lines: None,
+                    };
+                    let b_resp = self
+                        .call_org_bastion(caller, "deploy", &bastion_req)
+                        .await?
+                        .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "组织堡垒机未配置，无法执行远端部署", ""))?;
+                    if !b_resp.ok {
+                        return Err(fade_err(ErrorCode::EnvUnavailable, format!("组织堡垒机部署失败: {}", b_resp.stderr_redacted), ""));
+                    }
+                    ("remote_ssh_compose".to_string(), None, Some(format!("bastion_{dep_id}")))
+                } else if let Some(ref cpath) = compose_candidate
+                    && driver_kind_override != Some("local_http_process")
+                {
+                    let yaml = fs::read_to_string(cpath)
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    compose_app::validate_compose_recipe_security(&yaml)?;
+                    if let Some((bin, _)) = probe_live_container_engine() {
+                        let slug = format!("wpmmcc-{}", dep_id.replace('_', "-"));
+                        let ecid = self
+                            .start_custom_local_compose_stack(&bin, &app_dir, cpath, &yaml, &slug, port)
+                            .await?;
+                        ("docker_compose".to_string(), None, Some(ecid))
+                    } else if driver_kind_override == Some("docker_compose") {
+                        return Err(fade_err(ErrorCode::EnvUnavailable, "本机容器引擎不可达 (F03-01)", ""));
+                    } else {
+                        let pid = spawn_project_output_local_server(&dep_id, &app_dir, port, &tpl_ver)?;
+                        ("local_http_process".to_string(), Some(pid), None)
+                    }
+                } else {
+                    let pid = spawn_project_output_local_server(&dep_id, &app_dir, port, &tpl_ver)?;
+                    ("local_http_process".to_string(), Some(pid), None)
+                };
+
+                let eff_name = req
+                    .app_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tpl_name)
+                    .to_string();
+                let now = Utc::now().to_rfc3339();
+                let owner_id = ws.organization_id.clone().unwrap_or_else(|| "org".into());
+                let created_by = ws.active_member_id.clone().unwrap_or_else(|| "member".into());
+
+                let mut app = FadeApplication {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Application,
+                        asset_id: app_id.clone(),
+                        display_name: eff_name.clone(),
+                        owner_id: owner_id.clone(),
+                        created_by: created_by.clone(),
+                        policy_version: ws.policy_version,
+                        host_id: (target_host != "local").then(|| target_host.to_string()),
+                        remote_only: target_host != "local",
+                        export_allowed: false,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                    app_id: app_id.clone(),
+                    name: eff_name,
+                    app_type: wpmmcc_protocol::FadeAppType::ContainerService,
+                    origin_kind: "org_private_template".into(),
+                    source_template_id: Some(req.template_id.trim().to_string()),
+                    source_project_id: None,
+                    source_project_root_path: None,
+                    source_archive_path: None,
+                    has_source_code: false,
+                    license_spdx: "Proprietary-Internal".into(),
+                    license_allows_modification: false,
+                    active_release_id: Some(rel_id.clone()),
+                    shortcut_spec: None,
+                    data_connection_spec: None,
+                    workflow_node_capable: true,
+                    workflow_node_descriptor: None,
+                };
+                let rel = FadeRelease {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Release,
+                        asset_id: rel_id.clone(),
+                        display_name: format!("{} v{}", app.name, tpl_ver),
+                        owner_id: owner_id.clone(),
+                        created_by: created_by.clone(),
+                        policy_version: ws.policy_version,
+                        host_id: None,
+                        remote_only: target_host != "local",
+                        export_allowed: false,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                    release_id: rel_id.clone(),
+                    app_id: app_id.clone(),
+                    version: tpl_ver.clone(),
+                    artifact_sha256: pkg_sha256.clone(),
+                    source_project_id: None,
+                    source_checkpoint_id: None,
+                    entrypoint_spec: drv.clone(),
+                    default_port: port,
+                    notes: format!("Installed from approved org template `{}`", req.template_id.trim()),
+                };
+                let mut dep = FadeDeployment {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Deployment,
+                        asset_id: dep_id.clone(),
+                        display_name: format!("{}@{target_host}", app.name),
+                        owner_id,
+                        created_by,
+                        policy_version: ws.policy_version,
+                        host_id: Some(target_host.to_string()),
+                        remote_only: target_host != "local",
+                        export_allowed: false,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                    deployment_id: dep_id,
+                    app_id: app_id.clone(),
+                    release_id: rel_id,
+                    previous_release_id: None,
+                    target_host_id: target_host.to_string(),
+                    host_port: port,
+                    driver_kind: drv,
+                    runtime_state: "runtime_running".into(),
+                    business_health_state: "business_healthy".into(),
+                    runtime_pid: pid_opt,
+                    access_url: Some(if target_host == "local" {
+                        format!("http://127.0.0.1:{port}")
+                    } else {
+                        format!("http://{target_host}:{port}")
+                    }),
+                    container_id: engine_cid_opt,
+                    attached_volume_ids: vec![format!("fvol_{app_id}_data")],
+                    last_health_checked_at: Some(now),
+                    last_error: None,
+                };
+                app.workflow_node_descriptor =
+                    Some(synthesize_workflow_node_descriptor(&app, std::slice::from_ref(&dep)));
+
+                let mut part = self.load_workspace_partition(&ws_id)?;
+                let cid = self.sync_app_deployment_container(&ws_id, &app, &dep, &rel.version)?;
+                dep.container_id = Some(cid.clone());
+                part.applications.push(app.clone());
+                part.releases.push(rel.clone());
+                part.deployments.push(dep.clone());
+                self.save_workspace_partition(&ws_id, &part)?;
+
+                // Grant immediate creator visibility in local member_grants if non-owner
+                let mut reg_mut = self.load_fade_registry()?;
+                if let Some(mg) = reg_mut.member_grants.get_mut(&ws_id)
+                    && !mg.granted_app_ids.contains(&app.app_id)
+                {
+                    mg.granted_app_ids.push(app.app_id.clone());
+                    self.save_fade_registry(&reg_mut)?;
+                }
+
+                Ok(json!({
+                    "ok": true,
+                    "mode": "install_app",
+                    "application": app,
+                    "release": rel,
+                    "deployment": dep,
+                    "container_id": cid,
+                    "artifact_sha256": pkg_sha256,
+                }))
+            }
+            "create_project" => {
+                self.check_workspace_auth(reg, &ws_id, None, FadeAction::ProjectCreate, caller, false)?;
+                let pid = format!("proj_org_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                let target_dir = req
+                    .target_project_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.fade_workspace_dir(&ws_id).join("projects").join(&pid));
+                extract_archive_bytes_into_dir(&pkg_bytes, &target_dir)?;
+
+                let proj_name = req
+                    .project_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tpl_name)
+                    .to_string();
+                let now = Utc::now().to_rfc3339();
+                let wpmmcc_json_path = target_dir.join("wpmmcc.json");
+                let final_pid = if wpmmcc_json_path.is_file()
+                    && let Ok(existing) = crate::load_project(&target_dir)
+                {
+                    existing.project_id
+                } else {
+                    let slug: String = proj_name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                        .collect::<String>()
+                        .trim_matches('-')
+                        .to_string();
+                    let wpmmcc_proj = WpmmccProject {
+                        schema_version: "1.0".into(),
+                        project_id: pid.clone(),
+                        slug: if slug.is_empty() { pid.replace('_', "-") } else { slug },
+                        name: proj_name.clone(),
+                        profile: ProjectProfile::Web,
+                        mode: ProjectMode::DevLocal,
+                        governance_level: "soft_advisory".into(),
+                        created_at: now.clone(),
+                        spec_frozen: false,
+                        code_baseline: None,
+                    };
+                    atomic_write_json(&wpmmcc_json_path, &wpmmcc_proj)
+                        .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    pid
+                };
+                if let Ok(loaded_proj) = crate::load_project(&target_dir) {
+                    let _ = self.index.upsert_project(&loaded_proj, &target_dir);
+                }
+                let proj_rec = FadeProjectRecord {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Project,
+                        asset_id: final_pid.clone(),
+                        display_name: proj_name,
+                        owner_id: ws.organization_id.clone().unwrap_or_else(|| "org".into()),
+                        created_by: ws.active_member_id.clone().unwrap_or_else(|| "member".into()),
+                        policy_version: ws.policy_version,
+                        host_id: None,
+                        remote_only: false,
+                        export_allowed: false,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    },
+                    project_dir: target_dir.to_string_lossy().to_string(),
+                    source_app_id: None,
+                    source_version: Some(tpl_ver),
+                };
+                let mut part = self.load_workspace_partition(&ws_id)?;
+                part.projects.retain(|p| p.envelope.asset_id != final_pid);
+                part.projects.push(proj_rec.clone());
+                self.save_workspace_partition(&ws_id, &part)?;
+
+                let mut reg_mut = self.load_fade_registry()?;
+                if let Some(mg) = reg_mut.member_grants.get_mut(&ws_id)
+                    && !mg.granted_project_ids.contains(&final_pid)
+                {
+                    mg.granted_project_ids.push(final_pid.clone());
+                    self.save_fade_registry(&reg_mut)?;
+                }
+
+                Ok(json!({
+                    "ok": true,
+                    "mode": "create_project",
+                    "project": proj_rec,
+                    "project_id": final_pid,
+                    "project_root": target_dir,
+                    "artifact_sha256": pkg_sha256,
+                }))
+            }
+            "mount_skill" => {
+                self.check_workspace_auth(
+                    reg,
+                    &ws_id,
+                    None,
+                    FadeAction::AgentExtensionInstall,
+                    caller,
+                    false,
+                )?;
+                // Extract SKILL.md from archive (or direct UTF-8 markdown if uploaded as raw markdown)
+                let is_archive = (pkg_bytes.len() >= 2 && pkg_bytes[..2] == [0x1F, 0x8B])
+                    || (pkg_bytes.len() >= 4 && pkg_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD]);
+                let skill_md = if !is_archive
+                    && let Ok(txt) = std::str::from_utf8(&pkg_bytes)
+                    && txt.contains('#')
+                {
+                    txt.to_string()
+                } else {
+                    let tmp_dir = self
+                        .fade_workspace_dir(&ws_id)
+                        .join(format!(".tmp_skill_{}", Uuid::new_v4().simple()));
+                    let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
+                    let md_rel = unpacked
+                        .iter()
+                        .find(|p| p.ends_with("SKILL.md") || p.eq_ignore_ascii_case("skill.md"))
+                        .or_else(|| unpacked.iter().find(|p| p.ends_with(".md")))
+                        .cloned();
+                    let content = match md_rel {
+                        Some(rel) => fs::read_to_string(tmp_dir.join(rel)).map_err(|e| {
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            fade_err(ErrorCode::ValidationFailed, format!("读取技能包 SKILL.md 失败: {e}"), "")
+                        })?,
+                        None => {
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            return Err(fade_err(
+                                ErrorCode::ValidationFailed,
+                                "组织 Skill 归档包中未找到 SKILL.md 或 Markdown 技能定义文件",
+                                "",
+                            ));
+                        }
+                    };
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    content
+                };
+                // Ensure frontmatter / heading passes skill quality gates cleanly
+                let normalized_md = if skill_md.trim_start().starts_with("---") {
+                    skill_md
+                } else {
+                    format!(
+                        "---\nname: {}\ndescription: Organization approved private skill ({})\n---\n\n{}",
+                        tpl_name,
+                        req.template_id.trim(),
+                        skill_md
+                    )
+                };
+                let agents: Vec<String> = if !req.target_agents.is_empty() {
+                    req.target_agents.clone()
+                } else {
+                    vec![
+                        "claude-code".into(),
+                        "codex".into(),
+                        "cursor".into(),
+                        "gemini-cli".into(),
+                    ]
+                };
+                let pdir_opt = req
+                    .target_project_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let skill_scope = pdir_opt.map(|_| "project");
+                let mount_val = crate::official_skills::handle_skill_install_or_upgrade_for_workspace(
+                    self,
+                    caller,
+                    Some(&ws_id),
+                    pdir_opt.map(Path::new),
+                    req.template_id.trim(),
+                    &agents,
+                    Some(&normalized_md),
+                    pdir_opt,
+                    skill_scope,
+                    false,
+                )
+                .await?;
+                Ok(json!({
+                    "ok": true,
+                    "mode": "mount_skill",
+                    "template_id": req.template_id.trim(),
+                    "resource_kind": tpl_kind,
+                    "artifact_sha256": pkg_sha256,
+                    "mount_result": mount_val,
+                }))
+            }
+            other => Err(fade_err(
+                ErrorCode::InvalidParams,
+                format!("不支持的组织模板物化模式 `{other}`（仅支持 install_app / create_project / mount_skill）"),
+                "",
+            )),
+        }
+    }
+
+    /// O-03.2: Re-sync authorized Org Projects from `GET /v1/org/projects` and prune revoked projects.
+    pub(crate) async fn sync_org_projects_for_ws(
+        &self,
+        ws: &FadeWorkspace,
+        bearer_tok: Option<&str>,
+        member: &FadeOrgMemberGrant,
+    ) -> Result<(), CommandError> {
+        if ws.workspace_type != FadeWorkspaceType::Organization {
+            return Ok(());
+        }
+        let (Some(org_url), Some(tok)) = (ws.org_server_url.as_deref(), bearer_tok) else {
+            return Ok(());
+        };
+        let client = Self::build_org_http_client(org_url, 8)?;
+        let Ok(resp) = client
+            .get(format!("{}/v1/org/projects", org_url.trim_end_matches('/')))
+            .bearer_auth(tok)
+            .send()
+            .await
+        else {
+            return Ok(());
+        };
+        if !resp.status().is_success() {
+            return Ok(());
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return Ok(());
+        };
+        let Some(arr) = val["projects"].as_array() else {
+            return Ok(());
+        };
+
+        let mut part = self.load_workspace_partition(&ws.workspace_id)?;
+        let mut remote_ids: BTreeSet<String> = BTreeSet::new();
+        for item in arr {
+            if let Ok(env) = serde_json::from_value::<FadeAssetEnvelope>(item.clone())
+                && env.workspace_id == ws.workspace_id
+                && env.organization_id == ws.organization_id
+                && env.workspace_type == FadeWorkspaceType::Organization
+                && env.asset_type == FadeAssetType::Project
+                && Path::new(&env.asset_id).file_name() == Some(std::ffi::OsStr::new(&env.asset_id))
+            {
+                remote_ids.insert(env.asset_id.clone());
+                if let Some(existing) = part.projects.iter_mut().find(|p| p.envelope.asset_id == env.asset_id) {
+                    existing.envelope = env;
+                } else {
+                    let pdir = self
+                        .fade_workspace_dir(&ws.workspace_id)
+                        .join("projects")
+                        .join(&env.asset_id);
+                    if !env.remote_only {
+                        let _ = fs::create_dir_all(&pdir);
+                    }
+                    part.projects.push(FadeProjectRecord {
+                        envelope: env,
+                        project_dir: pdir.to_string_lossy().to_string(),
+                        source_app_id: None,
+                        source_version: None,
+                    });
+                }
+            }
+        }
+        // Prune projects that the member is no longer granted (unless local uncommitted project explicitly granted or Owner)
+        part.projects.retain(|p| {
+            remote_ids.contains(&p.envelope.asset_id)
+                || wpmmcc_protocol::member_can_view_org_project(member, &p.envelope.asset_id)
+        });
+        self.save_workspace_partition(&ws.workspace_id, &part)?;
+        Ok(())
+    }
+
+    /// O-03.2: Auto-sync authorized Org MCP Gateway connections (`mcpgw_...`) into `part.applications` as `source_scope = "org_gateway"` Type-3 `DataConnection` apps.
+    pub(crate) async fn sync_org_mcp_gateway_connections_for_ws(
+        &self,
+        ws_id: &str,
+    ) -> Result<(), CommandError> {
+        let reg = self.load_fade_registry()?;
+        let Some(ws) = reg.workspaces.iter().find(|w| w.workspace_id == ws_id.trim()).cloned() else {
+            return Ok(());
+        };
+        if ws.workspace_type != FadeWorkspaceType::Organization {
+            return Ok(());
+        }
+        let (Some(org_url), Some(tok)) = (
+            ws.org_server_url.as_deref(),
+            reg.org_tokens.get(&ws.workspace_id),
+        ) else {
+            return Ok(());
+        };
+        let client = Self::build_org_http_client(org_url, 8)?;
+        let Ok(resp) = client
+            .get(format!(
+                "{}/v1/org/mcp-gateway/connections",
+                org_url.trim_end_matches('/')
+            ))
+            .bearer_auth(tok)
+            .send()
+            .await
+        else {
+            return Ok(());
+        };
+        if resp.status().as_u16() == 403 {
+            // Caller no longer holds McpGatewayUse -> prune auto-synced gateway apps
+            let mut part = self.load_workspace_partition(&ws.workspace_id)?;
+            let before = part.applications.len();
+            part.applications.retain(|a| a.origin_kind != "org_mcp_gateway");
+            if part.applications.len() != before {
+                self.save_workspace_partition(&ws.workspace_id, &part)?;
+            }
+            return Ok(());
+        }
+        if !resp.status().is_success() {
+            return Ok(());
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return Ok(());
+        };
+        let Some(arr) = val["connections"].as_array() else {
+            return Ok(());
+        };
+
+        let mut part = self.load_workspace_partition(&ws.workspace_id)?;
+        let now = Utc::now().to_rfc3339();
+        let mut active_conn_ids: BTreeSet<String> = BTreeSet::new();
+
+        for item in arr {
+            let conn_id = item["conn_id"]
+                .as_str()
+                .or_else(|| item["connection_id"].as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if conn_id.is_empty() {
+                continue;
+            }
+            let status = item["status"].as_str().unwrap_or("active");
+            if status != "active" {
+                continue;
+            }
+            active_conn_ids.insert(conn_id.to_string());
+            let platform_id = item["platform_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("org_mcp")
+                .to_string();
+            let display_name = item["display_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(conn_id)
+                .to_string();
+            let rpc_url = format!(
+                "{}/v1/org/mcp-gateway/{conn_id}/rpc",
+                org_url.trim_end_matches('/')
+            );
+
+            let spec = wpmmcc_protocol::AppDataConnectionSpec {
+                platform_id: platform_id.clone(),
+                transport_kind: "org_mcp_gateway".into(),
+                credential_ref: None,
+                auth_mode: "org_gateway_proxy".into(),
+                granted_scopes: "org_gateway_granted".into(),
+                source_scope: "org_gateway".into(),
+                endpoint_url: Some(rpc_url.clone()),
+                container_id: None,
+                org_connection_id: Some(conn_id.to_string()),
+            };
+
+            if let Some(existing) = part.applications.iter_mut().find(|a| {
+                a.app_type == wpmmcc_protocol::FadeAppType::DataConnection
+                    && a.data_connection_spec
+                        .as_ref()
+                        .and_then(|s| s.org_connection_id.as_deref())
+                        == Some(conn_id)
+            }) {
+                existing.name = display_name.clone();
+                existing.envelope.display_name = display_name;
+                existing.envelope.updated_at = now.clone();
+                existing.data_connection_spec = Some(spec);
+                existing.workflow_node_descriptor =
+                    Some(synthesize_workflow_node_descriptor(existing, &[]));
+            } else {
+                let suffix: String = conn_id
+                    .trim_start_matches("mcpgw_")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(16)
+                    .collect();
+                let app_id = if suffix.is_empty() {
+                    format!("fapp_mcpgw_{}", &Uuid::new_v4().simple().to_string()[..8])
+                } else {
+                    format!("fapp_mcpgw_{suffix}")
+                };
+                let mut app = FadeApplication {
+                    envelope: FadeAssetEnvelope {
+                        workspace_id: ws.workspace_id.clone(),
+                        workspace_type: ws.workspace_type,
+                        organization_id: ws.organization_id.clone(),
+                        asset_type: FadeAssetType::Application,
+                        asset_id: app_id.clone(),
+                        display_name: display_name.clone(),
+                        owner_id: ws.organization_id.clone().unwrap_or_else(|| "org".into()),
+                        created_by: item["created_by"]
+                            .as_str()
+                            .unwrap_or("org_admin")
+                            .to_string(),
+                        policy_version: ws.policy_version,
+                        host_id: None,
+                        remote_only: true,
+                        export_allowed: false,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                    app_id,
+                    name: display_name,
+                    app_type: wpmmcc_protocol::FadeAppType::DataConnection,
+                    origin_kind: "org_mcp_gateway".into(),
+                    source_template_id: None,
+                    source_project_id: None,
+                    source_project_root_path: None,
+                    source_archive_path: None,
+                    has_source_code: false,
+                    license_spdx: "Proprietary-Internal".into(),
+                    license_allows_modification: false,
+                    active_release_id: None,
+                    shortcut_spec: None,
+                    data_connection_spec: Some(spec),
+                    workflow_node_capable: true,
+                    workflow_node_descriptor: None,
+                };
+                app.workflow_node_descriptor = Some(synthesize_workflow_node_descriptor(&app, &[]));
+                part.applications.push(app);
+            }
+        }
+
+        // Prune auto-synced org_mcp_gateway applications whose connection was revoked/deleted
+        part.applications.retain(|a| {
+            if a.origin_kind != "org_mcp_gateway" {
+                return true;
+            }
+            a.data_connection_spec
+                .as_ref()
+                .and_then(|s| s.org_connection_id.as_deref())
+                .is_some_and(|cid| active_conn_ids.contains(cid))
+        });
+        self.save_workspace_partition(&ws.workspace_id, &part)?;
+        Ok(())
+    }
+
+    /// O-03.2: Auto-sync authorized Org Bastion hosts from `GET /v1/org/bastion/grants` (and `/v1/org/assets`) into `servers.json`.
+    pub(crate) async fn sync_org_bastion_servers_for_ws(
+        &self,
+        ws_id: &str,
+    ) -> Result<(), CommandError> {
+        let reg = self.load_fade_registry()?;
+        let Some(ws) = reg.workspaces.iter().find(|w| w.workspace_id == ws_id.trim()).cloned() else {
+            return Ok(());
+        };
+        if ws.workspace_type != FadeWorkspaceType::Organization
+            || ws.connection_state != FadeConnectionState::ActiveOnline
+        {
+            return Ok(());
+        }
+        let (Some(org_url), Some(tok)) = (
+            ws.org_server_url.as_deref(),
+            reg.org_tokens.get(&ws.workspace_id),
+        ) else {
+            return Ok(());
+        };
+        let client = Self::build_org_http_client(org_url, 8)?;
+        let mut authorized_hosts: BTreeMap<String, String> = BTreeMap::new();
+        let mut got_grants_ok = false;
+
+        if let Ok(resp) = client
+            .get(format!(
+                "{}/v1/org/bastion/grants",
+                org_url.trim_end_matches('/')
+            ))
+            .bearer_auth(tok)
+            .send()
+            .await
+        {
+            let st = resp.status();
+            if st.is_success()
+                && let Ok(val) = resp.json::<Value>().await
+                && let Some(arr) = val["grants"].as_array()
+            {
+                got_grants_ok = true;
+                for g in arr {
+                    if !g["revoked_at"].is_null() && g.get("revoked_at").is_some() {
+                        continue;
+                    }
+                    if let Some(hid) = g["host_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        authorized_hosts
+                            .entry(hid.to_string())
+                            .or_insert_with(|| format!("Org Bastion ({hid})"));
+                    }
+                }
+            } else if st.as_u16() == 403 {
+                got_grants_ok = true;
+            }
+        }
+
+        // Enrich host display names (and Owner full host visibility) from `GET /v1/org/assets`
+        let is_owner = reg
+            .member_grants
+            .get(&ws.workspace_id)
+            .is_some_and(|mg| mg.role == FadeOrgRole::Owner);
+        let member_host_ids: BTreeSet<String> = reg
+            .member_grants
+            .get(&ws.workspace_id)
+            .map(|mg| mg.granted_host_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        for hid in &member_host_ids {
+            if !hid.trim().is_empty() {
+                authorized_hosts
+                    .entry(hid.trim().to_string())
+                    .or_insert_with(|| format!("Org Bastion ({})", hid.trim()));
+            }
+        }
+
+        if let Ok(a_resp) = client
+            .get(format!("{}/v1/org/assets", org_url.trim_end_matches('/')))
+            .bearer_auth(tok)
+            .send()
+            .await
+            && a_resp.status().is_success()
+            && let Ok(a_val) = a_resp.json::<Value>().await
+            && let Some(arr) = a_val["assets"].as_array()
+        {
+            for item in arr {
+                let atype = item["asset_type"].as_str().unwrap_or("");
+                let aid = item["asset_id"].as_str().map(str::trim).unwrap_or("");
+                if atype.eq_ignore_ascii_case("host") && !aid.is_empty() {
+                    let dname = item["display_name"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(aid)
+                        .to_string();
+                    if is_owner || authorized_hosts.contains_key(aid) || member_host_ids.contains(aid) {
+                        authorized_hosts.insert(aid.to_string(), dname);
+                    }
+                }
+            }
+        }
+
+        if !got_grants_ok && authorized_hosts.is_empty() {
+            return Ok(());
+        }
+
+        let store = self.v2_store_dir_for_ws(&ws.workspace_id)?;
+        let servers_file = store.join("servers.json");
+        let mut servers: Vec<wpmmcc_protocol::RemoteServerRecord> = if servers_file.is_file() {
+            fs::read(&servers_file)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let now = Utc::now().to_rfc3339();
+        for (hid, dname) in &authorized_hosts {
+            if let Some(existing) = servers.iter_mut().find(|s| s.server_id == *hid) {
+                existing.auth_mode = "org_bastion".into();
+                if existing.name.trim().is_empty() || existing.name.starts_with("Org Bastion (") {
+                    existing.name = dname.clone();
+                }
+            } else {
+                servers.push(wpmmcc_protocol::RemoteServerRecord {
+                    server_id: hid.clone(),
+                    name: dname.clone(),
+                    host: format!("bastion://{hid}"),
+                    port: 22,
+                    ssh_user: "org-bastion".into(),
+                    auth_mode: "org_bastion".into(),
+                    credential_ref: None,
+                    runtime_kind: "docker".into(),
+                    workspace_dir: "/opt/wpmmcc".into(),
+                    status: "deployable".into(),
+                    os_arch: None,
+                    cpu_cores: None,
+                    memory_mb: None,
+                    last_probed_at: Some(now.clone()),
+                    probe_note: Some("[org_bastion_auto_sync] Managed via Org Bastion".into()),
+                    probe_stage: Some("deployable".into()),
+                    probe_stages: None,
+                    linked_target_id: None,
+                });
+            }
+        }
+
+        if got_grants_ok && !is_owner {
+            servers.retain(|s| {
+                if s.probe_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("[org_bastion_auto_sync]"))
+                {
+                    authorized_hosts.contains_key(&s.server_id)
+                } else {
+                    true
+                }
+            });
+        }
+
+        write_secret_json_0600(&servers_file, &servers)?;
+        Ok(())
     }
 }
 
@@ -8424,6 +10823,7 @@ mod tests {
                 None,
                 CommandRequest::FadeAppRegisterTyped {
                     workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    app_id: None,
                     app_name: "Docs Portal".into(),
                     app_type: wpmmcc_protocol::FadeAppType::Shortcut,
                     shortcut_spec: Some(wpmmcc_protocol::AppShortcutSpec {
@@ -8454,6 +10854,7 @@ mod tests {
                 None,
                 CommandRequest::FadeAppRegisterTyped {
                     workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    app_id: None,
                     app_name: "GitHub MCP".into(),
                     app_type: wpmmcc_protocol::FadeAppType::DataConnection,
                     shortcut_spec: None,

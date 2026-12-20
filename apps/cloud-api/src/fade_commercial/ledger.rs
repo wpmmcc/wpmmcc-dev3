@@ -1,7 +1,18 @@
 use super::*;
 use crate::pg_store::PgMirrorStore;
 
-type OrderRow = (String, String, String, i64, String, i64, Option<i64>);
+type OrderRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    i64,
+    Option<i64>,
+    String,
+    Option<String>,
+    Option<String>,
+);
 type LicenseRow = (
     String,
     String,
@@ -17,7 +28,7 @@ type LicenseRow = (
 
 const LICENSE_SQL: &str =
     "SELECT l.buyer_user_id, l.license_id, l.order_id,
-            CASE WHEN o.provider='sandbox' AND o.user_id=l.buyer_user_id
+            CASE WHEN o.provider IN ('sandbox','stripe','alipay','wechat_pay') AND o.user_id=l.buyer_user_id
                   AND o.sku=('org_instance_annual:' || l.org_instance_id)
                   AND ((o.status='paid' AND l.status<>'revoked_refunded' AND o.refunded_amount_cents=0)
                     OR (o.status='refunded' AND l.status='revoked_refunded' AND o.refunded_amount_cents=o.amount_cents))
@@ -31,6 +42,9 @@ const LICENSE_SQL: &str =
 enum OrderKind {
     InstanceAnnual {
         period_years: i64,
+        provider: String,
+        license_action: String,
+        source_instance: Option<String>,
     },
     /// Legacy historical read-only / refund support only; new seat add-on checkouts are retired (O01).
     LegacySeatAddon {
@@ -41,10 +55,13 @@ enum OrderKind {
 pub(super) enum Request<'a> {
     Checkout {
         instance: &'a str,
+        source_instance: Option<&'a str>,
         order: &'a str,
         period_years: i64,
         license_action: &'a str,
         amount_cents: i64,
+        provider: &'a str,
+        currency: &'a str,
     },
     Settle {
         order: &'a str,
@@ -84,16 +101,50 @@ impl<'a> Request<'a> {
 
     fn resolve_order(&self, buyer: &str, row: Option<OrderRow>) -> Result<(String, Option<OrderKind>), CloudError> {
         match *self {
-            Self::Checkout { instance, period_years, .. } => {
-                Ok((instance.to_owned(), Some(OrderKind::InstanceAnnual { period_years })))
-            }
+            Self::Checkout {
+                instance,
+                source_instance,
+                period_years,
+                license_action,
+                provider,
+                ..
+            } => Ok((
+                instance.to_owned(),
+                Some(OrderKind::InstanceAnnual {
+                    period_years,
+                    provider: provider.to_owned(),
+                    license_action: license_action.to_owned(),
+                    source_instance: source_instance.map(str::to_owned),
+                }),
+            )),
             Self::Activate { instance, .. } => Ok((instance.to_owned(), None)),
             Self::Settle { .. } | Self::Refund { .. } => {
-                let (owner, sku, status, amount, currency, refunded, meta_seat_count) =
-                    row.ok_or_else(|| CloudError::NotFound("订单不存在".into()))?;
+                let (
+                    owner,
+                    sku,
+                    status,
+                    amount,
+                    currency,
+                    refunded,
+                    meta_seat_count,
+                    provider,
+                    meta_plan_type,
+                    meta_project_name,
+                ) = row.ok_or_else(|| CloudError::NotFound("订单不存在".into()))?;
                 if owner != buyer {
                     return Err(CloudError::Forbidden("无权操作他人订单".into()));
                 }
+                let license_action = meta_plan_type
+                    .as_deref()
+                    .and_then(|pt| pt.strip_prefix("fade_node:"))
+                    .unwrap_or("new")
+                    .to_string();
+                let source_instance = if license_action == "migrate" {
+                    meta_project_name.filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                };
+
                 let (id, kind, expected_amount) = if let Some(id) = sku
                     .strip_prefix("org_instance_annual:")
                     .filter(|id| valid_instance(id))
@@ -104,15 +155,42 @@ impl<'a> Request<'a> {
                             .filter(|&s| (1..=MAX_ORG_INSTANCE_SEATS).contains(&s))
                             .ok_or_else(|| CloudError::Conflict("订单席位元数据异常".into()))?;
                         let exp = SANDBOX_INSTANCE_CENTS + i64::from(seats_u32) * SANDBOX_SEAT_CENTS;
-                        (id.to_owned(), OrderKind::InstanceAnnual { period_years: 1 }, exp)
+                        (
+                            id.to_owned(),
+                            OrderKind::InstanceAnnual {
+                                period_years: 1,
+                                provider: provider.clone(),
+                                license_action,
+                                source_instance,
+                            },
+                            exp,
+                        )
                     } else if amount > 0
                         && amount % SANDBOX_INSTANCE_CENTS == 0
                         && (1..=MAX_NODE_LICENSE_YEARS).contains(&(amount / SANDBOX_INSTANCE_CENTS))
                     {
                         let period_years = amount / SANDBOX_INSTANCE_CENTS;
-                        (id.to_owned(), OrderKind::InstanceAnnual { period_years }, amount)
+                        (
+                            id.to_owned(),
+                            OrderKind::InstanceAnnual {
+                                period_years,
+                                provider: provider.clone(),
+                                license_action,
+                                source_instance,
+                            },
+                            amount,
+                        )
                     } else {
-                        (id.to_owned(), OrderKind::InstanceAnnual { period_years: 1 }, SANDBOX_INSTANCE_CENTS)
+                        (
+                            id.to_owned(),
+                            OrderKind::InstanceAnnual {
+                                period_years: 1,
+                                provider: provider.clone(),
+                                license_action,
+                                source_instance,
+                            },
+                            SANDBOX_INSTANCE_CENTS,
+                        )
                     }
                 } else if let Some((id, add_seats)) = parse_seat_addon_sku(&sku) {
                     if matches!(self, Self::Settle { .. }) && status == "pending" {
@@ -132,7 +210,9 @@ impl<'a> Request<'a> {
                 }
                 match self {
                     Self::Settle { .. }
-                        if status == "pending" && amount == expected_amount && currency == "USD" => {}
+                        if status == "pending"
+                            && amount == expected_amount
+                            && matches!(currency.as_str(), "USD" | "CNY") => {}
                     Self::Settle { .. } if status == "paid" => {}
                     Self::Refund { .. } if matches!(status.as_str(), "paid" | "refunded") => {}
                     _ => return Err(CloudError::Conflict("订单金额或状态不允许本次操作".into())),
@@ -151,6 +231,7 @@ pub(super) fn valid_instance(id: &str) -> bool {
 
 struct Audit {
     license: String,
+    instance: String,
     event: &'static str,
     detail: String,
 }
@@ -159,6 +240,10 @@ enum Write {
     Checkout {
         order: String,
         amount_cents: i64,
+        provider: String,
+        currency: String,
+        license_action: String,
+        source_instance: Option<String>,
     },
     Grant {
         cert: Box<SignedOrgInstanceLicense>,
@@ -166,6 +251,7 @@ enum Write {
         seat_limit: Option<u32>,
         nonce: String,
         trade: String,
+        supersede_source_instance: Option<String>,
     },
     Activate {
         key: String,
@@ -184,7 +270,7 @@ enum Write {
 struct Decision {
     response: Value,
     write: Option<Write>,
-    audit: Option<Audit>,
+    audits: Vec<Audit>,
 }
 
 fn build_v2_features() -> Vec<String> {
@@ -194,6 +280,34 @@ fn build_v2_features() -> Vec<String> {
         .collect()
 }
 
+fn validate_migrate_source_row<'a>(
+    buyer: &str,
+    src_id: &str,
+    source_current: Option<&'a LicenseRow>,
+) -> Result<&'a LicenseRow, CloudError> {
+    let Some(src_row) = source_current else {
+        return Err(CloudError::NotFound(format!(
+            "未找到源组织节点 `{src_id}` 的有效授权记录"
+        )));
+    };
+    if src_row.0 != buyer {
+        return Err(CloudError::Forbidden(
+            "FADE_INSTANCE_OWNERSHIP_CONFLICT: 源节点授权不属于当前购买者".into(),
+        ));
+    }
+    if src_row.3 == "inconsistent" {
+        return Err(CloudError::Conflict("源节点授权与账本不一致，请先对账".into()));
+    }
+    if !matches!(src_row.3.as_str(), "issued" | "activated" | "expired") {
+        return Err(CloudError::Conflict(format!(
+            "源节点 `{src_id}` 当前状态为 `{}`，不可执行迁移换绑",
+            src_row.3
+        )));
+    }
+    Ok(src_row)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decide(
     state: &CloudState,
     buyer: &str,
@@ -202,6 +316,7 @@ fn decide(
     order_kind: Option<OrderKind>,
     status: &str,
     current: Option<LicenseRow>,
+    source_current: Option<LicenseRow>,
 ) -> Result<Decision, CloudError> {
     if let Some(row) = &current && row.0 != buyer {
         return Err(if matches!(request, Request::Activate { .. }) {
@@ -214,7 +329,8 @@ fn decide(
         if prior == "inconsistent" {
             return Err(CloudError::Conflict("实例与沙箱订单不一致，请先对账".into()));
         }
-        if prior != "revoked_refunded" && status != "paid"
+        if !matches!(prior.as_str(), "revoked_refunded" | "migrated_superseded")
+            && status != "paid"
             && matches!(request, Request::Settle { .. } | Request::Activate { .. })
         {
             buyer_license_json(
@@ -235,28 +351,53 @@ fn decide(
     }
     let now = Utc::now();
     match request {
-        Request::Checkout { order, period_years, license_action, amount_cents, .. } => Ok(Decision {
-            response: json!({
-                "ok": true,
-                "order_id": order,
-                "org_instance_id": instance,
-                "sku": "org_instance_annual",
-                "license_model": "node_only",
-                "license_action": license_action,
-                "period_years": period_years,
-                "seat_count": null,
-                "seat_limit": null,
-                "amount_cents": amount_cents,
-                "currency": "USD",
-                "provider": "sandbox",
-                "buyer_grants_org_admin": false,
-            }),
-            write: Some(Write::Checkout {
-                order: order.into(),
-                amount_cents,
-            }),
-            audit: None,
-        }),
+        Request::Checkout {
+            source_instance,
+            order,
+            period_years,
+            license_action,
+            amount_cents,
+            provider,
+            currency,
+            ..
+        } => {
+            if license_action == "migrate" {
+                let src_id = source_instance.ok_or_else(|| {
+                    CloudError::BadRequest(
+                        "节点迁移换绑 (migrate) 必须提供 source_org_instance_id".into(),
+                    )
+                })?;
+                validate_migrate_source_row(buyer, src_id, source_current.as_ref())?;
+            }
+            Ok(Decision {
+                response: json!({
+                    "ok": true,
+                    "order_id": order,
+                    "org_instance_id": instance,
+                    "source_org_instance_id": source_instance,
+                    "sku": "org_instance_annual",
+                    "license_model": "node_only",
+                    "license_action": license_action,
+                    "period_years": period_years,
+                    "seat_count": null,
+                    "seat_limit": null,
+                    "amount_cents": amount_cents,
+                    "currency": currency,
+                    "provider": provider,
+                    "mock_checkout_enabled": state.mock_checkout_enabled(),
+                    "buyer_grants_org_admin": false,
+                }),
+                write: Some(Write::Checkout {
+                    order: order.into(),
+                    amount_cents,
+                    provider: provider.into(),
+                    currency: currency.into(),
+                    license_action: license_action.into(),
+                    source_instance: source_instance.map(str::to_owned),
+                }),
+                audits: Vec::new(),
+            })
+        }
         Request::Settle { order, notification, trade } => match order_kind {
             Some(OrderKind::LegacySeatAddon { add_seats }) => {
                 if status == "paid" {
@@ -293,14 +434,19 @@ fn decide(
                             "org_member_created": false,
                         }),
                         write: None,
-                        audit: None,
+                        audits: Vec::new(),
                     });
                 }
                 Err(CloudError::FadeSeatSkuRetired(
                     "官网仅按独立组织后台节点授权，不再售卖成员席位配额".into(),
                 ))
             }
-            Some(OrderKind::InstanceAnnual { period_years }) => {
+            Some(OrderKind::InstanceAnnual {
+                period_years,
+                provider,
+                license_action,
+                source_instance,
+            }) => {
                 if status == "paid" {
                     let Some((_, id, previous, prior, count, expiry, raw, _, at, cur_seat_limit)) = current else {
                         return Err(CloudError::Conflict("已结算订单缺少授权记录".into()));
@@ -328,6 +474,8 @@ fn decide(
                             "idempotent_duplicate": true,
                             "license_id": id,
                             "org_instance_id": instance,
+                            "source_org_instance_id": source_instance,
+                            "migrated_from_org_instance_id": source_instance,
                             "renewed_count": count,
                             "license_model": verified["license_model"],
                             "seat_limit": verified["seat_limit"],
@@ -336,26 +484,63 @@ fn decide(
                             "org_member_created": false,
                         }),
                         write: None,
-                        audit: None,
+                        audits: Vec::new(),
                     });
                 }
-                let (id, anchor, count, event) = match current {
-                    Some((_, id, _, prior, count, expiry, _, _, _, _)) if prior != "revoked_refunded" => {
-                        if !matches!(prior.as_str(), "issued" | "activated" | "expired") || count < 0 {
-                            return Err(CloudError::Conflict("原授权状态异常，无法续费".into()));
-                        }
-                        let expiry = chrono::DateTime::parse_from_rfc3339(&expiry)
-                            .map_err(|_| CloudError::Conflict("原授权到期时间无效".into()))?;
-                        let next = count.checked_add(1).ok_or_else(|| CloudError::Conflict("续费次数异常".into()))?;
-                        (id, expiry.with_timezone(&Utc).max(now), next, "renewed")
-                    }
-                    _ => (
+
+                let mut audits = Vec::new();
+                let mut supersede_source_instance: Option<String> = None;
+
+                let (id, anchor, count, event) = if license_action == "migrate" {
+                    let src_id = source_instance.as_deref().ok_or_else(|| {
+                        CloudError::BadRequest("迁移订单缺少 source_org_instance_id".into())
+                    })?;
+                    let src_row =
+                        validate_migrate_source_row(buyer, src_id, source_current.as_ref())?;
+                    let src_lic_id = src_row.1.clone();
+                    supersede_source_instance = Some(src_id.to_string());
+                    audits.push(Audit {
+                        license: src_lic_id,
+                        instance: src_id.to_string(),
+                        event: "migrated_superseded",
+                        detail: json!({
+                            "order_id": order,
+                            "migrated_to_org_instance_id": instance,
+                        })
+                        .to_string(),
+                    });
+                    (
                         format!("flic_{}", &Uuid::new_v4().simple().to_string()[..14]),
                         now,
                         0,
-                        "issued",
-                    ),
+                        "migrated",
+                    )
+                } else {
+                    match current {
+                        Some((_, id, _, prior, count, expiry, _, _, _, _))
+                            if !matches!(prior.as_str(), "revoked_refunded" | "migrated_superseded") =>
+                        {
+                            if !matches!(prior.as_str(), "issued" | "activated" | "expired")
+                                || count < 0
+                            {
+                                return Err(CloudError::Conflict("原授权状态异常，无法续费".into()));
+                            }
+                            let expiry = chrono::DateTime::parse_from_rfc3339(&expiry)
+                                .map_err(|_| CloudError::Conflict("原授权到期时间无效".into()))?;
+                            let next = count
+                                .checked_add(1)
+                                .ok_or_else(|| CloudError::Conflict("续费次数异常".into()))?;
+                            (id, expiry.with_timezone(&Utc).max(now), next, "renewed")
+                        }
+                        _ => (
+                            format!("flic_{}", &Uuid::new_v4().simple().to_string()[..14]),
+                            now,
+                            0,
+                            "issued",
+                        ),
+                    }
                 };
+
                 // O01: Pure Node License — official portal NEVER issues a member seat cap.
                 let features = build_v2_features();
                 let days = 365_i64
@@ -382,18 +567,46 @@ fn decide(
                     &state.official_template_signing_key,
                 )
                 .map_err(CloudError::Internal)?;
+
+                let default_trade = if provider == "sandbox" {
+                    "sandbox_trade".to_string()
+                } else {
+                    format!("{provider}_mock_trade")
+                };
+
+                audits.push(Audit {
+                    license: id.clone(),
+                    instance: instance.to_string(),
+                    event,
+                    detail: json!({
+                        "order_id": order,
+                        "expires_at": expiry,
+                        "license_model": "node_only",
+                        "license_action": license_action,
+                        "migrated_from_org_instance_id": supersede_source_instance,
+                        "provider": provider,
+                        "seat_limit": null,
+                        "period_years": period_years,
+                    })
+                    .to_string(),
+                });
+
                 Ok(Decision {
                     response: json!({
                         "ok": true,
                         "idempotent_duplicate": false,
                         "license_id": id,
                         "org_instance_id": instance,
+                        "source_org_instance_id": supersede_source_instance,
+                        "migrated_from_org_instance_id": supersede_source_instance,
+                        "source_license_status": supersede_source_instance.as_ref().map(|_| "migrated_superseded"),
                         "event_kind": event,
                         "renewed_count": count,
                         "license_model": "node_only",
                         "seat_limit": null,
                         "included_features": features,
                         "expires_at": expiry,
+                        "provider": provider,
                         "signed_license": cert,
                         "org_member_created": false,
                     }),
@@ -402,20 +615,10 @@ fn decide(
                         count,
                         seat_limit: None,
                         nonce: format!("{order}:{notification}"),
-                        trade: trade.unwrap_or("sandbox_trade").into(),
+                        trade: trade.map(str::to_owned).unwrap_or(default_trade),
+                        supersede_source_instance,
                     }),
-                    audit: Some(Audit {
-                        license: id,
-                        event,
-                        detail: json!({
-                            "order_id": order,
-                            "expires_at": expiry,
-                            "license_model": "node_only",
-                            "seat_limit": null,
-                            "period_years": period_years,
-                        })
-                        .to_string(),
-                    }),
+                    audits,
                 })
             }
             None => Err(CloudError::BadRequest("非组织后台节点授权订单".into())),
@@ -446,11 +649,15 @@ fn decide(
                     "idempotent_duplicate": duplicate,
                 }),
                 write: (!duplicate).then(|| Write::Activate { key: key.into(), at }),
-                audit: (!duplicate).then(|| Audit {
-                    license: id,
-                    event: "activated",
-                    detail: json!({"org_public_key_b64": key}).to_string(),
-                }),
+                audits: (!duplicate)
+                    .then(|| Audit {
+                        license: id,
+                        instance: instance.to_string(),
+                        event: "activated",
+                        detail: json!({"org_public_key_b64": key}).to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
             })
         }
         Request::Refund { order } => match order_kind {
@@ -470,7 +677,7 @@ fn decide(
                             "idempotent_duplicate": true,
                         }),
                         write: None,
-                        audit: None,
+                        audits: Vec::new(),
                     });
                 }
                 let Some((_, id, base_order_id, prior, _, expiry, _, _, _, cur_seat_limit)) =
@@ -515,8 +722,9 @@ fn decide(
                         cert: Box::new(cert),
                         new_seat_limit,
                     }),
-                    audit: Some(Audit {
+                    audits: vec![Audit {
                         license: id,
+                        instance: instance.to_string(),
                         event: "seats_refunded",
                         detail: json!({
                             "order_id": order,
@@ -524,22 +732,25 @@ fn decide(
                             "seat_limit": new_seat_limit,
                         })
                         .to_string(),
-                    }),
+                    }],
                 })
             }
             Some(OrderKind::InstanceAnnual { .. }) | None => {
                 let duplicate = status == "refunded";
-                let audit = if duplicate {
-                    None
+                let audits = if duplicate {
+                    Vec::new()
                 } else {
-                    let Some(row) = current.filter(|row| row.2 == order && row.3 != "revoked_refunded") else {
+                    let Some(row) = current.filter(|row| {
+                        row.2 == order && !matches!(row.3.as_str(), "revoked_refunded" | "migrated_superseded")
+                    }) else {
                         return Err(CloudError::Conflict("仅可撤销当前授权对应的订单，历史续费需单独对账".into()));
                     };
-                    Some(Audit {
+                    vec![Audit {
                         license: row.1,
+                        instance: instance.to_string(),
                         event: "refunded",
                         detail: json!({"order_id": order}).to_string(),
-                    })
+                    }]
                 };
                 Ok(Decision {
                     response: json!({
@@ -550,7 +761,7 @@ fn decide(
                         "idempotent_duplicate": duplicate,
                     }),
                     write: (!duplicate).then(|| Write::Refund { order: order.into() }),
-                    audit,
+                    audits,
                 })
             }
         },
@@ -573,10 +784,16 @@ const GRANT: &str =
                        THEN 'activated' ELSE 'issued' END,
          activated_at = CASE WHEN fade_org_instance_licenses.license_id = excluded.license_id
                              THEN fade_org_instance_licenses.activated_at END,
+         activated_org_pubkey_b64 = CASE WHEN fade_org_instance_licenses.license_id = excluded.license_id
+                             THEN fade_org_instance_licenses.activated_org_pubkey_b64 END,
          seat_limit = excluded.seat_limit,
          signed_license_json = excluded.signed_license_json, expires_at = excluded.expires_at,
          renewed_count = excluded.renewed_count, updated_at = excluded.updated_at
      WHERE fade_org_instance_licenses.buyer_user_id = excluded.buyer_user_id";
+const SUPERSEDE_MIGRATED: &str =
+    "UPDATE fade_org_instance_licenses
+     SET status='migrated_superseded', activated_at=NULL, activated_org_pubkey_b64=NULL, updated_at=$1
+     WHERE org_instance_id=$2 AND buyer_user_id=$3 AND status IN ('issued', 'activated', 'expired')";
 const UPDATE_SEATS: &str =
     "UPDATE fade_org_instance_licenses SET seat_limit=$1, signed_license_json=$2, updated_at=$3
      WHERE org_instance_id=$4 AND buyer_user_id=$5 AND status IN ('issued', 'activated')";
@@ -599,6 +816,16 @@ fn one(rows: u64) -> Result<(), CloudError> {
     Ok(())
 }
 
+fn extract_source_instance(order_kind: &Option<OrderKind>) -> Option<String> {
+    match order_kind {
+        Some(OrderKind::InstanceAnnual {
+            source_instance: Some(s),
+            ..
+        }) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 pub(super) async fn execute(
     state: &CloudState,
     buyer: &str,
@@ -616,12 +843,26 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let order: Option<OrderRow> = if let Some(id) = request.order_id() {
         tx.query_row(
-            "SELECT b.user_id, b.sku, b.status, b.amount_cents, b.currency, b.refunded_amount_cents, m.seat_count
+            "SELECT b.user_id, b.sku, b.status, b.amount_cents, b.currency, b.refunded_amount_cents,
+                    m.seat_count, b.provider, m.plan_type, m.project_name
              FROM billing_orders b
              LEFT JOIN modular_orders_meta m ON m.order_id = b.order_id
-             WHERE b.order_id=?1 AND b.provider='sandbox'",
+             WHERE b.order_id=?1 AND b.provider IN ('sandbox','stripe','alipay','wechat_pay')",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
         )
         .optional()?
     } else {
@@ -629,8 +870,8 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
     };
     let status = order.as_ref().map(|o| o.2.clone()).unwrap_or_default();
     let (instance, order_kind) = request.resolve_order(buyer, order)?;
-    let current = tx
-        .query_row(LICENSE_SQL, params![instance], |r| {
+    let query_license = |inst: &str| -> rusqlite::Result<Option<LicenseRow>> {
+        tx.query_row(LICENSE_SQL, params![inst], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -644,20 +885,69 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
                 r.get(9)?,
             ))
         })
-        .optional()?;
-    let decision = decide(state, buyer, &instance, request, order_kind, &status, current)?;
+        .optional()
+    };
+    let current = query_license(&instance)?;
+    let source_current = match extract_source_instance(&order_kind) {
+        Some(ref src_id) => query_license(src_id)?,
+        None => None,
+    };
+    let decision = decide(
+        state,
+        buyer,
+        &instance,
+        request,
+        order_kind,
+        &status,
+        current,
+        source_current,
+    )?;
     let now = Utc::now().to_rfc3339();
     let run = |sql: &str, args: &[&dyn rusqlite::ToSql]| one(tx.execute(sql, args)? as u64);
     match decision.write {
         None => return Ok(Json(decision.response)),
-        Some(Write::Checkout { order: id, amount_cents }) => {
+        Some(Write::Checkout {
+            order: id,
+            amount_cents,
+            provider,
+            currency,
+            license_action,
+            source_instance,
+        }) => {
             run(
                 "INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,created_at)
-                 VALUES (?1,?2,?3,?4,'USD',0,'pending','sandbox',?5)",
-                params![id, buyer, format!("org_instance_annual:{instance}"), amount_cents, now],
+                 VALUES (?1,?2,?3,?4,?5,0,'pending',?6,?7)",
+                params![
+                    id,
+                    buyer,
+                    format!("org_instance_annual:{instance}"),
+                    amount_cents,
+                    currency,
+                    provider,
+                    now
+                ],
             )?;
+            if license_action != "new" || source_instance.is_some() {
+                run(
+                    "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
+                     VALUES (?1, ?2, NULL, ?3, NULL, '[]', NULL, ?4)",
+                    params![
+                        id,
+                        format!("fade_node:{license_action}"),
+                        source_instance,
+                        now
+                    ],
+                )?;
+            }
         }
-        Some(Write::Grant { cert, count, seat_limit, nonce, trade }) => {
+        Some(Write::Grant {
+            cert,
+            count,
+            seat_limit,
+            nonce,
+            trade,
+            supersede_source_instance,
+        }) => {
             let p = &cert.payload;
             run(NONCE, params![nonce, p.order_id, now])?;
             run(
@@ -665,6 +955,9 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
                  WHERE order_id=?3 AND status='pending'",
                 params![now, trade, p.order_id],
             )?;
+            if let Some(ref src_id) = supersede_source_instance {
+                run(SUPERSEDE_MIGRATED, params![now, src_id, buyer])?;
+            }
             let seat_db: Option<i64> = seat_limit.map(i64::from);
             run(
                 GRANT,
@@ -708,10 +1001,10 @@ fn sqlite(state: &CloudState, buyer: &str, request: Request<'_>) -> Result<Json<
             )?;
         }
     }
-    if let Some(a) = decision.audit {
+    for a in decision.audits {
         run(
             AUDIT,
-            params![Uuid::new_v4().to_string(), a.license, instance, a.event, a.detail, now],
+            params![Uuid::new_v4().to_string(), a.license, a.instance, a.event, a.detail, now],
         )?;
     }
     tx.commit()?;
@@ -732,10 +1025,11 @@ async fn postgres(
     let order: Option<OrderRow> = if let Some(id) = request.order_id() {
         sqlx::query_as(
             "SELECT b.user_id, b.sku, b.status, b.amount_cents::bigint, b.currency,
-                    b.refunded_amount_cents::bigint, m.seat_count::bigint
+                    b.refunded_amount_cents::bigint, m.seat_count::bigint,
+                    b.provider, m.plan_type, m.project_name
              FROM billing_orders b
              LEFT JOIN modular_orders_meta m ON m.order_id = b.order_id
-             WHERE b.order_id=$1 AND b.provider='sandbox'
+             WHERE b.order_id=$1 AND b.provider IN ('sandbox','stripe','alipay','wechat_pay')
              FOR UPDATE OF b",
         )
         .bind(id)
@@ -747,40 +1041,102 @@ async fn postgres(
     };
     let status = order.as_ref().map(|o| o.2.clone()).unwrap_or_default();
     let (instance, order_kind) = request.resolve_order(buyer, order)?;
-    // No license row exists at first settlement. Lock the instance even across different pending orders.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1901))")
-        .bind(&instance)
-        .execute(&mut *tx)
-        .await
-        .map_err(pg_error)?;
+    let source_inst_opt = extract_source_instance(&order_kind);
+
+    // Lock involved instances in deterministic lexicographical order to avoid deadlocks on migrate.
+    let mut lock_targets = vec![instance.as_str()];
+    if let Some(ref src_id) = source_inst_opt
+        && src_id.as_str() != instance.as_str()
+    {
+        lock_targets.push(src_id.as_str());
+        lock_targets.sort_unstable();
+    }
+    for target in lock_targets {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1901))")
+            .bind(target)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_error)?;
+    }
+
     let current = sqlx::query_as(LICENSE_SQL)
         .bind(&instance)
         .fetch_optional(&mut *tx)
         .await
         .map_err(pg_error)?;
-    let decision = decide(state, buyer, &instance, request, order_kind, &status, current)?;
+    let source_current = if let Some(ref src_id) = source_inst_opt {
+        sqlx::query_as(LICENSE_SQL)
+            .bind(src_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(pg_error)?
+    } else {
+        None
+    };
+    let decision = decide(
+        state,
+        buyer,
+        &instance,
+        request,
+        order_kind,
+        &status,
+        current,
+        source_current,
+    )?;
     let now = Utc::now().to_rfc3339();
     match decision.write {
         None => return Ok(Json(decision.response)),
-        Some(Write::Checkout { order: id, amount_cents }) => {
+        Some(Write::Checkout {
+            order: id,
+            amount_cents,
+            provider,
+            currency,
+            license_action,
+            source_instance,
+        }) => {
             let amount_i32 = i32::try_from(amount_cents)
                 .map_err(|_| CloudError::BadRequest("订单金额超出允许范围".into()))?;
             one(
                 sqlx::query(
                     "INSERT INTO billing_orders (order_id,user_id,sku,amount_cents,currency,refunded_amount_cents,status,provider,created_at)
-                     VALUES ($1,$2,$3,$4,'USD',0,'pending','sandbox',clock_timestamp())",
+                     VALUES ($1,$2,$3,$4,$5,0,'pending',$6,clock_timestamp())",
                 )
                 .bind(&id)
                 .bind(buyer)
                 .bind(format!("org_instance_annual:{instance}"))
                 .bind(amount_i32)
+                .bind(&currency)
+                .bind(&provider)
                 .execute(&mut *tx)
                 .await
                 .map_err(pg_error)?
                 .rows_affected(),
             )?;
+            if license_action != "new" || source_instance.is_some() {
+                one(
+                    sqlx::query(
+                        "INSERT INTO modular_orders_meta (order_id, plan_type, shared_project_id, project_name, seat_count, permissions_json, traffic_gb, created_at)
+                         VALUES ($1, $2, NULL, $3, NULL, '[]', NULL, $4)",
+                    )
+                    .bind(&id)
+                    .bind(format!("fade_node:{license_action}"))
+                    .bind(&source_instance)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(pg_error)?
+                    .rows_affected(),
+                )?;
+            }
         }
-        Some(Write::Grant { cert, count, seat_limit, nonce, trade }) => {
+        Some(Write::Grant {
+            cert,
+            count,
+            seat_limit,
+            nonce,
+            trade,
+            supersede_source_instance,
+        }) => {
             let p = &cert.payload;
             let seat_i32: Option<i32> = seat_limit
                 .map(i32::try_from)
@@ -808,6 +1164,18 @@ async fn postgres(
                 .map_err(pg_error)?
                 .rows_affected(),
             )?;
+            if let Some(ref src_id) = supersede_source_instance {
+                one(
+                    sqlx::query(SUPERSEDE_MIGRATED)
+                        .bind(&now)
+                        .bind(src_id)
+                        .bind(buyer)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(pg_error)?
+                        .rows_affected(),
+                )?;
+            }
             one(
                 sqlx::query(GRANT)
                     .bind(&p.license_id)
@@ -890,15 +1258,15 @@ async fn postgres(
             )?;
         }
     }
-    if let Some(a) = decision.audit {
+    for a in decision.audits {
         one(
             sqlx::query(AUDIT)
                 .bind(Uuid::new_v4().to_string())
                 .bind(a.license)
-                .bind(&instance)
+                .bind(a.instance)
                 .bind(a.event)
                 .bind(a.detail)
-                .bind(now)
+                .bind(&now)
                 .execute(&mut *tx)
                 .await
                 .map_err(pg_error)?

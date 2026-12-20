@@ -28,7 +28,7 @@ use wpmmcc_protocol::{FadeAction, FadeOrgRole};
 
 use crate::vault::{ZeroizingBytes, decrypt_secret_envelope, derive_vault_key};
 use crate::{
-    ApiResp, OrgServerState, authenticate_caller, enforce_org_action, err_json, ok_json,
+    ApiResp, AuthedOrgCaller, OrgServerState, authenticate_caller, err_json, ok_json,
 };
 
 struct EscrowKeyLen32;
@@ -115,6 +115,53 @@ pub(crate) struct EscrowUnwrapReq {
     pub emergency: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct PresignBackupDownloadReq {
+    pub object_key: String,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default)]
+    pub vault_secret_id: Option<String>,
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+}
+
+fn check_member_backup_enabled(
+    state: &OrgServerState,
+    conn: &rusqlite::Connection,
+    caller: &AuthedOrgCaller,
+    audit_action: &str,
+) -> Result<(), ApiResp> {
+    let member_backup_enabled: bool = conn
+        .query_row(
+            "SELECT COALESCE(member_backup_enabled, 1) != 0 FROM org_singleton WHERE singleton_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(true);
+    let is_priv_backup_admin = matches!(
+        caller.member.role,
+        FadeOrgRole::Owner | FadeOrgRole::Admin
+    ) && (caller.member.has_action(FadeAction::BackupCreate)
+        || caller.member.has_action(FadeAction::BackupRestore));
+    if !member_backup_enabled && !is_priv_backup_admin {
+        state.write_audit(
+            conn,
+            &caller.member.member_id,
+            audit_action,
+            &caller.organization_id,
+            "deny",
+            "member_backup_enabled is false",
+        );
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "ORG_MEMBER_BACKUP_DISABLED",
+            "组织管理员尚未开启成员个人数据备份至组织存储",
+        ));
+    }
+    Ok(())
+}
+
 fn derive_escrow_kek_bytes(state: &OrgServerState, org_id: &str) -> Result<ZeroizingBytes, String> {
     let vault_key = derive_vault_key(
         &state.data_dir,
@@ -163,27 +210,48 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn build_presigned_sigv4_put_url(
+#[allow(clippy::too_many_arguments)]
+fn build_presigned_sigv4_url(
+    method: &str,
     endpoint: &str,
     bucket: &str,
     region: &str,
+    addressing_style: Option<&str>,
     access_key_id: &str,
     secret_access_key: &str,
     object_key: &str,
     expires_secs: u64,
 ) -> Result<String, String> {
     let parsed = reqwest::Url::parse(endpoint.trim()).map_err(|_| "无效的 S3 endpoint URL".to_string())?;
-    let host_header = match parsed.port() {
-        Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
-        None => parsed.host_str().unwrap_or("").to_string(),
-    };
-    if host_header.trim().is_empty() {
+    let raw_host = parsed.host_str().unwrap_or("");
+    if raw_host.trim().is_empty() {
         return Err("S3 endpoint 缺少主机名".to_string());
     }
-    let origin = format!("{}://{host_header}", parsed.scheme());
+    let is_ip_or_local = raw_host == "localhost"
+        || raw_host.parse::<std::net::IpAddr>().is_ok()
+        || raw_host.starts_with('[');
+    let use_virtual_hosted = addressing_style
+        .map(|s| s.trim().eq_ignore_ascii_case("virtual_hosted"))
+        .unwrap_or(false)
+        && !is_ip_or_local;
+
     let base_path = parsed.path().trim_end_matches('/');
     let clean_key = object_key.trim_start_matches('/');
-    let uri_path = format!("{base_path}/{}/{clean_key}", bucket.trim());
+    let (host_header, uri_path) = if use_virtual_hosted {
+        let vh_host = format!("{}.{raw_host}", bucket.trim());
+        let hh = match parsed.port() {
+            Some(p) => format!("{vh_host}:{p}"),
+            None => vh_host,
+        };
+        (hh, format!("{base_path}/{clean_key}"))
+    } else {
+        let hh = match parsed.port() {
+            Some(p) => format!("{raw_host}:{p}"),
+            None => raw_host.to_string(),
+        };
+        (hh, format!("{base_path}/{}/{clean_key}", bucket.trim()))
+    };
+    let origin = format!("{}://{host_header}", parsed.scheme());
     let canonical_uri = aws_uri_encode(&uri_path, false);
 
     let now = chrono::Utc::now();
@@ -213,7 +281,7 @@ fn build_presigned_sigv4_put_url(
 
     let canonical_headers = format!("host:{}\n", host_header.trim());
     let canonical_req = format!(
-        "PUT\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
     );
     let req_hash = hex_lower(ring::digest::digest(&ring::digest::SHA256, canonical_req.as_bytes()).as_ref());
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -238,15 +306,11 @@ pub(crate) async fn list_backup_ledger(
         Ok(c) => c,
         Err(r) => return r,
     };
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.ledger_list") {
+        return r;
+    }
     let is_priv = matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
         || caller.member.has_action(FadeAction::AuditRead);
-    if !is_priv && !caller.member.has_action(FadeAction::BackupCreate) {
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "ORG_PERMISSION_DENIED",
-            "无权查看组织备份台账",
-        );
-    }
 
     let Ok(mut stmt) = conn.prepare(
         "SELECT backup_id, workspace_id, owner_org_id, created_by_member_id, scope, target_id,
@@ -332,8 +396,8 @@ pub(crate) async fn record_backup_ledger(
         Ok(c) => c,
         Err(r) => return r,
     };
-    // `B04`: BackupCreate is allowed even during license expiry.
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupCreate, false) {
+    // `B04`: Member personal-in-org backup is allowed during license expiry when member_backup_enabled is true.
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.ledger_escrow") {
         return r;
     }
 
@@ -547,6 +611,8 @@ pub(crate) async fn get_backup_storage_config(
                 "provider": env.metadata.get("provider").cloned().unwrap_or_else(|| "s3".into()),
                 "endpoint": env.metadata.get("endpoint").cloned().unwrap_or_default(),
                 "bucket": env.metadata.get("bucket").cloned().unwrap_or_default(),
+                "prefix": env.metadata.get("prefix").cloned().unwrap_or_default(),
+                "addressing_style": env.metadata.get("addressing_style").cloned().unwrap_or_else(|| "path_style".into()),
                 "region": env.metadata.get("region").cloned().unwrap_or_else(|| "us-east-1".into()),
                 "access_key_id_preview": ak_preview,
                 "configured": true,
@@ -579,7 +645,7 @@ pub(crate) async fn presign_backup_upload(
         Ok(c) => c,
         Err(r) => return r,
     };
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupCreate, false) {
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.presign_upload") {
         return r;
     }
 
@@ -665,11 +731,14 @@ pub(crate) async fn presign_backup_upload(
         );
     }
 
+    let addressing_style = env.metadata.get("addressing_style").cloned();
     let expires_in_secs = req.expires_in_secs.unwrap_or(900).clamp(60, 3600);
-    let presigned_url = match build_presigned_sigv4_put_url(
+    let presigned_url = match build_presigned_sigv4_url(
+        "PUT",
         &endpoint,
         &bucket,
         &region,
+        addressing_style.as_deref(),
         &access_key_id,
         &secret_access_key,
         &object_key,
@@ -770,7 +839,7 @@ pub(crate) async fn escrow_wrap_backup_dek(
         Ok(c) => c,
         Err(r) => return r,
     };
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupCreate, false) {
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.escrow_wrap") {
         return r;
     }
 
@@ -852,9 +921,7 @@ pub(crate) async fn escrow_unwrap_backup_dek(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let is_emergency = req.emergency
-        && matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin);
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::BackupRestore, is_emergency) {
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.escrow_unwrap") {
         return r;
     }
 
@@ -899,12 +966,218 @@ pub(crate) async fn escrow_unwrap_backup_dek(
         "backup.escrow_unwrap",
         req.key_id.trim(),
         "allow",
-        "Unwrapped org escrowed backup DEK for restore",
+        format!(
+            "Unwrapped org escrowed backup DEK for restore (emergency={})",
+            req.emergency
+        ),
     );
 
     ok_json(json!({
         "ok": true,
         "key_id": req.key_id.trim(),
         "dek_b64": dek_b64,
+    }))
+}
+
+pub(crate) async fn presign_backup_download(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    Json(req): Json<PresignBackupDownloadReq>,
+) -> ApiResp {
+    let conn = state.conn.lock().expect("db");
+    let caller = match authenticate_caller(&state, &conn, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if let Err(r) = check_member_backup_enabled(&state, &conn, &caller, "backup.presign_download") {
+        return r;
+    }
+
+    let clean_key = req.object_key.trim().trim_start_matches('/').to_string();
+    if clean_key.is_empty() || clean_key.contains("..") {
+        return err_json(StatusCode::BAD_REQUEST, "INVALID_OBJECT_KEY", "object_key 非法");
+    }
+
+    let secret_row: Option<(String, String, String, String)> = if let Some(ref sid) = req.vault_secret_id {
+        conn.query_row(
+            "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE secret_id = ?1 AND scope_kind = 'storage_s3'",
+            params![sid.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None)
+    } else {
+        conn.query_row(
+            "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE scope_kind = 'storage_s3' ORDER BY updated_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None)
+    };
+
+    let Some((secret_id, target_id, ct, nonce)) = secret_row else {
+        return err_json(
+            StatusCode::PRECONDITION_FAILED,
+            "ORG_S3_NOT_CONFIGURED",
+            "组织保险库未配置 storage_s3 存储凭据",
+        );
+    };
+    let env = match decrypt_secret_envelope(&state, &secret_id, "storage_s3", &target_id, &ct, &nonce) {
+        Ok(e) => e,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_DECRYPT_FAILED", e),
+    };
+
+    let endpoint = env
+        .metadata
+        .get("endpoint")
+        .or_else(|| env.secret_fields.get("endpoint"))
+        .cloned()
+        .unwrap_or_default();
+    let bucket = env
+        .metadata
+        .get("bucket")
+        .or_else(|| env.secret_fields.get("bucket"))
+        .cloned()
+        .unwrap_or_default();
+    let region = env
+        .metadata
+        .get("region")
+        .cloned()
+        .unwrap_or_else(|| "us-east-1".into());
+    let vault_prefix = env
+        .metadata
+        .get("prefix")
+        .map(|s| s.trim().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let addressing_style = env.metadata.get("addressing_style").cloned();
+    let access_key_id = env
+        .metadata
+        .get("access_key_id")
+        .or_else(|| env.secret_fields.get("access_key_id"))
+        .cloned()
+        .unwrap_or_default();
+    let secret_access_key = env
+        .secret_fields
+        .get("secret_access_key")
+        .or_else(|| env.secret_fields.get("api_token"))
+        .cloned()
+        .unwrap_or_default();
+    drop(env);
+
+    if endpoint.trim().is_empty()
+        || bucket.trim().is_empty()
+        || access_key_id.trim().is_empty()
+        || secret_access_key.trim().is_empty()
+    {
+        return err_json(
+            StatusCode::PRECONDITION_FAILED,
+            "ORG_S3_NOT_CONFIGURED",
+            "storage_s3 凭据不完整",
+        );
+    }
+
+    let is_admin_restore = matches!(
+        caller.member.role,
+        FadeOrgRole::Owner | FadeOrgRole::Admin
+    ) && caller.member.has_action(FadeAction::BackupRestore);
+
+    if !is_admin_restore {
+        let member_dir = format!("members/{}/", caller.member.member_id);
+        let singleton_prefix: Option<String> = conn
+            .query_row(
+                "SELECT s3_prefix FROM org_singleton WHERE singleton_id = 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(|s| s.trim().trim_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let matches_member_prefix = clean_key.starts_with(&member_dir)
+            || vault_prefix
+                .as_deref()
+                .is_some_and(|p| clean_key.starts_with(&format!("{p}/{member_dir}")))
+            || singleton_prefix
+                .as_deref()
+                .is_some_and(|p| clean_key.starts_with(&format!("{p}/{member_dir}")));
+
+        let clean_backup_id = req
+            .backup_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches_ledger: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM org_backup_ledger
+                    WHERE owner_org_id = ?1
+                      AND created_by_member_id = ?2
+                      AND remote_object_key = ?3
+                      AND (?4 IS NULL OR backup_id = ?4)
+                )",
+                params![
+                    caller.organization_id,
+                    caller.member.member_id,
+                    clean_key,
+                    clean_backup_id
+                ],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        if !matches_member_prefix && !matches_ledger {
+            state.write_audit(
+                &conn,
+                &caller.member.member_id,
+                "backup.presign_download",
+                &clean_key,
+                "deny",
+                "object_key outside member scope",
+            );
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_BACKUP_SCOPE_DENIED",
+                "无权下载其他成员或组织级备份对象",
+            );
+        }
+    }
+
+    let expires_in_secs = req.expires_in_secs.unwrap_or(900).clamp(60, 3600);
+    let download_url = match build_presigned_sigv4_url(
+        "GET",
+        &endpoint,
+        &bucket,
+        &region,
+        addressing_style.as_deref(),
+        &access_key_id,
+        &secret_access_key,
+        &clean_key,
+        expires_in_secs,
+    ) {
+        Ok(u) => u,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, "PRESIGN_FAILED", msg),
+    };
+
+    let mut ak = access_key_id;
+    let mut sk = secret_access_key;
+    crate::vault::wipe_string_in_place(&mut ak);
+    crate::vault::wipe_string_in_place(&mut sk);
+
+    state.write_audit(
+        &conn,
+        &caller.member.member_id,
+        "backup.presign_download",
+        &clean_key,
+        "allow",
+        format!("Issued {expires_in_secs}s SigV4 presigned GET for `{clean_key}`"),
+    );
+
+    ok_json(json!({
+        "ok": true,
+        "download_url": download_url,
+        "object_key": clean_key,
+        "expires_in_secs": expires_in_secs,
     }))
 }

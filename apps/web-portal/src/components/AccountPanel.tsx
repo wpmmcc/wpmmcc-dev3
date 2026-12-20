@@ -59,8 +59,8 @@ export default function AccountPanel({
   onNotify,
 }: Props) {
   const [authTab, setAuthTab] = useState<AuthSubView>("login");
-  const [email, setEmail] = useState("creator@example.com");
-  const [password, setPassword] = useState("password123");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [deviceId, setDeviceId] = useState("web-portal");
   const [busyAuth, setBusyAuth] = useState(false);
 
@@ -70,7 +70,7 @@ export default function AccountPanel({
   const [busyVerify, setBusyVerify] = useState(false);
 
   // Password reset
-  const [resetEmail, setResetEmail] = useState("creator@example.com");
+  const [resetEmail, setResetEmail] = useState("");
   const [resetTokenInput, setResetTokenInput] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [devResetHint, setDevResetHint] = useState<string | null>(null);
@@ -835,35 +835,34 @@ export default function AccountPanel({
                       : "bg-slate-200 text-slate-700"
                   }`}
                 >
-                  {me.is_paid_member ? "Pro 年费有效" : "免费用户"}
+                  {me.is_paid_member ? "历史留存会员（只读）" : "官网标准账号"}
                 </span>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
-                  <div className="text-[11px] text-slate-500">会员到期时间</div>
+                  <div className="text-[11px] text-slate-500">历史会员有效期（停售只读）</div>
                   <div className="mt-0.5 font-medium text-slate-900">
                     {me.membership_expires_at
                       ? new Date(me.membership_expires_at).toLocaleDateString()
-                      : "未开通"}
+                      : "无历史会员记录"}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
-                  <div className="text-[11px] text-slate-500">已发布模板配额</div>
+                  <div className="text-[11px] text-slate-500">历史已发布模板留存</div>
                   <div className="mt-0.5 font-semibold text-slate-900">
-                    {me.published_templates_count} / {me.published_templates_limit}
+                    {me.published_templates_count} 项（只读保留）
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
-                  <div className="text-[11px] text-slate-500">共享项目配额 (100×5)</div>
+                  <div className="text-[11px] text-slate-500">历史共享项目记录</div>
                   <div className="mt-0.5 font-semibold text-slate-900">
-                    {me.shared_projects_count} / {me.shared_projects_limit}（上限{" "}
-                    {me.max_members_per_project} 人/项目）
+                    {me.shared_projects_count} 项（存量兼容）
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
                   <div className="text-[11px] text-slate-500">
-                    中转总余额（含增值 {me.relay_topup_gb.toFixed(2)} GB）
+                    中转总余额（含充值 {me.relay_topup_gb.toFixed(2)} GB）
                   </div>
                   <div className="mt-0.5 font-semibold text-emerald-700">
                     {me.relay_remaining_gb.toFixed(2)} GB · {me.relay_max_mbps} Mbps
@@ -872,8 +871,8 @@ export default function AccountPanel({
               </div>
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-slate-600">
-              当前未登录。免费端核心功能（硬件体检、多引擎环境、CLI/MCP、公开免费模板导入）永久免登录直接可用；如需发布模板、开通万级 ACL、100×5 共享协同或购买 $15/年 Pro 会员，请先在左侧登录或注册。
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-slate-600 leading-relaxed">
+              当前未登录（个人桌面版无需登录即可全功能免费不限量使用：项目管理、容器环境、工作流、加密备份、CLI/MCP、官方公共模板与 18 大行业解决方案均免登录直接可用）。仅在购买/续费/迁移<strong>独立组织后台节点（org-server）授权</strong>、按量充值<strong>可选官方中继跨设备流量</strong>，或查询历史存量记录时才需登录官网账号。
             </div>
           )}
         </div>

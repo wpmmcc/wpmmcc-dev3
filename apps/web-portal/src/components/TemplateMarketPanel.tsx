@@ -1,16 +1,20 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import {
   AlertCircle,
+  Boxes,
   Building2,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
+  Layers,
   Loader2,
   Lock,
   RefreshCw,
@@ -19,15 +23,27 @@ import {
   Sparkles,
   Tag,
   Ticket,
+  Workflow,
   X,
 } from "lucide-react";
 import {
   apiRequest,
+  fetchPublicCatalogSnapshot,
+  fetchPublicIndustrySolutions,
+  fetchPublicOssCatalog,
+  fetchPublicSkillCatalog,
   fetchTemplatesPage,
   formatBytes,
+  OFFICIAL_CATALOG_PRIMARY_CATEGORIES,
+  OFFICIAL_INDUSTRIES,
+  OFFICIAL_OSS_DELIVERY_FORMS,
+  OFFICIAL_SKILL_KINDS,
   resolveDownloadUrl,
   TEMPLATE_PROFILES,
   type AcquireTemplateResp,
+  type IndustrySolutionItem,
+  type OfficialCatalogOssItem,
+  type OfficialCatalogSkillItem,
   type PortalTemplateItem,
 } from "../api";
 import {
@@ -39,6 +55,8 @@ import {
 const TEMPLATE_PAGE_LIMIT = 24;
 const SEARCH_DEBOUNCE_MS = 250;
 
+export type TemplateMarketSubView = "templates" | "industry-solutions" | "oss-skills";
+
 interface Props {
   apiBase: string;
   token: string | null;
@@ -47,6 +65,10 @@ interface Props {
   refreshNonce?: number;
   onRefreshTemplates: () => Promise<void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
+  initialSubView?: TemplateMarketSubView;
+  initialIndustrySolutions?: IndustrySolutionItem[];
+  initialOssCatalog?: OfficialCatalogOssItem[];
+  initialSkillCatalog?: OfficialCatalogSkillItem[];
 }
 
 function isSafeHttpUrl(raw?: string): boolean {
@@ -106,7 +128,43 @@ export default function TemplateMarketPanel({
   refreshNonce = 0,
   onRefreshTemplates,
   onNotify,
+  initialSubView = "templates",
+  initialIndustrySolutions,
+  initialOssCatalog,
+  initialSkillCatalog,
 }: Props) {
+  const [subView, setSubView] = useState<TemplateMarketSubView>(initialSubView);
+
+  // Industry solutions + OSS & Skill catalogs state (`W-03`)
+  const [solutions, setSolutions] = useState<IndustrySolutionItem[]>(
+    () => initialIndustrySolutions ?? []
+  );
+  const [ossSnapshot, setOssSnapshot] = useState<OfficialCatalogOssItem[]>(
+    () => initialOssCatalog ?? []
+  );
+  const [skillSnapshot, setSkillSnapshot] = useState<OfficialCatalogSkillItem[]>(
+    () => initialSkillCatalog ?? []
+  );
+  const [loadingSolutions, setLoadingSolutions] = useState(false);
+  const [industryFilter, setIndustryFilter] = useState("all");
+  const [industryQuery, setIndustryQuery] = useState("");
+
+  // Live search state for OSS & Skill sub-view
+  const [ossItems, setOssItems] = useState<OfficialCatalogOssItem[]>(
+    () => initialOssCatalog ?? []
+  );
+  const [ossTotal, setOssTotal] = useState<number>(() => initialOssCatalog?.length ?? 0);
+  const [skillItems, setSkillItems] = useState<OfficialCatalogSkillItem[]>(
+    () => initialSkillCatalog ?? []
+  );
+  const [skillTotal, setSkillTotal] = useState<number>(() => initialSkillCatalog?.length ?? 0);
+  const [ecoQuery, setEcoQuery] = useState("");
+  const [debouncedEcoQuery, setDebouncedEcoQuery] = useState("");
+  const [ecoCategory, setEcoCategory] = useState("");
+  const [ecoDeliveryForm, setEcoDeliveryForm] = useState("");
+  const [ecoSkillKind, setEcoSkillKind] = useState("");
+  const [loadingEcoSearch, setLoadingEcoSearch] = useState(false);
+
   // Server-side catalog search, filter, and cursor pagination (T05)
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -151,6 +209,178 @@ export default function TemplateMarketPanel({
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [query, tagFilter]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedEcoQuery(ecoQuery.trim().replace(/\s+/g, " "));
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [ecoQuery]);
+
+  // Load 18 Industry Solutions + full OSS/Skill lookup map for human-readable solution cards
+  useEffect(() => {
+    if (
+      initialIndustrySolutions &&
+      initialOssCatalog &&
+      initialSkillCatalog
+    ) {
+      return;
+    }
+    if (typeof window === "undefined") return;
+    const ac = new AbortController();
+    setLoadingSolutions(true);
+    void Promise.all([
+      initialIndustrySolutions
+        ? Promise.resolve(null)
+        : fetchPublicIndustrySolutions(apiBase, undefined, ac.signal).catch(() => null),
+      initialOssCatalog && initialSkillCatalog
+        ? Promise.resolve(null)
+        : fetchPublicCatalogSnapshot(apiBase).catch(() => null),
+    ])
+      .then(async ([solResp, snapResp]) => {
+        if (ac.signal.aborted) return;
+        if (solResp && Array.isArray(solResp.items)) {
+          setSolutions(solResp.items);
+        } else if (!initialIndustrySolutions && snapResp?.industry_solutions) {
+          setSolutions(snapResp.industry_solutions);
+        }
+        if (!initialOssCatalog) {
+          if (snapResp && Array.isArray(snapResp.oss_items) && snapResp.oss_items.length > 0) {
+            setOssSnapshot(snapResp.oss_items);
+          } else {
+            const ossPage = await fetchPublicOssCatalog(
+              apiBase,
+              { page_size: 100 },
+              ac.signal
+            ).catch(() => null);
+            if (!ac.signal.aborted && ossPage && Array.isArray(ossPage.items)) {
+              setOssSnapshot(ossPage.items);
+            }
+          }
+        }
+        if (!initialSkillCatalog) {
+          if (snapResp && Array.isArray(snapResp.skill_items) && snapResp.skill_items.length > 0) {
+            setSkillSnapshot(snapResp.skill_items);
+          } else {
+            const skPage = await fetchPublicSkillCatalog(
+              apiBase,
+              { page_size: 100 },
+              ac.signal
+            ).catch(() => null);
+            if (!ac.signal.aborted && skPage && Array.isArray(skPage.items)) {
+              setSkillSnapshot(skPage.items);
+            }
+          }
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoadingSolutions(false);
+      });
+    return () => ac.abort();
+  }, [
+    apiBase,
+    refreshNonce,
+    initialIndustrySolutions,
+    initialOssCatalog,
+    initialSkillCatalog,
+  ]);
+
+  // Live search on /v1/catalog/oss and /v1/catalog/skills when in oss-skills sub-view
+  useEffect(() => {
+    if (subView !== "oss-skills") return;
+    if (typeof window === "undefined") return;
+    const ac = new AbortController();
+    setLoadingEcoSearch(true);
+    void Promise.all([
+      fetchPublicOssCatalog(
+        apiBase,
+        {
+          query: debouncedEcoQuery || undefined,
+          primary_category: ecoCategory || undefined,
+          delivery_form: ecoDeliveryForm || undefined,
+          page: 1,
+          page_size: 24,
+        },
+        ac.signal
+      ).catch(() => null),
+      fetchPublicSkillCatalog(
+        apiBase,
+        {
+          query: debouncedEcoQuery || undefined,
+          primary_category: ecoCategory || undefined,
+          kind: ecoSkillKind || undefined,
+          page: 1,
+          page_size: 24,
+        },
+        ac.signal
+      ).catch(() => null),
+    ])
+      .then(([ossResp, skResp]) => {
+        if (ac.signal.aborted) return;
+        if (ossResp && Array.isArray(ossResp.items)) {
+          setOssItems(ossResp.items);
+          setOssTotal(typeof ossResp.total === "number" ? ossResp.total : ossResp.items.length);
+        }
+        if (skResp && Array.isArray(skResp.items)) {
+          setSkillItems(skResp.items);
+          setSkillTotal(typeof skResp.total === "number" ? skResp.total : skResp.items.length);
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoadingEcoSearch(false);
+      });
+    return () => ac.abort();
+  }, [subView, apiBase, refreshNonce, debouncedEcoQuery, ecoCategory, ecoDeliveryForm, ecoSkillKind]);
+
+  const ossLookup = useMemo(() => {
+    const map = new Map<string, OfficialCatalogOssItem>();
+    for (const item of ossSnapshot) {
+      map.set(String(item.id), item);
+      if (item.slug) map.set(item.slug.toLowerCase(), item);
+    }
+    return map;
+  }, [ossSnapshot]);
+
+  const skillLookup = useMemo(() => {
+    const map = new Map<string, OfficialCatalogSkillItem>();
+    for (const item of skillSnapshot) {
+      map.set(item.id, item);
+      map.set(item.id.toLowerCase(), item);
+      if (item.slug) map.set(item.slug.toLowerCase(), item);
+    }
+    return map;
+  }, [skillSnapshot]);
+
+  const filteredIndustrySolutions = useMemo(() => {
+    const q = industryQuery.trim().toLowerCase();
+    return solutions.filter((sol) => {
+      if (industryFilter !== "all" && sol.industry_key !== industryFilter) return false;
+      if (!q) return true;
+      const ossHit = sol.oss_project_ids.some((oid) => {
+        const hit = ossLookup.get(oid) ?? ossLookup.get(oid.toLowerCase());
+        return (
+          oid.toLowerCase().includes(q) ||
+          Boolean(hit?.name.toLowerCase().includes(q)) ||
+          Boolean(hit?.desc?.toLowerCase().includes(q))
+        );
+      });
+      const skHit = sol.skill_ids.some((sid) => {
+        const hit = skillLookup.get(sid) ?? skillLookup.get(sid.toLowerCase());
+        return (
+          sid.toLowerCase().includes(q) ||
+          Boolean(hit?.name.toLowerCase().includes(q)) ||
+          Boolean(hit?.description?.toLowerCase().includes(q))
+        );
+      });
+      return (
+        sol.name.toLowerCase().includes(q) ||
+        sol.summary.toLowerCase().includes(q) ||
+        sol.industry_key.toLowerCase().includes(q) ||
+        ossHit ||
+        skHit
+      );
+    });
+  }, [solutions, industryFilter, industryQuery, ossLookup, skillLookup]);
 
   // Abort any in-flight catalog request on unmount.
   useEffect(() => {
@@ -344,7 +574,511 @@ export default function TemplateMarketPanel({
   };
 
   return (
-    <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+    <section className="space-y-4">
+      {/* Top Sub-View Switcher: Templates / 18 Industry Solutions / Official OSS & Skills (`W-03`) */}
+      <div
+        data-testid="template-market-subview-switcher"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50/80 via-white to-sky-50/60 p-3.5 shadow-xs"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="template-subview-templates"
+            onClick={() => setSubView("templates")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              subView === "templates"
+                ? "bg-slate-900 text-white shadow-xs"
+                : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            <Boxes className="h-3.5 w-3.5" />
+            公共项目模板 (.tplpkg)
+          </button>
+          <button
+            type="button"
+            data-testid="template-subview-industry-solutions"
+            onClick={() => setSubView("industry-solutions")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              subView === "industry-solutions"
+                ? "bg-emerald-700 text-white shadow-xs"
+                : "border border-emerald-200 bg-white text-emerald-900 hover:bg-emerald-50"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            行业解决方案（18 大常规行业）
+            {solutions.length > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  subView === "industry-solutions"
+                    ? "bg-emerald-600 text-white"
+                    : "bg-emerald-100 text-emerald-800"
+                }`}
+              >
+                {solutions.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="template-subview-oss-skills"
+            onClick={() => setSubView("oss-skills")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              subView === "oss-skills"
+                ? "bg-indigo-700 text-white shadow-xs"
+                : "border border-indigo-200 bg-white text-indigo-900 hover:bg-indigo-50"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            官方开源项目与 Skill 库
+          </button>
+        </div>
+        <span className="text-[11px] text-slate-600">
+          全部官方公共模板、18 大行业方案与精选开源项目/Skill 均<strong>免登录免费浏览与获取</strong>
+        </span>
+      </div>
+
+      {subView === "industry-solutions" && (
+        <div
+          data-testid="template-industry-solutions-view"
+          className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                官方行业解决方案（覆盖 18 大常规行业 · 开源项目 + Agent Skill + 示例工作流一键落地）
+              </h2>
+              <p className="mt-1 text-[11px] text-slate-500">
+                每套方案精选 3–6 个官方核验开源项目与 2–5 个配套 Agent Skill / MCP，并关联推荐容器运行栈与示例工作流；在个人桌面端「模板中心 → 行业解决方案」无需登录即可一键安装部署。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={industryQuery}
+                  onChange={(e) => setIndustryQuery(e.target.value)}
+                  placeholder="搜索行业、开源项目或 Skill..."
+                  data-testid="industry-solutions-search-input"
+                  className="w-56 rounded-lg border border-slate-200 py-1.5 pr-2.5 pl-8 text-xs focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <select
+                value={industryFilter}
+                onChange={(e) => setIndustryFilter(e.target.value)}
+                data-testid="industry-solutions-category-select"
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="all">全部 18 大常规行业</option>
+                {OFFICIAL_INDUSTRIES.map((ind) => (
+                  <option key={ind.key} value={ind.key}>
+                    {ind.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* 18-Industry Quick Filter Pills */}
+          <div className="flex flex-wrap gap-1.5 border-b border-slate-100 pb-3">
+            <button
+              type="button"
+              onClick={() => setIndustryFilter("all")}
+              className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                industryFilter === "all"
+                  ? "bg-emerald-700 text-white"
+                  : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+              }`}
+            >
+              全部行业 ({solutions.length})
+            </button>
+            {OFFICIAL_INDUSTRIES.map((ind) => (
+              <button
+                key={ind.key}
+                type="button"
+                onClick={() =>
+                  setIndustryFilter(industryFilter === ind.key ? "all" : ind.key)
+                }
+                className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                  industryFilter === ind.key
+                    ? "bg-emerald-700 text-white"
+                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                {ind.label}
+              </button>
+            ))}
+          </div>
+
+          {filteredIndustrySolutions.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-slate-500">
+              {loadingSolutions
+                ? "正在从 Cloud API 加载 18 大行业解决方案与关联开源目录..."
+                : "暂无匹配的行业解决方案。"}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {filteredIndustrySolutions.map((sol) => {
+                const indMeta = OFFICIAL_INDUSTRIES.find((i) => i.key === sol.industry_key);
+                let workflowStepCount = 0;
+                if (sol.sample_workflow_json) {
+                  try {
+                    const wf = JSON.parse(sol.sample_workflow_json) as {
+                      steps?: unknown[];
+                      nodes?: unknown[];
+                    };
+                    workflowStepCount =
+                      (Array.isArray(wf.steps) ? wf.steps.length : 0) ||
+                      (Array.isArray(wf.nodes) ? wf.nodes.length : 0);
+                  } catch {
+                    workflowStepCount = 0;
+                  }
+                }
+                return (
+                  <div
+                    key={sol.solution_id}
+                    data-testid={`market-industry-solution-${sol.industry_key}`}
+                    className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50/60 p-4"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                              {indMeta?.label ?? sol.industry_key}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-500">
+                              v{sol.version}
+                            </span>
+                          </div>
+                          <h3 className="mt-1 text-sm font-bold text-slate-900">
+                            {sol.name}
+                          </h3>
+                        </div>
+                        {sol.sample_workflow_json ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                            <Workflow className="h-3 w-3" />
+                            含示例工作流{workflowStepCount > 0 ? ` (${workflowStepCount} 步)` : ""}
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                            自由编排工作流
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="leading-relaxed text-slate-600">{sol.summary}</p>
+
+                      {/* Resolved OSS Projects */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-800">
+                          包含官方核验开源项目（{sol.oss_project_ids.length} 项）
+                        </div>
+                        <div className="space-y-1.5">
+                          {sol.oss_project_ids.map((oid) => {
+                            const oss =
+                              ossLookup.get(oid) ?? ossLookup.get(oid.toLowerCase());
+                            if (!oss) {
+                              return (
+                                <div
+                                  key={oid}
+                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-600"
+                                >
+                                  开源项目：{oid}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={oid}
+                                className="rounded-xl border border-slate-200 bg-white p-2.5"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-slate-900">
+                                    {oss.name}
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {oss.recommended_preset && (
+                                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-800 ring-1 ring-emerald-200">
+                                        容器栈: {oss.recommended_preset}
+                                      </span>
+                                    )}
+                                    {isSafeHttpUrl(oss.url) && (
+                                      <a
+                                        href={oss.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-sky-700 hover:underline"
+                                      >
+                                        <ExternalLink className="h-3 w-3" />
+                                        GitHub 源码
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                {oss.desc && (
+                                  <p className="mt-1 text-[11px] text-slate-600">
+                                    {oss.desc}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Resolved Agent Skills / MCP */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold text-slate-800">
+                          配套 Agent Skill / MCP 能力（{sol.skill_ids.length} 项）
+                        </div>
+                        <div className="space-y-1.5">
+                          {sol.skill_ids.map((sid) => {
+                            const sk =
+                              skillLookup.get(sid) ?? skillLookup.get(sid.toLowerCase());
+                            if (!sk) {
+                              return (
+                                <div
+                                  key={sid}
+                                  className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-2.5 py-1.5 font-mono text-[11px] text-indigo-800"
+                                >
+                                  Skill 能力：{sid}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={sid}
+                                className="rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-2.5"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-indigo-950">
+                                    {sk.name}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 ring-1 ring-indigo-200">
+                                      {sk.kind}
+                                    </span>
+                                    {isSafeHttpUrl(sk.url) && (
+                                      <a
+                                        href={sk.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 text-[11px] text-indigo-700 hover:underline"
+                                      >
+                                        <ExternalLink className="h-3 w-3" />
+                                        来源
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                {sk.description && (
+                                  <p className="mt-1 text-[11px] text-indigo-950/80">
+                                    {sk.description}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 pt-2.5 text-[11px] text-slate-500">
+                      <span>桌面端模板中心一键导入 · 免登录免费使用</span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {sol.slug}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {subView === "oss-skills" && (
+        <div
+          data-testid="template-oss-skills-view"
+          className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                官方精选开源项目与经安全门禁核验的 Agent Skill / MCP 库
+              </h2>
+              <p className="mt-1 text-[11px] text-slate-500">
+                所有条目均经过上游 HTTPS 核验与防投毒门禁检查，支持按 8 大主分类、交付形态及 Skill 类型实时检索。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={ecoQuery}
+                  onChange={(e) => setEcoQuery(e.target.value)}
+                  placeholder="搜索开源项目、Skill、语言或标签..."
+                  data-testid="oss-skills-search-input"
+                  className="w-56 rounded-lg border border-slate-200 py-1.5 pr-2.5 pl-8 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+              <select
+                value={ecoCategory}
+                onChange={(e) => setEcoCategory(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">全部 8 大主分类</option>
+                {OFFICIAL_CATALOG_PRIMARY_CATEGORIES.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={ecoDeliveryForm}
+                onChange={(e) => setEcoDeliveryForm(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">全部开源交付形态</option>
+                {OFFICIAL_OSS_DELIVERY_FORMS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={ecoSkillKind}
+                onChange={(e) => setEcoSkillKind(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">全部 Skill / MCP 类型</option>
+                {OFFICIAL_SKILL_KINDS.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {k.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {loadingEcoSearch && (
+            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600" />
+              正在检索官方开源目录与 Skill 库...
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            {/* OSS Column */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">
+                  官方开源项目目录（匹配 {ossTotal || ossItems.length} 项）
+                </h3>
+              </div>
+              <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
+                {(ossItems.length > 0 ? ossItems : ossSnapshot.slice(0, 24)).map((oss) => (
+                  <div
+                    key={oss.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">{oss.name}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {oss.recommended_preset && (
+                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800 ring-1 ring-emerald-200">
+                            {oss.recommended_preset}
+                          </span>
+                        )}
+                        {oss.lang && (
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200">
+                            {oss.lang}
+                          </span>
+                        )}
+                        {isSafeHttpUrl(oss.url) && (
+                          <a
+                            href={oss.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-sky-700 hover:underline"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            GitHub
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-600">{oss.desc}</p>
+                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+                      <span>{oss.cat}</span>
+                      <span>·</span>
+                      <span className="font-mono">{oss.delivery_form}</span>
+                      {oss.license && (
+                        <>
+                          <span>·</span>
+                          <span>{oss.license}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Skill / MCP Column */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">
+                  官方 Agent Skill / MCP 库（匹配 {skillTotal || skillItems.length} 项）
+                </h3>
+              </div>
+              <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
+                {(skillItems.length > 0 ? skillItems : skillSnapshot.slice(0, 24)).map((sk) => (
+                  <div
+                    key={sk.id}
+                    className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-indigo-950">{sk.name}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 ring-1 ring-indigo-200">
+                          {sk.kind}
+                        </span>
+                        {isSafeHttpUrl(sk.url) && (
+                          <a
+                            href={sk.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-indigo-700 hover:underline"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            上游地址
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-700">{sk.description}</p>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500">
+                      <span>{sk.publisher}</span>
+                      {sk.install_cmd && (
+                        <>
+                          <span>·</span>
+                          <span className="truncate rounded bg-white px-1.5 py-0.5 text-slate-700 ring-1 ring-slate-200">
+                            {sk.install_cmd}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {subView === "templates" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left: Marketplace Catalog & Redeem */}
       <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs lg:col-span-8">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -788,6 +1522,8 @@ export default function TemplateMarketPanel({
           </p>
         </div>
       </div>
+        </div>
+      )}
     </section>
   );
 }

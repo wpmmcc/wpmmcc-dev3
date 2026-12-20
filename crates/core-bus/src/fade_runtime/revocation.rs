@@ -600,7 +600,7 @@ fn digest_file(path: &Path) -> io::Result<String> {
 fn inventory(root: &Path) -> io::Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     // Project files have no reliable per-file sync watermark yet. Treat them as unsynced.
-    for name in ["unsynced", "projects", "apps", "backups"] {
+    for name in ["unsynced", "projects", "apps", "backups", "deployments", "release-artifacts"] {
         let dir = root.join(name);
         if !directory(&dir)? {
             continue;
@@ -782,6 +782,20 @@ fn fixture_process(dep: &FadeDeployment) -> bool {
         && dep.container_id.as_deref().is_some_and(|id| id.starts_with("ctr_app_"))
 }
 
+fn local_managed_http_deployment(dep: &FadeDeployment) -> bool {
+    fixture_process(dep)
+        || (dep.target_host_id == "local"
+            && matches!(dep.driver_kind.as_str(), "local_http_process" | "project_output")
+            && dep
+                .container_id
+                .as_deref()
+                .is_none_or(|id| id.starts_with("ctr_app_"))
+            && dep
+                .attached_volume_ids
+                .iter()
+                .all(|v| v == &format!("fvol_{}_data", dep.app_id)))
+}
+
 const MANAGED_V2_STATE_FILES: &[&str] = &[
     "containers.json",
     "container-runtime-state.json",
@@ -793,12 +807,22 @@ const MANAGED_V2_STATE_FILES: &[&str] = &[
     "ade-assignments.json",
     "template-install-tasks.json",
     "backups-ledger.json",
+    "backups.json",
     "backup-plans.json",
     "backup-crypto-meta.json",
     "mock-services-state.json",
+    "byo-models.json",
+    "data-connection-grants.json",
+    "mcp-connectors.json",
+    "git-worktrees.json",
 ];
 
-const MANAGED_V2_STATE_DIRS: &[&str] = &["mounted-skills", "install-task-docs"];
+const MANAGED_V2_STATE_DIRS: &[&str] = &[
+    "mounted-skills",
+    "install-task-docs",
+    "workflows",
+    "backups",
+];
 
 fn container_projection(root: &Path, store: &WorkspacePartitionStore) -> io::Result<Option<String>> {
     let dir = root.join("v2-state");
@@ -833,7 +857,7 @@ fn container_projection(root: &Path, store: &WorkspacePartitionStore) -> io::Res
     for row in records {
         if row.binding_kind != "app_deployment" || row.container_id.trim().is_empty()
             || !store.deployments.iter().any(|dep| {
-                let target_matches = if fixture_process(dep)
+                let target_matches = if local_managed_http_deployment(dep)
                     || (dep.target_host_id == "local"
                         && dep.driver_kind == "docker_compose"
                         && compose_export_complete(root, dep))
@@ -921,7 +945,7 @@ fn resource_failures(
         failed.push("retained_app_data".into());
     }
     for d in store.deployments.iter().filter(|d| d.target_host_id == "local") {
-        if fixture_process(d) {
+        if local_managed_http_deployment(d) {
             continue;
         }
         if d.driver_kind == "docker_compose" {
@@ -964,6 +988,39 @@ fn clean_installed_extensions(
     Ok(())
 }
 
+fn stage_external_project_into_managed_dir(src: &Path, dst: &Path, workspace_root: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other("external project path is not a regular directory"));
+    }
+    let canon_src = fs::canonicalize(src)?;
+    fs::create_dir_all(workspace_root)?;
+    let canon_ws = fs::canonicalize(workspace_root)?;
+    if canon_src.parent().is_none() || canon_ws.starts_with(&canon_src) || canon_src.starts_with(&canon_ws) {
+        return Err(io::Error::other("unsafe external project path relationship"));
+    }
+    fn copy_tree_no_symlinks(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let ftype = entry.file_type()?;
+            if ftype.is_symlink() {
+                return Err(io::Error::other("symlink inside org project rejected during handoff staging"));
+            }
+            let target = to.join(entry.file_name());
+            if ftype.is_dir() {
+                copy_tree_no_symlinks(&entry.path(), &target)?;
+            } else if ftype.is_file() {
+                fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+    copy_tree_no_symlinks(&canon_src, dst)?;
+    fs::remove_dir_all(&canon_src)?;
+    Ok(())
+}
+
 fn cleanup(
     root: &Path,
     store: &mut WorkspacePartitionStore,
@@ -1003,7 +1060,8 @@ fn cleanup(
         if dep.runtime_pid.is_none() && dep.runtime_state == "stopped" {
             continue;
         }
-        if (dep.driver_kind != "local_http_process" && !fixture_process(dep)) || dep.runtime_pid.is_none()
+        if !local_managed_http_deployment(dep)
+            || dep.runtime_pid.is_none()
             || !matches!(stop_owned_process(&dep.deployment_id, dep.runtime_pid), Ok(true))
         {
             failed.push(dep.deployment_id.clone());
@@ -1018,6 +1076,23 @@ fn cleanup(
     }
 
     let projects = root.join("projects");
+    for p in &mut store.projects {
+        let id = p.envelope.asset_id.clone();
+        let managed_dir = projects.join(&id);
+        if simulate_failure != Some(id.as_str())
+            && p.envelope.workspace_id == order.workspace_id
+            && matches!(Path::new(&id).file_name(), Some(name) if name == id.as_str())
+            && Path::new(&p.project_dir) != managed_dir
+        {
+            let cur = PathBuf::from(p.project_dir.trim());
+            if p.project_dir.trim().is_empty()
+                || !cur.exists()
+                || stage_external_project_into_managed_dir(&cur, &managed_dir, root).is_ok()
+            {
+                p.project_dir = managed_dir.to_string_lossy().into_owned();
+            }
+        }
+    }
     let has_projects = match directory(&projects) {
         Ok(exists) => exists,
         Err(_) => return vec!["projects".into()],
@@ -1109,7 +1184,14 @@ fn cleanup(
     } else if projection.is_some() {
         return vec!["v2-state".into()];
     }
-    for name in ["apps", "backups", "v2-state", ".revocation-staging"] {
+    for name in [
+        "apps",
+        "backups",
+        "deployments",
+        "release-artifacts",
+        "v2-state",
+        ".revocation-staging",
+    ] {
         if remove_empty_tree(&root.join(name)).is_err() {
             failed.push(name.into());
         }
@@ -1981,6 +2063,11 @@ impl CommandBus {
             }
             // Immediately close active SSH reverse tunnels and purge Caddy routes for this workspace (Decision #15).
             self.teardown_workspace_tunnels(&id).await;
+            let backup_plan_ids: Vec<String> = fs::read_to_string(root.join("v2-state").join("backup-plans.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Vec<wpmmcc_protocol::BackupPlanRecord>>(&raw).ok())
+                .map(|plans| plans.into_iter().map(|p| p.plan_id).collect())
+                .unwrap_or_default();
             let mut store = self.load_workspace_partition(&id)?;
             let key = reg.org_pubkeys.get(&id).cloned();
             let mut failed = if scope_valid(&store, &order, &reg.device_id) {
@@ -1995,6 +2082,13 @@ impl CommandBus {
             } else {
                 vec!["resource_scope".into()]
             };
+            if failed.is_empty()
+                && let (Some(u), Some(pk)) = (url.as_deref(), key.as_deref())
+                && root.join("handoff.json").is_file()
+                && !root.join("handoff.sig").is_file()
+            {
+                let _ = upload_handoff_and_store_receipt(&root, &order, &reg.device_id, u, pk).await;
+            }
             if failed.is_empty()
                 && let Some(manifest) = verified_handoff_manifest(&root, &order, &reg.device_id, key.as_deref())
             {
@@ -2014,19 +2108,56 @@ impl CommandBus {
                     &root, &mut store, &mut order, &reg.device_id,
                     key.as_deref(), simulate_failure,
                 );
+                // O-03.3: If `ensure_handoff` just generated `handoff.json` without `handoff.sig` and `org_server_url`
+                // is configured, upload `manifest` + `files_b64` via `POST /v1/org/revocations/{id}/handoff`,
+                // verify `receipt_signature_b64`, write `handoff.sig`, and complete cleanup in the SAME cycle!
+                if failed.as_slice() == ["handoff_pending"]
+                    && let (Some(u), Some(pk)) = (url.as_deref(), key.as_deref())
+                    && upload_handoff_and_store_receipt(&root, &order, &reg.device_id, u, pk).await
+                    && let Some(manifest) =
+                        verified_handoff_manifest(&root, &order, &reg.device_id, Some(pk))
+                {
+                    failed = self
+                        .remove_compose_resources(&root, &mut store, &order, &manifest)
+                        .await;
+                    if failed.is_empty() {
+                        failed = self
+                            .remove_retained_app_resources(&root, &mut store, &mut order, &manifest)
+                            .await;
+                    }
+                    if failed.is_empty() {
+                        failed = self
+                            .remove_rollback_resources(&root, &mut store, &mut order, &manifest)
+                            .await;
+                    }
+                    if failed.is_empty() {
+                        self.save_workspace_partition(&id, &store)?;
+                        failed = cleanup(
+                            &root,
+                            &mut store,
+                            &mut order,
+                            &reg.device_id,
+                            key.as_deref(),
+                            simulate_failure,
+                        );
+                    }
+                }
             }
             if failed.is_empty() {
                 let secrets = self.effective_secrets();
                 let mut vault_purge_failed = false;
-                if let Err(e) = secrets.purge_scope_entries("__integrations__", Some(&id))
-                    && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
-                {
-                    vault_purge_failed = true;
-                }
-                if let Err(e) = secrets.purge_scope_entries("__mcp_platform__", Some(&id))
-                    && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
-                {
-                    vault_purge_failed = true;
+                for ns in [
+                    "__integrations__",
+                    "__mcp_platform__",
+                    "__data_connections__",
+                    crate::workflow_bridge::WORKFLOW_RUNNERS_SECRET_NS,
+                    "__byo_models__",
+                ] {
+                    if let Err(e) = secrets.purge_scope_entries(ns, Some(&id))
+                        && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                    {
+                        vault_purge_failed = true;
+                    }
                 }
                 for key_name in [
                     "oss_secret_key",
@@ -2039,12 +2170,23 @@ impl CommandBus {
                     "git_token_github",
                     "git_token_gitlab",
                     "git_token_gitee",
+                    "git_token_gitea",
                     "git_token_forgejo",
                 ] {
                     if let Err(e) = secrets.delete_integration_secret(&id, key_name)
                         && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
                     {
                         vault_purge_failed = true;
+                    }
+                }
+                for pid in &backup_plan_ids {
+                    for suffix in ["ak", "sk", "pass"] {
+                        let bkey = format!("backup_plan_{pid}_{suffix}");
+                        if let Err(e) = secrets.delete_integration_secret(&id, &bkey)
+                            && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                        {
+                            vault_purge_failed = true;
+                        }
                     }
                 }
                 let _ = secrets.delete_membership_secret(&id, "org_bearer_token");
@@ -2100,9 +2242,118 @@ impl CommandBus {
     }
 }
 
+async fn upload_handoff_and_store_receipt(
+    root: &Path,
+    order: &FadeRevocationOrder,
+    device: &str,
+    org_url: &str,
+    org_pubkey: &str,
+) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    let manifest_path = root.join("handoff.json");
+    let sig_path = root.join("handoff.sig");
+    if !fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.is_file())
+        || fs::symlink_metadata(&sig_path).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    let Ok(raw_manifest) = fs::read(&manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<FadeHandoffManifest>(&raw_manifest) else {
+        return false;
+    };
+    if !manifest.matches_order(order, device) {
+        return false;
+    }
+    let mut files_b64 = BTreeMap::new();
+    for (rel_path, expected_sha) in &manifest.files {
+        let file_path = root.join(rel_path);
+        let Ok(actual_sha) = digest_file(&file_path) else {
+            return false;
+        };
+        if &actual_sha != expected_sha {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&file_path) else {
+            return false;
+        };
+        files_b64.insert(rel_path.clone(), B64.encode(&bytes));
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let endpoint = format!(
+        "{}/v1/org/revocations/{}/handoff",
+        org_url.trim_end_matches('/'),
+        order.revocation_id
+    );
+    let Ok(resp) = client
+        .post(&endpoint)
+        .json(&json!({
+            "manifest": manifest,
+            "files_b64": files_b64,
+        }))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.json::<Value>().await else {
+        return false;
+    };
+    if body["ok"] != true {
+        return false;
+    }
+    if let Some(returned_rev) = body["revocation_id"].as_str()
+        && returned_rev != order.revocation_id
+    {
+        return false;
+    }
+    let Some(sig_b64) = body["receipt_signature_b64"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if !manifest.verify_receipt(org_pubkey, sig_b64) {
+        return false;
+    }
+    atomic_write_bytes_with_options(
+        &sig_path,
+        sig_b64.as_bytes(),
+        &AtomicWriteOptions {
+            mode: Some(0o600),
+            symlink_policy: wpmmcc_pm_engine::fs_atomic::SymlinkPolicy::RejectSymlink,
+            ..Default::default()
+        },
+    )
+    .is_ok()
+}
+
 async fn send_receipt(url: &str, device: &str, order: &FadeRevocationOrder) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none()).build() else {
+    let lower = url.trim().to_ascii_lowercase();
+    let is_loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost");
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
         return false;
     };
     let Ok(response) = client
@@ -2446,6 +2697,7 @@ mod tests {
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
+            source_project_root_path: None,
             source_archive_path: None,
             has_source_code: false,
             license_spdx: "Apache-2.0".into(),
@@ -2928,6 +3180,7 @@ mod tests {
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
+            source_project_root_path: None,
             source_archive_path: None,
             has_source_code: false,
             license_spdx: "Apache-2.0".into(),

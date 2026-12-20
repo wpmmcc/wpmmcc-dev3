@@ -1026,6 +1026,7 @@ mod tests {
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_official_n8n_workflows".into()),
             source_project_id: None,
+            source_project_root_path: None,
             source_archive_path: None,
             has_source_code: false,
             license_spdx: "Apache-2.0".into(),

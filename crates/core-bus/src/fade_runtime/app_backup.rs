@@ -1269,7 +1269,7 @@ impl CommandBus {
         let mut application = FadeApplication {
             envelope: envelope(FadeAssetType::Application, &new_app_id, new_name.clone(), None),
             app_id: new_app_id.clone(), name: new_name, app_type: wpmmcc_protocol::FadeAppType::ContainerService, origin_kind: "direct_template".into(),
-            source_template_id: Some(extracted.manifest.template_id.clone()), source_project_id: None, source_archive_path: None,
+            source_template_id: Some(extracted.manifest.template_id.clone()), source_project_id: None, source_project_root_path: None, source_archive_path: None,
             has_source_code: false, license_spdx,
             license_allows_modification: false, active_release_id: Some(new_release_id.clone()),
             shortcut_spec: None, data_connection_spec: None, workflow_node_capable: true, workflow_node_descriptor: None,
@@ -1482,7 +1482,7 @@ mod tests {
                 created_at: "now".into(), updated_at: "now".into(),
             },
             app_id: "fapp_a".into(), name: "source".into(), app_type: wpmmcc_protocol::FadeAppType::ContainerService, origin_kind: "direct_template".into(), source_template_id: None,
-            source_project_id: None, source_archive_path: None, has_source_code: false, license_spdx: "unknown".into(),
+            source_project_id: None, source_project_root_path: None, source_archive_path: None, has_source_code: false, license_spdx: "unknown".into(),
             license_allows_modification: false, active_release_id: None,
             shortcut_spec: None, data_connection_spec: None, workflow_node_capable: true, workflow_node_descriptor: None,
         };

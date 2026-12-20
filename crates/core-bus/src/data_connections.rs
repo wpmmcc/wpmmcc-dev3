@@ -15,10 +15,11 @@ use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_protocol::{
     AppDataConnectionSpec, CommandError, CommandRequest, DataConnectionConnectReq,
-    DataConnectionGrantRecord, DataConnectionGrantReq, DataConnectionInvokeResult, ErrorCode,
-    FadeAction, FadeAppType, FadeApplication, FadeAssetEnvelope, FadeAssetType, FadeWorkspaceType,
-    McpPlatformCatalogItem, McpPlatformCatalogListResponse, OAuthPkceStartResp,
-    SimulationModeState, WorkflowNodeDescriptor,
+    DataConnectionGrantRecord, DataConnectionGrantReq, DataConnectionInvokeResult,
+    DataConnectionTestResult, ErrorCode, FadeAction, FadeAppType, FadeApplication,
+    FadeAssetEnvelope, FadeAssetType, FadeWorkspaceType, McpPlatformCatalogItem,
+    McpPlatformCatalogListResponse, OAuthPkceStartResp, SimulationModeState,
+    WorkflowNodeDescriptor,
 };
 
 use crate::{CallerContext, CommandBus, OFFICIAL_CLOUD_API_BASE_URL, pm_err_to_cmd_err};
@@ -607,6 +608,11 @@ impl CommandBus {
                 tool_name,
                 arguments,
             } => {
+                if matches!(tool_name.trim(), "__test__" | "test_connection") {
+                    return self
+                        .handle_data_connection_test(caller, workspace_id.as_deref(), app_id)
+                        .await;
+                }
                 self.handle_data_connection_invoke(
                     caller,
                     workspace_id.as_deref(),
@@ -617,6 +623,14 @@ impl CommandBus {
                     None,
                 )
                 .await
+            }
+
+            CommandRequest::DataConnectionTest {
+                workspace_id,
+                connection_id,
+            } => {
+                self.handle_data_connection_test(caller, workspace_id.as_deref(), connection_id)
+                    .await
             }
 
             _ => Err(io_err("unsupported data_connection command dispatch")),
@@ -1080,6 +1094,7 @@ impl CommandBus {
             origin_kind: "data_connection".to_string(),
             source_template_id: None,
             source_project_id: None,
+            source_project_root_path: None,
             source_archive_path: None,
             has_source_code: false,
             license_spdx: "Proprietary-Internal".to_string(),
@@ -1503,6 +1518,330 @@ impl CommandBus {
             result: result_val,
         };
         serde_json::to_value(out).map_err(|e| io_err(e.to_string()))
+    }
+
+    /// C-05: Real probe for `DataConnectionTest` (`data_connection.test`) across:
+    /// - Org MCP Gateway (`POST {org_url}/v1/org/mcp-gateway/{conn_id}/rpc` `tools/list`)
+    /// - Personal Remote HTTP MCP (`POST {endpoint_url}` `tools/list` with Vault Bearer / API key)
+    /// - Self-Hosted MCP Container (Docker/Podman running state + HTTP probe)
+    async fn handle_data_connection_test(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        connection_id: &str,
+    ) -> Result<Value, CommandError> {
+        let cid_clean = connection_id.trim();
+        if cid_clean.is_empty() {
+            return Err(bad_req("connection_id 不能为空"));
+        }
+        let mut reg = self.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| reg.active_workspace_id.clone());
+
+        let is_org_ws = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .is_some_and(|w| w.workspace_type == FadeWorkspaceType::Organization);
+        if is_org_ws {
+            let sync = self.sync_org_workspace_pub(&mut reg, &ws_id).await?;
+            if sync["revoked"] == true {
+                return Err(auth_denied("组织工作空间已撤权，禁止探测 DataConnection"));
+            }
+        }
+
+        let part = self.load_workspace_partition(&ws_id)?;
+        let app = part
+            .applications
+            .iter()
+            .find(|a| {
+                a.app_type == FadeAppType::DataConnection
+                    && (a.app_id == cid_clean
+                        || a.name == cid_clean
+                        || a.data_connection_spec
+                            .as_ref()
+                            .and_then(|s| s.org_connection_id.as_deref())
+                            == Some(cid_clean))
+            })
+            .cloned()
+            .ok_or_else(|| bad_req(format!("工作空间中未找到 DataConnection `{cid_clean}`")))?;
+        let spec = app
+            .data_connection_spec
+            .as_ref()
+            .ok_or_else(|| io_err("DataConnection 应用缺少 data_connection_spec"))?
+            .clone();
+
+        let needed_action = if spec.source_scope == "org_gateway" || is_org_ws {
+            FadeAction::McpGatewayUse
+        } else {
+            FadeAction::ProjectReadMeta
+        };
+        let ws = self.check_workspace_auth(&reg, &ws_id, None, needed_action, caller, false)?;
+        let sim_state = self.load_simulation_mode().unwrap_or_default();
+        let started = std::time::Instant::now();
+
+        let rpc_probe = json!({
+            "jsonrpc": "2.0",
+            "id": format!("probe_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            "method": "tools/list",
+            "params": {}
+        });
+
+        let extract_tools_count = |body: &Value| -> Option<u32> {
+            body.get("result")
+                .and_then(|r| r.get("tools"))
+                .or_else(|| body.get("tools"))
+                .and_then(Value::as_array)
+                .and_then(|arr| u32::try_from(arr.len()).ok())
+        };
+
+        // 1) Org MCP Gateway probe
+        if spec.source_scope == "org_gateway" {
+            let org_base = ws
+                .org_server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| auth_denied("组织工作空间缺少 org_server_url"))?
+                .trim_end_matches('/');
+            let org_cid = spec
+                .org_connection_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| io_err("org_gateway DataConnection 缺少 org_connection_id"))?;
+            let org_tok = reg
+                .org_tokens
+                .get(&ws_id)
+                .cloned()
+                .ok_or_else(|| auth_denied("缺少组织成员会话令牌"))?;
+            let url = format!("{org_base}/v1/org/mcp-gateway/{org_cid}/rpc");
+            let client = build_http_client_for_url(&url, 10)?;
+            let res = match client
+                .post(&url)
+                .bearer_auth(&org_tok)
+                .json(&rpc_probe)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let latency = started.elapsed().as_millis() as u64;
+                    let st = resp.status();
+                    let raw = resp.text().await.unwrap_or_default();
+                    let scrubbed = scrub_text_with_literals(&raw, &[org_tok]);
+                    let parsed = serde_json::from_str::<Value>(&scrubbed).ok();
+                    let tools_count = parsed.as_ref().and_then(extract_tools_count);
+                    if st.is_success() {
+                        DataConnectionTestResult {
+                            ok: true,
+                            connection_id: app.app_id,
+                            platform_id: spec.platform_id,
+                            transport_kind: spec.transport_kind,
+                            source_scope: spec.source_scope,
+                            status: "healthy".to_string(),
+                            latency_ms: latency,
+                            detail: format!("Org MCP Gateway `{org_cid}` probe HTTP {}", st.as_u16()),
+                            tools_count,
+                        }
+                    } else {
+                        DataConnectionTestResult {
+                            ok: false,
+                            connection_id: app.app_id,
+                            platform_id: spec.platform_id,
+                            transport_kind: spec.transport_kind,
+                            source_scope: spec.source_scope,
+                            status: "unhealthy".to_string(),
+                            latency_ms: latency,
+                            detail: format!("Org MCP Gateway HTTP {}: {}", st.as_u16(), scrubbed),
+                            tools_count: None,
+                        }
+                    }
+                }
+                Err(e) => DataConnectionTestResult {
+                    ok: false,
+                    connection_id: app.app_id,
+                    platform_id: spec.platform_id,
+                    transport_kind: spec.transport_kind,
+                    source_scope: spec.source_scope,
+                    status: "unreachable".to_string(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: format!("无法连接组织 MCP 网关: {e}"),
+                    tools_count: None,
+                },
+            };
+            return serde_json::to_value(res).map_err(|e| io_err(e.to_string()));
+        }
+
+        // 2) Self-hosted MCP container health check
+        let mut container_running: Option<bool> = None;
+        if spec.transport_kind == "self_hosted_container"
+            && let Some(ref ctr_id) = spec.container_id
+            && !ctr_id.trim().is_empty()
+            && let Ok(docker_bin) = which_docker_binary()
+            && let Ok(out) = tokio::process::Command::new(&docker_bin)
+                .args(["inspect", "--format", "{{.State.Running}}", ctr_id.trim()])
+                .output()
+                .await
+            && out.status.success()
+        {
+            container_running = Some(String::from_utf8_lossy(&out.stdout).trim() == "true");
+        }
+
+        let target_url_opt = if sim_state.enabled
+            && let Some(ref mock_base) = sim_state.mock_service_url
+            && !mock_base.trim().is_empty()
+        {
+            Some((
+                format!("{}/mcp/{}", mock_base.trim_end_matches('/'), spec.platform_id),
+                true,
+            ))
+        } else {
+            spec.endpoint_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| (u.to_string(), false))
+        };
+
+        if let Some((target_url, simulated)) = target_url_opt {
+            let mut secret_literals = Vec::new();
+            let mut secret_opt: Option<String> = None;
+            if let Some(ref cred_ref) = spec.credential_ref
+                && let Ok(Some(sec)) = self
+                    .effective_secrets()
+                    .get("__data_connections__", &ws_id, cred_ref)
+                && !sec.trim().is_empty()
+            {
+                secret_literals.push(sec.clone());
+                secret_opt = Some(sec);
+            }
+            let client = build_http_client_for_url(&target_url, 10)?;
+            let mut http_req = client.post(&target_url).json(&rpc_probe);
+            if simulated {
+                http_req = http_req.header("x-wpmmcc-simulation", "1");
+            }
+            if let Some(ref sec) = secret_opt {
+                if spec.auth_mode == "api_key" {
+                    http_req = http_req.header("x-api-key", sec.as_str());
+                } else {
+                    http_req = http_req.bearer_auth(sec);
+                }
+            }
+            let resp_res = http_req.send().await;
+            if let Some(mut s) = secret_opt {
+                wipe_str(&mut s);
+            }
+            let latency = started.elapsed().as_millis() as u64;
+            let res = match resp_res {
+                Ok(resp) => {
+                    let st = resp.status();
+                    let raw = resp.text().await.unwrap_or_default();
+                    let scrubbed = scrub_text_with_literals(&raw, &secret_literals);
+                    let parsed = serde_json::from_str::<Value>(&scrubbed).ok();
+                    let tools_count = parsed.as_ref().and_then(extract_tools_count);
+                    if st.is_success() {
+                        DataConnectionTestResult {
+                            ok: true,
+                            connection_id: app.app_id,
+                            platform_id: spec.platform_id,
+                            transport_kind: spec.transport_kind,
+                            source_scope: spec.source_scope,
+                            status: if simulated {
+                                "healthy_simulated".to_string()
+                            } else {
+                                "healthy".to_string()
+                            },
+                            latency_ms: latency,
+                            detail: format!("MCP endpoint probe HTTP {}", st.as_u16()),
+                            tools_count,
+                        }
+                    } else {
+                        DataConnectionTestResult {
+                            ok: false,
+                            connection_id: app.app_id,
+                            platform_id: spec.platform_id,
+                            transport_kind: spec.transport_kind,
+                            source_scope: spec.source_scope,
+                            status: "unhealthy".to_string(),
+                            latency_ms: latency,
+                            detail: format!("MCP endpoint HTTP {}: {}", st.as_u16(), scrubbed),
+                            tools_count: None,
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = scrub_text_with_literals(&e.to_string(), &secret_literals);
+                    DataConnectionTestResult {
+                        ok: false,
+                        connection_id: app.app_id,
+                        platform_id: spec.platform_id,
+                        transport_kind: spec.transport_kind,
+                        source_scope: spec.source_scope,
+                        status: "unreachable".to_string(),
+                        latency_ms: latency,
+                        detail: format!("MCP endpoint unreachable: {msg}"),
+                        tools_count: None,
+                    }
+                }
+            };
+            for s in &mut secret_literals {
+                wipe_str(s);
+            }
+            return serde_json::to_value(res).map_err(|e| io_err(e.to_string()));
+        }
+
+        // Container-only result when no HTTP endpoint_url is attached
+        let latency = started.elapsed().as_millis() as u64;
+        let res = match container_running {
+            Some(true) => DataConnectionTestResult {
+                ok: true,
+                connection_id: app.app_id,
+                platform_id: spec.platform_id,
+                transport_kind: spec.transport_kind,
+                source_scope: spec.source_scope,
+                status: "healthy".to_string(),
+                latency_ms: latency,
+                detail: "Self-hosted MCP container is running".to_string(),
+                tools_count: None,
+            },
+            Some(false) => DataConnectionTestResult {
+                ok: false,
+                connection_id: app.app_id,
+                platform_id: spec.platform_id,
+                transport_kind: spec.transport_kind,
+                source_scope: spec.source_scope,
+                status: "stopped".to_string(),
+                latency_ms: latency,
+                detail: "Self-hosted MCP container is not running".to_string(),
+                tools_count: None,
+            },
+            None if sim_state.enabled => DataConnectionTestResult {
+                ok: true,
+                connection_id: app.app_id,
+                platform_id: spec.platform_id,
+                transport_kind: spec.transport_kind,
+                source_scope: spec.source_scope,
+                status: "healthy_simulated".to_string(),
+                latency_ms: latency,
+                detail: "Simulation mode active".to_string(),
+                tools_count: Some(0),
+            },
+            None => DataConnectionTestResult {
+                ok: false,
+                connection_id: app.app_id,
+                platform_id: spec.platform_id,
+                transport_kind: spec.transport_kind,
+                source_scope: spec.source_scope,
+                status: "unavailable".to_string(),
+                latency_ms: latency,
+                detail: "No reachable MCP endpoint or running container runtime".to_string(),
+                tools_count: None,
+            },
+        };
+        serde_json::to_value(res).map_err(|e| io_err(e.to_string()))
     }
 }
 

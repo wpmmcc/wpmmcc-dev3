@@ -4,16 +4,26 @@ import {
   BookOpen,
   Check,
   Copy,
+  GitBranch,
   History,
+  LayoutGrid,
   PackageCheck,
   RefreshCw,
+  Rocket,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Wifi,
   Wrench,
 } from "lucide-react";
+import {
+  PERSONAL_WORKSPACE_ID,
+  fetchFadeWorkspaces,
+  type FadeWorkspaceDto,
+} from "../controllers/fadeWorkspaceController";
 import { useI18n } from "../i18n";
+import { formatHumanErrorText } from "../utils/errorHumanizer";
 import {
   buildOfflineDeployCommands,
   resolveComposeProjectName,
@@ -32,6 +42,8 @@ import {
   syncOfficialRegistry,
   type DeployHistoryRecordDto,
   type DeployHistoryReportDto,
+  type GitRemoteInfoDto,
+  type IndexedProjectDto,
   type MirrorCompatReportDto,
   type MirrorPreset,
   type MirrorRaceDto,
@@ -50,6 +62,8 @@ interface Props {
   projectDir: string;
   refreshToken?: number;
   sections?: readonly DeliverySection[];
+  activeProject?: IndexedProjectDto | null;
+  activeWorkspace?: FadeWorkspaceDto | null;
 }
 
 type OfflineGuideTab = "docker_compose" | "1panel" | "baota" | "coolify_dokploy";
@@ -88,7 +102,13 @@ function fileBasename(rawPath: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
-export default function DeliveryTab({ projectDir, refreshToken, sections }: Props) {
+export default function DeliveryTab({
+  projectDir,
+  refreshToken,
+  sections,
+  activeProject = null,
+  activeWorkspace = null,
+}: Props) {
   const { t, locale } = useI18n();
   const show = (sec: DeliverySection) => !sections || sections.includes(sec);
   const showDelivery = show("delivery");
@@ -135,6 +155,26 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
   const [confirmExportOpen, setConfirmExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
 
+  // Publish as App Center Output Application (`fade_project_publish_release`)
+  const [publishAppName, setPublishAppName] = useState("");
+  const [publishAppPort, setPublishAppPort] = useState("18080");
+  const [publishAppBusy, setPublishAppBusy] = useState(false);
+  const [publishAppResult, setPublishAppResult] = useState<{
+    ok: boolean;
+    message: string;
+    appId?: string | null;
+  } | null>(null);
+
+  // Quick Git Push / Submit Merge Request (`git_repo_operate`)
+  const [quickGitPlatform, setQuickGitPlatform] = useState("github");
+  const [quickGitRepoId, setQuickGitRepoId] = useState("");
+  const [quickGitRepoUrl, setQuickGitRepoUrl] = useState("");
+  const [quickGitBranch, setQuickGitBranch] = useState("feature/delivery");
+  const [quickGitTargetBranch, setQuickGitTargetBranch] = useState("main");
+  const [quickGitPrTitle, setQuickGitPrTitle] = useState("");
+  const [quickGitBusy, setQuickGitBusy] = useState(false);
+  const [quickGitNotice, setQuickGitNotice] = useState<string | null>(null);
+
   const loadDeployHistory = async (targetDir: string, syncSuggestedVersion = false) => {
     const seq = ++historySeqRef.current;
     if (!targetDir.trim()) {
@@ -178,8 +218,23 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
     setExistingVersions([]);
     setSuggestedNextVersion("1.0.0");
     setVersion("1.0.0");
+    setPublishAppResult(null);
+    setQuickGitNotice(null);
     if (projectDir.trim()) {
       void loadDeployHistory(projectDir, true);
+      void dispatch(projectDir, {
+        command: "project_git_remote_get",
+        params: { name: "origin" },
+      })
+        .then((remRes) => {
+          if (remRes.ok && remRes.data && typeof remRes.data === "object") {
+            const info = remRes.data as GitRemoteInfoDto;
+            if (info.url) {
+              setQuickGitRepoUrl(info.url);
+            }
+          }
+        })
+        .catch(() => {});
     }
   }, [projectDir]);
 
@@ -409,6 +464,117 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
     }
   };
 
+  const handlePublishToAppCenter = async () => {
+    const targetDir = projectDir.trim();
+    if (!targetDir) return;
+    setPublishAppBusy(true);
+    setPublishAppResult(null);
+    try {
+      let wsId = activeWorkspace?.workspace_id ?? "";
+      if (!wsId) {
+        const wsRep = await fetchFadeWorkspaces().catch(() => null);
+        wsId = wsRep?.active_workspace_id ?? PERSONAL_WORKSPACE_ID;
+      }
+      let projId = activeProject?.project_id ?? "";
+      if (!projId) {
+        const briefRes = await dispatch(targetDir, {
+          command: "brief_get",
+          params: { include_standards: false, include_open_issues: false },
+        }).catch(() => null);
+        if (briefRes?.ok && briefRes.data && typeof briefRes.data === "object") {
+          projId =
+            (briefRes.data as { project?: { project_id?: string } }).project?.project_id ?? "";
+        }
+      }
+      const parsedPort = Number.parseInt(publishAppPort.trim(), 10);
+      const defaultPort =
+        Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+          ? parsedPort
+          : 18080;
+      const cleanVer = version.trim().replace(/^v/i, "") || "1.0.0";
+      const res = await dispatch(targetDir, {
+        command: "fade_project_publish_release",
+        params: {
+          workspace_id: wsId,
+          project_id: projId,
+          app_name: publishAppName.trim() || activeProject?.name || undefined,
+          version: cleanVer,
+          default_port: defaultPort,
+        },
+      });
+      if (!res.ok) {
+        setPublishAppResult({
+          ok: false,
+          message: formatHumanErrorText(res.error, locale),
+        });
+        return;
+      }
+      const d = (res.data ?? {}) as {
+        application?: { app_id?: string };
+        app_id?: string;
+      };
+      const publishedAppId = d.application?.app_id ?? d.app_id ?? projId;
+      setPublishAppResult({
+        ok: true,
+        appId: publishedAppId,
+        message: t("deliveryPublishAppOkMsg", {
+          appId: publishedAppId,
+          version: cleanVer,
+        }),
+      });
+    } finally {
+      setPublishAppBusy(false);
+    }
+  };
+
+  const handleQuickGitAction = async (action: "push" | "pr_create") => {
+    const targetDir = projectDir.trim();
+    if (!targetDir) return;
+    setQuickGitBusy(true);
+    setQuickGitNotice(null);
+    try {
+      let wsId = activeWorkspace?.workspace_id ?? "";
+      let isOrgWs = activeWorkspace?.workspace_type === "organization";
+      if (!wsId) {
+        const wsRep = await fetchFadeWorkspaces().catch(() => null);
+        wsId = wsRep?.active_workspace_id ?? PERSONAL_WORKSPACE_ID;
+        isOrgWs =
+          wsRep?.workspaces.find((w) => w.workspace_id === wsId)?.workspace_type ===
+          "organization";
+      }
+      const platform = isOrgWs && quickGitPlatform === "github" ? "org_gitea" : quickGitPlatform;
+      const res = await dispatch(targetDir, {
+        command: "git_repo_operate",
+        params: {
+          req: {
+            workspace_id: wsId,
+            action,
+            repo_id: quickGitRepoId.trim() || null,
+            repo_url: quickGitRepoUrl.trim() || null,
+            local_dir: targetDir,
+            platform,
+            branch: quickGitBranch.trim() || null,
+            target_branch: quickGitTargetBranch.trim() || null,
+            pr_title:
+              action === "pr_create"
+                ? quickGitPrTitle.trim() || `Release v${version.trim() || "1.0.0"}`
+                : null,
+            pr_description: null,
+          },
+        },
+      });
+      if (!res.ok) {
+        setQuickGitNotice(formatHumanErrorText(res.error, locale));
+      } else {
+        setQuickGitNotice(
+          `${t("gitOpOk", { action })}: ${JSON.stringify(res.data ?? { ok: true })}`
+        );
+      }
+    } finally {
+      setQuickGitBusy(false);
+    }
+  };
+
   const handleCopyGuideCommand = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -632,6 +798,185 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
             {bundleOutput}
           </pre>
         )}
+
+        {/* Publish as App Center Output Application (`fade_project_publish_release`) */}
+        <div
+          data-testid="delivery-publish-fade-app-panel"
+          className="space-y-2.5 rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                <LayoutGrid className="h-4 w-4 text-emerald-700" />
+                <span>{t("deliveryPublishAppTitle")}</span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-600">
+                {t("deliveryPublishAppDesc")}
+              </p>
+            </div>
+            {publishAppResult?.ok && publishAppResult.appId && (
+              <button
+                type="button"
+                data-testid="delivery-open-published-app-btn"
+                onClick={() => {
+                  if (typeof window !== "undefined") {
+                    window.dispatchEvent(
+                      new CustomEvent("wpmmcc:navigate-global", {
+                        detail: { view: "apps", focusId: publishAppResult.appId },
+                      })
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                <span>{t("shellGlobalApps")}</span>
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              data-testid="delivery-publish-app-name-input"
+              value={publishAppName}
+              onChange={(e) => setPublishAppName(e.target.value)}
+              placeholder={t("deliveryPublishAppNamePlaceholder")}
+              className="min-w-[180px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+            />
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              aria-label={t("deliveryPublishAppPortLabel")}
+              data-testid="delivery-publish-app-port-input"
+              value={publishAppPort}
+              onChange={(e) => setPublishAppPort(e.target.value)}
+              className="w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+            <button
+              type="button"
+              data-testid="delivery-publish-app-btn"
+              disabled={publishAppBusy || !projectDir.trim()}
+              onClick={() => void handlePublishToAppCenter()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+            >
+              <Rocket className="h-3.5 w-3.5" />
+              <span>{t("deliveryPublishAppBtn")}</span>
+            </button>
+          </div>
+          {publishAppResult && (
+            <div
+              data-testid="delivery-publish-app-feedback"
+              className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                publishAppResult.ok
+                  ? "border-emerald-200 bg-white text-emerald-900"
+                  : "border-rose-200 bg-rose-50 text-rose-900"
+              }`}
+            >
+              {publishAppResult.message}
+            </div>
+          )}
+        </div>
+
+        {/* Quick Git Push / Submit Merge Request Panel */}
+        <div
+          data-testid="delivery-quick-git-panel"
+          className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+        >
+          <div>
+            <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+              <GitBranch className="h-4 w-4 text-slate-700" />
+              <span>{t("deliveryQuickGitTitle")}</span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-600">
+              {t("deliveryQuickGitDesc")}
+            </p>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <select
+              data-testid="delivery-git-platform-select"
+              value={quickGitPlatform}
+              onChange={(e) => setQuickGitPlatform(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+            >
+              <option value="github">{t("gitPlatformGithub")}</option>
+              <option value="gitlab">{t("gitPlatformGitlab")}</option>
+              <option value="gitee">{t("gitPlatformGitee")}</option>
+              <option value="gitea">{t("gitPlatformGitea")}</option>
+              <option value="org_gitea">{t("gitPlatformOrgGitea")}</option>
+            </select>
+            <input
+              type="text"
+              data-testid="delivery-git-repo-id-input"
+              value={quickGitRepoId}
+              onChange={(e) => setQuickGitRepoId(e.target.value)}
+              placeholder="owner/repo (repo_id)"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+            <input
+              type="text"
+              data-testid="delivery-git-repo-url-input"
+              value={quickGitRepoUrl}
+              onChange={(e) => setQuickGitRepoUrl(e.target.value)}
+              placeholder="https://.../repo.git"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+            <input
+              type="text"
+              data-testid="delivery-git-branch-input"
+              value={quickGitBranch}
+              onChange={(e) => setQuickGitBranch(e.target.value)}
+              placeholder={t("settingsGitSourceBranchLabel")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+            <input
+              type="text"
+              data-testid="delivery-git-target-branch-input"
+              value={quickGitTargetBranch}
+              onChange={(e) => setQuickGitTargetBranch(e.target.value)}
+              placeholder={t("settingsGitTargetBranchLabel")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+            <input
+              type="text"
+              data-testid="delivery-git-pr-title-input"
+              value={quickGitPrTitle}
+              onChange={(e) => setQuickGitPrTitle(e.target.value)}
+              placeholder={t("settingsGitPrTitleLabel")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              data-testid="delivery-git-push-btn"
+              disabled={quickGitBusy || !projectDir.trim()}
+              onClick={() => void handleQuickGitAction("push")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>{t("deliveryQuickGitPushBtn")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="delivery-git-pr-create-btn"
+              disabled={quickGitBusy || !projectDir.trim()}
+              onClick={() => void handleQuickGitAction("pr_create")}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>{t("deliveryQuickGitPrBtn")}</span>
+            </button>
+          </div>
+          {quickGitNotice && (
+            <div
+              data-testid="delivery-quick-git-feedback"
+              className="break-all rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+            >
+              {quickGitNotice}
+            </div>
+          )}
+        </div>
       </section>
       )}
 

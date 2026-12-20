@@ -51,14 +51,15 @@ jobs:
         if: runner.os == 'macOS'
         run: command -v zstd >/dev/null 2>&1 || brew install zstd
 
-      - name: Build & test frontend bundles and binaries
+      - name: Build & test frontend bundles and workspace binaries (including org-server & workflow-runner)
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
           pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
-          cargo build --bins
+          cargo build --workspace --bins
+          cargo build -p wpmmcc-org-server -p wpmmcc-workflow-runner
 
       - name: Track-B Registry SSOT & Live Official Mirror Probe
         run: python3 scripts/check-registry-and-images.py --probe-mirrors
@@ -99,11 +100,12 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
-      - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
+      - name: L5 — Cross-OS Protocol, Hardware, CoreBus, OrgServer, WorkflowRunner, CLI/MCP, Providers, P2P, Relay & Cloud Suite
         # Bound hung tests (e.g. low-CPU global semaphore deadlocks) without starving cold compiles.
         timeout-minutes: 60
         run: |
-          cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
+          cargo build -p wpmmcc-org-server -p wpmmcc-workflow-runner
+          cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-workflow-engine -p wpmmcc-org-server -p wpmmcc-workflow-runner -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 
       - name: L6 — Isolated Profile CLI, MCP 20-Tool Guard & Desktop Smoke with User File Preservation
         shell: bash
@@ -133,6 +135,10 @@ jobs:
           finally:
               shutil.rmtree(prof, ignore_errors=True)
           PY
+
+      - name: Linux (x64 & ARM64) — Zero-mock 3-tier closed-loop E2E suite
+        if: runner.os == 'Linux'
+        run: python3 scripts/verify-three-tier-closed-loop-e2e.py --bin-dir target/debug
 
       - name: Linux (x64 & ARM64) — Local mock commercial E2E suite (Desktop UI Bridge L3 + Docker L-C)
         if: runner.os == 'Linux'
@@ -206,14 +212,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
 
-      - name: Build & test frontend bundles and binaries
+      - name: Build & test frontend bundles and workspace binaries (including org-server & workflow-runner)
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
           pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
-          cargo build --bins
+          cargo build --workspace --bins
+          cargo build -p wpmmcc-org-server -p wpmmcc-workflow-runner
 
       - name: Track-B Registry SSOT & Live Official Mirror Probe
         run: python3 scripts/check-registry-and-images.py --probe-mirrors

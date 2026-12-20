@@ -925,7 +925,9 @@ pub fn evaluate_fade_authorization(input: &FadeAuthorizationCheckInput) -> Resul
 
         match asset.asset_type {
             FadeAssetType::Project | FadeAssetType::ProjectSource => {
-                // `access.md` §2: Even Admin/Owner/Operator do not bypass explicit project scope for source read/dev/export!
+                // For non-Owner org members (`member.role != FadeOrgRole::Owner`), an empty `granted_project_ids: []`
+                // grants zero org projects (`O-03`); `Owner` has full org asset visibility (while `ProjectExport`
+                // remains strictly gated by `export_allowed` + `export_authorized_project_ids` above per `Q05`).
                 let needs_project_scope = matches!(
                     input.action,
                     FadeAction::ProjectSourceRead
@@ -934,7 +936,10 @@ pub fn evaluate_fade_authorization(input: &FadeAuthorizationCheckInput) -> Resul
                         | FadeAction::ProjectExport
                         | FadeAction::LocalRuntimeExec
                 );
-                if needs_project_scope && !member.granted_project_ids.contains(&asset.asset_id) {
+                if needs_project_scope
+                    && member.role != FadeOrgRole::Owner
+                    && !member.granted_project_ids.contains(&asset.asset_id)
+                {
                     return Err(format!(
                         "ORG_PROJECT_SCOPE_DENIED: member `{}` is not granted project `{}`",
                         member.login_handle, asset.asset_id
@@ -951,6 +956,7 @@ pub fn evaluate_fade_authorization(input: &FadeAuthorizationCheckInput) -> Resul
                             | FadeAction::LocalRuntimeExec
                             | FadeAction::BastionUse
                     )
+                    && member.role != FadeOrgRole::Owner
                     && !member.granted_host_ids.contains(hid)
                 {
                     return Err(format!(
@@ -961,7 +967,7 @@ pub fn evaluate_fade_authorization(input: &FadeAuthorizationCheckInput) -> Resul
             }
             FadeAssetType::Application
                 if matches!(input.action, FadeAction::AppOperate)
-                    && !member.granted_app_ids.is_empty()
+                    && member.role != FadeOrgRole::Owner
                     && !member.granted_app_ids.contains(&asset.asset_id) =>
             {
                 return Err(format!(
@@ -1151,6 +1157,8 @@ pub struct FadeApplication {
     #[serde(default)]
     pub source_project_id: Option<String>,
     #[serde(default)]
+    pub source_project_root_path: Option<String>,
+    #[serde(default)]
     pub source_archive_path: Option<String>,
     pub has_source_code: bool,
     pub license_spdx: String,
@@ -1232,12 +1240,18 @@ pub fn evaluate_q08_app_to_project_conversion(
     auth_check: Result<(), String>,
 ) -> Result<(), String> {
     if !app.has_source_code
-        || app
+        || (app
             .source_archive_path
             .as_deref()
             .unwrap_or("")
             .trim()
             .is_empty()
+            && app
+                .source_project_root_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty())
     {
         return Err(
             "Q08_SOURCE_CODE_MISSING: 该应用仅包含运行镜像或运行时数据卷，不含可编辑源码包，禁止将运行数据当作源码转为开发项目"
@@ -1254,6 +1268,34 @@ pub fn evaluate_q08_app_to_project_conversion(
         return Err(format!("Q08_PERMISSION_DENIED: {reason}"));
     }
     Ok(())
+}
+
+/// `O-03`: Organization project visibility check — empty `granted_project_ids: []` means zero org projects
+/// for non-Owner members (`Owner` has full org asset visibility).
+pub fn member_can_view_org_project(mg: &FadeOrgMemberGrant, project_id: &str) -> bool {
+    mg.role == FadeOrgRole::Owner || mg.granted_project_ids.iter().any(|p| p == project_id)
+}
+
+/// `O-03`: Organization application visibility check — empty `granted_app_ids: []` means zero org apps
+/// for non-Owner members, EXCEPT:
+/// - `Owner` role has full org asset visibility;
+/// - `DataConnection` apps synced from `GET /v1/org/mcp-gateway/connections` (already filtered by `org_mcp_grants`)
+///   or member-local personal draft `DataConnection` resources created by this member.
+pub fn member_can_view_org_app(mg: &FadeOrgMemberGrant, app: &FadeApplication) -> bool {
+    if mg.role == FadeOrgRole::Owner || mg.granted_app_ids.iter().any(|id| id == &app.app_id) {
+        return true;
+    }
+    if app.app_type == FadeAppType::DataConnection
+        && let Some(ref spec) = app.data_connection_spec
+    {
+        if spec.source_scope == "org_gateway" || spec.org_connection_id.is_some() {
+            return true;
+        }
+        if spec.source_scope == "personal" && app.envelope.created_by == mg.member_id {
+            return true;
+        }
+    }
+    false
 }
 
 /// `T0`–`T4` Template Maturity Level (`README.md` §5, `F05-02`).
@@ -1716,6 +1758,7 @@ mod tests {
             origin_kind: "direct_template".into(),
             source_template_id: Some("tpl_wp".into()),
             source_project_id: None,
+            source_project_root_path: None,
             source_archive_path: None,
             has_source_code: false,
             license_spdx: "GPL-2.0-or-later".into(),
@@ -2058,5 +2101,140 @@ mod tests {
         assert_eq!(org_tpl.size_bytes, 0);
         assert!(org_tpl.visible_department_ids.is_empty());
         assert!(org_tpl.visible_member_ids.is_empty());
+    }
+
+    #[test]
+    fn o03_empty_asset_grant_arrays_deny_non_owner_and_allow_owner_and_gateway_mcp() {
+        let ws_id = FadeWorkspace::canonical_org_workspace_id("inst_o03", "org_o03");
+        let ws = FadeWorkspace {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            display_name: "Org O03".into(),
+            organization_id: Some("org_o03".into()),
+            org_instance_id: Some("inst_o03".into()),
+            org_server_url: Some("http://127.0.0.1:9901".into()),
+            department_id: None,
+            active_member_id: Some("mem_ops".into()),
+            active_member_login: Some("ops@org.local".into()),
+            active_role: Some(FadeOrgRole::Operator),
+            device_id: "dev_o03".into(),
+            connection_state: FadeConnectionState::ActiveOnline,
+            license_state: FadeLicenseState::Active,
+            offline_allowed: false,
+            offline_lease_expires_at: None,
+            policy_version: 1,
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        };
+        let device = FadeDeviceRecord {
+            device_id: "dev_o03".into(),
+            organization_id: "org_o03".into(),
+            member_id: "mem_ops".into(),
+            device_label: "Ops Laptop".into(),
+            platform_os: "macos-arm64".into(),
+            status: "active".into(),
+            local_exec_authorized: true,
+            offline_lease_allowed: false,
+            offline_lease_ttl_hours: 24,
+            last_seen_at: "2026-12-20T00:00:00Z".into(),
+        };
+        let ops_empty = FadeOrgMemberGrant {
+            member_id: "mem_ops".into(),
+            org_instance_id: "inst_o03".into(),
+            organization_id: "org_o03".into(),
+            login_handle: "ops@org.local".into(),
+            display_name: "Ops".into(),
+            department_id: None,
+            role: FadeOrgRole::Operator,
+            status: "active".into(),
+            extra_actions: vec![FadeAction::AppOperate],
+            denied_actions: vec![],
+            granted_project_ids: vec![],
+            export_authorized_project_ids: vec![],
+            granted_host_ids: vec![],
+            granted_app_ids: vec![],
+            authorized_device_ids: vec!["dev_o03".into()],
+            policy_version: 1,
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        };
+        let app_env = FadeAssetEnvelope {
+            workspace_id: ws_id.clone(),
+            workspace_type: FadeWorkspaceType::Organization,
+            organization_id: Some("org_o03".into()),
+            asset_type: FadeAssetType::Application,
+            asset_id: "fapp_erp".into(),
+            display_name: "ERP".into(),
+            owner_id: "org_o03".into(),
+            created_by: "mem_owner".into(),
+            policy_version: 1,
+            host_id: Some("local".into()),
+            remote_only: false,
+            export_allowed: false,
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        };
+
+        // Non-owner with empty granted_app_ids MUST be denied AppOperate
+        let check = FadeAuthorizationCheckInput {
+            workspace: ws.clone(),
+            target_asset: Some(app_env.clone()),
+            action: FadeAction::AppOperate,
+            member_grant: Some(ops_empty.clone()),
+            device_record: Some(device.clone()),
+            offline_lease: None,
+            expected_org_pubkey_b64: None,
+            l3_human_approved: false,
+            is_emergency_recovery: false,
+            now_rfc3339: "2026-12-20T00:00:00Z".into(),
+        };
+        assert!(
+            evaluate_fade_authorization(&check)
+                .unwrap_err()
+                .contains("ORG_APP_SCOPE_DENIED")
+        );
+
+        let container_app = FadeApplication {
+            envelope: app_env.clone(),
+            app_id: "fapp_erp".into(),
+            name: "ERP".into(),
+            app_type: FadeAppType::ContainerService,
+            origin_kind: "direct_template".into(),
+            source_template_id: None,
+            source_project_id: None,
+            source_project_root_path: None,
+            source_archive_path: None,
+            has_source_code: false,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: None,
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
+        };
+        assert!(!member_can_view_org_app(&ops_empty, &container_app));
+        assert!(!member_can_view_org_project(&ops_empty, "proj_erp"));
+
+        // Gateway-synced DataConnection app MUST remain visible even when granted_app_ids is empty
+        let mut gw_app = container_app.clone();
+        gw_app.app_id = "fapp_mcpgw_feishu".into();
+        gw_app.app_type = FadeAppType::DataConnection;
+        gw_app.data_connection_spec = Some(AppDataConnectionSpec {
+            platform_id: "feishu".into(),
+            transport_kind: "org_mcp_gateway".into(),
+            credential_ref: None,
+            auth_mode: "org_gateway".into(),
+            granted_scopes: "read_only".into(),
+            source_scope: "org_gateway".into(),
+            endpoint_url: None,
+            container_id: None,
+            org_connection_id: Some("mcpgw_feishu_1".into()),
+        });
+        assert!(member_can_view_org_app(&ops_empty, &gw_app));
+
+        // Owner with empty arrays retains full org asset visibility
+        let mut owner_grant = ops_empty;
+        owner_grant.role = FadeOrgRole::Owner;
+        assert!(member_can_view_org_app(&owner_grant, &container_app));
+        assert!(member_can_view_org_project(&owner_grant, "proj_erp"));
     }
 }

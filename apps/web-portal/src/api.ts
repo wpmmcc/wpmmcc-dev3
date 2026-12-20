@@ -2027,12 +2027,13 @@ export const ORG_LICENSE_V2_FEATURE_LABELS: ReadonlyArray<{ id: string; label: s
   { id: "org_templates", label: "组织模板库" },
 ];
 
-export type FadeOrgLicenseAction = "purchase" | "renew" | "migrate";
+export type FadeOrgLicenseAction = "new" | "purchase" | "renew" | "migrate";
 
 export interface FadeOrgInstanceCheckoutResp {
   ok: boolean;
   order_id: string;
   org_instance_id: string;
+  source_org_instance_id?: string | null;
   sku: string;
   license_model?: "node_only" | string;
   period_years?: number;
@@ -2049,6 +2050,7 @@ export interface FadeOrgInstanceSettleResp {
   idempotent_duplicate: boolean;
   license_id: string;
   org_instance_id: string;
+  source_org_instance_id?: string | null;
   event_kind?: string;
   license_model?: "node_only" | string;
   renewed_count: number;
@@ -2087,6 +2089,23 @@ export interface FadeReleaseCatalogItem {
   depends_on_org_private_data: boolean;
 }
 
+export interface CloudHealthResp {
+  ok?: boolean;
+  status?: string;
+  service?: string;
+  mock_checkout_enabled?: boolean;
+}
+
+export async function fetchCloudHealth(
+  apiBase: string,
+  signal?: AbortSignal
+): Promise<CloudHealthResp> {
+  return apiRequest<CloudHealthResp>(apiBase, "/health", null, {
+    method: "GET",
+    signal,
+  });
+}
+
 export async function checkoutFadeOrgInstance(
   apiBase: string,
   token: string,
@@ -2095,6 +2114,7 @@ export async function checkoutFadeOrgInstance(
   options?: {
     periodYears?: number;
     licenseAction?: FadeOrgLicenseAction;
+    sourceOrgInstanceId?: string;
   }
 ): Promise<FadeOrgInstanceCheckoutResp> {
   const payload: Record<string, unknown> = {
@@ -2110,7 +2130,11 @@ export async function checkoutFadeOrgInstance(
     payload.period_years = Math.min(5, Math.floor(options.periodYears));
   }
   if (options?.licenseAction) {
-    payload.license_action = options.licenseAction;
+    payload.license_action =
+      options.licenseAction === "purchase" ? "new" : options.licenseAction;
+  }
+  if (options?.sourceOrgInstanceId?.trim()) {
+    payload.source_org_instance_id = options.sourceOrgInstanceId.trim();
   }
   return apiRequest<FadeOrgInstanceCheckoutResp>(
     apiBase,
@@ -2163,8 +2187,16 @@ export async function confirmFadeActivation(
 export async function listFadeOrgInstances(
   apiBase: string,
   token: string
-): Promise<{ ok: boolean; instances: FadeOrgInstanceRecord[] }> {
-  return apiRequest<{ ok: boolean; instances: FadeOrgInstanceRecord[] }>(
+): Promise<{
+  ok: boolean;
+  mock_checkout_enabled?: boolean;
+  instances: FadeOrgInstanceRecord[];
+}> {
+  return apiRequest<{
+    ok: boolean;
+    mock_checkout_enabled?: boolean;
+    instances: FadeOrgInstanceRecord[];
+  }>(
     apiBase,
     "/v1/fade/org-instances",
     token
@@ -2174,9 +2206,17 @@ export async function listFadeOrgInstances(
 export async function fetchFadeReleaseCatalog(
   apiBase: string,
   component?: "desktop_client" | "org_server"
-): Promise<{ ok: boolean; releases: FadeReleaseCatalogItem[] }> {
+): Promise<{
+  ok: boolean;
+  mock_checkout_enabled?: boolean;
+  releases: FadeReleaseCatalogItem[];
+}> {
   const qs = component ? `?component=${encodeURIComponent(component)}` : "";
-  return apiRequest<{ ok: boolean; releases: FadeReleaseCatalogItem[] }>(
+  return apiRequest<{
+    ok: boolean;
+    mock_checkout_enabled?: boolean;
+    releases: FadeReleaseCatalogItem[];
+  }>(
     apiBase,
     `/v1/fade/releases/catalog${qs}`,
     null
@@ -2481,6 +2521,80 @@ export async function fetchPublicCatalogSnapshot(apiBase: string): Promise<{
   return apiRequest(apiBase, "/v1/meta/catalog/snapshot", null);
 }
 
+export async function fetchPublicOssCatalog(
+  apiBase: string,
+  params?: {
+    query?: string;
+    primary_category?: string;
+    delivery_form?: string;
+    tier?: string;
+    page?: number;
+    page_size?: number;
+  },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  total: number;
+  page: number;
+  page_size: number;
+  categories?: string[];
+  items: OfficialCatalogOssItem[];
+}> {
+  const qs = new URLSearchParams();
+  if (params?.query?.trim()) qs.set("query", params.query.trim());
+  if (params?.primary_category?.trim()) {
+    qs.set("primary_category", params.primary_category.trim());
+  }
+  if (params?.delivery_form?.trim()) {
+    qs.set("delivery_form", params.delivery_form.trim());
+  }
+  if (params?.tier?.trim()) qs.set("tier", params.tier.trim());
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.page_size) qs.set("page_size", String(params.page_size));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(apiBase, `/v1/catalog/oss${suffix}`, null, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function fetchPublicSkillCatalog(
+  apiBase: string,
+  params?: {
+    query?: string;
+    primary_category?: string;
+    kind?: string;
+    page?: number;
+    page_size?: number;
+  },
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  catalog_version: string;
+  sequence: number;
+  total: number;
+  page: number;
+  page_size: number;
+  categories?: string[];
+  items: OfficialCatalogSkillItem[];
+}> {
+  const qs = new URLSearchParams();
+  if (params?.query?.trim()) qs.set("query", params.query.trim());
+  if (params?.primary_category?.trim()) {
+    qs.set("primary_category", params.primary_category.trim());
+  }
+  if (params?.kind?.trim()) qs.set("kind", params.kind.trim());
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.page_size) qs.set("page_size", String(params.page_size));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(apiBase, `/v1/catalog/skills${suffix}`, null, {
+    method: "GET",
+    signal,
+  });
+}
+
 export async function fetchPublicIndustrySolutions(
   apiBase: string,
   params?: { industry_key?: string; query?: string },
@@ -2641,7 +2755,16 @@ export async function adminPromoteCatalogReviewItem(
     delivery_form?: string;
     description?: string;
   }
-): Promise<{ ok: boolean; promoted_id: string; source: string; sequence: number }> {
+): Promise<{
+  ok: boolean;
+  promoted_id: string;
+  source: string;
+  status?: string;
+  requires_publisher_release?: boolean;
+  approved_version?: string;
+  digest_sha256?: string;
+  sequence?: number;
+}> {
   const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
   return apiRequest(
     apiBase,
@@ -2882,7 +3005,14 @@ export async function adminSubmitOfficialCatalogForReview(
   auth: AdminCredentials | string,
   kind: OfficialCatalogGovernanceKind,
   id: string | number
-): Promise<{ ok: boolean; kind: string; item_id: string; status: string; submitted_by: string }> {
+): Promise<{
+  ok: boolean;
+  kind: string;
+  id?: string;
+  item_id: string;
+  status: string;
+  submitted_by: string;
+}> {
   const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
   return apiRequest(
     apiBase,
@@ -2902,6 +3032,7 @@ export async function adminReviewOfficialCatalogItem(
 ): Promise<{
   ok: boolean;
   kind: string;
+  id?: string;
   item_id: string;
   status: string;
   reviewed_by: string;
@@ -2933,6 +3064,7 @@ export async function adminPublishOfficialCatalogItem(
 ): Promise<{
   ok: boolean;
   kind: string;
+  id?: string;
   item_id: string;
   status: string;
   sequence: number;
@@ -2944,6 +3076,266 @@ export async function adminPublishOfficialCatalogItem(
     `/v1/admin/official-catalog/${encodeURIComponent(kind)}/${encodeURIComponent(String(id))}/publish`,
     bearer,
     { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+// ============================================================================
+// Phase 3 D01–D05: Software Release Distribution 3-Role Admin Governance
+//   release_builder -> release_verifier -> release_publisher
+// ============================================================================
+
+export interface AdminSoftwareReleaseRow {
+  release_id: string;
+  component: "desktop_client" | "org_server" | string;
+  version: string;
+  build_number: string;
+  git_commit: string;
+  release_notes: string;
+  support_until?: string | null;
+  compatibility_json?: string;
+  approval_ref?: string;
+  created_by: string;
+  created_by_admin_id?: string;
+  created_at: string;
+}
+
+export interface AdminSoftwareArtifactRow {
+  artifact_id: string;
+  release_id: string;
+  purpose: string;
+  os: string;
+  arch: string;
+  package_kind: string;
+  object_key: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  sha256: string;
+  signature: string;
+  signing_key_id: string;
+  verification_report_json?: string;
+  status: "candidate" | "verified" | "published" | "revoked" | string;
+  created_by: string;
+  verified_by?: string | null;
+  verified_at?: string | null;
+  created_at: string;
+}
+
+export interface AdminChannelRevisionRow {
+  revision_id: string;
+  component: string;
+  channel: string;
+  target_key: string;
+  revision_seq: number;
+  release_id: string;
+  artifact_id: string;
+  updater_artifact_id?: string | null;
+  manifest_sha256: string;
+  expires_at: string;
+  previous_revision_seq: number;
+  published_by: string;
+  revoked_at?: string | null;
+  revoke_reason?: string | null;
+  created_at: string;
+}
+
+export interface AdminReleaseStatsTotals {
+  download_requests: number;
+  delivery_started: number;
+  delivery_completed_estimated: number;
+  delivery_errors: number;
+  delivery_unknown: number;
+  optin_verified: number;
+  optin_installed: number;
+  optin_first_launch: number;
+  optin_upgraded: number;
+}
+
+export interface AdminReleaseDailyStatsRow extends AdminReleaseStatsTotals {
+  day_utc: string;
+  component: string;
+  version: string;
+  platform: string;
+  channel: string;
+  purpose: string;
+  source: string;
+  telemetry_schema_version?: string;
+}
+
+export async function adminListReleases(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  params?: { component?: string; channel?: string }
+): Promise<{
+  ok: boolean;
+  releases: AdminSoftwareReleaseRow[];
+  artifacts: AdminSoftwareArtifactRow[];
+  revisions: AdminChannelRevisionRow[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  const qs = new URLSearchParams();
+  if (params?.component?.trim()) qs.set("component", params.component.trim());
+  if (params?.channel?.trim()) qs.set("channel", params.channel.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(
+    apiBase,
+    `/v1/admin/releases${suffix}`,
+    bearer,
+    { method: "GET" },
+    extraHeaders
+  );
+}
+
+export async function adminCreateRelease(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    component: "desktop_client" | "org_server" | string;
+    version: string;
+    build_number: string;
+    git_commit: string;
+    release_notes?: string;
+    support_until?: string;
+    approval_ref?: string;
+  }
+): Promise<{ ok: boolean; release: AdminSoftwareReleaseRow }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/releases",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminUploadReleaseArtifact(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  releaseId: string,
+  payload: {
+    purpose: string;
+    target_key?: string;
+    os?: string;
+    arch?: string;
+    package_kind: string;
+    filename?: string;
+    content_base64: string;
+    sha256?: string;
+    signature: string;
+    signing_key_id: string;
+    content_type?: string;
+  }
+): Promise<{ ok: boolean; artifact: AdminSoftwareArtifactRow }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/releases/${encodeURIComponent(releaseId)}/artifacts`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminVerifyReleaseArtifact(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  artifactId: string,
+  payload?: {
+    expected_sha256?: string;
+    public_key_b64?: string;
+    verification_report?: Record<string, unknown>;
+  }
+): Promise<{ ok: boolean; artifact: AdminSoftwareArtifactRow }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    `/v1/admin/releases/artifacts/${encodeURIComponent(artifactId)}/verify`,
+    bearer,
+    { method: "POST", body: JSON.stringify(payload ?? {}) },
+    extraHeaders
+  );
+}
+
+export async function adminPromoteReleaseChannel(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    component: string;
+    channel: string;
+    target_key: string;
+    release_id: string;
+    artifact_id: string;
+    updater_artifact_id?: string | null;
+    expected_previous_revision_seq: number;
+    expires_in_hours?: number;
+  }
+): Promise<{ ok: boolean; revision: AdminChannelRevisionRow }> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/releases/channels/promote",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminRevokeReleaseChannel(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  payload: {
+    component: string;
+    channel: string;
+    target_key: string;
+    revision_seq?: number;
+    revoke_reason: string;
+    revoke_artifact?: boolean;
+    fallback_revision_seq?: number;
+  }
+): Promise<{
+  ok: boolean;
+  revoked_revision: AdminChannelRevisionRow;
+  replacement_revision?: AdminChannelRevisionRow | null;
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  return apiRequest(
+    apiBase,
+    "/v1/admin/releases/channels/revoke",
+    bearer,
+    { method: "POST", body: JSON.stringify(payload) },
+    extraHeaders
+  );
+}
+
+export async function adminGetReleaseStats(
+  apiBase: string,
+  auth: AdminCredentials | string,
+  params?: {
+    component?: string;
+    channel?: string;
+    version?: string;
+    day_utc?: string;
+  }
+): Promise<{
+  ok: boolean;
+  telemetry_schema_version: string;
+  totals: AdminReleaseStatsTotals;
+  rows: AdminReleaseDailyStatsRow[];
+}> {
+  const { bearer, extraHeaders } = resolveAdminAuthArgs(auth);
+  const qs = new URLSearchParams();
+  if (params?.component?.trim()) qs.set("component", params.component.trim());
+  if (params?.channel?.trim()) qs.set("channel", params.channel.trim());
+  if (params?.version?.trim()) qs.set("version", params.version.trim());
+  if (params?.day_utc?.trim()) qs.set("day_utc", params.day_utc.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(
+    apiBase,
+    `/v1/admin/releases/stats${suffix}`,
+    bearer,
+    { method: "GET" },
     extraHeaders
   );
 }

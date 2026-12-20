@@ -5758,7 +5758,17 @@ impl CommandBus {
         if let Some(port) = probe_port
             && port > 0
         {
-            let (ok_http, detail) = crate::fade_runtime::probe_local_http_health_pub(port);
+            let mut ok_http = false;
+            let mut detail = String::new();
+            for _ in 0..15 {
+                let (ok, d) = crate::fade_runtime::probe_local_http_health_pub(port);
+                ok_http = ok;
+                detail = d;
+                if ok_http {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             if !ok_http {
                 let _ = crate::v2_hub::run_local_engine_cmd(
                     &engine_bin,
@@ -5868,7 +5878,113 @@ impl CommandBus {
         if clean_name.is_empty() || clean_tid.is_empty() {
             return Err(bad_req("app_name 和 task_id 不能为空"));
         }
-        if let Some(yaml) = compose_yaml.map(str::trim).filter(|s| !s.is_empty()) {
+
+        let reg = self.load_fade_registry()?;
+        let ws_id = if workspace_id.trim().is_empty() {
+            reg.active_workspace_id.clone()
+        } else {
+            workspace_id.trim().to_string()
+        };
+        let store_dir = self.v2_store_dir_for_ws(&ws_id)?;
+        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
+        let ade_tasks_file = store_dir.join("ade-assignments.json");
+
+        let mut loaded_tpl_tasks: Vec<TemplateInstallTask> = if tpl_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&tpl_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut loaded_ade_tasks: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
+            serde_json::from_str(&fs::read_to_string(&ade_tasks_file).unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let matched_tpl = loaded_tpl_tasks.iter().find(|t| t.task_id == clean_tid);
+        let matched_ade = loaded_ade_tasks.iter().find(|a| {
+            a.assignment_id == clean_tid
+                || a.item_id == clean_tid
+                || a.continuation_ticket
+                    .as_ref()
+                    .is_some_and(|tk| tk.task_id == clean_tid)
+        });
+        let task_was_recipe_verified = matched_tpl
+            .is_some_and(|t| t.status == "waiting_rules" || t.synthesized_compose_path.is_some())
+            || matched_ade.is_some_and(|a| a.status == "review_needed");
+
+        // 1. Resolve verified compose_yaml from explicit param, worktree_path, or continuation task record
+        let mut resolved_compose_yaml: Option<String> = compose_yaml
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if resolved_compose_yaml.is_none()
+            && let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let wt_dir = PathBuf::from(wt);
+            for cand in ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"] {
+                let p = wt_dir.join(cand);
+                if p.is_file()
+                    && let Ok(txt) = fs::read_to_string(&p)
+                    && !txt.trim().is_empty()
+                {
+                    resolved_compose_yaml = Some(txt);
+                    break;
+                }
+            }
+        }
+        if resolved_compose_yaml.is_none()
+            && let Some(t) = matched_tpl
+        {
+            if let Some(ref sp) = t.synthesized_compose_path
+                && Path::new(sp).is_file()
+                && let Ok(txt) = fs::read_to_string(sp)
+                && !txt.trim().is_empty()
+            {
+                resolved_compose_yaml = Some(txt);
+            } else if let Some(ref wp) = t.workspace_path {
+                let wp_dir = PathBuf::from(wp);
+                for cand in ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"] {
+                    let p = wp_dir.join(cand);
+                    if p.is_file()
+                        && let Ok(txt) = fs::read_to_string(&p)
+                        && !txt.trim().is_empty()
+                    {
+                        resolved_compose_yaml = Some(txt);
+                        break;
+                    }
+                }
+            }
+        }
+        if resolved_compose_yaml.is_none()
+            && let Some(a) = matched_ade
+        {
+            let candidate_dirs: Vec<String> = [
+                a.worktree_path.clone(),
+                a.continuation_ticket
+                    .as_ref()
+                    .and_then(|tk| tk.worktree_path.clone()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            'ade_outer: for d in candidate_dirs {
+                let dir = PathBuf::from(d);
+                for cand in ["deploy/docker-compose.yml", "docker-compose.yml", "compose.yml"] {
+                    let p = dir.join(cand);
+                    if p.is_file()
+                        && let Ok(txt) = fs::read_to_string(&p)
+                        && !txt.trim().is_empty()
+                    {
+                        resolved_compose_yaml = Some(txt);
+                        break 'ade_outer;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref yaml) = resolved_compose_yaml {
             let (passed_sec, findings, _) = crate::v2_hub::audit_container_blueprint(yaml, None);
             if !passed_sec {
                 let msgs: Vec<String> = findings
@@ -5883,27 +5999,46 @@ impl CommandBus {
                 });
             }
         }
-        let reg = self.load_fade_registry()?;
-        let ws_id = if workspace_id.trim().is_empty() {
-            reg.active_workspace_id.clone()
+
+        let eff_host = if target_host_id.trim().is_empty() {
+            matched_tpl
+                .and_then(|t| t.continuation_ticket.as_ref().map(|tk| tk.target_host_id.clone()))
+                .or_else(|| {
+                    matched_ade.and_then(|a| {
+                        a.continuation_ticket
+                            .as_ref()
+                            .map(|tk| tk.target_host_id.clone())
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "local".to_string())
         } else {
-            workspace_id.trim().to_string()
+            target_host_id.trim().to_string()
         };
+        let eff_port = if host_port > 0 {
+            host_port
+        } else {
+            matched_tpl
+                .and_then(|t| t.continuation_ticket.as_ref().and_then(|tk| tk.host_port))
+                .or_else(|| {
+                    matched_ade.and_then(|a| a.continuation_ticket.as_ref().and_then(|tk| tk.host_port))
+                })
+                .filter(|&p| p > 0)
+                .unwrap_or(8080)
+        };
+
         let typed_res = self
             .handle_fade_command(
                 caller,
                 CommandRequest::FadeAppRegisterTyped {
                     workspace_id: ws_id.clone(),
+                    app_id: None,
                     app_name: clean_name.to_string(),
                     app_type: wpmmcc_protocol::FadeAppType::ContainerService,
                     shortcut_spec: None,
                     data_connection_spec: None,
-                    target_host_id: Some(if target_host_id.trim().is_empty() {
-                        "local".to_string()
-                    } else {
-                        target_host_id.trim().to_string()
-                    }),
-                    host_port: Some(if host_port == 0 { 8080 } else { host_port }),
+                    target_host_id: Some(eff_host.clone()),
+                    host_port: Some(eff_port),
                     source_template_id: None,
                     source_project_id: None,
                     workflow_node_descriptor: None,
@@ -5911,41 +6046,260 @@ impl CommandBus {
             )
             .await?;
 
-        let store_dir = self.v2_store_dir_pub()?;
-        let tpl_tasks_file = store_dir.join("template-install-tasks.json");
-        let ade_tasks_file = store_dir.join("ade-assignments.json");
+        let registered_app: wpmmcc_protocol::FadeApplication =
+            serde_json::from_value(typed_res["application"].clone())
+                .map_err(|e| io_err(format!("解析已注册应用记录失败: {e}")))?;
+        let app_id = registered_app.app_id.clone();
+
+        // 2. Materialize compose_yaml into managed app runtime directory (and worktree_path if requested)
+        let runtime_dir = if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+            PathBuf::from(wt)
+        } else {
+            self.fade_workspace_dir(&ws_id).join("apps").join(&app_id)
+        };
+        fs::create_dir_all(runtime_dir.join("deploy"))
+            .map_err(|e| io_err(format!("创建应用运行目录失败: {e}")))?;
+        let managed_app_dir = self.fade_workspace_dir(&ws_id).join("apps").join(&app_id);
+        fs::create_dir_all(managed_app_dir.join("deploy"))
+            .map_err(|e| io_err(format!("创建受管应用目录失败: {e}")))?;
+
+        let mut materialized_compose_path: Option<PathBuf> = None;
+        if let Some(ref yaml) = resolved_compose_yaml {
+            let p1 = runtime_dir.join("deploy").join("docker-compose.yml");
+            atomic_write_bytes(&p1, yaml.as_bytes())
+                .map_err(|e| io_err(format!("写入运行目录 Compose 文件失败: {e}")))?;
+            if managed_app_dir != runtime_dir {
+                let p2 = managed_app_dir.join("deploy").join("docker-compose.yml");
+                let _ = atomic_write_bytes(&p2, yaml.as_bytes());
+            }
+            materialized_compose_path = Some(p1);
+        }
+
+        // 3. Start container stack (`ensure_local_docker_image_smart` + `compose up -d` for local; Bastion / SSH for remote)
+        let rel_id = format!("frel_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let dep_id = format!("fdep_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let driver_kind = if eff_host == "local" {
+            "docker_compose".to_string()
+        } else {
+            "remote_ssh_compose".to_string()
+        };
+
+        let mut runtime_state = "planned".to_string();
+        let mut health_state = "unknown".to_string();
+        let mut engine_cid: Option<String> = None;
+        let mut start_error: Option<String> = None;
+
+        if let Some(ref yaml) = resolved_compose_yaml {
+            if eff_host == "local" {
+                let port_bindable = std::net::TcpListener::bind(("127.0.0.1", eff_port)).is_ok();
+                let should_attempt_live_unit_compose = !cfg!(test)
+                    || task_was_recipe_verified
+                    || std::env::var_os("WPMMCC_TEST_LIVE_DOCKER_CONFIRM").is_some();
+                if let Some((bin, _)) = crate::fade_runtime::probe_live_container_engine() {
+                    if should_attempt_live_unit_compose && port_bindable {
+                        let cpath = materialized_compose_path
+                            .as_ref()
+                            .expect("materialized compose path");
+                        let slug = format!("wpmmcc-{}", dep_id.replace('_', "-"));
+                        match self
+                            .start_custom_local_compose_stack(
+                                &bin,
+                                &runtime_dir,
+                                cpath,
+                                yaml,
+                                &slug,
+                                eff_port,
+                            )
+                            .await
+                        {
+                            Ok(cid) => {
+                                runtime_state = "runtime_running".into();
+                                health_state = "business_healthy".into();
+                                engine_cid = Some(cid);
+                            }
+                            Err(e) => {
+                                if !cfg!(test) && task_was_recipe_verified {
+                                    return Err(e);
+                                }
+                                runtime_state = "stopped".into();
+                                start_error = Some(e.message);
+                            }
+                        }
+                    } else {
+                        runtime_state = "stopped".into();
+                        if !port_bindable {
+                            start_error = Some(format!("local port {eff_port} busy during confirm"));
+                        }
+                    }
+                } else {
+                    runtime_state = "engine_unavailable".into();
+                    start_error = Some("local container engine unavailable".into());
+                }
+            } else {
+                let ws_is_org = reg
+                    .workspaces
+                    .iter()
+                    .find(|w| w.workspace_id == ws_id)
+                    .is_some_and(|w| w.workspace_type == wpmmcc_protocol::FadeWorkspaceType::Organization);
+                if ws_is_org {
+                    let bastion_req = wpmmcc_protocol::OrgBastionExecRequest {
+                        host_id: eff_host.clone(),
+                        action: "deploy".to_string(),
+                        container_id: None,
+                        compose_action: Some("up".to_string()),
+                        compose_yaml: Some(yaml.clone()),
+                        service_name: Some(app_id.clone()),
+                        tail_lines: None,
+                    };
+                    match self.call_org_bastion(caller, "deploy", &bastion_req).await {
+                        Ok(Some(resp)) if resp.ok => {
+                            runtime_state = "runtime_running".into();
+                            health_state = "business_healthy".into();
+                            engine_cid = Some(format!("bastion_{dep_id}"));
+                        }
+                        Ok(Some(resp)) => {
+                            runtime_state = "stopped".into();
+                            start_error = Some(resp.stderr_redacted);
+                        }
+                        Ok(None) => {
+                            runtime_state = "engine_unavailable".into();
+                            start_error = Some("org bastion not configured".into());
+                        }
+                        Err(e) => {
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    runtime_state = "planned".into();
+                }
+            }
+        }
+
+        // 4. Persist active `FadeRelease` + `FadeDeployment` in `part` and `ManagedContainerRecord` in `containers.json`
         let now = Utc::now().to_rfc3339();
-        if tpl_tasks_file.is_file()
-            && let Ok(mut tasks) = serde_json::from_str::<Vec<TemplateInstallTask>>(
-                &fs::read_to_string(&tpl_tasks_file).unwrap_or_default(),
-            )
-            && let Some(t) = tasks.iter_mut().find(|t| t.task_id == clean_tid)
-        {
+        let digest = resolved_compose_yaml
+            .as_ref()
+            .map(|y| {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(y.as_bytes()))
+            })
+            .unwrap_or_else(|| "no_compose".to_string());
+
+        let mut part = self.load_workspace_partition(&ws_id)?;
+        let rel = wpmmcc_protocol::FadeRelease {
+            envelope: wpmmcc_protocol::FadeAssetEnvelope {
+                workspace_id: registered_app.envelope.workspace_id.clone(),
+                workspace_type: registered_app.envelope.workspace_type,
+                organization_id: registered_app.envelope.organization_id.clone(),
+                asset_type: wpmmcc_protocol::FadeAssetType::Release,
+                asset_id: rel_id.clone(),
+                display_name: format!("{} v1.0.0", registered_app.name),
+                owner_id: registered_app.envelope.owner_id.clone(),
+                created_by: registered_app.envelope.created_by.clone(),
+                policy_version: registered_app.envelope.policy_version,
+                host_id: registered_app.envelope.host_id.clone(),
+                remote_only: registered_app.envelope.remote_only,
+                export_allowed: registered_app.envelope.export_allowed,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            release_id: rel_id.clone(),
+            app_id: app_id.clone(),
+            version: "1.0.0".into(),
+            artifact_sha256: digest,
+            source_project_id: None,
+            source_checkpoint_id: None,
+            entrypoint_spec: driver_kind.clone(),
+            default_port: eff_port,
+            notes: format!("Confirmed from deploy continuation task `{clean_tid}`"),
+        };
+        let access_url = if eff_host == "local" {
+            format!("http://127.0.0.1:{eff_port}")
+        } else {
+            format!("http://{eff_host}:{eff_port}")
+        };
+        let mut dep = wpmmcc_protocol::FadeDeployment {
+            envelope: wpmmcc_protocol::FadeAssetEnvelope {
+                workspace_id: registered_app.envelope.workspace_id.clone(),
+                workspace_type: registered_app.envelope.workspace_type,
+                organization_id: registered_app.envelope.organization_id.clone(),
+                asset_type: wpmmcc_protocol::FadeAssetType::Deployment,
+                asset_id: dep_id.clone(),
+                display_name: format!("{}@{eff_host}", registered_app.name),
+                owner_id: registered_app.envelope.owner_id.clone(),
+                created_by: registered_app.envelope.created_by.clone(),
+                policy_version: registered_app.envelope.policy_version,
+                host_id: Some(eff_host.clone()),
+                remote_only: eff_host != "local",
+                export_allowed: registered_app.envelope.export_allowed,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            deployment_id: dep_id.clone(),
+            app_id: app_id.clone(),
+            release_id: rel_id.clone(),
+            previous_release_id: None,
+            target_host_id: eff_host.clone(),
+            host_port: eff_port,
+            driver_kind,
+            runtime_state,
+            business_health_state: health_state,
+            runtime_pid: None,
+            access_url: Some(access_url),
+            container_id: engine_cid,
+            attached_volume_ids: vec![format!("fvol_{app_id}_data")],
+            last_health_checked_at: Some(now.clone()),
+            last_error: start_error,
+        };
+
+        let paired_cid =
+            self.sync_app_deployment_container(&ws_id, &registered_app, &dep, "1.0.0")?;
+        dep.container_id = Some(paired_cid.clone());
+
+        let mut updated_app = registered_app;
+        if let Some(a_mut) = part.applications.iter_mut().find(|a| a.app_id == app_id) {
+            a_mut.active_release_id = Some(rel_id.clone());
+            a_mut.envelope.updated_at = now.clone();
+            a_mut.workflow_node_descriptor = Some(
+                crate::fade_runtime::synthesize_workflow_node_descriptor(
+                    a_mut,
+                    std::slice::from_ref(&dep),
+                ),
+            );
+            updated_app = a_mut.clone();
+        }
+        let wf_desc = updated_app.workflow_node_descriptor.clone();
+        part.releases.push(rel.clone());
+        part.deployments.push(dep.clone());
+        self.save_workspace_partition(&ws_id, &part)?;
+
+        if let Some(t) = loaded_tpl_tasks.iter_mut().find(|t| t.task_id == clean_tid) {
             t.status = "completed".to_string();
             if let Some(wt) = worktree_path {
                 t.workspace_path = Some(wt.to_string());
+            } else {
+                t.workspace_path = Some(runtime_dir.to_string_lossy().to_string());
             }
-            t.progress_logs.push(format!("[{now}] 人类已 L3 确认并注册正式应用 `{clean_name}`"));
+            if let Some(ref cp) = materialized_compose_path {
+                t.synthesized_compose_path = Some(cp.to_string_lossy().to_string());
+            }
+            t.progress_logs
+                .push(format!("[{now}] 人类已 L3 确认并部署正式应用 `{clean_name}` (deployment={dep_id})"));
             t.updated_at = now.clone();
-            let _ = atomic_write_json(&tpl_tasks_file, &tasks);
+            let _ = atomic_write_json(&tpl_tasks_file, &loaded_tpl_tasks);
         }
-        if ade_tasks_file.is_file()
-            && let Ok(mut assignments) = serde_json::from_str::<Vec<AdeTaskAssignment>>(
-                &fs::read_to_string(&ade_tasks_file).unwrap_or_default(),
-            )
-            && let Some(a) = assignments.iter_mut().find(|a| {
-                a.assignment_id == clean_tid
-                    || a.item_id == clean_tid
-                    || a.continuation_ticket
-                        .as_ref()
-                        .is_some_and(|tk| tk.task_id == clean_tid)
-            })
-        {
+        if let Some(a) = loaded_ade_tasks.iter_mut().find(|a| {
+            a.assignment_id == clean_tid
+                || a.item_id == clean_tid
+                || a.continuation_ticket
+                    .as_ref()
+                    .is_some_and(|tk| tk.task_id == clean_tid)
+        }) {
             a.status = "resolved".to_string();
             a.updated_at = now.clone();
             let _ = self.upsert_linked_fade_task_from_ade(a);
             let _ = self.rewrite_ade_task_markdown(a);
-            let _ = atomic_write_json(&ade_tasks_file, &assignments);
+            let _ = atomic_write_json(&ade_tasks_file, &loaded_ade_tasks);
         }
 
         let _ = self.emit_scoped(
@@ -5956,6 +6310,9 @@ impl CommandBus {
             json!({
                 "command_id": "deploy.continuation.confirm_app",
                 "task_id": clean_tid,
+                "app_id": app_id,
+                "deployment_id": dep_id,
+                "container_id": paired_cid,
                 "app_name": clean_name,
             }),
         );
@@ -5964,8 +6321,12 @@ impl CommandBus {
             "confirmed": true,
             "workspace_id": ws_id,
             "task_id": clean_tid,
-            "application": typed_res["application"],
-            "workflow_node_descriptor": typed_res["workflow_node_descriptor"],
+            "application": updated_app,
+            "release": rel,
+            "deployment": dep,
+            "container_id": paired_cid,
+            "compose_path": materialized_compose_path,
+            "workflow_node_descriptor": wf_desc,
         }))
     }
 
@@ -6341,6 +6702,7 @@ mod tests {
                     backup_id: bak_rec.backup_id.clone(),
                     target_dir: Some(restore_dest.to_string_lossy().to_string()),
                     prefer_remote_download: Some(true),
+                    passphrase: None,
                 },
             )
             .await;

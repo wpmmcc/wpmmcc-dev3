@@ -1457,3 +1457,472 @@ async fn o04_legacy_cloud_org_creation_retired_410_and_readonly_gets_preserved()
     assert_eq!(members["legacy_readonly_migration"], true);
     assert_eq!(members["members"].as_array().expect("members").len(), 1);
 }
+
+#[tokio::test]
+async fn w01_purchase_alias_migrate_rebind_mock_third_party_and_unconditional_ed25519_activate() {
+    let dir = TempTestDir::new("w01-mock-third-party");
+    let db = CloudDb::open_in_memory().expect("open in-memory db");
+    let state = CloudState::new(
+        db,
+        dir.0.join("storage"),
+        "test-billing-secret-w01".to_string(),
+        "test-internal-secret-w01".to_string(),
+        "test-cdn-secret-w01".to_string(),
+        "test-admin-secret-w01".to_string(),
+    )
+    .expect("build cloud state")
+    .with_allow_mock_checkout_fallback(false)
+    .with_allow_mock_third_party(true)
+    .with_rate_limit_per_min(10_000);
+
+    // Ensure strict prod-readiness flag `allow_mock_checkout_fallback` remains false while `mock_checkout_enabled()` is true!
+    assert!(!state.allow_mock_checkout_fallback);
+    assert!(state.allow_mock_third_party);
+    assert!(state.mock_checkout_enabled());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = http_client();
+    let (_uid, buyer_tok) = register_user(&client, &base, "w01-buyer@example.com").await;
+
+    // 1. /health, /v1/fade/releases/catalog, and /v1/fade/org-instances expose mock_checkout_enabled: true
+    let health: serde_json::Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["mock_checkout_enabled"], true);
+
+    let rel_cat: serde_json::Value = client
+        .get(format!("{base}/v1/fade/releases/catalog"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rel_cat["mock_checkout_enabled"], true);
+
+    let inst_empty: serde_json::Value = client
+        .get(format!("{base}/v1/fade/org-instances"))
+        .bearer_auth(&buyer_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inst_empty["mock_checkout_enabled"], true);
+
+    // 2. license_action="purchase" normalized to "new" + mock "stripe" provider succeeds
+    let co_old: serde_json::Value = client
+        .post(format!("{base}/v1/fade/org-instances/checkout"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({
+            "org_instance_id": "oinst_old_01",
+            "provider": "stripe",
+            "license_action": "purchase",
+            "period_years": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(co_old["license_action"], "new");
+    assert_eq!(co_old["provider"], "stripe");
+    assert_eq!(co_old["currency"], "USD");
+    let ord_old = co_old["order_id"].as_str().unwrap();
+
+    let set_old: serde_json::Value = client
+        .post(format!("{base}/v1/fade/org-instances/orders/{ord_old}/settle"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({ "notification_id": "notif_w01_old" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_lic_id = set_old["license_id"].as_str().unwrap().to_string();
+
+    // Activate oinst_old_01
+    let rng = SystemRandom::new();
+    let old_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let old_kp = Ed25519KeyPair::from_pkcs8(old_pkcs8.as_ref()).unwrap();
+    let old_chal = format!("wpmmcc-activate-v1:{old_lic_id}:oinst_old_01");
+    let act_old = client
+        .post(format!("{base}/v1/fade/org-instances/activate"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({
+            "license_id": old_lic_id,
+            "org_instance_id": "oinst_old_01",
+            "org_public_key_b64": B64.encode(old_kp.public_key().as_ref()),
+            "activation_signature_b64": B64.encode(old_kp.sign(old_chal.as_bytes()).as_ref())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_old.status(), StatusCode::OK);
+
+    // 3. Migrate rebind from oinst_old_01 -> oinst_new_02 using mock "alipay" (CNY)
+    let co_mig: serde_json::Value = client
+        .post(format!("{base}/v1/fade/org-instances/checkout"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({
+            "org_instance_id": "oinst_new_02",
+            "source_org_instance_id": "oinst_old_01",
+            "provider": "alipay",
+            "license_action": "migrate",
+            "period_years": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(co_mig["license_action"], "migrate");
+    assert_eq!(co_mig["source_org_instance_id"], "oinst_old_01");
+    assert_eq!(co_mig["provider"], "alipay");
+    assert_eq!(co_mig["currency"], "CNY");
+    let ord_mig = co_mig["order_id"].as_str().unwrap();
+
+    let set_mig: serde_json::Value = client
+        .post(format!("{base}/v1/fade/org-instances/orders/{ord_mig}/settle"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({ "notification_id": "notif_w01_mig" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_mig["event_kind"], "migrated");
+    assert_eq!(set_mig["org_instance_id"], "oinst_new_02");
+    assert_eq!(set_mig["source_org_instance_id"], "oinst_old_01");
+    let new_lic: SignedOrgInstanceLicense =
+        serde_json::from_value(set_mig["signed_license"].clone()).unwrap();
+    new_lic
+        .verify_signature(Some(&new_lic.issuer_public_key_b64))
+        .expect("valid migrated Ed25519 license");
+    assert_eq!(new_lic.payload.org_instance_id, "oinst_new_02");
+
+    // Verify oinst_old_01 is now migrated_superseded and refund-status reports superseded
+    let listed: serde_json::Value = client
+        .get(format!("{base}/v1/fade/org-instances"))
+        .bearer_auth(&buyer_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["instances"].as_array().unwrap();
+    let old_row = rows.iter().find(|r| r["org_instance_id"] == "oinst_old_01").unwrap();
+    let new_row = rows.iter().find(|r| r["org_instance_id"] == "oinst_new_02").unwrap();
+    assert_eq!(old_row["status"], "migrated_superseded");
+    assert_eq!(new_row["status"], "issued");
+
+    let old_status: wpmmcc_protocol::LicenseRefundStatus = client
+        .post(format!("{base}/v1/fade/org-instances/refund-status"))
+        .json(&serde_json::json!({
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "signed_license": set_old["signed_license"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(old_status.refunded);
+
+    let new_status: wpmmcc_protocol::LicenseRefundStatus = client
+        .post(format!("{base}/v1/fade/org-instances/refund-status"))
+        .json(&serde_json::json!({
+            "nonce": "fedcba9876543210fedcba9876543210",
+            "signed_license": set_mig["signed_license"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!new_status.refunded);
+
+    // 4. Even when BOTH mock flags are disabled, cryptographic Ed25519 /activate MUST still succeed!
+    let strict_state = state
+        .clone()
+        .with_allow_mock_checkout_fallback(false)
+        .with_allow_mock_third_party(false);
+    assert!(!strict_state.mock_checkout_enabled());
+    let strict_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strict_base = format!("http://{}", strict_listener.local_addr().unwrap());
+    let strict_router = build_router(strict_state);
+    let strict_handle = tokio::spawn(async move {
+        let _ = axum::serve(strict_listener, strict_router).await;
+    });
+
+    let blocked_co = client
+        .post(format!("{strict_base}/v1/fade/org-instances/checkout"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({
+            "org_instance_id": "oinst_blocked",
+            "provider": "sandbox"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_co.status(), StatusCode::FORBIDDEN);
+
+    let new_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let new_kp = Ed25519KeyPair::from_pkcs8(new_pkcs8.as_ref()).unwrap();
+    let new_chal = format!(
+        "wpmmcc-activate-v1:{}:oinst_new_02",
+        new_lic.payload.license_id
+    );
+    let strict_act = client
+        .post(format!("{strict_base}/v1/fade/org-instances/activate"))
+        .bearer_auth(&buyer_tok)
+        .json(&serde_json::json!({
+            "license_id": new_lic.payload.license_id,
+            "org_instance_id": "oinst_new_02",
+            "org_public_key_b64": B64.encode(new_kp.public_key().as_ref()),
+            "activation_signature_b64": B64.encode(new_kp.sign(new_chal.as_bytes()).as_ref())
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(strict_act.status(), StatusCode::OK);
+    let strict_act_json: serde_json::Value = strict_act.json().await.unwrap();
+    assert_eq!(strict_act_json["status"], "activated");
+
+    handle.abort();
+    strict_handle.abort();
+}
+
+#[tokio::test]
+async fn w03_review_pool_three_role_promote_to_publish_no_409_and_status_bypass_blocked() {
+    let srv = spawn_server("w03-review-pool-gov").await;
+    let client = http_client();
+
+    let (_author_id, author_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w03-author@wpmmcc.dev",
+        "AuthorPass!2026",
+        "template_author",
+    )
+    .await;
+    let (_reviewer_id, reviewer_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w03-reviewer@wpmmcc.dev",
+        "ReviewerPass!2026",
+        "template_reviewer",
+    )
+    .await;
+    let (_publisher_id, publisher_tok) = create_and_login_admin(
+        &client,
+        &srv.base,
+        "w03-publisher@wpmmcc.dev",
+        "PublisherPass!2026",
+        "template_publisher",
+    )
+    .await;
+
+    // Seed pending OSS & Skill rows in fade_catalog_review_v1
+    {
+        let conn = srv.state.db.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO fade_catalog_review_v1 (
+                source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
+             ) VALUES
+                ('oss', 9001, 'oss_9001', 'acme/review-pool-crm', 'repo', 'acme-review-pool-crm', 'https://github.com/acme/review-pool-crm', 'pending', 'pending_manual_review', ''),
+                ('skill', 9002, 'sk_9002', 'Acme Review Pool MCP', 'mcp_http', 'acme-review-pool-mcp', 'https://github.com/acme/review-pool-mcp', 'pending', 'pending_manual_review', '')",
+            [],
+        )
+        .expect("seed review pool");
+    }
+
+    // 1. template_publisher CANNOT directly promote unapproved review-pool items (403 FORBIDDEN)
+    let pub_promote_blocked = client
+        .post(format!("{}/v1/admin/catalog/review-pool/oss/9001/promote", srv.base))
+        .bearer_auth(&publisher_tok)
+        .json(&serde_json::json!({ "primary_category": "app-backend" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_promote_blocked.status(), StatusCode::FORBIDDEN);
+
+    // 2. template_reviewer promotes review-pool OSS & Skill -> approved_pending_publish with approved_version="1.0.0"
+    let rev_oss: serde_json::Value = client
+        .post(format!("{}/v1/admin/catalog/review-pool/oss/9001/promote", srv.base))
+        .bearer_auth(&reviewer_tok)
+        .json(&serde_json::json!({
+            "primary_category": "app-backend",
+            "delivery_form": "deployable_service"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_oss["status"], "approved_pending_publish");
+    assert_eq!(rev_oss["approved_version"], "1.0.0");
+    let promoted_oss_id = rev_oss["promoted_id"].as_str().unwrap();
+    let promoted_oss_sha = rev_oss["digest_sha256"].as_str().unwrap();
+
+    let rev_sk: serde_json::Value = client
+        .post(format!("{}/v1/admin/catalog/review-pool/skill/9002/promote", srv.base))
+        .bearer_auth(&reviewer_tok)
+        .json(&serde_json::json!({ "primary_category": "ai-agents" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rev_sk["status"], "approved_pending_publish");
+    assert_eq!(rev_sk["approved_version"], "1.0.0");
+    let promoted_sk_id = rev_sk["promoted_id"].as_str().unwrap();
+    let promoted_sk_sha = rev_sk["digest_sha256"].as_str().unwrap();
+
+    // 3. template_publisher publishes BOTH with expected_version="1.0.0" -> 200 OK (NO 409 deadlock!)
+    let pub_oss: serde_json::Value = client
+        .post(format!(
+            "{}/v1/admin/official-catalog/oss/{promoted_oss_id}/publish",
+            srv.base
+        ))
+        .bearer_auth(&publisher_tok)
+        .json(&serde_json::json!({
+            "action": "publish",
+            "expected_version": "1.0.0",
+            "expected_sha256": promoted_oss_sha
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_oss["status"], "active");
+    assert_eq!(pub_oss["id"], promoted_oss_id);
+    assert_eq!(pub_oss["item_id"], promoted_oss_id);
+
+    let pub_sk: serde_json::Value = client
+        .post(format!(
+            "{}/v1/admin/official-catalog/skill/{promoted_sk_id}/publish",
+            srv.base
+        ))
+        .bearer_auth(&publisher_tok)
+        .json(&serde_json::json!({
+            "action": "publish",
+            "expected_version": "1.0.0",
+            "expected_sha256": promoted_sk_sha
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pub_sk["status"], "active");
+    assert_eq!(pub_sk["id"], promoted_sk_id);
+    assert_eq!(pub_sk["item_id"], promoted_sk_id);
+
+    // 4. template_publisher CANNOT bypass 3-role review via /status or /industry-solutions/{id}/publish on drafts!
+    let draft_oss: serde_json::Value = client
+        .post(format!("{}/v1/admin/catalog/oss", srv.base))
+        .bearer_auth(&author_tok)
+        .json(&serde_json::json!({
+            "name": "acme/unapproved-draft-oss",
+            "url": "https://github.com/acme/unapproved-draft-oss",
+            "primary_category": "app-backend",
+            "delivery_form": "deployable_service",
+            "description": "Unapproved draft OSS item"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_oss_id = draft_oss["id"].as_i64().unwrap();
+
+    let bypass_oss = client
+        .post(format!("{}/v1/admin/catalog/oss/{draft_oss_id}/status", srv.base))
+        .bearer_auth(&publisher_tok)
+        .json(&serde_json::json!({ "status": "active" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass_oss.status(), StatusCode::FORBIDDEN);
+
+    let draft_sk: serde_json::Value = client
+        .post(format!("{}/v1/admin/catalog/skills", srv.base))
+        .bearer_auth(&author_tok)
+        .json(&serde_json::json!({
+            "slug": "unapproved-draft-skill",
+            "name": "Unapproved Draft Skill",
+            "kind": "skill_md",
+            "primary_category": "ai-agents",
+            "publisher": "Acme",
+            "url": "https://github.com/acme/unapproved-draft-skill",
+            "description": "Unapproved draft skill",
+            "install_cmd": "wpmmcc-dev skill import --skill-id unapproved-draft-skill",
+            "skill_markdown": "---\nname: unapproved-draft-skill\n---\n# Unapproved\nSafe content.\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_sk_id = draft_sk["id"].as_str().unwrap();
+
+    let bypass_sk = client
+        .post(format!("{}/v1/admin/catalog/skills/{draft_sk_id}/status", srv.base))
+        .bearer_auth(&publisher_tok)
+        .json(&serde_json::json!({ "status": "active" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bypass_sk.status(), StatusCode::FORBIDDEN);
+}

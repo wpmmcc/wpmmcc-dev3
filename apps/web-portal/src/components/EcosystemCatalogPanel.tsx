@@ -5,6 +5,7 @@ import {
   Copy,
   Cpu,
   Database,
+  ExternalLink,
   Globe,
   HardDrive,
   Layers,
@@ -16,11 +17,16 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_CLOUD_API,
+  fetchPublicCatalogSnapshot,
   fetchPublicIndustrySolutions,
   fetchPublicMcpConnectors,
+  fetchPublicOssCatalog,
+  fetchPublicSkillCatalog,
   OFFICIAL_INDUSTRIES,
   type IndustrySolutionItem,
   type McpPlatformConnectorItem,
+  type OfficialCatalogOssItem,
+  type OfficialCatalogSkillItem,
   type PortalEcosystemCatalogPayload,
   type PortalEcosystemMirrorsPayload,
   type PortalRegistryBundleResp,
@@ -35,6 +41,8 @@ interface Props {
   apiBase?: string;
   initialIndustrySolutions?: IndustrySolutionItem[];
   initialMcpConnectors?: McpPlatformConnectorItem[];
+  initialOssItems?: OfficialCatalogOssItem[];
+  initialSkillItems?: OfficialCatalogSkillItem[];
 }
 
 function safeParseJson<T>(raw?: string | null): T | null {
@@ -54,6 +62,8 @@ export default function EcosystemCatalogPanel({
   apiBase,
   initialIndustrySolutions,
   initialMcpConnectors,
+  initialOssItems,
+  initialSkillItems,
 }: Props) {
   const [catFilter, setCatFilter] = useState("all");
   const [search, setSearch] = useState("");
@@ -66,6 +76,12 @@ export default function EcosystemCatalogPanel({
   );
   const [mcpConnectors, setMcpConnectors] = useState<McpPlatformConnectorItem[]>(
     () => initialMcpConnectors ?? []
+  );
+  const [ossCatalog, setOssCatalog] = useState<OfficialCatalogOssItem[]>(
+    () => initialOssItems ?? []
+  );
+  const [skillCatalog, setSkillCatalog] = useState<OfficialCatalogSkillItem[]>(
+    () => initialSkillItems ?? []
   );
   const [publicEcoLoading, setPublicEcoLoading] = useState(false);
 
@@ -91,8 +107,23 @@ export default function EcosystemCatalogPanel({
   }, [initialMcpConnectors]);
 
   useEffect(() => {
+    if (initialOssItems) setOssCatalog(initialOssItems);
+  }, [initialOssItems]);
+
+  useEffect(() => {
+    if (initialSkillItems) setSkillCatalog(initialSkillItems);
+  }, [initialSkillItems]);
+
+  useEffect(() => {
     if (typeof window === "undefined") return;
-    if (initialIndustrySolutions && initialMcpConnectors) return;
+    if (
+      initialIndustrySolutions &&
+      initialMcpConnectors &&
+      initialOssItems &&
+      initialSkillItems
+    ) {
+      return;
+    }
     const ac = new AbortController();
     setPublicEcoLoading(true);
     void Promise.all([
@@ -102,36 +133,111 @@ export default function EcosystemCatalogPanel({
       initialMcpConnectors
         ? Promise.resolve(null)
         : fetchPublicMcpConnectors(resolvedApiBase, undefined, ac.signal).catch(() => null),
+      initialOssItems && initialSkillItems
+        ? Promise.resolve(null)
+        : fetchPublicCatalogSnapshot(resolvedApiBase).catch(() => null),
     ])
-      .then(([solResp, mcpResp]) => {
+      .then(async ([solResp, mcpResp, snapResp]) => {
         if (ac.signal.aborted) return;
         if (solResp && Array.isArray(solResp.items)) {
           setSolutions(solResp.items);
+        } else if (!initialIndustrySolutions && snapResp?.industry_solutions) {
+          setSolutions(snapResp.industry_solutions);
         }
         if (mcpResp && Array.isArray(mcpResp.items)) {
           setMcpConnectors(mcpResp.items);
+        }
+        if (!initialOssItems) {
+          if (snapResp && Array.isArray(snapResp.oss_items) && snapResp.oss_items.length > 0) {
+            setOssCatalog(snapResp.oss_items);
+          } else {
+            const ossPage = await fetchPublicOssCatalog(
+              resolvedApiBase,
+              { page_size: 100 },
+              ac.signal
+            ).catch(() => null);
+            if (!ac.signal.aborted && ossPage && Array.isArray(ossPage.items)) {
+              setOssCatalog(ossPage.items);
+            }
+          }
+        }
+        if (!initialSkillItems) {
+          if (snapResp && Array.isArray(snapResp.skill_items) && snapResp.skill_items.length > 0) {
+            setSkillCatalog(snapResp.skill_items);
+          } else {
+            const skPage = await fetchPublicSkillCatalog(
+              resolvedApiBase,
+              { page_size: 100 },
+              ac.signal
+            ).catch(() => null);
+            if (!ac.signal.aborted && skPage && Array.isArray(skPage.items)) {
+              setSkillCatalog(skPage.items);
+            }
+          }
         }
       })
       .finally(() => {
         if (!ac.signal.aborted) setPublicEcoLoading(false);
       });
     return () => ac.abort();
-  }, [resolvedApiBase, bundle?.etag, initialIndustrySolutions, initialMcpConnectors]);
+  }, [
+    resolvedApiBase,
+    bundle?.etag,
+    initialIndustrySolutions,
+    initialMcpConnectors,
+    initialOssItems,
+    initialSkillItems,
+  ]);
+
+  const ossLookup = useMemo(() => {
+    const map = new Map<string, OfficialCatalogOssItem>();
+    for (const item of ossCatalog) {
+      map.set(String(item.id), item);
+      if (item.slug) map.set(item.slug.toLowerCase(), item);
+    }
+    return map;
+  }, [ossCatalog]);
+
+  const skillLookup = useMemo(() => {
+    const map = new Map<string, OfficialCatalogSkillItem>();
+    for (const item of skillCatalog) {
+      map.set(item.id, item);
+      map.set(item.id.toLowerCase(), item);
+      if (item.slug) map.set(item.slug.toLowerCase(), item);
+    }
+    return map;
+  }, [skillCatalog]);
 
   const filteredSolutions = useMemo(() => {
     const q = industrySearch.trim().toLowerCase();
     return solutions.filter((s) => {
       if (industryFilter !== "all" && s.industry_key !== industryFilter) return false;
       if (!q) return true;
+      const ossMatch = s.oss_project_ids.some((id) => {
+        const hit = ossLookup.get(id) ?? ossLookup.get(id.toLowerCase());
+        return (
+          id.toLowerCase().includes(q) ||
+          Boolean(hit?.name.toLowerCase().includes(q)) ||
+          Boolean(hit?.desc?.toLowerCase().includes(q))
+        );
+      });
+      const skillMatch = s.skill_ids.some((id) => {
+        const hit = skillLookup.get(id) ?? skillLookup.get(id.toLowerCase());
+        return (
+          id.toLowerCase().includes(q) ||
+          Boolean(hit?.name.toLowerCase().includes(q)) ||
+          Boolean(hit?.description?.toLowerCase().includes(q))
+        );
+      });
       return (
         s.name.toLowerCase().includes(q) ||
         s.summary.toLowerCase().includes(q) ||
         s.industry_key.toLowerCase().includes(q) ||
-        s.oss_project_ids.some((id) => id.toLowerCase().includes(q)) ||
-        s.skill_ids.some((id) => id.toLowerCase().includes(q))
+        ossMatch ||
+        skillMatch
       );
     });
-  }, [solutions, industryFilter, industrySearch]);
+  }, [solutions, industryFilter, industrySearch, ossLookup, skillLookup]);
 
   const filteredConnectors = useMemo(() => {
     if (mcpRegionFilter === "all") return mcpConnectors;
@@ -639,32 +745,103 @@ export default function EcosystemCatalogPanel({
                       </span>
                     </div>
                     <p className="line-clamp-2 text-[11px] text-slate-600">{sol.summary}</p>
-                    <div className="space-y-1 pt-1">
-                      <div className="flex flex-wrap gap-1">
-                        <span className="text-[10px] font-medium text-slate-500">
-                          OSS ({sol.oss_project_ids.length}):
-                        </span>
-                        {sol.oss_project_ids.map((oid) => (
-                          <span
-                            key={oid}
-                            className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-700 ring-1 ring-slate-200"
-                          >
-                            {oid}
-                          </span>
-                        ))}
+                    <div className="space-y-1.5 pt-1">
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold text-slate-600">
+                          开源项目组合 ({sol.oss_project_ids.length}):
+                        </div>
+                        <div className="space-y-1">
+                          {sol.oss_project_ids.map((oid) => {
+                            const oss =
+                              ossLookup.get(oid) ?? ossLookup.get(oid.toLowerCase());
+                            if (!oss) {
+                              return (
+                                <div
+                                  key={oid}
+                                  className="rounded bg-white px-2 py-1 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200"
+                                >
+                                  项目标识: {oid}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={oid}
+                                className="rounded-lg bg-white px-2 py-1.5 text-[10px] ring-1 ring-slate-200"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1">
+                                  <span className="font-semibold text-slate-900">
+                                    {oss.name}
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    {oss.recommended_preset && (
+                                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[9px] text-emerald-800">
+                                        {oss.recommended_preset}
+                                      </span>
+                                    )}
+                                    {oss.url && /^https?:\/\//i.test(oss.url) && (
+                                      <a
+                                        href={oss.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 text-sky-700 hover:underline"
+                                      >
+                                        <ExternalLink className="h-2.5 w-2.5" />
+                                        GitHub
+                                      </a>
+                                    )}
+                                  </div>
+                                </div>
+                                {oss.desc && (
+                                  <p className="mt-0.5 line-clamp-1 text-slate-500">
+                                    {oss.desc}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap gap-1">
-                        <span className="text-[10px] font-medium text-slate-500">
-                          Skills ({sol.skill_ids.length}):
-                        </span>
-                        {sol.skill_ids.map((sid) => (
-                          <span
-                            key={sid}
-                            className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-800 ring-1 ring-indigo-200"
-                          >
-                            {sid}
-                          </span>
-                        ))}
+                      <div className="space-y-1">
+                        <div className="text-[10px] font-semibold text-slate-600">
+                          配套 Agent Skill / MCP ({sol.skill_ids.length}):
+                        </div>
+                        <div className="space-y-1">
+                          {sol.skill_ids.map((sid) => {
+                            const sk =
+                              skillLookup.get(sid) ?? skillLookup.get(sid.toLowerCase());
+                            if (!sk) {
+                              return (
+                                <div
+                                  key={sid}
+                                  className="rounded bg-indigo-50 px-2 py-1 font-mono text-[10px] text-indigo-800 ring-1 ring-indigo-200"
+                                >
+                                  能力标识: {sid}
+                                </div>
+                              );
+                            }
+                            return (
+                              <div
+                                key={sid}
+                                className="rounded-lg bg-indigo-50/70 px-2 py-1 text-[10px] ring-1 ring-indigo-200"
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-semibold text-indigo-950">
+                                    {sk.name}
+                                  </span>
+                                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[9px] text-indigo-700">
+                                    {sk.kind}
+                                  </span>
+                                </div>
+                                {sk.description && (
+                                  <p className="mt-0.5 line-clamp-1 text-indigo-900/80">
+                                    {sk.description}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
                   </div>

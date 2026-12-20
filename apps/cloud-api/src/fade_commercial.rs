@@ -39,8 +39,10 @@ const ORG_PUBLIC_SUBMISSION_DISABLED_MSG: &str =
     "组织私库与官网公共目录严格隔离，已永久关闭组织联网投稿通道";
 
 fn require_instance_sandbox(state: &CloudState) -> Result<(), CloudError> {
-    if !state.allow_mock_checkout_fallback {
-        return Err(CloudError::Forbidden("实例正式销售尚未开放，仅允许显式启用的隔离沙箱".into()));
+    if !state.mock_checkout_enabled() {
+        return Err(CloudError::Forbidden(
+            "实例正式销售尚未开放，仅允许显式启用的隔离沙箱或模拟第三方支付模式".into(),
+        ));
     }
     Ok(())
 }
@@ -111,9 +113,12 @@ pub struct FadeOrgInstanceCheckoutReq {
     /// Optional validity period in months (12/24/36/48/60) for pure node licensing (O01).
     #[serde(default)]
     pub period_months: Option<u32>,
-    /// Optional lifecycle intent (`new` | `renew` | `migrate`).
+    /// Optional lifecycle intent (`new` | `purchase` | `renew` | `migrate`).
     #[serde(default)]
     pub license_action: Option<String>,
+    /// Required when `license_action == "migrate"`: existing active/issued buyer node ID to supersede and rebind from.
+    #[serde(default)]
+    pub source_org_instance_id: Option<String>,
     /// Legacy optional field accepted for backward-compatible parsing only — NEVER multiplied into price or issued as seat_limit!
     #[serde(default)]
     pub seat_count: Option<u32>,
@@ -189,33 +194,69 @@ pub async fn checkout_org_instance_license(
         }
         (None, None) => 1,
     };
-    let license_action = req.license_action.as_deref().unwrap_or("new").trim();
-    if !matches!(license_action, "new" | "renew" | "migrate") {
-        return Err(CloudError::BadRequest(
-            "license_action 仅支持 new / renew / migrate".into(),
-        ));
-    }
+    let raw_action = req.license_action.as_deref().unwrap_or("new").trim();
+    let license_action = match raw_action {
+        "new" | "purchase" => "new",
+        "renew" => "renew",
+        "migrate" => "migrate",
+        _ => {
+            return Err(CloudError::BadRequest(
+                "license_action 仅支持 new (purchase) / renew / migrate".into(),
+            ));
+        }
+    };
     let instance = req.org_instance_id.trim();
     if !ledger::valid_instance(instance) {
         return Err(CloudError::BadRequest("无效的 org_instance_id".into()));
     }
+    let source_instance: Option<&str> = if license_action == "migrate" {
+        let src = req
+            .source_org_instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CloudError::BadRequest(
+                    "节点迁移换绑 (migrate) 必须提供源节点 ID (source_org_instance_id)".into(),
+                )
+            })?;
+        if !ledger::valid_instance(src) {
+            return Err(CloudError::BadRequest("无效的 source_org_instance_id".into()));
+        }
+        if src == instance {
+            return Err(CloudError::BadRequest(
+                "源节点 ID (source_org_instance_id) 不能与目标节点 ID 相同".into(),
+            ));
+        }
+        Some(src)
+    } else {
+        None
+    };
 
     let prov = billing::normalize_provider(req.provider.as_deref().or(Some("sandbox")))?;
     require_instance_sandbox(&state)?;
-    if prov != "sandbox" {
+    if !matches!(prov.as_str(), "sandbox" | "stripe" | "alipay" | "wechat_pay") {
         return Err(CloudError::BadRequest(
-            "正式实例支付渠道尚未启用（正式售价待确认）".into(),
+            "不支持的实例模拟支付渠道（仅支持 sandbox / stripe / alipay / wechat_pay）".into(),
         ));
     }
+    let currency = if matches!(prov.as_str(), "alipay" | "wechat_pay") {
+        "CNY"
+    } else {
+        "USD"
+    };
     // O01: Flat node license rate per period — strictly ZERO seat-count multiplication!
     let amount_cents = SANDBOX_INSTANCE_CENTS * period_years;
     let order_id = format!("ord_fade_{}", &Uuid::new_v4().simple().to_string()[..16]);
     ledger::execute(&state, &authed.user_id, ledger::Request::Checkout {
         instance,
+        source_instance,
         order: &order_id,
         period_years,
         license_action,
         amount_cents,
+        provider: &prov,
+        currency,
     }).await
 }
 
@@ -288,7 +329,6 @@ pub async fn record_org_instance_activation(
     Json(req): Json<RecordActivationReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    require_instance_sandbox(&state)?;
     let pub_clean = req.org_public_key_b64.trim();
     let pub_bytes = B64
         .decode(pub_clean)
@@ -417,7 +457,11 @@ pub async fn list_buyer_org_instances(
     };
     let issuer = state.official_template_public_key_b64();
     let list = rows.into_iter().map(|row| buyer_license_json(row, &issuer)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(json!({ "ok": true, "instances": list })))
+    Ok(Json(json!({
+        "ok": true,
+        "mock_checkout_enabled": state.mock_checkout_enabled(),
+        "instances": list
+    })))
 }
 
 /// `POST /v1/fade/org-instances/orders/{order_id}/refund` (`F08-05`)
@@ -456,9 +500,9 @@ pub async fn refund_status(
     // The current license row is replaced on repurchase. A refund remains final for the old ID.
     const SQL: &str = "SELECT CASE WHEN EXISTS (
         SELECT 1 FROM fade_org_instance_audit_events
-        WHERE license_id=$1 AND org_instance_id=$2 AND event_kind='refunded'
+        WHERE license_id=$1 AND org_instance_id=$2 AND event_kind IN ('refunded', 'migrated_superseded')
         UNION ALL SELECT 1 FROM fade_org_instance_licenses
-        WHERE license_id=$1 AND org_instance_id=$2 AND status='revoked_refunded'
+        WHERE license_id=$1 AND org_instance_id=$2 AND status IN ('revoked_refunded', 'migrated_superseded')
     ) THEN TRUE WHEN EXISTS (
         SELECT 1 FROM fade_org_instance_licenses l JOIN billing_orders o ON l.order_id=o.order_id
         WHERE l.license_id=$1 AND l.org_instance_id=$2 AND l.status IN ('issued','activated','expired')
@@ -749,11 +793,11 @@ mod tests {
             .unwrap();
         assert_eq!(bad_host.status().as_u16(), 400);
 
-        let live = client.post(format!("{base}/v1/fade/org-instances/checkout"))
+        let unsupported = client.post(format!("{base}/v1/fade/org-instances/checkout"))
             .bearer_auth(&buyer_tok)
-            .json(&json!({"org_instance_id":"inst_live","provider":"stripe"}))
+            .json(&json!({"org_instance_id":"inst_live","provider":"paypal","license_action":"purchase"}))
             .send().await.unwrap();
-        assert_eq!(live.status().as_u16(), 400);
+        assert_eq!(unsupported.status().as_u16(), 400);
         let co: Value = client
             .post(format!("{base}/v1/fade/org-instances/checkout"))
             .bearer_auth(&buyer_tok)
@@ -1269,18 +1313,26 @@ mod tests {
             .unwrap();
         assert_eq!(mismatch_gb.status().as_u16(), 400);
 
-        for live_prov in ["stripe", "alipay", "wechat_pay"] {
+        for (idx, (live_prov, exp_cur)) in [("stripe", "USD"), ("alipay", "CNY"), ("wechat_pay", "CNY")]
+            .into_iter()
+            .enumerate()
+        {
             let resp = client
                 .post(format!("{base}/v1/fade/org-instances/checkout"))
                 .bearer_auth(&buyer_tok)
                 .json(&json!({
-                    "org_instance_id": "inst-r18-parity",
-                    "provider": live_prov
+                    "org_instance_id": format!("inst-r18-parity-{idx}"),
+                    "provider": live_prov,
+                    "license_action": "purchase"
                 }))
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status().as_u16(), 400);
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["provider"], json!(live_prov));
+            assert_eq!(body["currency"], json!(exp_cur));
+            assert_eq!(body["license_action"], json!("new"));
         }
 
         // R17 + R19: Purchase & settle org instance license -> verify zero org_members created.

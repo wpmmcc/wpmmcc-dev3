@@ -1021,6 +1021,40 @@ impl CommandBus {
             .map(str::to_string)
             .unwrap_or_else(|| format!("bplan_{}", &Uuid::new_v4().simple().to_string()[..12]));
 
+        let mode_norm = req
+            .storage_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if ws.workspace_type != FadeWorkspaceType::Organization
+            && matches!(mode_norm.as_deref(), Some("org_escrow" | "org_escrowed"))
+        {
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "个人工作空间不支持 org_escrow 组织托管备份模式".into(),
+                hint: "请切换至组织工作空间或使用 personal 模式。".into(),
+                retryable: false,
+            });
+        }
+        let has_explicit_s3_keys = req
+            .access_key_or_user
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && req
+                .secret_key_or_password
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+        let ownership_scope = if ws.workspace_type == FadeWorkspaceType::Organization {
+            if mode_norm.as_deref() == Some("personal") && has_explicit_s3_keys {
+                "personal".to_string()
+            } else {
+                "org_escrowed".to_string()
+            }
+        } else {
+            "personal".to_string()
+        };
+
         let secrets = self.effective_secrets();
         if let Some(ref ak) = req.access_key_or_user
             && !ak.trim().is_empty()
@@ -1036,7 +1070,8 @@ impl CommandBus {
                 .set_integration_secret(&ws.workspace_id, &format!("backup_plan_{plan_id}_sk"), sk)
                 .map_err(crate::pm_err_to_cmd_err)?;
         }
-        if let Some(ref pass) = req.encryption_passphrase
+        if ownership_scope != "org_escrowed"
+            && let Some(ref pass) = req.encryption_passphrase
             && !pass.is_empty()
         {
             secrets
@@ -1053,11 +1088,6 @@ impl CommandBus {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_addressing_style(req.target_provider))
             .to_string();
-        let ownership_scope = if ws.workspace_type == FadeWorkspaceType::Organization {
-            "org_escrowed".to_string()
-        } else {
-            "personal".to_string()
-        };
 
         let rec = BackupPlanRecord {
             plan_id: plan_id.clone(),
@@ -1294,36 +1324,22 @@ impl CommandBus {
 
         let secrets = self.effective_secrets();
         let is_org = ws.workspace_type == FadeWorkspaceType::Organization;
+        let use_org_escrow = is_org && plan.ownership_scope != "personal";
         let org_url = ws.org_server_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let org_tok = reg.org_tokens.get(&ws.workspace_id).cloned();
 
         let (payload_bytes, encryption_meta, encryption_format) = if plan.encrypt {
-            if let Some(pass) = req
-                .encryption_passphrase
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    secrets
-                        .get_integration_secret(&ws.workspace_id, &format!("backup_plan_{}_pass", plan.plan_id))
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    secrets
-                        .get_integration_secret(&ws.workspace_id, "backup_passphrase")
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| std::env::var("WPMMCC_BACKUP_PASSPHRASE").ok().filter(|s| !s.is_empty()))
-            {
-                let (enc_bytes, meta) = encrypt_wpmbak1_passphrase(&plain_tar_zst, &pass)?;
-                (enc_bytes, Some(meta), "WPMBAK1")
-            } else if is_org
-                && let (Some(u), Some(tok)) = (org_url, org_tok.as_ref())
-            {
+            // O-04: In `org_escrow` mode (or in Org workspace unless explicit personal S3 keys + personal mode chosen),
+            // ALWAYS wrap DEK via `POST /v1/org/backups/escrow-wrap` — NEVER let a stray passphrase bypass org escrow!
+            if use_org_escrow {
+                let (Some(u), Some(tok)) = (org_url, org_tok.as_ref()) else {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "组织托管备份需要已连接的 org-server 会话以执行密钥托管包装".into(),
+                        hint: "请先连接组织服务端。".into(),
+                        retryable: false,
+                    });
+                };
                 let rng = SystemRandom::new();
                 let mut dek = [0u8; 32];
                 rng.fill(&mut dek)
@@ -1357,6 +1373,29 @@ impl CommandBus {
                     wrapped,
                     nonce,
                 )?;
+                (enc_bytes, Some(meta), "WPMBAK1")
+            } else if let Some(pass) = req
+                .encryption_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    secrets
+                        .get_integration_secret(&ws.workspace_id, &format!("backup_plan_{}_pass", plan.plan_id))
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    secrets
+                        .get_integration_secret(&ws.workspace_id, "backup_passphrase")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| std::env::var("WPMMCC_BACKUP_PASSPHRASE").ok().filter(|s| !s.is_empty()))
+            {
+                let (enc_bytes, meta) = encrypt_wpmbak1_passphrase(&plain_tar_zst, &pass)?;
                 (enc_bytes, Some(meta), "WPMBAK1")
             } else {
                 return Err(CommandError {
@@ -1440,6 +1479,7 @@ impl CommandBus {
                     .map_err(|_| err_io("org-server 预签名响应无效"))?;
                 let put_url = pv["presigned_url"]
                     .as_str()
+                    .or_else(|| pv["upload_url"].as_str())
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| err_io("org-server 未返回有效 presigned_url"))?;
                 let bucket = pv["bucket"]
@@ -1487,7 +1527,7 @@ impl CommandBus {
 
         let mut org_escrowed = false;
         let mut org_ledger_id: Option<String> = None;
-        if is_org
+        if use_org_escrow
             && let (Some(u), Some(tok)) = (org_url, org_tok.as_ref())
         {
             let client = build_backup_http_client()?;
@@ -1625,13 +1665,15 @@ impl CommandBus {
     }
 
     /// Decrypt `WPMBAK1` (if encrypted) + verify SHA-256 + restore `.tar.zst` archive atomically.
-    /// Supports all Phase 2D providers (`oss`, `cos`, `obs`, `r2`, `s3`, `minio`, `webdav`) via `backup-crypto-meta.json`.
+    /// Supports all Phase 2D providers (`oss`, `cos`, `obs`, `r2`, `s3`, `minio`, `webdav`),
+    /// `org-server` `POST /v1/org/backups/presign-download`, and explicit personal `passphrase` (`O-04`).
     pub(crate) async fn restore_backup_phase2d_aware(
         &self,
         project_dir: Option<&Path>,
         backup_id: &str,
         target_dir: Option<&str>,
         prefer_remote_download: bool,
+        explicit_passphrase: Option<&str>,
     ) -> Result<(BackupRestoreReport, &'static str, bool), CommandError> {
         let ResolvedWorkspaceStore {
             ws_id,
@@ -1653,12 +1695,20 @@ impl CommandBus {
             read_json_vec(&sidecar_file).unwrap_or_default();
         let sidecar = sidecars.iter().find(|s| s.backup_id == rec.backup_id).cloned();
 
-        // If no sidecar & not WPMBAK1 & legacy r2/oss/local, delegate cleanly to legacy restore handler.
+        let is_org_escrow_backup = sidecar.as_ref().is_some_and(|sc| {
+            sc.org_escrowed
+                || sc
+                    .encryption_meta
+                    .as_ref()
+                    .is_some_and(|m| m.key_wrap_kind == "org_escrow_wrapped")
+        }) || rec.sync_status == "synced_org_escrowed";
+
+        // If no sidecar & not WPMBAK1 & not org_escrowed & legacy r2/oss/local, delegate cleanly to legacy restore handler.
         let local_is_wpmbak1 = Path::new(&rec.archive_path).is_file()
             && fs::read(&rec.archive_path)
                 .map(|b| is_wpmbak1_bytes(&b))
                 .unwrap_or(false);
-        if sidecar.is_none() && !local_is_wpmbak1 {
+        if sidecar.is_none() && !local_is_wpmbak1 && !is_org_escrow_backup {
             let report = self
                 .handle_backup_restore(project_dir, backup_id, target_dir, prefer_remote_download)
                 .await?;
@@ -1666,49 +1716,126 @@ impl CommandBus {
         }
 
         let mut downloaded_from_remote = false;
-        let raw_bytes = if let (Some(sc), Some(rkey)) = (&sidecar, rec.remote_object_key.as_deref())
+        let raw_bytes = if let Some(rkey) = rec.remote_object_key.as_deref()
             && (prefer_remote_download || !Path::new(&rec.archive_path).is_file())
         {
             let plans_file = store_dir.join("backup-plans.json");
             let plans: Vec<BackupPlanRecord> = read_json_vec(&plans_file).unwrap_or_default();
             let secrets = self.effective_secrets();
-            let (ak, sk) = if let Some(ref pid) = sc.plan_id {
-                let ak = secrets
-                    .get_integration_secret(&ws_id, &format!("backup_plan_{pid}_ak"))
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                let sk = secrets
-                    .get_integration_secret(&ws_id, &format!("backup_plan_{pid}_sk"))
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                (ak, sk)
-            } else {
-                (String::new(), String::new())
-            };
-            let (ak, sk) = if sk.is_empty() {
-                if let Some(plan) = plans.iter().find(|p| Some(&p.plan_id) == sc.plan_id.as_ref()) {
-                    let tr = self.resolve_plan_transport(&ws_id, &store_dir, plan)?;
-                    (tr.access_key_or_user, tr.secret_key_or_password)
-                } else {
+            let local_cfg_opt: Option<BackupTransportConfig> = if let Some(ref sc) = sidecar {
+                let (ak, sk) = if let Some(ref pid) = sc.plan_id {
+                    let ak = secrets
+                        .get_integration_secret(&ws_id, &format!("backup_plan_{pid}_ak"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let sk = secrets
+                        .get_integration_secret(&ws_id, &format!("backup_plan_{pid}_sk"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     (ak, sk)
-                }
+                } else {
+                    (String::new(), String::new())
+                };
+                let resolved_pair = if !sk.is_empty() && !sc.endpoint.trim().is_empty() {
+                    Some((ak, sk))
+                } else if let Some(plan) = plans.iter().find(|p| Some(&p.plan_id) == sc.plan_id.as_ref()) {
+                    self.resolve_plan_transport(&ws_id, &store_dir, plan)
+                        .ok()
+                        .map(|tr| (tr.access_key_or_user, tr.secret_key_or_password))
+                } else {
+                    None
+                };
+                resolved_pair.map(|(ak_val, sk_val)| BackupTransportConfig {
+                    provider: sc.provider,
+                    addressing_style: sc.addressing_style.clone(),
+                    endpoint: sc.endpoint.clone(),
+                    bucket_or_root: sc.bucket_or_root.clone(),
+                    region: sc.region.clone(),
+                    access_key_or_user: ak_val,
+                    secret_key_or_password: sk_val,
+                })
             } else {
-                (ak, sk)
+                None
             };
-            let cfg = BackupTransportConfig {
-                provider: sc.provider,
-                addressing_style: sc.addressing_style.clone(),
-                endpoint: sc.endpoint.clone(),
-                bucket_or_root: sc.bucket_or_root.clone(),
-                region: sc.region.clone(),
-                access_key_or_user: ak,
-                secret_key_or_password: sk,
-            };
-            let bytes = transport_get_object(&cfg, rkey).await?;
-            downloaded_from_remote = true;
-            bytes
+
+            if !is_org_escrow_backup
+                && let Some(cfg) = local_cfg_opt.as_ref()
+            {
+                let bytes = transport_get_object(cfg, rkey).await?;
+                downloaded_from_remote = true;
+                bytes
+            } else if ws_type == FadeWorkspaceType::Organization
+                && let (Some(u), Some(tok)) = (
+                    org_url.as_deref().filter(|s| !s.trim().is_empty()),
+                    org_tok.as_ref(),
+                )
+            {
+                let client = build_backup_http_client()?;
+                let presign_dl_url = format!(
+                    "{}/v1/org/backups/presign-download",
+                    u.trim_end_matches('/')
+                );
+                let presign_resp = client
+                    .post(&presign_dl_url)
+                    .bearer_auth(tok)
+                    .json(&json!({
+                        "object_key": rkey,
+                        "backup_id": rec.backup_id,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| err_io(format!("请求 org-server 预签名下载链接失败: {e}")))?;
+                if presign_resp.status().is_success() {
+                    let pv: Value = presign_resp
+                        .json()
+                        .await
+                        .map_err(|_| err_io("org-server presign-download 响应 JSON 无效"))?;
+                    let dl_url = pv["download_url"]
+                        .as_str()
+                        .or_else(|| pv["presigned_url"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| err_io("org-server 未返回有效 download_url"))?;
+                    let get_resp = client
+                        .get(dl_url)
+                        .send()
+                        .await
+                        .map_err(|e| err_io(format!("通过预签名链接下载组织备份包失败: {e}")))?;
+                    if !get_resp.status().is_success() {
+                        return Err(err_io(format!(
+                            "预签名 GET 下载返回 HTTP {}",
+                            get_resp.status().as_u16()
+                        )));
+                    }
+                    let bytes = get_resp
+                        .bytes()
+                        .await
+                        .map(|b| b.to_vec())
+                        .map_err(|e| err_io(format!("读取预签名下载字节失败: {e}")))?;
+                    downloaded_from_remote = true;
+                    bytes
+                } else if let Some(cfg) = local_cfg_opt.as_ref() {
+                    let bytes = transport_get_object(cfg, rkey).await?;
+                    downloaded_from_remote = true;
+                    bytes
+                } else {
+                    let st = presign_resp.status().as_u16();
+                    let body = presign_resp.text().await.unwrap_or_default();
+                    return Err(err_io(format!(
+                        "org-server presign-download 返回 HTTP {st}: {}",
+                        crate::redact_secrets(&body)
+                    )));
+                }
+            } else if let Some(cfg) = local_cfg_opt.as_ref() {
+                let bytes = transport_get_object(cfg, rkey).await?;
+                downloaded_from_remote = true;
+                bytes
+            } else {
+                fs::read(&rec.archive_path).map_err(|e| {
+                    err_io(format!("读取本地备份归档 `{}` 失败: {e}", rec.archive_path))
+                })?
+            }
         } else {
             fs::read(&rec.archive_path).map_err(|e| {
                 err_io(format!("读取本地备份归档 `{}` 失败: {e}", rec.archive_path))
@@ -1778,7 +1905,10 @@ impl CommandBus {
                             .flatten()
                     })
                     .filter(|s| !s.is_empty());
-                let pass = plan_pass
+                let pass = explicit_passphrase
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or(plan_pass)
                     .or_else(|| {
                         secrets
                             .get_integration_secret(&ws_id, "backup_passphrase")
@@ -1794,7 +1924,7 @@ impl CommandBus {
                     .ok_or_else(|| CommandError {
                         code: ErrorCode::ValidationFailed,
                         message: "缺少解密 WPMBAK1 备份所需的加密口令".into(),
-                        hint: "请解锁凭据保险箱或设置 WPMMCC_BACKUP_PASSPHRASE。".into(),
+                        hint: "请传入 passphrase、解锁凭据保险箱或设置 WPMMCC_BACKUP_PASSPHRASE。".into(),
                         retryable: false,
                     })?;
                 let (p, _) = decrypt_wpmbak1_passphrase(&raw_bytes, &pass)?;
@@ -2023,6 +2153,7 @@ mod tests {
                             retention_count: Some(5),
                             encrypt: true,
                             enabled: true,
+                            storage_mode: None,
                         },
                     },
                 )
@@ -2078,6 +2209,7 @@ mod tests {
                         backup_id,
                         target_dir: Some(restore_dir.to_string_lossy().to_string()),
                         prefer_remote_download: Some(true),
+                        passphrase: None,
                     },
                 )
                 .await;
@@ -2267,6 +2399,7 @@ mod tests {
                         retention_count: Some(5),
                         encrypt: true,
                         enabled: true,
+                        storage_mode: None,
                     },
                 },
             )

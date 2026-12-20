@@ -459,6 +459,12 @@ pub async fn admin_promote_review_pool_item(
         ],
     )
     .await?;
+    if admin_actor.role == CatalogGovernanceRole::TemplatePublisher {
+        return Err(CloudError::Forbidden(
+            "T08 三权分离：发布员不得跳过独立审核直接晋升未审核的审核池条目，请先由 template_reviewer 安全审核通过后再由 template_publisher 执行发布上架"
+                .into(),
+        ));
+    }
     let reviewer_staging = admin_actor.role == CatalogGovernanceRole::TemplateReviewer;
 
     let src = source.trim();
@@ -500,14 +506,18 @@ pub async fn admin_promote_review_pool_item(
     }
 
     if let Some(pg) = &state.pg_store {
-        if reviewer_staging {
-            return Err(CloudError::Forbidden(
-                "T08 三权分离：审核员无权直接发布审核池条目至线上公共目录，请由发布员（template_publisher）复核并执行上架"
-                    .into(),
-            ));
-        }
         let resp = pg
-            .promote_catalog_review_item(src, ordinal, primary, sub, form, req.description.as_deref(), &admin_actor.actor)
+            .promote_catalog_review_item(
+                src,
+                ordinal,
+                primary,
+                sub,
+                form,
+                req.description.as_deref(),
+                &admin_actor.actor,
+                &admin_actor.admin_id,
+                reviewer_staging,
+            )
             .await?;
         return Ok(Json(resp));
     }
@@ -643,7 +653,7 @@ pub async fn admin_promote_review_pool_item(
                 "oss",
                 &promoted_str,
                 &admin_actor,
-                "1",
+                "1.0.0",
                 &digest,
                 &now,
             )?;
@@ -746,7 +756,7 @@ pub async fn admin_promote_review_pool_item(
                 "skill",
                 &skill_id,
                 &admin_actor,
-                "1",
+                "1.0.0",
                 &sha,
                 &now,
             )?;
@@ -796,7 +806,7 @@ pub async fn admin_promote_review_pool_item(
             "status": "approved_pending_publish",
             "requires_publisher_release": true,
             "digest_sha256": promoted_digest,
-            "approved_version": "1",
+            "approved_version": "1.0.0",
         })));
     }
 

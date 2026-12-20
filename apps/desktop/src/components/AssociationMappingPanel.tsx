@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { KeyRound, Link2, RefreshCw, Unlink } from "lucide-react";
+import type { ProjectResourceBindingsDto_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
 import {
+  dispatch,
   getRemotePlan,
+  hasUiBridge,
+  isTauriRuntime,
   listRemoteTargets,
   type RemotePlanProfileDto,
   type RemotePlanReportDto,
@@ -59,6 +63,8 @@ export default function AssociationMappingPanel({
   );
   const [planReport, setPlanReport] = useState<RemotePlanReportDto | null>(seedPlan);
   const [draftBindings, setDraftBindings] = useState<RemoteServiceBindingDto[]>([]);
+  const [persistedResourceBindings, setPersistedResourceBindings] =
+    useState<ProjectResourceBindingsDto_Serialize | null>(null);
   const [draftMeta, setDraftMeta] = useState({
     strategy: "compose_ssh",
     domain: null as string | null,
@@ -97,14 +103,38 @@ export default function AssociationMappingPanel({
     setLoading(true);
     setError(null);
     try {
-      const [plan, list] = await Promise.all([getRemotePlan(dir), listRemoteTargets()]);
+      const [plan, list, resBindRes] = await Promise.all([
+        getRemotePlan(dir),
+        listRemoteTargets(),
+        dispatch(dir, {
+          command: "project_resource_bindings_get",
+          params: { project_dir: dir },
+        }).catch(() => null),
+      ]);
       setPlanReport(plan);
       setTargets(list);
       const profile =
         plan?.profiles?.find((p) => p.profile_name === plan.active_profile) ??
         plan?.profiles?.[0] ??
         emptyProfile();
-      setDraftBindings([...(profile.bindings ?? [])]);
+      let nextBindings = [...(profile.bindings ?? [])];
+      if (resBindRes?.ok && resBindRes.data && typeof resBindRes.data === "object") {
+        const dto = (resBindRes.data as { bindings?: ProjectResourceBindingsDto_Serialize })
+          .bindings;
+        if (dto) {
+          setPersistedResourceBindings(dto);
+          for (const sid of dto.server_ids ?? []) {
+            if (!nextBindings.some((b) => b.target_id === sid)) {
+              nextBindings = appendTargetAssociationBinding(nextBindings, sid, {
+                strategy: profile.strategy ?? "compose_ssh",
+                domain: profile.domain ?? null,
+                tls_mode: profile.tls_mode ?? "off",
+              });
+            }
+          }
+        }
+      }
+      setDraftBindings(nextBindings);
       setDraftMeta({
         strategy: profile.strategy ?? "compose_ssh",
         domain: profile.domain ?? null,
@@ -122,31 +152,76 @@ export default function AssociationMappingPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectDir, refreshToken, seedTargets, seedPlan]);
 
-  const associatedIds = useMemo(
-    () => collectAssociatedTargetIds(planReport, draftBindings),
-    [planReport, draftBindings]
-  );
+  const associatedIds = useMemo(() => {
+    const base = collectAssociatedTargetIds(planReport, draftBindings);
+    for (const sid of persistedResourceBindings?.server_ids ?? []) {
+      if (sid.trim()) base.add(sid.trim());
+    }
+    return base;
+  }, [planReport, draftBindings, persistedResourceBindings]);
 
   const unpinnedSsh = targets.filter((tgt) => targetNeedsHostKeyPin(tgt));
+
+  const persistServerBindings = async (nextServerIds: string[], changedId: string) => {
+    const dir = projectDir.trim();
+    if (!dir || seedTargets || seedPlan || (!isTauriRuntime() && !hasUiBridge())) return;
+    const payload = {
+      project_dir: dir,
+      project_id: persistedResourceBindings?.project_id ?? planReport?.project_id ?? null,
+      container_ids: persistedResourceBindings?.container_ids ?? [],
+      app_ids: persistedResourceBindings?.app_ids ?? [],
+      data_connection_ids: persistedResourceBindings?.data_connection_ids ?? [],
+      server_ids: nextServerIds,
+    };
+    const saveRes = await dispatch(dir, {
+      command: "project_resource_bindings_save",
+      params: { bindings: payload },
+    }).catch(() => null);
+    if (saveRes?.ok) {
+      const saved =
+        (saveRes.data as { bindings?: ProjectResourceBindingsDto_Serialize } | null)?.bindings ??
+        ({
+          ...payload,
+          project_id: payload.project_id ?? undefined,
+          updated_at: new Date().toISOString(),
+        } as ProjectResourceBindingsDto_Serialize);
+      setPersistedResourceBindings(saved);
+      setNote(t("assocMapPersistedSavedNote", { id: changedId }));
+    }
+  };
 
   const associate = (targetId: string) => {
     const tid = targetId.trim();
     if (!tid || isTargetAssociatedToProject(tid, associatedIds)) return;
-    setDraftBindings((prev) =>
-      appendTargetAssociationBinding(prev, tid, {
-        strategy: draftMeta.strategy,
-        domain: draftMeta.domain,
-        tls_mode: draftMeta.tls_mode,
-      })
+    const nextDraft = appendTargetAssociationBinding(draftBindings, tid, {
+      strategy: draftMeta.strategy,
+      domain: draftMeta.domain,
+      tls_mode: draftMeta.tls_mode,
+    });
+    setDraftBindings(nextDraft);
+    const nextServerIds = Array.from(
+      new Set([...(persistedResourceBindings?.server_ids ?? []), tid])
+    );
+    setPersistedResourceBindings((prev) =>
+      prev ? { ...prev, server_ids: nextServerIds } : null
     );
     setNote(t("remoteTargetAssociateAddedNote", { id: tid }));
+    void persistServerBindings(nextServerIds, tid);
   };
 
   const unassociate = (targetId: string) => {
     const tid = targetId.trim();
     if (!tid) return;
-    setDraftBindings((prev) => removeTargetAssociationBindings(prev, tid));
+    const nextDraft = removeTargetAssociationBindings(draftBindings, tid);
+    setDraftBindings(nextDraft);
+    const nextServerIds = (persistedResourceBindings?.server_ids ?? []).filter(
+      (id) => id !== tid
+    );
+    setPersistedResourceBindings((prev) =>
+      prev ? { ...prev, server_ids: nextServerIds } : null
+    );
     setNote(t("assocMapUnassociateNote", { id: tid }));
+    void persistServerBindings(nextServerIds, tid);
   };
 
   if (!projectDir.trim() && !seedTargets && !seedPlan) {

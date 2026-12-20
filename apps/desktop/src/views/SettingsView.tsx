@@ -8,10 +8,12 @@ import {
   Cloud,
   Cpu,
   Download,
+  FolderOpen,
   GitBranch,
   Globe,
   HardDrive,
   KeyRound,
+  Link2Off,
   Lock,
   Play,
   RefreshCw,
@@ -43,8 +45,11 @@ import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n } from "../i18n";
 import {
   dispatch,
+  pickDirectory,
+  probeFadeOrgInfo,
   type AgentAdapterDto,
   type DiagnosticBundleReportDto,
+  type FadeOrgInfoProbeDto,
   type OwnerStatusDto,
   type ProfileRuntimeInfo,
   type RunningServiceSummaryDto,
@@ -398,8 +403,12 @@ export default function SettingsView({
   useEffect(() => {
     if (isOrgWorkspace) {
       setOptInInstallTelemetry(false);
+      setPlanStorageMode((prev) => (prev === "personal" ? prev : "org_escrow"));
+      setGitOpPlatform((prev) => (prev === "github" ? "org_gitea" : prev));
     } else {
       setOptInInstallTelemetry(readOptInInstallTelemetryPreference(undefined, false));
+      setPlanStorageMode("personal");
+      setOrgMemberBackupEnabled(null);
     }
   }, [isOrgWorkspace]);
 
@@ -429,6 +438,12 @@ export default function SettingsView({
 
   // Phase 2D: Encrypted Backup Plans (OSS/COS/OBS/R2/S3/MinIO/WebDAV + WPMBAK1)
   const [backupPlans, setBackupPlans] = useState<BackupPlanRecordDto[]>([]);
+  const [planStorageMode, setPlanStorageMode] = useState<"org_escrow" | "personal">(() =>
+    isOrgWorkspace ? "org_escrow" : "personal"
+  );
+  const [orgMemberBackupEnabled, setOrgMemberBackupEnabled] = useState<boolean | null>(null);
+  const [restorePassphrase, setRestorePassphrase] = useState("");
+  const [restoreTargetDir, setRestoreTargetDir] = useState("");
   const [planName, setPlanName] = useState("nightly-encrypted-backup");
   const [planScope, setPlanScope] = useState<"project" | "application" | "workspace">("project");
   const [planProvider, setPlanProvider] = useState<BackupProviderKind>("s3");
@@ -453,6 +468,33 @@ export default function SettingsView({
   const [gitPrId, setGitPrId] = useState("");
   const [gitPrTitle, setGitPrTitle] = useState("");
   const [gitPrDesc, setGitPrDesc] = useState("");
+  const [gitUpstreamPrNum, setGitUpstreamPrNum] = useState("");
+  const [gitExecuteMerge, setGitExecuteMerge] = useState(true);
+  const [gitSourceHeadSha, setGitSourceHeadSha] = useState("");
+  const [gitDiffSha256, setGitDiffSha256] = useState("");
+  const [orgGitRepos, setOrgGitRepos] = useState<
+    Array<{
+      repo_id: string;
+      name?: string;
+      clone_url?: string;
+      default_branch?: string;
+    }>
+  >([]);
+  const [gitRepoManualMode, setGitRepoManualMode] = useState(false);
+  const [gitMergeRequests, setGitMergeRequests] = useState<
+    Array<{
+      mr_id?: string;
+      pr_id?: string;
+      repo_id?: string;
+      title?: string;
+      source_branch?: string;
+      target_branch?: string;
+      status?: string;
+      upstream_pr_number?: number | null;
+      source_head_sha?: string | null;
+      diff_sha256?: string | null;
+    }>
+  >([]);
   const [gitOpOutput, setGitOpOutput] = useState<string | null>(null);
   const [gitMergeConfirmOpen, setGitMergeConfirmOpen] = useState(false);
 
@@ -559,8 +601,15 @@ export default function SettingsView({
     if (bRes.ok && bRes.data) {
       setBackups(((bRes.data as { backups?: BackupRecordDto[] }).backups) ?? []);
     }
-    if (rRes.ok && rRes.data) {
-      setRoutes(((rRes.data as { routes?: TunnelRouteDto[] }).routes) ?? []);
+    if (rRes.ok && rRes.data && typeof rRes.data === "object") {
+      const rData = rRes.data as {
+        routes?: TunnelRouteDto[];
+        routes_2d?: TunnelRoute2dDto[];
+      };
+      setRoutes(rData.routes ?? []);
+      if (Array.isArray(rData.routes_2d)) {
+        setReverseRoutes(rData.routes_2d);
+      }
     }
     if (mRes?.ok && mRes.data) {
       setMockStatus(mRes.data as MockSuiteStatusDto);
@@ -577,13 +626,52 @@ export default function SettingsView({
       setInternalVaultStatus(vst);
       onVaultStatusChangedRef.current?.(vst);
     }
-    if (aRes?.ok && Array.isArray(aRes.data)) {
-      setAgentAdapters(
-        (aRes.data as AgentAdapterDto[]).filter((a) => a.id !== "wpmmcc-mock-agent")
-      );
+    if (aRes?.ok && aRes.data) {
+      const rawAdapters = Array.isArray(aRes.data)
+        ? (aRes.data as AgentAdapterDto[])
+        : ((aRes.data as { adapters?: AgentAdapterDto[] })?.adapters ?? []);
+      setAgentAdapters(rawAdapters.filter((a) => a.id !== "wpmmcc-mock-agent"));
     }
     if (bpRes?.ok && bpRes.data && typeof bpRes.data === "object") {
       setBackupPlans(((bpRes.data as { plans?: BackupPlanRecordDto[] }).plans) ?? []);
+    }
+    if (resolvedWs?.workspace_type === "organization" && resolvedWs.org_server_url) {
+      const orgProbeRes = await probeFadeOrgInfo(resolvedWs.org_server_url).catch(() => null);
+      if (orgProbeRes?.ok && orgProbeRes.data && typeof orgProbeRes.data === "object") {
+        const info = orgProbeRes.data as FadeOrgInfoProbeDto;
+        if (typeof info.member_backup_enabled === "boolean") {
+          setOrgMemberBackupEnabled(info.member_backup_enabled);
+        }
+      }
+      const repoRes = await dispatch(null, {
+        command: "git_repo_operate",
+        params: {
+          req: {
+            workspace_id: wsId,
+            action: "repo_list",
+            platform: "org_gitea",
+          },
+        },
+      }).catch(() => null);
+      if (repoRes?.ok && repoRes.data && typeof repoRes.data === "object") {
+        const repos = (
+          repoRes.data as {
+            repos?: Array<{
+              repo_id: string;
+              name?: string;
+              clone_url?: string;
+              default_branch?: string;
+            }>;
+          }
+        ).repos;
+        if (Array.isArray(repos)) {
+          setOrgGitRepos(repos);
+          if (repos[0]) {
+            setGitRepoId((prev) => prev || repos[0].repo_id);
+            setGitRepoUrl((prev) => prev || repos[0].clone_url || "");
+          }
+        }
+      }
     }
     const hosts: RemoteHostBriefDto[] = [];
     if (srvRes?.ok && srvRes.data && typeof srvRes.data === "object") {
@@ -791,8 +879,11 @@ export default function SettingsView({
         command: "backup_restore",
         params: {
           backup_id: backup.backup_id,
-          target_dir: backup.scope === "project" ? projectDir || null : null,
+          target_dir:
+            restoreTargetDir.trim() ||
+            (backup.scope === "project" ? projectDir || null : null),
           prefer_remote_download: true,
+          passphrase: restorePassphrase.trim() || null,
         },
       });
       if (!res.ok) {
@@ -888,6 +979,7 @@ export default function SettingsView({
 
   const handleSaveBackupPlan = async () => {
     if (!planName.trim()) return;
+    const useOrgEscrow = isOrgWorkspace && planStorageMode === "org_escrow";
     setBusy(true);
     setNotice(null);
     try {
@@ -903,17 +995,18 @@ export default function SettingsView({
             project_dir: planScope === "project" ? projectDir.trim() || null : null,
             target_provider: planProvider,
             addressing_style: planAddressing.trim() || null,
-            endpoint: planEndpoint.trim() || null,
-            bucket_or_root: planBucket.trim() || null,
-            region: planRegion.trim() || null,
+            endpoint: useOrgEscrow ? null : planEndpoint.trim() || null,
+            bucket_or_root: useOrgEscrow ? null : planBucket.trim() || null,
+            region: useOrgEscrow ? null : planRegion.trim() || null,
             prefix: "wpmmcc-backups",
-            access_key_or_user: planAk.trim() || null,
-            secret_key_or_password: planSk || null,
+            access_key_or_user: useOrgEscrow ? null : planAk.trim() || null,
+            secret_key_or_password: useOrgEscrow ? null : planSk || null,
             encryption_passphrase: planPassphrase || null,
             schedule_cron: planCron.trim() || null,
             retention_count: Number.isFinite(planRetention) && planRetention > 0 ? planRetention : 7,
             encrypt: planEncrypt,
             enabled: true,
+            storage_mode: isOrgWorkspace ? planStorageMode : "personal",
           },
         },
       });
@@ -1009,6 +1102,31 @@ export default function SettingsView({
     }
   };
 
+  const handleUnbindTunnelRoute = async (routeId: string) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "tunnel_reverse_unbind",
+        params: {
+          workspace_id: activeWorkspaceId,
+          route_id: routeId,
+        },
+      });
+      if (!res.ok) {
+        maybeOpenVaultModal(res.error?.code);
+        setNotice(res.error?.message ?? t("v2OpFailed"));
+      } else {
+        setReverseRoutes((prev) => prev.filter((item) => item.route_id !== routeId));
+        setRoutes((prev) => prev.filter((item) => item.route_id !== routeId));
+        setNotice(t("extTunnelUnboundOkMsg", { id: routeId }));
+        await loadIntegrations();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleConfirmDeployCaddy = async () => {
     const cleanDomain = tunnelDomain2d.trim().toLowerCase();
     if (!isValidRfc1123Domain(cleanDomain)) {
@@ -1047,11 +1165,22 @@ export default function SettingsView({
   };
 
   const handleGitOperate = async (
-    action: "clone" | "fetch" | "push" | "branch_list" | "pr_create" | "pr_list" | "pr_merge"
+    action:
+      | "repo_list"
+      | "clone"
+      | "fetch"
+      | "push"
+      | "branch_list"
+      | "pr_create"
+      | "pr_list"
+      | "pr_merge"
   ) => {
     setBusy(true);
     setNotice(null);
     try {
+      const parsedPrNum = Number.parseInt(gitUpstreamPrNum.trim(), 10);
+      const upstreamNum =
+        Number.isInteger(parsedPrNum) && parsedPrNum > 0 ? parsedPrNum : null;
       const res = await dispatch(gitLocalDir.trim() || projectDir || null, {
         command: "git_repo_operate",
         params: {
@@ -1068,6 +1197,17 @@ export default function SettingsView({
             pr_title: gitPrTitle.trim() || null,
             pr_description: gitPrDesc.trim() || null,
             worktree_card_id: null,
+            upstream_pr_number: upstreamNum,
+            execute_merge: action === "pr_merge" ? gitExecuteMerge : null,
+            source_head_sha: gitSourceHeadSha.trim() || null,
+            expected_source_commit_sha:
+              action === "pr_merge" && gitSourceHeadSha.trim()
+                ? gitSourceHeadSha.trim()
+                : null,
+            expected_diff_sha256:
+              action === "pr_merge" && gitDiffSha256.trim()
+                ? gitDiffSha256.trim()
+                : null,
           },
         },
       });
@@ -1075,6 +1215,53 @@ export default function SettingsView({
         maybeOpenVaultModal(res.error?.code);
         setNotice(res.error?.message ?? t("v2OpFailed"));
       } else {
+        const d = (res.data ?? {}) as {
+          repos?: Array<{
+            repo_id: string;
+            name?: string;
+            clone_url?: string;
+            default_branch?: string;
+          }>;
+          merge_requests?: Array<{
+            mr_id?: string;
+            pr_id?: string;
+            repo_id?: string;
+            title?: string;
+            source_branch?: string;
+            target_branch?: string;
+            status?: string;
+            upstream_pr_number?: number | null;
+            source_head_sha?: string | null;
+            diff_sha256?: string | null;
+          }>;
+          pull_requests?: Array<{
+            mr_id?: string;
+            pr_id?: string;
+            repo_id?: string;
+            title?: string;
+            source_branch?: string;
+            target_branch?: string;
+            status?: string;
+            upstream_pr_number?: number | null;
+            source_head_sha?: string | null;
+            diff_sha256?: string | null;
+          }>;
+        };
+        if (action === "repo_list" && Array.isArray(d.repos)) {
+          setOrgGitRepos(d.repos);
+          if (d.repos[0] && !gitRepoId.trim()) {
+            setGitRepoId(d.repos[0].repo_id);
+            setGitRepoUrl(d.repos[0].clone_url ?? "");
+          }
+        }
+        if (action === "pr_list") {
+          const list = Array.isArray(d.merge_requests)
+            ? d.merge_requests
+            : Array.isArray(d.pull_requests)
+              ? d.pull_requests
+              : [];
+          setGitMergeRequests(list);
+        }
         setNotice(t("gitOpOk", { action }));
         setGitOpOutput(JSON.stringify(res.data ?? { ok: true }, null, 2));
       }
@@ -1877,6 +2064,43 @@ export default function SettingsView({
                 </div>
               }
             />
+            {isOrgWorkspace && (
+              <div
+                data-testid="backup-org-storage-mode-bar"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-ink-100 bg-amber-50/50 px-4 py-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="font-semibold text-ink-900">
+                    {t("backupStorageModeLabel")}
+                  </div>
+                  <div data-testid="backup-org-member-enabled-status">
+                    <Badge tone={orgMemberBackupEnabled !== false ? "good" : "warn"}>
+                      {orgMemberBackupEnabled === false
+                        ? t("backupOrgMemberDisabledBadge")
+                        : t("backupOrgMemberEnabledBadge")}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    size="sm"
+                    data-testid="backup-storage-mode-org-escrow"
+                    variant={planStorageMode === "org_escrow" ? "primary" : "secondary"}
+                    onClick={() => setPlanStorageMode("org_escrow")}
+                  >
+                    <span>{t("backupStorageModeOrgEscrow")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="backup-storage-mode-personal"
+                    variant={planStorageMode === "personal" ? "primary" : "secondary"}
+                    onClick={() => setPlanStorageMode("personal")}
+                  >
+                    <span>{t("backupStorageModePersonal")}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
             <div className="grid gap-3 px-4 py-4 text-xs md:grid-cols-3">
               <Field label={t("backupPlanNameLabel")}>
                 <input
@@ -1965,24 +2189,28 @@ export default function SettingsView({
                   <option value="workspace">workspace</option>
                 </select>
               </Field>
-              <Field label={t("settingsBackupAkLabel")}>
-                <input
-                  type="text"
-                  data-testid="backup-plan-ak-input"
-                  value={planAk}
-                  onChange={(e) => setPlanAk(e.target.value)}
-                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-                />
-              </Field>
-              <Field label={t("settingsBackupSkLabel")}>
-                <input
-                  type="password"
-                  data-testid="backup-plan-sk-input"
-                  value={planSk}
-                  onChange={(e) => setPlanSk(e.target.value)}
-                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-                />
-              </Field>
+              {!(isOrgWorkspace && planStorageMode === "org_escrow") && (
+                <>
+                  <Field label={t("settingsBackupAkLabel")}>
+                    <input
+                      type="text"
+                      data-testid="backup-plan-ak-input"
+                      value={planAk}
+                      onChange={(e) => setPlanAk(e.target.value)}
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label={t("settingsBackupSkLabel")}>
+                    <input
+                      type="password"
+                      data-testid="backup-plan-sk-input"
+                      value={planSk}
+                      onChange={(e) => setPlanSk(e.target.value)}
+                      className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </>
+              )}
               <Field label={t("backupPlanCronLabel")}>
                 <input
                   type="text"
@@ -2207,6 +2435,39 @@ export default function SettingsView({
                 </div>
               }
             />
+            <div className="grid gap-2.5 border-b border-ink-100 bg-ink-50/40 px-4 py-3 text-xs md:grid-cols-2">
+              <input
+                type="password"
+                data-testid="backup-restore-passphrase-input"
+                value={restorePassphrase}
+                onChange={(e) => setRestorePassphrase(e.target.value)}
+                placeholder={t("backupRestorePassphrasePlaceholder")}
+                className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  data-testid="backup-restore-target-dir-input"
+                  value={restoreTargetDir}
+                  onChange={(e) => setRestoreTargetDir(e.target.value)}
+                  placeholder={t("backupRestoreTargetDirPlaceholder")}
+                  className="flex-1 rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="backup-restore-pick-dir-btn"
+                  onClick={() =>
+                    void pickDirectory().then((picked) => {
+                      if (picked) setRestoreTargetDir(picked);
+                    })
+                  }
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>{t("backupRestorePickDirBtn")}</span>
+                </Button>
+              </div>
+            </div>
             <div className="divide-y divide-ink-100">
               {backups.map((b) => (
                 <div
@@ -2376,7 +2637,19 @@ export default function SettingsView({
                     <span className="font-mono text-ink-800">
                       {`${r.tunnel_mode} · https://${r.tunnel_domain} -> ${r.local_target_url} (host=${r.target_host_id}${r.remote_bind_port ? `:${r.remote_bind_port}` : ""})`}
                     </span>
-                    <Badge tone={r.status === "active" ? "good" : "warn"}>{r.status}</Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge tone={r.status === "active" ? "good" : "warn"}>{r.status}</Badge>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        data-testid={`settings-tunnel-unbind-btn-${r.route_id}`}
+                        disabled={busy}
+                        onClick={() => void handleUnbindTunnelRoute(r.route_id)}
+                      >
+                        <Link2Off className="h-3 w-3" />
+                        <span>{t("extTunnelUnbindBtn")}</span>
+                      </Button>
+                    </div>
                   </div>
                 ))
               )}
@@ -2467,7 +2740,19 @@ export default function SettingsView({
                   <span className="font-mono text-ink-800">
                     {`https://${r.public_hostname} -> ${r.local_target_url} (${r.project_id} / ${r.env_stage})`}
                   </span>
-                  <Badge tone="good">{r.status}</Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge tone="good">{r.status}</Badge>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      data-testid={`settings-tunnel-unbind-btn-${r.route_id}`}
+                      disabled={busy}
+                      onClick={() => void handleUnbindTunnelRoute(r.route_id)}
+                    >
+                      <Link2Off className="h-3 w-3" />
+                      <span>{t("extTunnelUnbindBtn")}</span>
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -2550,6 +2835,18 @@ export default function SettingsView({
               desc={t("gitSubtitle")}
               action={
                 <div className="flex flex-wrap gap-1.5">
+                  {(isOrgWorkspace || gitOpPlatform === "org_gitea") && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="git-op-repo-list-btn"
+                      disabled={busy}
+                      onClick={() => void handleGitOperate("repo_list")}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>{t("gitOrgLoadReposBtn")}</span>
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="secondary"
@@ -2588,6 +2885,15 @@ export default function SettingsView({
                   </Button>
                   <Button
                     size="sm"
+                    variant="secondary"
+                    data-testid="git-op-pr-list-btn"
+                    disabled={busy}
+                    onClick={() => void handleGitOperate("pr_list")}
+                  >
+                    <span>{t("gitActionPrList")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
                     data-testid="git-op-pr-merge-btn"
                     disabled={busy || !gitPrId.trim()}
                     onClick={() => setGitMergeConfirmOpen(true)}
@@ -2613,6 +2919,41 @@ export default function SettingsView({
                   <option value="org_gitea">{t("gitPlatformOrgGitea")}</option>
                 </select>
               </Field>
+              {(isOrgWorkspace || gitOpPlatform === "org_gitea") && orgGitRepos.length > 0 && (
+                <div className="md:col-span-3">
+                  <Field label={t("gitOrgRepoSelectLabel")}>
+                    <select
+                      data-testid="git-org-repo-select"
+                      value={
+                        !gitRepoManualMode && orgGitRepos.some((r) => r.repo_id === gitRepoId)
+                          ? gitRepoId
+                          : "__manual__"
+                      }
+                      onChange={(e) => {
+                        if (e.target.value === "__manual__") {
+                          setGitRepoManualMode(true);
+                        } else {
+                          setGitRepoManualMode(false);
+                          const hit = orgGitRepos.find((r) => r.repo_id === e.target.value);
+                          if (hit) {
+                            setGitRepoId(hit.repo_id);
+                            if (hit.clone_url) setGitRepoUrl(hit.clone_url);
+                            if (hit.default_branch) setGitTargetBranch(hit.default_branch);
+                          }
+                        }
+                      }}
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                    >
+                      {orgGitRepos.map((repo) => (
+                        <option key={repo.repo_id} value={repo.repo_id}>
+                          {`${repo.name || repo.repo_id} (${repo.repo_id})`}
+                        </option>
+                      ))}
+                      <option value="__manual__">{t("gitOrgRepoManualOpt")}</option>
+                    </select>
+                  </Field>
+                </div>
+              )}
               <Field label={t("settingsGitRepoIdLabel")}>
                 <input
                   type="text"
@@ -2688,7 +3029,91 @@ export default function SettingsView({
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
                 />
               </Field>
+              <Field label={t("gitUpstreamPrNumLabel")}>
+                <input
+                  type="number"
+                  min={1}
+                  data-testid="git-op-upstream-pr-number-input"
+                  value={gitUpstreamPrNum}
+                  onChange={(e) => setGitUpstreamPrNum(e.target.value)}
+                  placeholder="42"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <div className="md:col-span-2 flex items-end">
+                <label className="inline-flex w-full cursor-pointer items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2">
+                  <input
+                    type="checkbox"
+                    data-testid="git-op-execute-merge-checkbox"
+                    checked={gitExecuteMerge}
+                    onChange={(e) => setGitExecuteMerge(e.target.checked)}
+                  />
+                  <span className="font-medium text-emerald-950">
+                    {t("gitExecuteUpstreamMergeLabel")}
+                  </span>
+                </label>
+              </div>
             </div>
+
+            {gitMergeRequests.length > 0 && (
+              <div
+                data-testid="git-mr-table"
+                className="mx-4 mb-4 overflow-x-auto rounded-xl border border-ink-200"
+              >
+                <div className="border-b border-ink-100 bg-ink-50/60 px-3 py-2 text-xs font-semibold text-ink-900">
+                  {t("gitMrTableTitle")} ({gitMergeRequests.length})
+                </div>
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-ink-100 text-[11px] text-ink-500">
+                      <th className="px-3 py-1.5">ID</th>
+                      <th className="px-3 py-1.5">{t("settingsGitPrTitleLabel")}</th>
+                      <th className="px-3 py-1.5">{t("settingsGitSourceBranchLabel")}</th>
+                      <th className="px-3 py-1.5">Status</th>
+                      <th className="px-3 py-1.5">Upstream #</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {gitMergeRequests.map((mr, idx) => {
+                      const mrId = mr.mr_id || mr.pr_id || `mr_${idx}`;
+                      return (
+                        <tr
+                          key={mrId}
+                          data-testid={`git-mr-row-${mrId}`}
+                          onClick={() => {
+                            setGitPrId(mrId);
+                            if (mr.repo_id) setGitRepoId(mr.repo_id);
+                            if (mr.source_branch) setGitBranch(mr.source_branch);
+                            if (mr.target_branch) setGitTargetBranch(mr.target_branch);
+                            if (mr.title) setGitPrTitle(mr.title);
+                            if (mr.upstream_pr_number) {
+                              setGitUpstreamPrNum(String(mr.upstream_pr_number));
+                            }
+                            setGitSourceHeadSha(mr.source_head_sha ?? "");
+                            setGitDiffSha256(mr.diff_sha256 ?? "");
+                          }}
+                          className="cursor-pointer border-b border-ink-50 hover:bg-ink-50/80"
+                        >
+                          <td className="px-3 py-2 font-mono">{mrId}</td>
+                          <td className="px-3 py-2 font-medium text-ink-900">{mr.title ?? "-"}</td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-ink-600">
+                            {`${mr.source_branch ?? "-"} -> ${mr.target_branch ?? "-"}`}
+                          </td>
+                          <td className="px-3 py-2">
+                            <Badge tone={mr.status === "merged" || mr.status === "merged_verified" ? "good" : "neutral"}>
+                              {mr.status ?? "open"}
+                            </Badge>
+                          </td>
+                          <td className="px-3 py-2 font-mono">
+                            {mr.upstream_pr_number != null ? `#${mr.upstream_pr_number}` : "-"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
             {gitOpOutput && (
               <pre
                 data-testid="git-op-output-preview"

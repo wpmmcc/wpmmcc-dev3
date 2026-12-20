@@ -69,7 +69,7 @@ import {
   type WslAssistReportDto,
 } from "../services/bridge";
 import { buildInitialWizardAnswers } from "../controllers/workspaceSafetyController";
-import { defaultBaseDir, joinOsPath } from "../utils/paths";
+import { defaultBaseDir, deriveFolderBasename, joinOsPath } from "../utils/paths";
 import { checkCapabilityHostCompat } from "../utils/capabilityCompat";
 import {
   isNonEmptyDirError,
@@ -2897,12 +2897,55 @@ export default function OverviewTab({
                     <button
                       type="button"
                       data-testid="wizard-open-existing-btn"
-                      disabled={!existingLocalDir.trim()}
+                      disabled={wizardBusy || !existingLocalDir.trim()}
                       onClick={() => {
                         const target = existingLocalDir.trim();
-                        if (target) {
-                          onSelectProjectDir(target);
-                        }
+                        if (!target) return;
+                        void (async () => {
+                          setWizardBusy(true);
+                          setStatusMsg(null);
+                          try {
+                            const statusRes = await dispatch(target, {
+                              command: "brief_get",
+                              params: { include_standards: false, include_open_issues: false },
+                            }).catch(() => null);
+                            const missingProject =
+                              statusRes !== null &&
+                              !statusRes.ok &&
+                              (statusRes.error?.code === "PROJECT_NOT_FOUND" ||
+                                String(statusRes.error?.message ?? "").includes("wpmmcc.json"));
+                            if (missingProject) {
+                              const derivedName = deriveFolderBasename(target);
+                              const initRes = await dispatch(null, {
+                                command: "project_init",
+                                params: {
+                                  dir: target,
+                                  name: derivedName,
+                                  profile: initProfile,
+                                  overwrite: true,
+                                },
+                              });
+                              if (!initRes.ok) {
+                                setStatusMsg(
+                                  t("wizardInitFailed", {
+                                    message: initRes.error?.message ?? t("issuesUnknownError"),
+                                  })
+                                );
+                                return;
+                              }
+                              setStatusMsg(t("wizardImportExistingAutoInitDone", { dest: target }));
+                              onProjectsChanged();
+                            } else if (statusRes?.ok) {
+                              await dispatch(target, { command: "project_reindex" }).catch(
+                                () => null
+                              );
+                              onProjectsChanged();
+                            }
+                            onSelectProjectDir(target);
+                          } finally {
+                            setWizardBusy(false);
+                          }
+                        })();
                       }}
                       className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                     >

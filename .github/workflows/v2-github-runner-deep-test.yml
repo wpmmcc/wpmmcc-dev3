@@ -88,7 +88,21 @@ jobs:
       - name: Build workspace binaries & stage sidecars
         run: |
           cargo build --bins --workspace
+          test -x target/debug/wpmmcc-org-server
+          test -x target/debug/wpmmcc-workflow-runner
           python3 scripts/stage-sidecars.py --target x86_64-unknown-linux-gnu --profile debug
+
+      - name: Run Org Server, Workflow Runner & Phase 6.3 Backend Closures Integration Suite
+        run: |
+          cargo test -p wpmmcc-org-server -p wpmmcc-workflow-runner
+          cargo test -p wpmmcc-core-bus --test phase63_backend_closures
+
+      - name: Run Zero-Mock 3-Tier Closed-Loop E2E Suite
+        run: |
+          mkdir -p reports
+          python3 scripts/verify-three-tier-closed-loop-e2e.py \
+            --bin-dir target/debug \
+            --report reports/three-tier-closed-loop-report.json
 
       - name: Run PostgreSQL 16 4-Phase Production E2E + Backup & Restore Drill
         run: |

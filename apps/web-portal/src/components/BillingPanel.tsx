@@ -19,6 +19,7 @@ import {
   apiRequest,
   billingOrderGroup,
   checkoutTrafficTopupGb,
+  fetchCloudHealth,
   formatBytes,
   formatMoney,
   quoteModularBilling,
@@ -45,8 +46,8 @@ const LIVE_PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }
 ];
 const SANDBOX_PROVIDER: { id: PaymentProvider; label: string; desc: string } = {
   id: "sandbox",
-  label: "本地沙箱 / 演示通道",
-  desc: "本地开发与 E2E 联调（仅本地回环可见）",
+  label: "沙箱 / Mock 模拟通道",
+  desc: "本地回环或服务端开启 Mock 第三方模拟模式可见（不发生真实扣款）",
 };
 function allowSandboxProvider(apiBase: string): boolean {
   try {
@@ -145,9 +146,29 @@ function BuyerBilling({
   const onNotify: Props["onNotify"] = (message, tone) => {
     if (mounted.current) notify(message, tone);
   };
+  const [serverMockEnabled, setServerMockEnabled] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void fetchCloudHealth(apiBase)
+      .then((h) => {
+        if (!cancelled && mounted.current) {
+          setServerMockEnabled(Boolean(h?.mock_checkout_enabled));
+        }
+      })
+      .catch(() => {
+        if (!cancelled && mounted.current) {
+          setServerMockEnabled(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBase]);
+
+  const sandboxOrMockEnabled = allowSandboxProvider(apiBase) || serverMockEnabled;
   const providers = useMemo(
-    () => (allowSandboxProvider(apiBase) ? [...LIVE_PROVIDERS, SANDBOX_PROVIDER] : LIVE_PROVIDERS),
-    [apiBase]
+    () => (sandboxOrMockEnabled ? [...LIVE_PROVIDERS, SANDBOX_PROVIDER] : LIVE_PROVIDERS),
+    [sandboxOrMockEnabled]
   );
   const [provider, setProvider] = useState<PaymentProvider>(() =>
     allowSandboxProvider(apiBase) ? "sandbox" : "stripe"
@@ -445,8 +466,16 @@ function BuyerBilling({
 
       {/* Payment Channel Selector */}
       <div className="mb-6">
-        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
-          选择结算通道
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+          <span>选择结算通道</span>
+          {sandboxOrMockEnabled && (
+            <span
+              data-testid="billing-mock-mode-badge"
+              className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium normal-case text-indigo-700"
+            >
+              当前环境已启用第三方支付 Mock / 沙箱模拟（Stripe / 支付宝 / 微信支付 / Sandbox 均免真实密钥可测）
+            </span>
+          )}
         </div>
         <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           {providers.map((p) => {

@@ -422,6 +422,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                     retention_count: Some(3),
                     encrypt: true,
                     enabled: true,
+                    storage_mode: None,
                 },
             },
         )
@@ -504,6 +505,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                 backup_id: backup_id.clone(),
                 target_dir: Some(restore_dir.to_string_lossy().into_owned()),
                 prefer_remote_download: Some(true),
+                passphrase: None,
             },
         )
         .await;
@@ -546,6 +548,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                     retention_count: Some(3),
                     encrypt: true,
                     enabled: true,
+                    storage_mode: None,
                 },
             },
         )
@@ -558,6 +561,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                 backup_id,
                 target_dir: Some(tmp.0.join("restored-bad").to_string_lossy().into_owned()),
                 prefer_remote_download: Some(true),
+                passphrase: None,
             },
         )
         .await;
@@ -589,6 +593,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                     retention_count: Some(2),
                     encrypt: true,
                     enabled: true,
+                    storage_mode: None,
                 },
             },
         )
@@ -702,6 +707,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
                         retention_count: Some(5),
                         encrypt: true,
                         enabled: true,
+                        storage_mode: None,
                     },
                 },
             )

@@ -728,6 +728,8 @@ struct BackupPlanUpsertArgs {
     encrypt: bool,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     enabled: bool,
+    #[arg(long = "storage-mode")]
+    storage_mode: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -2372,6 +2374,8 @@ enum IntegrationsSub {
         target_dir: Option<String>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         prefer_remote: bool,
+        #[arg(long)]
+        passphrase: Option<String>,
     },
     Mock {
         #[arg(long, default_value = "status")]
@@ -4659,6 +4663,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     retention_count,
                     encrypt,
                     enabled,
+                    storage_mode,
                 } = *args;
                 CommandRequest::BackupPlanUpsert {
                     req: BackupPlanUpsertReq {
@@ -4681,6 +4686,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                         retention_count,
                         encrypt,
                         enabled,
+                        storage_mode,
                     },
                 }
             }
@@ -4831,10 +4837,11 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 storage_target: target,
                 note,
             },
-            IntegrationsSub::BackupRestore { backup_id, target_dir, prefer_remote } => CommandRequest::BackupRestore {
+            IntegrationsSub::BackupRestore { backup_id, target_dir, prefer_remote, passphrase } => CommandRequest::BackupRestore {
                 backup_id,
                 target_dir,
                 prefer_remote_download: Some(prefer_remote),
+                passphrase,
             },
             IntegrationsSub::Mock { action, port, auto_bind } => CommandRequest::MockServicesControl {
                 action,

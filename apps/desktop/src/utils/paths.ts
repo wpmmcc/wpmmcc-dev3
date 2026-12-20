@@ -33,6 +33,18 @@ export function normalizeProjectPath(raw: string): string {
   return isWindows ? cleaned.toLowerCase() : cleaned;
 }
 
+export function deriveFolderBasename(raw: string): string {
+  const conventional = raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^\/\/\?\/(?=[a-z]:\/)/i, "")
+    .replace(/\/+$/, "");
+  const parts = conventional.split("/").filter(Boolean);
+  const last = parts[parts.length - 1]?.replace(/^[A-Za-z]:$/i, "").trim() ?? "";
+  return last || "imported-project";
+}
+
 export function defaultBaseDir(
   profileInfo: { default_projects_dir?: string | null; data_dir?: string | null } | null | undefined,
   subdir?: string

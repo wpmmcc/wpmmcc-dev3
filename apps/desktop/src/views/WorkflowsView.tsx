@@ -94,9 +94,16 @@ interface WorkflowRunnerDeployResultDto {
   auth_configured?: boolean;
 }
 
+interface AvailableSkillChoice {
+  id: string;
+  label: string;
+  source?: string;
+}
+
 interface Props {
   activeWorkspace: FadeWorkspaceDto;
   refreshToken: number;
+  focusId?: string | null;
 }
 
 function notifyVaultIfRequired(code?: string | null) {
@@ -257,11 +264,12 @@ function formatJsonSafe(val: unknown): string {
   }
 }
 
-export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) {
+export default function WorkflowsView({ activeWorkspace, refreshToken, focusId = null }: Props) {
   const { t, lang } = useI18n();
   const [workflows, setWorkflows] = useState<ExtendedWorkflowDefinitionDto[]>([]);
   // U11: When workspace has NO saved workflows, draft starts as null (no phantom `workflow-1` or "1 node"!).
   const [draft, setDraft] = useState<ExtendedWorkflowDefinitionDto | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<string | null>(focusId);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
@@ -270,6 +278,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
   const [dataConnections, setDataConnections] = useState<DataConnectionItem[]>([]);
   const [servers, setServers] = useState<ServerOptionItem[]>([]);
   const [agentOptions, setAgentOptions] = useState<AgentAdapterOption[]>([]);
+  const [availableSkills, setAvailableSkills] = useState<AvailableSkillChoice[]>([]);
   const [byoConfigs, setByoConfigs] = useState<ByoModelProviderConfigDto[]>([]);
 
   const [activeRun, setActiveRun] = useState<ExtendedWorkflowRunRecordDto | null>(null);
@@ -374,13 +383,28 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
       return;
     }
     const wsId = activeWorkspace.workspace_id;
-    const [wfRes, appSnap, dcRes, srvRes, agRes, byoRes] = await Promise.all([
+    const [wfRes, appSnap, dcRes, srvRes, agRes, byoRes, skRes, orgTplRes] = await Promise.all([
       dispatchWorkflowCmd("workflow_list", { workspace_id: wsId }).catch(() => null),
       fetchFadeApps(wsId).catch(() => null),
       dispatchWorkflowCmd("data_connection_list", { workspace_id: wsId }).catch(() => null),
       dispatchWorkflowCmd("server_list").catch(() => null),
       dispatchWorkflowCmd("agent_scan").catch(() => null),
       dispatchWorkflowCmd("byo_model_config_list", { workspace_id: wsId }).catch(() => null),
+      dispatchWorkflowCmd("skill_catalog_search", {
+        query: null,
+        category_id: null,
+        kind: null,
+        api_base_url: null,
+        force_sync: null,
+        page: 1,
+        page_size: 50,
+      }).catch(() => null),
+      dispatchWorkflowCmd("fade_template_catalog_query", {
+        workspace_id: wsId,
+        resource_kind: null,
+        target_platform: null,
+        direct_template_id: null,
+      }).catch(() => null),
     ]);
 
     if (workspaceIdRef.current !== wsId) return;
@@ -438,12 +462,80 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
       }
     }
 
-    if (agRes?.ok && agRes.data && typeof agRes.data === "object") {
-      const ads = (agRes.data as { adapters?: AgentAdapterOption[] }).adapters;
+    if (agRes?.ok && agRes.data) {
+      const ads = Array.isArray(agRes.data)
+        ? (agRes.data as AgentAdapterOption[])
+        : ((agRes.data as { adapters?: AgentAdapterOption[] })?.adapters ?? []);
       if (Array.isArray(ads)) {
-        setAgentOptions(ads);
+        setAgentOptions(
+          ads.filter((a) => (a.agent_id ?? a.id) !== "wpmmcc-mock-agent")
+        );
       }
     }
+
+    const nextSkills: AvailableSkillChoice[] = [];
+    const seenSkillIds = new Set<string>();
+    if (skRes?.ok && skRes.data && typeof skRes.data === "object") {
+      const items = (
+        skRes.data as {
+          items?: Array<{
+            skill_id?: string;
+            id?: string;
+            slug?: string;
+            name?: string;
+            installed?: boolean;
+          }>;
+        }
+      ).items;
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          const sid = (item.skill_id ?? item.slug ?? item.id ?? "").trim();
+          if (sid && !seenSkillIds.has(sid)) {
+            seenSkillIds.add(sid);
+            nextSkills.push({
+              id: sid,
+              label: item.name ? `${item.name} (${sid})` : sid,
+              source: "official",
+            });
+          }
+        }
+      }
+    }
+    if (orgTplRes?.ok && orgTplRes.data && typeof orgTplRes.data === "object") {
+      const orgTpls = (
+        orgTplRes.data as {
+          org_templates?: Array<{
+            template_id?: string;
+            name?: string;
+            resource_kind?: string;
+          }>;
+        }
+      ).org_templates;
+      if (Array.isArray(orgTpls)) {
+        for (const ot of orgTpls) {
+          if (
+            ot.template_id &&
+            ["skill", "mcp", "plugin"].includes(ot.resource_kind ?? "") &&
+            !seenSkillIds.has(ot.template_id)
+          ) {
+            seenSkillIds.add(ot.template_id);
+            nextSkills.push({
+              id: ot.template_id,
+              label: ot.name ? `[Org] ${ot.name} (${ot.template_id})` : ot.template_id,
+              source: "org",
+            });
+          }
+        }
+      }
+    }
+    if (!seenSkillIds.has("wpmmcc-workflow")) {
+      nextSkills.push({
+        id: "wpmmcc-workflow",
+        label: "wpmmcc-workflow",
+        source: "builtin",
+      });
+    }
+    setAvailableSkills(nextSkills);
 
     if (byoRes?.ok && byoRes.data && typeof byoRes.data === "object") {
       const cfgs = (byoRes.data as { configs?: ByoModelProviderConfigDto[] }).configs;
@@ -456,6 +548,35 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
   useEffect(() => {
     void loadWorkspaceResources();
   }, [loadWorkspaceResources, refreshToken]);
+
+  useEffect(() => {
+    if (focusId) {
+      setPendingFocusId(focusId);
+    }
+  }, [focusId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusObj = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ stableId?: string; view?: string }>).detail;
+      if (detail?.stableId && (!detail.view || detail.view === "workflows")) {
+        setPendingFocusId(detail.stableId);
+      }
+    };
+    window.addEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+    return () => window.removeEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingFocusId || workflows.length === 0) return;
+    const matched = workflows.find((w) => w.workflow_id === pendingFocusId);
+    if (matched) {
+      setDraft(matched);
+      setSelectedNodeId(matched.nodes[0]?.node_id ?? null);
+      setSelectedEdgeId(null);
+      setPendingFocusId(null);
+    }
+  }, [pendingFocusId, workflows]);
 
   useEffect(() => {
     if (!activeRun || !isActivePollStatus(activeRun.status)) {
@@ -476,7 +597,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
           }
         }
       });
-    }, 1200);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [activeRun?.run_id, activeRun?.status, activeWorkspace.workspace_id]);
 
@@ -662,7 +783,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
         const res = await dispatchWorkflowCmd("workflow_trigger", {
           workflow_id: workflowId,
           workspace_id: activeWorkspace.workspace_id,
-          inputs: {},
+          inputs: { __async: true },
           trigger_kind: "manual",
         });
         if (!res.ok) {
@@ -1875,15 +1996,62 @@ export default function WorkflowsView({ activeWorkspace, refreshToken }: Props) 
                 )}
 
                 {selectedNode.kind === "skill" && (
-                  <Field label={t("wfNodeSkill")}>
-                    <input
-                      type="text"
-                      value={String(selectedNode.config.skill_id ?? "")}
-                      onChange={(e) => updateSelectedNodeConfig({ skill_id: e.target.value })}
-                      placeholder="wpmmcc-workflow"
-                      className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
-                    />
-                  </Field>
+                  <>
+                    <Field label={t("wfSkillSelectLabel")}>
+                      <select
+                        data-testid="wf-inspector-skill-select"
+                        value={
+                          availableSkills.some(
+                            (sk) => sk.id === String(selectedNode.config.skill_id ?? "")
+                          )
+                            ? String(selectedNode.config.skill_id ?? "")
+                            : "__custom__"
+                        }
+                        onChange={(e) => {
+                          if (e.target.value !== "__custom__") {
+                            updateSelectedNodeConfig({ skill_id: e.target.value });
+                          }
+                        }}
+                        className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        {availableSkills.map((sk) => (
+                          <option key={sk.id} value={sk.id}>
+                            {sk.label}
+                          </option>
+                        ))}
+                        <option value="__custom__">{t("wfSkillCustomOption")}</option>
+                      </select>
+                    </Field>
+                    <Field label={t("wfSkillCustomIdLabel")}>
+                      <input
+                        type="text"
+                        data-testid="wf-inspector-skill-id-input"
+                        value={String(selectedNode.config.skill_id ?? "")}
+                        onChange={(e) => updateSelectedNodeConfig({ skill_id: e.target.value })}
+                        placeholder="wpmmcc-workflow"
+                        className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </Field>
+                    <Field label={t("wfSkillByoModelLabel")}>
+                      <select
+                        data-testid="wf-inspector-skill-byo-select"
+                        value={String(selectedNode.config.byo_model_id ?? "")}
+                        onChange={(e) =>
+                          updateSelectedNodeConfig({
+                            byo_model_id: e.target.value || null,
+                          })
+                        }
+                        className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="">{t("wfSkillByoModelNoneOpt")}</option>
+                        {byoConfigs.map((cfg) => (
+                          <option key={cfg.config_id} value={cfg.config_id}>
+                            {cfg.name} ({cfg.provider_kind}: {cfg.model})
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </>
                 )}
 
                 <Field label="JSON Config">

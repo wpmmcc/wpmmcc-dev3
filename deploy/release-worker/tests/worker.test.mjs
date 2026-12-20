@@ -936,3 +936,82 @@ test("RFC 9110 suffix, open-ended, clamped, and inverted byte ranges plus r2.dev
 
   await ec.flush();
 });
+
+test("W-02 Contract: release-worker upstream paths, channels, sources, and telemetry schema align 1:1 with cloud-api", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+  const cloudLibSrc = readFileSync(join(repoRoot, "apps/cloud-api/src/lib.rs"), "utf8");
+  const cloudRelSrc = readFileSync(
+    join(repoRoot, "apps/cloud-api/src/release_distribution.rs"),
+    "utf8",
+  );
+  const workerSrc = readFileSync(
+    join(repoRoot, "deploy/release-worker/src/index.ts"),
+    "utf8",
+  );
+
+  // 1. All 4 Worker upstream endpoints must be mounted in cloud-api Axum router
+  for (const route of [
+    '"/v1/releases/channel-revision"',
+    '"/v1/releases/artifacts/{artifact_id}"',
+    '"/v1/releases/updater/desktop/{target}/{arch}/{current_version}"',
+    '"/v1/releases/telemetry/delivery"',
+  ]) {
+    assert.ok(
+      cloudLibSrc.includes(route),
+      `cloud-api router missing Worker upstream route ${route}`,
+    );
+  }
+
+  // 2. DeliveryEventReq in cloud-api accepts both status_code and status alias + optional session_id
+  assert.match(cloudRelSrc, /#\[serde\(alias\s*=\s*"status"\)\]/);
+  assert.match(cloudRelSrc, /pub session_id:\s*Option<String>/);
+  assert.match(cloudRelSrc, /"offline"\s*\|\s*"offline_bundle"/);
+  assert.match(cloudRelSrc, /"preview"\s*\|\s*"beta"\s*=>\s*Ok\("preview"\)/);
+  assert.match(cloudRelSrc, /"lts"\s*=>\s*Ok\("lts"\)/);
+  assert.match(workerSrc, /status_code\?:\s*200\s*\|\s*206/);
+
+  // 3. Runtime verification: preview & lts channels, offline_bundle source, and direct /files without ?sid=
+  const h = createHarness();
+  const ec = createExecutionContext();
+
+  const previewManifest = await worker.fetch(
+    new Request("https://releases.wpmmcc.dev/manifest.json?channel=preview&component=org_server"),
+    h.env,
+    ec.ctx,
+  );
+  assert.equal(previewManifest.status, 200);
+
+  const ltsManifest = await worker.fetch(
+    new Request("https://releases.wpmmcc.dev/manifest.json?channel=lts"),
+    h.env,
+    ec.ctx,
+  );
+  assert.equal(ltsManifest.status, 200);
+
+  // Direct /files/... request omitting ?sid= and using source=offline_bundle
+  const directFileRes = await worker.fetch(
+    new Request(
+      "https://releases.wpmmcc.dev/files/art-win-x64-142/wpmmcc-dev_win-x64.exe?source=offline_bundle",
+      { headers: { "User-Agent": "curl/8.7.1" } },
+    ),
+    h.env,
+    ec.ctx,
+  );
+  assert.equal(directFileRes.status, 200);
+  await directFileRes.arrayBuffer();
+  await ec.flush();
+
+  assert.equal(h.telemetryEvents.length, 1);
+  const ev = h.telemetryEvents[0];
+  assert.equal(ev.status, 200);
+  assert.equal(ev.status_code, 200);
+  assert.equal(ev.source, "offline_bundle");
+  assert.ok(
+    typeof ev.session_id === "string" && ev.session_id.startsWith("direct_"),
+    `Expected fallback direct_ session_id, got ${ev.session_id}`,
+  );
+});

@@ -8,19 +8,24 @@
 //!   repo-configured `protected_branches`) when `branch_protection == true`.
 //! - `POST /v1/org/git/gitea/deploy` deploys pinned MIT Gitea (`gitea/gitea:1.22.6`) via `russh` Bastion.
 
+use std::io::Read;
+
 use axum::{
     Json,
+    body::{Body, Bytes},
     extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wpmmcc_protocol::{
-    FadeAction, FadeOrgRole, GitPlatformAuth, OrgGitGrantRecord, OrgGitMergeRequestRecord,
-    OrgGitRepoRecord,
+    FadeAction, FadeLicenseState, FadeOrgMemberGrant, FadeOrgRole, GitPlatformAuth,
+    OrgGitGrantRecord, OrgGitMergeRequestRecord, OrgGitRepoRecord,
 };
 use wpmmcc_recipe_parser::validate_compose_file_text;
 use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
@@ -880,6 +885,7 @@ fn load_git_vault_token(
     let api_base_override = env
         .metadata
         .get("api_base_url")
+        .or_else(|| env.metadata.get("base_url"))
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -888,9 +894,9 @@ fn load_git_vault_token(
     Ok(token_val.map(|t| (ZeroizingToken(t), api_base_override)))
 }
 
-fn build_upstream_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+fn build_git_http_client_with_timeout(timeout_ms: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(timeout_ms.clamp(200, 30_000)))
+        .timeout(std::time::Duration::from_millis(timeout_ms.clamp(200, 300_000)))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
     if let Some(ca_path) = std::env::var("WPMMCC_ORG_EXTRA_CA_CERT")
@@ -912,6 +918,14 @@ fn build_upstream_http_client(timeout_ms: u64) -> Result<reqwest::Client, String
     builder
         .build()
         .map_err(|e| format!("无法初始化上游 Git HTTP 客户端: {e}"))
+}
+
+pub(crate) fn build_git_api_http_client() -> Result<reqwest::Client, String> {
+    build_git_http_client_with_timeout(120_000)
+}
+
+fn build_upstream_http_client(timeout_ms: u64) -> Result<reqwest::Client, String> {
+    build_git_http_client_with_timeout(timeout_ms.clamp(200, 30_000))
 }
 
 fn apply_upstream_auth(
@@ -1922,6 +1936,12 @@ pub(crate) async fn proxy_git_operate(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", "提交 Git 代理记录失败");
     }
 
+    let org_public_base = compute_org_public_base(&headers);
+    let proxy_remote_url = format!(
+        "{org_public_base}/v1/org/git/http-proxy/{}",
+        req.repo_id.trim()
+    );
+
     ok_json(json!({
         "ok": true,
         "repo_id": req.repo_id.trim(),
@@ -1933,8 +1953,763 @@ pub(crate) async fn proxy_git_operate(
         "proxy_token": raw_proxy_token,
         "expires_at": exp_str,
         "remote_url": remote_url,
+        "proxy_remote_url": proxy_remote_url,
         "upstream_credential_brokered": upstream_brokered,
     }))
+}
+
+fn compute_org_public_base(headers: &HeaderMap) -> String {
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "http" | "https"))
+        .map(|s| s.to_ascii_lowercase());
+    let host_hdr = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(proto), Some(host)) = (&forwarded_proto, host_hdr) {
+        return format!("{proto}://{host}");
+    }
+    if let Some(env_base) = std::env::var("WPMMCC_ORG_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return env_base;
+    }
+    if let Some(host) = host_hdr {
+        let proto = forwarded_proto.unwrap_or_else(|| {
+            if host.ends_with(":443") {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            }
+        });
+        return format!("{proto}://{host}");
+    }
+    "http://127.0.0.1:8080".to_string()
+}
+
+fn git_proxy_unauth_resp(code: &str, msg: impl Into<String>) -> Response {
+    let mut resp = err_json(StatusCode::UNAUTHORIZED, code, msg).into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Basic realm=\"FADE Org Git Proxy\""),
+    );
+    resp
+}
+
+fn extract_git_proxy_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))
+    {
+        let clean_b64 = rest.trim();
+        let decoded_bytes = B64
+            .decode(clean_b64)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean_b64))
+            .ok()?;
+        let decoded = String::from_utf8(decoded_bytes).ok()?;
+        if let Some((user, pass)) = decoded.split_once(':') {
+            let p = pass.trim();
+            let u = user.trim();
+            if p.starts_with("fade_git_") || !p.is_empty() {
+                return Some(p.to_string());
+            }
+            if !u.is_empty() {
+                return Some(u.to_string());
+            }
+            return None;
+        }
+        let trimmed = decoded.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(rest) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .or_else(|| raw.strip_prefix("token "))
+        .or_else(|| raw.strip_prefix("Token "))
+    {
+        let t = rest.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    None
+}
+
+fn is_branch_protected_rule(branch: &str, protected_branches: &[String]) -> bool {
+    if protected_branches.is_empty() {
+        return matches!(branch.to_ascii_lowercase().as_str(), "main" | "master");
+    }
+    protected_branches.iter().any(|pat| {
+        let p = pat.trim();
+        if let Some(prefix) = p.strip_suffix('*') {
+            branch
+                .to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        } else {
+            p.eq_ignore_ascii_case(branch)
+        }
+    }) || matches!(branch.to_ascii_lowercase().as_str(), "main" | "master")
+}
+
+fn extract_receive_pack_updated_refs(
+    body: &[u8],
+    content_encoding: Option<&str>,
+) -> Result<Vec<String>, String> {
+    const MAX_HEADER_SCAN_BYTES: usize = 2 << 20;
+    let decoded_buf: Vec<u8>;
+    let buf: &[u8] = if content_encoding
+        .map(|s| s.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false)
+    {
+        let mut dec = flate2::read::GzDecoder::new(body).take(MAX_HEADER_SCAN_BYTES as u64);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .map_err(|e| format!("无法解压 git-receive-pack 请求头: {e}"))?;
+        decoded_buf = out;
+        &decoded_buf
+    } else {
+        &body[..body.len().min(MAX_HEADER_SCAN_BYTES)]
+    };
+
+    if buf.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut refs = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= buf.len() {
+        let len_hex = std::str::from_utf8(&buf[pos..pos + 4])
+            .map_err(|_| "无效的 Git pkt-line 长度前缀".to_string())?;
+        let pkt_len = usize::from_str_radix(len_hex, 16)
+            .map_err(|_| format!("非法的 Git pkt-line 十六进制长度 `{len_hex}`"))?;
+        if pkt_len == 0 {
+            // 0000 flush-pkt ends the ref-update command block
+            break;
+        }
+        if pkt_len < 4 {
+            // 0001 delim-pkt / 0002 response-end-pkt
+            pos += 4;
+            continue;
+        }
+        if pos + pkt_len > buf.len() {
+            return Err("Git pkt-line 帧截断".to_string());
+        }
+        let payload = &buf[pos + 4..pos + pkt_len];
+        pos += pkt_len;
+
+        let cmd_bytes = match payload.iter().position(|&b| b == 0) {
+            Some(idx) => &payload[..idx],
+            None => payload,
+        };
+        let line = std::str::from_utf8(cmd_bytes)
+            .map_err(|_| "Git 引用更新帧包含非 UTF-8 内容".to_string())?
+            .trim_end_matches(['\r', '\n']);
+        if line.is_empty() || line.starts_with("shallow ") || line.starts_with("version ") {
+            continue;
+        }
+        let mut parts = line.splitn(3, ' ');
+        let _old_oid = parts.next();
+        let _new_oid = parts.next();
+        if let Some(refname) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+            refs.push(refname.to_string());
+        }
+    }
+    Ok(refs)
+}
+
+enum UpstreamSmartHttpAuth {
+    None,
+    Basic {
+        username: String,
+        token: ZeroizingToken,
+    },
+    Bearer(ZeroizingToken),
+}
+
+fn load_git_smart_http_auth(
+    state: &OrgServerState,
+    conn: &Connection,
+    vault_secret_id: Option<&str>,
+    platform: &str,
+) -> Result<UpstreamSmartHttpAuth, String> {
+    let Some(sid) = vault_secret_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(UpstreamSmartHttpAuth::None);
+    };
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT target_id, ciphertext_b64, nonce_b64
+             FROM org_vault_secrets
+             WHERE secret_id = ?1 AND scope_kind = 'git_platform'",
+            params![sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((target_id, ct, nonce)) = row else {
+        return Ok(UpstreamSmartHttpAuth::None);
+    };
+    let env = decrypt_secret_envelope(state, sid, "git_platform", &target_id, &ct, &nonce)?;
+    let token_val = [
+        "api_token",
+        "token",
+        "access_token",
+        "pat",
+        "private_token",
+        "password",
+    ]
+    .iter()
+    .find_map(|k| {
+        env.secret_fields
+            .get(*k)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+    .or_else(|| {
+        env.secret_fields
+            .values()
+            .map(String::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let Some(pat) = token_val else {
+        return Ok(UpstreamSmartHttpAuth::None);
+    };
+    let scheme = env
+        .metadata
+        .get("http_auth_scheme")
+        .or_else(|| env.metadata.get("auth_scheme"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if scheme == "bearer" {
+        return Ok(UpstreamSmartHttpAuth::Bearer(ZeroizingToken(pat)));
+    }
+    let default_user = if platform.eq_ignore_ascii_case("gitlab") {
+        "oauth2"
+    } else {
+        "x-access-token"
+    };
+    let username = env
+        .metadata
+        .get("username")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_user)
+        .to_string();
+    drop(env);
+    Ok(UpstreamSmartHttpAuth::Basic {
+        username,
+        token: ZeroizingToken(pat),
+    })
+}
+
+async fn forward_git_smart_http(
+    state: OrgServerState,
+    headers: HeaderMap,
+    raw_repo_id: String,
+    subpath: &'static str,
+    method: reqwest::Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let Some(mut raw_proxy_tok) = extract_git_proxy_token_from_headers(&headers) else {
+        return git_proxy_unauth_resp(
+            "ORG_GIT_PROXY_AUTH_REQUIRED",
+            "需要提供 FADE Git 代理令牌 (Basic 或 Bearer fade_git_...)",
+        );
+    };
+    let tok_sha = sha256_hex(raw_proxy_tok.as_bytes());
+    wipe_string_in_place(&mut raw_proxy_tok);
+
+    let query_str = uri.query().unwrap_or("").to_string();
+    let is_receive_service = subpath == "git-receive-pack"
+        || (subpath == "info/refs"
+            && query_str
+                .split('&')
+                .any(|kv| kv.trim() == "service=git-receive-pack"));
+
+    let content_encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (member_id, resolved_repo_id, remote_url, upstream_auth) = {
+        let conn = state.conn.lock().expect("db");
+
+        // Resolve repo_id (allowing optional `.git` suffix on proxy URL)
+        let candidate_id = raw_repo_id.trim();
+        let find_repo = |rid: &str| {
+            conn.query_row(
+                "SELECT repo_id, platform, remote_url, default_branch, protected_branches_json, vault_secret_id
+                 FROM org_git_repos WHERE repo_id = ?1",
+                params![rid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .unwrap_or(None)
+        };
+        let repo_row = find_repo(candidate_id).or_else(|| {
+            candidate_id
+                .strip_suffix(".git")
+                .and_then(find_repo)
+        });
+        let Some((
+            resolved_repo_id,
+            platform,
+            remote_url,
+            default_branch,
+            prot_raw,
+            vault_secret_id,
+        )) = repo_row
+        else {
+            return err_json(StatusCode::NOT_FOUND, "GIT_REPO_NOT_FOUND", "组织 Git 仓库不存在")
+                .into_response();
+        };
+
+        struct ProxyTokCheck {
+            repo_id: String,
+            member_id: String,
+            access_mode: String,
+            expires_at: String,
+            revoked_at: Option<String>,
+            mem_status: String,
+            grant_json: String,
+        }
+        let tok_row: Option<ProxyTokCheck> = conn
+            .query_row(
+                "SELECT t.repo_id, t.member_id, t.access_mode, t.expires_at, t.revoked_at, m.status, m.grant_json
+                 FROM org_git_proxy_tokens t
+                 JOIN org_members m ON m.member_id = t.member_id
+                 WHERE t.token_sha256 = ?1",
+                params![tok_sha],
+                |r| {
+                    Ok(ProxyTokCheck {
+                        repo_id: r.get(0)?,
+                        member_id: r.get(1)?,
+                        access_mode: r.get(2)?,
+                        expires_at: r.get(3)?,
+                        revoked_at: r.get(4)?,
+                        mem_status: r.get(5)?,
+                        grant_json: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let Some(tok_info) = tok_row else {
+            return git_proxy_unauth_resp(
+                "ORG_GIT_PROXY_TOKEN_INVALID",
+                "Git 代理令牌无效",
+            );
+        };
+
+        if tok_info.revoked_at.is_some() || tok_info.mem_status != "active" {
+            return git_proxy_unauth_resp(
+                "ORG_GIT_PROXY_TOKEN_REVOKED",
+                "Git 代理令牌已随成员撤权或停用立即失效",
+            );
+        }
+
+        let now = state.now_rfc3339();
+        if !matches!(
+            (
+                chrono::DateTime::parse_from_rfc3339(&tok_info.expires_at),
+                chrono::DateTime::parse_from_rfc3339(&now),
+            ),
+            (Ok(exp), Ok(cur)) if cur < exp
+        ) {
+            return git_proxy_unauth_resp(
+                "ORG_GIT_PROXY_TOKEN_EXPIRED",
+                "Git 代理令牌已过期",
+            );
+        }
+
+        if tok_info.repo_id != resolved_repo_id {
+            state.write_audit(
+                &conn,
+                &tok_info.member_id,
+                "git.http_proxy",
+                &resolved_repo_id,
+                "deny",
+                format!("proxy token bound to repo `{}` used on `{resolved_repo_id}`", tok_info.repo_id),
+            );
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_GIT_PROXY_REPO_MISMATCH",
+                "Git 代理令牌与目标仓库不匹配",
+            )
+            .into_response();
+        }
+
+        let Ok(member) = serde_json::from_str::<FadeOrgMemberGrant>(&tok_info.grant_json) else {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "GRANT_INVALID",
+                "成员授权记录解析失败",
+            )
+            .into_response();
+        };
+        if !member.has_action(FadeAction::GitManage) && !is_git_admin(member.role) {
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_PERMISSION_DENIED",
+                "成员缺少 GitManage 权限",
+            )
+            .into_response();
+        }
+
+        let grants = match load_active_git_grants(
+            &conn,
+            &resolved_repo_id,
+            &tok_info.member_id,
+            member.department_id.as_deref(),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_STORAGE", e)
+                    .into_response();
+            }
+        };
+        if grants.is_empty() && !is_git_admin(member.role) {
+            state.write_audit(
+                &conn,
+                &tok_info.member_id,
+                "git.http_proxy",
+                &resolved_repo_id,
+                "deny",
+                "no active org_git_grants during Smart-HTTP access",
+            );
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "ORG_GIT_GRANT_DENIED",
+                "当前成员对该仓库的 Git 授权已被撤销",
+            )
+            .into_response();
+        }
+
+        if is_receive_service {
+            let (lic_state, _) = state.current_license_state(&conn);
+            if lic_state == FadeLicenseState::ExpiredRestricted {
+                state.write_audit(
+                    &conn,
+                    &tok_info.member_id,
+                    "git.http_proxy_push",
+                    &resolved_repo_id,
+                    "deny",
+                    "B04: blocked git-receive-pack while instance license is expired",
+                );
+                return err_json(
+                    StatusCode::FORBIDDEN,
+                    "LICENSE_EXPIRED_MUTATION_RESTRICTED",
+                    "B04: 组织实例授权已到期，禁止执行 Git 推送变更",
+                )
+                .into_response();
+            }
+
+            let tok_can_write = matches!(
+                tok_info.access_mode.as_str(),
+                "write" | "maintainer" | "read_write"
+            );
+            let grant_can_write = is_git_admin(member.role)
+                || grants.iter().any(|g| {
+                    matches!(
+                        g.access_mode.as_str(),
+                        "write" | "maintainer" | "read_write"
+                    )
+                });
+            if !tok_can_write || !grant_can_write {
+                state.write_audit(
+                    &conn,
+                    &tok_info.member_id,
+                    "git.http_proxy_push",
+                    &resolved_repo_id,
+                    "deny",
+                    "read-only token or grant denied git-receive-pack",
+                );
+                return err_json(
+                    StatusCode::FORBIDDEN,
+                    "ORG_GIT_READONLY_DENIED",
+                    "只读 Git 授权禁止执行推送 (git-receive-pack)",
+                )
+                .into_response();
+            }
+        }
+
+        if subpath == "git-receive-pack" {
+            let protected_branches: Vec<String> =
+                serde_json::from_str(&prot_raw).unwrap_or_else(|_| {
+                    vec!["main".to_string(), "master".to_string()]
+                });
+            let branch_protection_active = if grants.is_empty() {
+                true
+            } else {
+                grants.iter().any(|g| g.branch_protection)
+            };
+            let updated_refs =
+                match extract_receive_pack_updated_refs(&body, content_encoding.as_deref()) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        return err_json(StatusCode::BAD_REQUEST, "INVALID_GIT_PACK_HEADER", msg)
+                            .into_response();
+                    }
+                };
+            if branch_protection_active {
+                for refname in &updated_refs {
+                    let target_branch = if refname == "HEAD" {
+                        default_branch.as_str()
+                    } else if let Some(b) = refname.strip_prefix("refs/heads/") {
+                        b
+                    } else {
+                        refname.as_str()
+                    };
+                    if is_branch_protected_rule(target_branch, &protected_branches) {
+                        state.write_audit(
+                            &conn,
+                            &tok_info.member_id,
+                            "git.http_proxy_push",
+                            &resolved_repo_id,
+                            "deny",
+                            format!("blocked git-receive-pack push to protected branch `{target_branch}` ({refname})"),
+                        );
+                        return err_json(
+                            StatusCode::FORBIDDEN,
+                            "ORG_GIT_BRANCH_PROTECTED",
+                            format!(
+                                "受保护分支 `{target_branch}` 禁止直接 push，请创建合并请求 (Merge Request) 审批合并"
+                            ),
+                        )
+                        .into_response();
+                    }
+                }
+            }
+            state.write_audit(
+                &conn,
+                &tok_info.member_id,
+                "git.http_proxy_push",
+                &resolved_repo_id,
+                "allow",
+                format!("refs={updated_refs:?}"),
+            );
+        }
+
+        let upstream_auth =
+            match load_git_smart_http_auth(&state, &conn, vault_secret_id.as_deref(), &platform) {
+                Ok(a) => a,
+                Err(e) => {
+                    return err_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "VAULT_DECRYPT_FAILED",
+                        e,
+                    )
+                    .into_response();
+                }
+            };
+
+        (
+            tok_info.member_id,
+            resolved_repo_id,
+            remote_url,
+            upstream_auth,
+        )
+    };
+
+    let client = match build_git_api_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(upstream_auth);
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "GIT_HTTP_CLIENT", e)
+                .into_response();
+        }
+    };
+
+    let clean_base = remote_url.trim().trim_end_matches('/');
+    let target_url = if query_str.is_empty() {
+        format!("{clean_base}/{subpath}")
+    } else {
+        format!("{clean_base}/{subpath}?{query_str}")
+    };
+
+    let mut req_builder = client
+        .request(method, &target_url)
+        .header(header::USER_AGENT, "git/2.45.0 (wpmmcc-org-git-proxy)");
+    for hdr_name in [
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::CONTENT_ENCODING,
+    ] {
+        if let Some(val) = headers.get(&hdr_name) {
+            req_builder = req_builder.header(hdr_name, val);
+        }
+    }
+    if let Some(gp) = headers.get("git-protocol") {
+        req_builder = req_builder.header("Git-Protocol", gp);
+    }
+    if !body.is_empty() {
+        req_builder = req_builder.body(body);
+    }
+
+    match &upstream_auth {
+        UpstreamSmartHttpAuth::None => {}
+        UpstreamSmartHttpAuth::Basic { username, token } => {
+            req_builder = req_builder.basic_auth(username, Some(token.as_str()));
+        }
+        UpstreamSmartHttpAuth::Bearer(token) => {
+            req_builder = req_builder.bearer_auth(token.as_str());
+        }
+    }
+
+    let send_res = req_builder.send().await;
+
+    let scrub_err = |raw: String, auth: &UpstreamSmartHttpAuth| -> String {
+        match auth {
+            UpstreamSmartHttpAuth::None => raw,
+            UpstreamSmartHttpAuth::Basic { token, .. } | UpstreamSmartHttpAuth::Bearer(token) => {
+                if token.as_str().is_empty() {
+                    raw
+                } else {
+                    raw.replace(token.as_str(), "[REDACTED]")
+                }
+            }
+        }
+    };
+
+    let upstream_resp = match send_res {
+        Ok(r) => {
+            // Zeroize decrypted PAT immediately after upstream HTTP request completes
+            drop(upstream_auth);
+            r
+        }
+        Err(e) => {
+            let safe_msg = scrub_err(e.to_string(), &upstream_auth);
+            drop(upstream_auth);
+            if let Ok(conn) = state.conn.lock() {
+                state.write_audit(
+                    &conn,
+                    &member_id,
+                    "git.http_proxy",
+                    &resolved_repo_id,
+                    "deny",
+                    format!("upstream unreachable on {subpath}: {safe_msg}"),
+                );
+            }
+            return err_json(
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_GIT_UNREACHABLE",
+                format!("连接上游 Git 仓库失败: {safe_msg}"),
+            )
+            .into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let upstream_ct = upstream_resp.headers().get(header::CONTENT_TYPE).cloned();
+    let upstream_cc = upstream_resp.headers().get(header::CACHE_CONTROL).cloned();
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return err_json(
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_GIT_READ_FAILED",
+                format!("读取上游 Git 响应失败: {e}"),
+            )
+            .into_response();
+        }
+    };
+
+    let mut out = Response::new(Body::from(resp_bytes));
+    *out.status_mut() = status;
+    if let Some(ct) = upstream_ct {
+        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    if let Some(cc) = upstream_cc {
+        out.headers_mut().insert(header::CACHE_CONTROL, cc);
+    }
+    out
+}
+
+pub(crate) async fn git_http_proxy_info_refs(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(repo_id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    forward_git_smart_http(
+        state,
+        headers,
+        repo_id,
+        "info/refs",
+        reqwest::Method::GET,
+        uri,
+        Bytes::new(),
+    )
+    .await
+}
+
+pub(crate) async fn git_http_proxy_upload_pack(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(repo_id): AxumPath<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    forward_git_smart_http(
+        state,
+        headers,
+        repo_id,
+        "git-upload-pack",
+        reqwest::Method::POST,
+        uri,
+        body,
+    )
+    .await
+}
+
+pub(crate) async fn git_http_proxy_receive_pack(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(repo_id): AxumPath<String>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    forward_git_smart_http(
+        state,
+        headers,
+        repo_id,
+        "git-receive-pack",
+        reqwest::Method::POST,
+        uri,
+        body,
+    )
+    .await
 }
 
 pub(crate) async fn verify_git_proxy_token(

@@ -1447,6 +1447,9 @@ pub struct BackupPlanUpsertReq {
     pub encrypt: bool,
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
+    /// `"personal"` | `"org_escrow"` (auto-detected in Org workspace when S3 AK/SK omitted)
+    #[serde(default)]
+    pub storage_mode: Option<String>,
 }
 
 /// Execute a backup plan (`backup.plan.run`).
@@ -1464,7 +1467,7 @@ pub struct BackupPlanRunReq {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct GitRepoOperateReq {
     pub workspace_id: String,
-    /// `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"`
+    /// `"repo_list"` | `"clone"` | `"fetch"` | `"push"` | `"branch_list"` | `"pr_create"` | `"pr_list"` | `"pr_merge"`
     pub action: String,
     #[serde(default)]
     pub repo_id: Option<String>,
@@ -1490,6 +1493,8 @@ pub struct GitRepoOperateReq {
     #[serde(default)]
     pub source_commit_sha: Option<String>,
     #[serde(default)]
+    pub source_head_sha: Option<String>,
+    #[serde(default)]
     pub target_commit_sha: Option<String>,
     #[serde(default)]
     pub diff_sha256: Option<String>,
@@ -1498,6 +1503,8 @@ pub struct GitRepoOperateReq {
     pub upstream_pr_number: Option<u64>,
     #[serde(default)]
     pub merge_method: Option<String>,
+    #[serde(default)]
+    pub execute_merge: Option<bool>,
     #[serde(default)]
     pub expected_source_commit_sha: Option<String>,
     #[serde(default)]
@@ -1698,6 +1705,64 @@ impl Default for OrgTemplatePolicyDto {
             s3_prefix: None,
         }
     }
+}
+
+/// Real probe result for `DataConnectionTest` (`data_connection.test`, `C-05`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DataConnectionTestResult {
+    pub ok: bool,
+    pub connection_id: String,
+    pub platform_id: String,
+    pub transport_kind: String,
+    pub source_scope: String,
+    pub status: String,
+    #[specta(type = f64)]
+    pub latency_ms: u64,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_count: Option<u32>,
+}
+
+/// Persisted project resource association bindings (`.wpmmcc-dev/resource-bindings.json`, `C-05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ProjectResourceBindingsDto {
+    #[serde(default)]
+    pub project_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub container_ids: Vec<String>,
+    #[serde(default)]
+    pub app_ids: Vec<String>,
+    #[serde(default)]
+    pub data_connection_ids: Vec<String>,
+    #[serde(default)]
+    pub server_ids: Vec<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Download, SHA-256 verify, and install/create/mount an approved Org private template or skill (`org.template.materialize`, `O-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OrgTemplateMaterializeReq {
+    pub workspace_id: String,
+    pub template_id: String,
+    /// `"install_app"` | `"create_project"` | `"mount_skill"`
+    pub mode: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub target_host_id: Option<String>,
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    #[serde(default)]
+    pub target_project_dir: Option<String>,
+    #[serde(default)]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
 }
 
 #[cfg(test)]

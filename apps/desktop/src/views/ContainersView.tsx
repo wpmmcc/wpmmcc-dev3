@@ -15,7 +15,9 @@ import {
   Trash2,
 } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
+import ExternalTunnelDrawer from "../components/ExternalTunnelDrawer";
 import { RiskConfirmModal, type RiskConfirmImpactItem, type RiskLevel } from "../components/RiskConfirmModal";
+import { PERSONAL_WORKSPACE_ID, type FadeWorkspaceDto } from "../controllers/fadeWorkspaceController";
 import { useI18n } from "../i18n";
 import {
   dispatch,
@@ -105,6 +107,9 @@ interface PendingContainerRisk {
 
 interface Props {
   projects?: readonly IndexedProjectDto[];
+  activeProjectDir?: string;
+  activeWorkspace?: FadeWorkspaceDto | null;
+  focusId?: string | null;
   refreshToken?: number;
   dockerStatus?: HardwareReport_Serialize["docker_status"] | null;
   onCreateProject?: () => void;
@@ -121,6 +126,9 @@ interface Props {
 
 export default function ContainersView({
   projects = [],
+  activeProjectDir = "",
+  activeWorkspace = null,
+  focusId = null,
   refreshToken = 0,
   dockerStatus = null,
   onCreateProject,
@@ -154,6 +162,24 @@ export default function ContainersView({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<ContainerActionErrorState | null>(null);
   const [pendingRisk, setPendingRisk] = useState<PendingContainerRisk | null>(null);
+  const [highlightedContainerId, setHighlightedContainerId] = useState<string | null>(focusId);
+  const [tunnelTargetContainer, setTunnelTargetContainer] = useState<ManagedContainerDto | null>(null);
+
+  useEffect(() => {
+    if (focusId) setHighlightedContainerId(focusId);
+  }, [focusId]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onFocusObj = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ stableId?: string; view?: string }>).detail;
+      if (detail?.stableId && (!detail.view || detail.view === "containers")) {
+        setHighlightedContainerId(detail.stableId);
+      }
+    };
+    window.addEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+    return () => window.removeEventListener("wpmmcc:focus-workspace-object", onFocusObj);
+  }, []);
 
   // C04: Real search + host / status / app filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -897,7 +923,9 @@ export default function ContainersView({
               <div
                 key={c.container_id}
                 data-testid={`container-row-${c.container_id}`}
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs ${
+                  highlightedContainerId === c.container_id ? "bg-accent-soft/30" : ""
+                }`}
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -932,7 +960,17 @@ export default function ContainersView({
                     }`}
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid={`container-tunnel-btn-${c.container_id}`}
+                    disabled={rowBusy}
+                    onClick={() => setTunnelTargetContainer(c)}
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{t("extTunnelBtn")}</span>
+                  </Button>
                   <Button
                     size="sm"
                     variant="secondary"
@@ -1056,8 +1094,13 @@ export default function ContainersView({
                         type="button"
                         className="truncate text-left hover:underline"
                         onClick={() => {
-                          const dir = (svc as { project_dir?: string }).project_dir;
-                          if (dir?.trim()) onSelectProjectDir(dir.trim());
+                          const directDir = (svc as { project_dir?: string }).project_dir?.trim();
+                          const matchedRoot = projects.find(
+                            (p) =>
+                              p.project_id === svc.project_id || p.name === svc.project_name
+                          )?.root_path;
+                          const dir = directDir || matchedRoot?.trim() || activeProjectDir.trim();
+                          if (dir) onSelectProjectDir(dir);
                         }}
                       >
                         {svc.project_name}
@@ -1089,6 +1132,18 @@ export default function ContainersView({
           )}
         </div>
       </Panel>
+
+      <ExternalTunnelDrawer
+        open={tunnelTargetContainer !== null}
+        workspaceId={activeWorkspace?.workspace_id ?? PERSONAL_WORKSPACE_ID}
+        resourceName={tunnelTargetContainer?.name ?? ""}
+        containerId={tunnelTargetContainer?.container_id ?? null}
+        projectId={tunnelTargetContainer?.project_id ?? null}
+        defaultLocalPort={tunnelTargetContainer?.host_port ?? null}
+        defaultDomain={tunnelTargetContainer?.tunnel_domain ?? null}
+        onClose={() => setTunnelTargetContainer(null)}
+        onChanged={() => void loadContainers()}
+      />
 
       <RiskConfirmModal
         open={pendingRisk !== null}

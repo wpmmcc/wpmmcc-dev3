@@ -18,9 +18,12 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_protocol::{
-    CommandError, CommandRequest, ErrorCode, FadeAction, FadeWorkspaceType,
+    CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppType, FadeApplication,
+    FadeAssetEnvelope, FadeAssetType, FadeDeployment, FadeRelease, FadeWorkspaceType,
     IndustrySolutionInstallReq, IndustrySolutionInstallResult, IndustrySolutionItem,
-    IndustrySolutionListResponse, OfficialCatalogSnapshotManifest,
+    IndustrySolutionListResponse, ManagedContainerRecord, OfficialCatalogSnapshotManifest,
+    WORKFLOW_DEFINITION_SCHEMA_VERSION, WorkflowDefinition, WorkflowEdge, WorkflowNode,
+    WorkflowNodeDescriptor, WorkflowNodeKind, WorkflowTriggerSpec,
 };
 
 use crate::{CallerContext, CommandBus, OFFICIAL_CLOUD_API_BASE_URL};
@@ -76,6 +79,472 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+/// Built-in offline 18-solution seed fallback (`C-03`), aligned 1:1 with `cloud-api`
+/// `curated_industry_solutions()` so first-run offline / air-gapped machines work out of the box.
+pub fn builtin_curated_industry_solutions() -> Vec<IndustrySolutionItem> {
+    let mk = |solution_id: &str,
+              slug: &str,
+              name: &str,
+              summary: &str,
+              oss: &[&str],
+              skills: &[&str],
+              wf_json: &str| IndustrySolutionItem {
+        solution_id: solution_id.to_string(),
+        slug: slug.to_string(),
+        industry_key: slug.to_string(),
+        name: name.to_string(),
+        summary: summary.to_string(),
+        oss_project_ids: oss.iter().map(|s| (*s).to_string()).collect(),
+        skill_ids: skills.iter().map(|s| (*s).to_string()).collect(),
+        sample_workflow_json: Some(wf_json.to_string()),
+        status: "active".to_string(),
+        version: "1.0.0".to_string(),
+        updated_by: "official_seed".to_string(),
+        updated_at: "2026-12-19T00:00:00Z".to_string(),
+    };
+
+    vec![
+        mk(
+            "sol_ecommerce_retail",
+            "ecommerce-retail",
+            "电商零售全渠道套件",
+            "覆盖独立站电商交易、商品库存、财务支付核对与销售 BI 看板的一站式开源零售方案。",
+            &["203", "901", "401", "501"],
+            &["mcp_stripe_official", "sk_anthropic_xlsx", "sk_wpmmcc_workflow"],
+            r#"{"name":"电商订单对账与异常通知","triggers":["webhook"],"nodes":["medusa","stripe_mcp","metabase","n8n"]}"#,
+        ),
+        mk(
+            "sol_food_local_life",
+            "food-local-life",
+            "餐饮与本地生活门店运营套件",
+            "整合门店 POS 收银点单、后厨采购备料、到店预约排位与自动化对账工作流。",
+            &["902", "903", "906", "501"],
+            &["mcp_stripe_official", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
+            r#"{"name":"每日打烊备货与营收汇总","triggers":["cron"],"nodes":["opensourcepos","kitchenowl","sqlite_mcp","n8n"]}"#,
+        ),
+        mk(
+            "sol_education_training",
+            "education-training",
+            "教育培训与 AI 教学实训套件",
+            "结合开源 LMS 课程学习平台、RAG 教材知识库、教案文档协作与约课排期服务。",
+            &["904", "601", "104", "906"],
+            &["sk_anthropic_pdf", "sk_anthropic_docx", "mcp_official_memory"],
+            r#"{"name":"课件解析入库与学员答疑","triggers":["manual"],"nodes":["classroomio","ragflow","outline","pdf_skill"]}"#,
+        ),
+        mk(
+            "sol_healthcare_clinic",
+            "healthcare-clinic",
+            "医疗健康与诊所数字化套件",
+            "提供诊所电子病历、患者分时段预约挂号、医学指南检索与报告 PDF 归档能力。",
+            &["905", "906", "104", "604"],
+            &["sk_anthropic_pdf", "sk_openai_sec_audit", "mcp_official_postgres"],
+            r#"{"name":"患者随访预约与病历归档","triggers":["webhook"],"nodes":["openhospital","cal_diy","stirling_pdf","postgres_mcp"]}"#,
+        ),
+        mk(
+            "sol_manufacturing_mes",
+            "manufacturing-mes",
+            "制造与工厂 MES 生产协同套件",
+            "打通 BOM 生产工单、车间设备 MQTT 遥测采集、产能监控大盘与企业 ERP 台账。",
+            &["907", "302", "802", "503"],
+            &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
+            r#"{"name":"产线设备告警与工单联动","triggers":["mqtt"],"nodes":["mosquitto","erpnext","grafana","postgres_mcp"]}"#,
+        ),
+        mk(
+            "sol_logistics_warehousing",
+            "logistics-warehousing",
+            "物流仓储与车队追踪套件",
+            "集成库位物资条码台账、车队 GPS 实时轨迹、多维运单后台与自动化异常派单。",
+            &["908", "909", "304", "501"],
+            &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
+            r#"{"name":"入库盘点与运输延迟预警","triggers":["cron"],"nodes":["homebox","traccar","nocodb","n8n"]}"#,
+        ),
+        mk(
+            "sol_finance_smb_erp",
+            "finance-smb-erp",
+            "财务会计与中小企业 ERP 套件",
+            "覆盖企业总账会计、发票报价收款、进销存 ERP 与经营现金流 BI 报表分析。",
+            &["910", "911", "302", "401"],
+            &["sk_anthropic_xlsx", "sk_anthropic_pdf", "mcp_stripe_official"],
+            r#"{"name":"月度发票核销与财务报表导出","triggers":["cron"],"nodes":["akaunting","invoiceninja","metabase","xlsx_skill"]}"#,
+        ),
+        mk(
+            "sol_legal_contracts",
+            "legal-contracts",
+            "法律合规与电子合同审签套件",
+            "提供电子合同签署、PDF 拆合OCR、法规条款 RAG 比对与法务知识沉淀库。",
+            &["912", "604", "104", "601"],
+            &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
+            r#"{"name":"合同条款风险预审与归档签署","triggers":["manual"],"nodes":["ragflow","docuseal","stirling_pdf","docx_skill"]}"#,
+        ),
+        mk(
+            "sol_real_estate_property",
+            "real-estate-property",
+            "房地产经纪与物业管理套件",
+            "结合房源展示门户、客户跟进 CRM、物业工单多维表格与租约电子签署。",
+            &["913", "301", "304", "912"],
+            &["sk_anthropic_pdf", "sk_anthropic_frontend_design", "mcp_official_postgres"],
+            r#"{"name":"看房线索入库与租约自动生成","triggers":["webhook"],"nodes":["property_web_builder","twenty","docuseal","nocodb"]}"#,
+        ),
+        mk(
+            "sol_hr_recruiting",
+            "hr-recruiting",
+            "人力资源、招聘与薪酬套件",
+            "打通招聘流程与考勤薪酬 HRMS、面试预约排期、员工手册 Wiki 与花名册台账。",
+            &["914", "906", "601", "304"],
+            &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_anthropic_xlsx"],
+            r#"{"name":"候选人面试排期与入职档案归档","triggers":["webhook"],"nodes":["hrms","cal_diy","outline","nocodb"]}"#,
+        ),
+        mk(
+            "sol_marketing_content",
+            "marketing-content",
+            "市场营销与全媒体内容增长套件",
+            "整合社媒多渠道定时分发、EDM 邮件订阅触达、内容博客 CMS 与自动化拉新编排。",
+            &["915", "916", "202", "501"],
+            &["sk_anthropic_frontend_design", "mcp_official_fetch", "sk_wpmmcc_workflow"],
+            r#"{"name":"内容发布与订阅周报自动投递","triggers":["cron"],"nodes":["ghost","postiz","listmonk","n8n"]}"#,
+        ),
+        mk(
+            "sol_support_ticketing",
+            "support-ticketing",
+            "全渠道智能客服与工单协同套件",
+            "结合全渠道即时客服、SLA 工单升级流转、Dify AI 问答机器人与研发缺陷看板。",
+            &["917", "918", "101", "602"],
+            &["mcp_official_memory", "mcp_official_fetch", "sk_wpmmcc_workflow"],
+            r#"{"name":"客服会话 AI 分类与工单转研发","triggers":["webhook"],"nodes":["chatwoot","dify","zammad","plane"]}"#,
+        ),
+        mk(
+            "sol_data_analytics_bi",
+            "data-analytics-bi",
+            "企业级数据分析、数据湖与 BI 套件",
+            "集成 Apache Superset 与 Metabase 双 BI 引擎、PostgreSQL 数据仓、MinIO 对象存储与 Qdrant 向量库。",
+            &["919", "401", "403", "404", "406"],
+            &["mcp_official_postgres", "mcp_official_sqlite", "sk_anthropic_xlsx"],
+            r#"{"name":"数据指标巡检与 BI 周报生成","triggers":["cron"],"nodes":["postgres","superset","metabase","xlsx_skill"]}"#,
+        ),
+        mk(
+            "sol_hospitality_travel",
+            "hospitality-travel",
+            "酒店民宿与文旅预订运营套件",
+            "提供酒店房态预订 PMS、行程预约日历、会员客户 CRM 与订单确认自动化流程。",
+            &["920", "906", "301", "501"],
+            &["mcp_stripe_official", "sk_anthropic_frontend_design", "mcp_official_fetch"],
+            r#"{"name":"客房预订确认与会员回访","triggers":["webhook"],"nodes":["qloapps","cal_diy","twenty","n8n"]}"#,
+        ),
+        mk(
+            "sol_gov_nonprofit_community",
+            "gov-nonprofit-community",
+            "政务公开、非营利组织与社区治理套件",
+            "包含公共议事社区论坛、政策知识库、私有化即时协同与无头政务信息发布底座。",
+            &["921", "601", "603", "924"],
+            &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
+            r#"{"name":"社区提案汇总与公开文档发布","triggers":["manual"],"nodes":["discourse","directus","outline","rocketchat"]}"#,
+        ),
+        mk(
+            "sol_agriculture",
+            "agriculture",
+            "智慧农业与大棚物联网监测套件",
+            "整合 farmOS 农事种植台账、温室传感器控制中枢、MQTT 边缘通信与墒情监控看板。",
+            &["922", "801", "802", "503"],
+            &["sk_anthropic_xlsx", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
+            r#"{"name":"土壤温湿度异常告警与农事记录","triggers":["mqtt"],"nodes":["mosquitto","home_assistant","farmos","grafana"]}"#,
+        ),
+        mk(
+            "sol_gaming_entertainment",
+            "gaming-entertainment",
+            "游戏联机服务与数字娱乐运营套件",
+            "覆盖容器化游戏联机服编排面板、Redis 排行榜缓存、实时负载监控与玩家社群频道。",
+            &["923", "402", "503", "603"],
+            &["mcp_cloudflare_remote", "mcp_sentry_remote", "sk_anthropic_webapp_testing"],
+            r#"{"name":"游戏节点压测告警与社群公告","triggers":["webhook"],"nodes":["pterodactyl","redis","grafana","rocketchat"]}"#,
+        ),
+        mk(
+            "sol_automotive_service",
+            "automotive-service",
+            "汽车维保门店与车联网服务套件",
+            "打通车辆轨迹与维保提醒、到店保养预约、车主 CRM 档案与门店配件收银结算。",
+            &["909", "906", "301", "902"],
+            &["mcp_official_postgres", "sk_anthropic_pdf", "sk_wpmmcc_workflow"],
+            r#"{"name":"里程保养触发预约与工单结算","triggers":["webhook"],"nodes":["traccar","cal_diy","twenty","opensourcepos"]}"#,
+        ),
+    ]
+}
+
+fn adapt_sample_workflow_to_definition(
+    wf_raw: &str,
+    wf_id: &str,
+    ws_id: &str,
+    solution: &IndustrySolutionItem,
+    installed_containers: &[(String, String)],
+) -> Result<WorkflowDefinition, CommandError> {
+    let wf_val: Value = serde_json::from_str(wf_raw)
+        .map_err(|e| bad_req(format!("行业方案示例工作流 JSON 格式非法: {e}")))?;
+    let now = Utc::now().to_rfc3339();
+    let default_name = wf_val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} · 默认工作流", solution.name));
+
+    // If already a full valid WorkflowDefinition, normalize IDs & workspace and return directly.
+    if let Ok(mut parsed) = serde_json::from_value::<WorkflowDefinition>(wf_val.clone())
+        && !parsed.nodes.is_empty()
+    {
+        parsed.schema_version = WORKFLOW_DEFINITION_SCHEMA_VERSION;
+        parsed.workflow_id = wf_id.to_string();
+        parsed.workspace_id = ws_id.to_string();
+        if parsed.name.trim().is_empty() {
+            parsed.name = default_name;
+        }
+        if parsed.description.trim().is_empty() {
+            parsed.description = solution.summary.clone();
+        }
+        if parsed.target_execution_host.trim().is_empty() {
+            parsed.target_execution_host = "local".to_string();
+        }
+        parsed.created_at = now.clone();
+        parsed.updated_at = now;
+        return Ok(parsed);
+    }
+
+    // Parse compact trigger list (e.g. `["webhook"]`, `["cron"]`, `["manual"]`, `["mqtt"]`)
+    let mut triggers = Vec::new();
+    if let Some(trig_arr) = wf_val.get("triggers").and_then(Value::as_array) {
+        for (idx, item) in trig_arr.iter().enumerate() {
+            if let Ok(tspec) = serde_json::from_value::<WorkflowTriggerSpec>(item.clone()) {
+                triggers.push(tspec);
+                continue;
+            }
+            if let Some(s) = item.as_str() {
+                let sl = s.trim().to_ascii_lowercase();
+                let (kind, cron_expr, webhook_path) = match sl.as_str() {
+                    "cron" | "trigger_cron" => (
+                        WorkflowNodeKind::TriggerCron,
+                        Some("0 2 * * *".to_string()),
+                        None,
+                    ),
+                    "webhook" | "trigger_webhook" => (
+                        WorkflowNodeKind::TriggerWebhook,
+                        None,
+                        Some(format!("solutions/{}", solution.slug)),
+                    ),
+                    "mqtt" => (
+                        WorkflowNodeKind::TriggerWebhook,
+                        None,
+                        Some(format!("mqtt/{}", solution.slug)),
+                    ),
+                    _ => (WorkflowNodeKind::TriggerManual, None, None),
+                };
+                triggers.push(WorkflowTriggerSpec {
+                    trigger_id: format!("trig_{}", idx + 1),
+                    kind,
+                    enabled: true,
+                    cron_expr,
+                    webhook_path,
+                    config: json!({}),
+                });
+            }
+        }
+    }
+
+    // Parse compact nodes array (strings like `"medusa"`, `"stripe_mcp"`, `"pdf_skill"`, `"n8n"`
+    // or compact objects like `{"id":"t1","kind":"trigger_manual"}`).
+    let mut nodes: Vec<WorkflowNode> = Vec::new();
+    if let Some(node_arr) = wf_val.get("nodes").and_then(Value::as_array) {
+        for (idx, item) in node_arr.iter().enumerate() {
+            if let Some(slug_raw) = item.as_str() {
+                let slug = slug_raw.trim();
+                if slug.is_empty() {
+                    continue;
+                }
+                let lower = slug.to_ascii_lowercase();
+                let (kind, cfg) = if lower == "n8n" {
+                    (
+                        WorkflowNodeKind::N8n,
+                        json!({ "webhook_url": "http://127.0.0.1:5678/webhook/solution" }),
+                    )
+                } else if lower == "node_red" || lower == "nodered" {
+                    (
+                        WorkflowNodeKind::NodeRed,
+                        json!({ "endpoint_url": "http://127.0.0.1:1880/solution" }),
+                    )
+                } else if lower.ends_with("_mcp") || lower.starts_with("mcp_") {
+                    let plat = lower.trim_end_matches("_mcp").trim_start_matches("mcp_");
+                    (
+                        WorkflowNodeKind::AppDataConnection,
+                        json!({
+                            "connection_id": slug,
+                            "platform_id": plat,
+                            "tool_name": "list",
+                            "params": {}
+                        }),
+                    )
+                } else if lower.ends_with("_skill") || lower.starts_with("sk_") {
+                    let matched_skill = solution
+                        .skill_ids
+                        .iter()
+                        .find(|sk| {
+                            sk.to_ascii_lowercase()
+                                .contains(lower.trim_end_matches("_skill"))
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| slug.to_string());
+                    (
+                        WorkflowNodeKind::Skill,
+                        json!({
+                            "skill_id": matched_skill,
+                            "inputs": {}
+                        }),
+                    )
+                } else {
+                    let matched_cid = installed_containers
+                        .iter()
+                        .find(|(s, _)| s.eq_ignore_ascii_case(slug) || s.contains(&lower))
+                        .map(|(_, cid)| cid.clone())
+                        .unwrap_or_else(|| slug.to_string());
+                    (
+                        WorkflowNodeKind::AppContainer,
+                        json!({
+                            "container_id": matched_cid,
+                            "action": "status"
+                        }),
+                    )
+                };
+                nodes.push(WorkflowNode {
+                    node_id: format!("node_{}_{}", idx + 1, lower.replace('-', "_")),
+                    kind,
+                    label: slug.to_string(),
+                    position_x: ((idx + 1) as f64) * 240.0,
+                    position_y: 140.0,
+                    config: cfg,
+                    timeout_secs: Some(60),
+                    retry_count: 0,
+                });
+            } else if let Some(obj) = item.as_object() {
+                let nid = obj
+                    .get("node_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("node_{}", idx + 1));
+                let kind = obj
+                    .get("kind")
+                    .and_then(|v| serde_json::from_value::<WorkflowNodeKind>(v.clone()).ok())
+                    .unwrap_or(WorkflowNodeKind::TriggerManual);
+                let label = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&nid)
+                    .to_string();
+                let cfg = obj.get("config").cloned().unwrap_or_else(|| json!({}));
+                nodes.push(WorkflowNode {
+                    node_id: nid,
+                    kind,
+                    label,
+                    position_x: obj
+                        .get("position_x")
+                        .and_then(Value::as_f64)
+                        .unwrap_or((idx as f64) * 240.0),
+                    position_y: obj.get("position_y").and_then(Value::as_f64).unwrap_or(140.0),
+                    config: cfg,
+                    timeout_secs: Some(60),
+                    retry_count: 0,
+                });
+            }
+        }
+    }
+
+    let has_trigger_node = nodes.iter().any(|n| {
+        matches!(
+            n.kind,
+            WorkflowNodeKind::TriggerManual
+                | WorkflowNodeKind::TriggerCron
+                | WorkflowNodeKind::TriggerWebhook
+        )
+    });
+    if triggers.is_empty() {
+        let primary_kind = nodes
+            .first()
+            .map(|n| n.kind)
+            .filter(|k| {
+                matches!(
+                    k,
+                    WorkflowNodeKind::TriggerManual
+                        | WorkflowNodeKind::TriggerCron
+                        | WorkflowNodeKind::TriggerWebhook
+                )
+            })
+            .unwrap_or(WorkflowNodeKind::TriggerManual);
+        triggers.push(WorkflowTriggerSpec {
+            trigger_id: "trig_1".to_string(),
+            kind: primary_kind,
+            enabled: true,
+            cron_expr: (primary_kind == WorkflowNodeKind::TriggerCron)
+                .then(|| "0 2 * * *".to_string()),
+            webhook_path: (primary_kind == WorkflowNodeKind::TriggerWebhook)
+                .then(|| format!("solutions/{}", solution.slug)),
+            config: json!({}),
+        });
+    }
+    if !has_trigger_node {
+        let primary = &triggers[0];
+        let mut t_cfg = serde_json::Map::new();
+        if let Some(ref c) = primary.cron_expr {
+            t_cfg.insert("cron_expr".to_string(), json!(c));
+        }
+        if let Some(ref w) = primary.webhook_path {
+            t_cfg.insert("webhook_path".to_string(), json!(w));
+        }
+        nodes.insert(
+            0,
+            WorkflowNode {
+                node_id: "trigger_start".to_string(),
+                kind: primary.kind,
+                label: "Trigger".to_string(),
+                position_x: 0.0,
+                position_y: 140.0,
+                config: Value::Object(t_cfg),
+                timeout_secs: Some(30),
+                retry_count: 0,
+            },
+        );
+    }
+
+    let mut edges: Vec<WorkflowEdge> = wf_val
+        .get("edges")
+        .and_then(|v| serde_json::from_value::<Vec<WorkflowEdge>>(v.clone()).ok())
+        .unwrap_or_default();
+    if edges.is_empty() && nodes.len() >= 2 {
+        for i in 0..(nodes.len() - 1) {
+            edges.push(WorkflowEdge {
+                edge_id: format!("edge_{}", i + 1),
+                source: nodes[i].node_id.clone(),
+                target: nodes[i + 1].node_id.clone(),
+                source_handle: None,
+                condition_expr: None,
+            });
+        }
+    }
+
+    Ok(WorkflowDefinition {
+        schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+        workflow_id: wf_id.to_string(),
+        workspace_id: ws_id.to_string(),
+        name: default_name,
+        description: solution.summary.clone(),
+        nodes,
+        edges,
+        triggers,
+        target_execution_host: "local".to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
 }
 
 fn verify_snapshot_manifest(
@@ -225,14 +694,20 @@ impl CommandBus {
         let snap_resp = match snap_res {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                if !force_sync
-                    && let Some(cached) = self.load_verified_cached_solutions()?
-                {
+                if !force_sync {
+                    if let Some(cached) = self.load_verified_cached_solutions()? {
+                        return Ok((
+                            cached.items,
+                            cached.catalog_version,
+                            cached.sequence,
+                            "cache".to_string(),
+                        ));
+                    }
                     return Ok((
-                        cached.items,
-                        cached.catalog_version,
-                        cached.sequence,
-                        "cache".to_string(),
+                        builtin_curated_industry_solutions(),
+                        "builtin-1.0.0".to_string(),
+                        1,
+                        "builtin_seed".to_string(),
                     ));
                 }
                 return Err(CommandError {
@@ -243,14 +718,20 @@ impl CommandBus {
                 });
             }
             Err(e) => {
-                if !force_sync
-                    && let Some(cached) = self.load_verified_cached_solutions()?
-                {
+                if !force_sync {
+                    if let Some(cached) = self.load_verified_cached_solutions()? {
+                        return Ok((
+                            cached.items,
+                            cached.catalog_version,
+                            cached.sequence,
+                            "cache".to_string(),
+                        ));
+                    }
                     return Ok((
-                        cached.items,
-                        cached.catalog_version,
-                        cached.sequence,
-                        "cache".to_string(),
+                        builtin_curated_industry_solutions(),
+                        "builtin-1.0.0".to_string(),
+                        1,
+                        "builtin_seed".to_string(),
                     ));
                 }
                 return Err(CommandError {
@@ -543,27 +1024,35 @@ impl CommandBus {
             .ok_or_else(|| bad_req(format!("未找到行业解决方案 `{}`", req.solution_id)))?;
 
         let mut installed_apps = Vec::new();
+        let mut installed_containers: Vec<(String, String)> = Vec::new();
         let mut mounted_skills = Vec::new();
         let mut warnings = Vec::new();
 
-        // 1. Install included OSS apps when present in official catalog
+        // 1. Install included OSS apps when present in official catalog and link them as Type-1 FadeApplications
         let snap_opt = self
             .resolve_official_catalog_for_read(req.api_base_url.as_deref(), false)
             .await
             .ok();
         if let Some((ref snap, _)) = snap_opt {
+            let target_host = req
+                .target_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_string();
             for oss_ref in &solution.oss_project_ids {
                 let needle = oss_ref.trim();
                 let Some(oss_item) = snap.oss_items.iter().find(|it| {
                     it.id.to_string() == needle || it.slug == needle || it.name.eq_ignore_ascii_case(needle)
                 }) else {
-                    warnings.push(format!("未在当前 OSS 快照中匹配到 `{needle}`，已跳过容器部署"));
+                    warnings.push(format!("[oss_missing:{needle}] 未在当前 OSS 快照中匹配到 `{needle}`，已跳过容器部署"));
                     continue;
                 };
                 if oss_item.delivery_form == "cli_desktop_tool" {
                     warnings.push(format!(
-                        "OSS `{}` 属于 cli_desktop_tool，不适合直接部署为容器，已跳过容器创建",
-                        oss_item.name
+                        "[oss_cli_tool:{}] OSS `{}` 属于 cli_desktop_tool，不适合直接部署为容器，已跳过容器创建",
+                        oss_item.slug, oss_item.name
                     ));
                     continue;
                 }
@@ -580,20 +1069,196 @@ impl CommandBus {
                 };
                 match Box::pin(self.handle_v2_hub_command(caller, project_dir, &install_req)).await {
                     Ok(res) => {
-                        let id_label = res["container"]["container_id"]
-                            .as_str()
-                            .or_else(|| res["app_id"].as_str())
-                            .map(str::to_string)
+                        let cid_opt = res["container"]["container_id"].as_str().map(str::to_string);
+                        let host_port = res["container"]["host_port"]
+                            .as_u64()
+                            .and_then(|p| u16::try_from(p).ok())
+                            .unwrap_or(if oss_item.default_port > 0 { oss_item.default_port } else { 8080 });
+                        let tpl_id = if oss_item.slug.trim().is_empty() {
+                            format!("oss_tpl_item-{}", oss_item.id)
+                        } else {
+                            format!("oss_tpl_{}-{}", oss_item.slug.trim(), oss_item.id)
+                        };
+
+                        // Register corresponding Type-1 ContainerService FadeApplication if not already registered (`C-03`)
+                        let mut linked_app_id: Option<String> = res["app_id"].as_str().map(str::to_string);
+                        if linked_app_id.is_none()
+                            && let Ok(mut part) = self.load_workspace_partition(&ws_id)
+                        {
+                            let existing = part.applications.iter().find(|a| {
+                                a.source_template_id.as_deref() == Some(tpl_id.as_str())
+                                    || a.name.eq_ignore_ascii_case(&oss_item.name)
+                            });
+                            if let Some(ex) = existing {
+                                linked_app_id = Some(ex.app_id.clone());
+                            } else if let Some(ws) = reg.workspaces.iter().find(|w| w.workspace_id == ws_id) {
+                                let now = Utc::now().to_rfc3339();
+                                let app_id = format!("fapp_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                                let rel_id = format!("frel_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                                let dep_id = format!("fdep_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                                let owner_id = ws
+                                    .organization_id
+                                    .clone()
+                                    .unwrap_or_else(|| "local_personal".into());
+                                let created_by = ws
+                                    .active_member_id
+                                    .clone()
+                                    .unwrap_or_else(|| "local_personal".into());
+                                let export_allowed = ws.workspace_type == FadeWorkspaceType::Personal;
+                                let lic = if oss_item.license.trim().is_empty() {
+                                    "MIT".to_string()
+                                } else {
+                                    oss_item.license.trim().to_string()
+                                };
+                                let access_url = format!("http://127.0.0.1:{host_port}");
+                                let app = FadeApplication {
+                                    envelope: FadeAssetEnvelope {
+                                        workspace_id: ws.workspace_id.clone(),
+                                        workspace_type: ws.workspace_type,
+                                        organization_id: ws.organization_id.clone(),
+                                        asset_type: FadeAssetType::Application,
+                                        asset_id: app_id.clone(),
+                                        display_name: oss_item.name.clone(),
+                                        owner_id: owner_id.clone(),
+                                        created_by: created_by.clone(),
+                                        policy_version: ws.policy_version,
+                                        host_id: Some(target_host.clone()),
+                                        remote_only: is_remote,
+                                        export_allowed,
+                                        created_at: now.clone(),
+                                        updated_at: now.clone(),
+                                    },
+                                    app_id: app_id.clone(),
+                                    name: oss_item.name.clone(),
+                                    app_type: FadeAppType::ContainerService,
+                                    origin_kind: "direct_template".to_string(),
+                                    source_template_id: Some(tpl_id.clone()),
+                                    source_project_id: None,
+                                    source_project_root_path: None,
+                                    source_archive_path: None,
+                                    has_source_code: false,
+                                    license_spdx: lic,
+                                    license_allows_modification: true,
+                                    active_release_id: Some(rel_id.clone()),
+                                    shortcut_spec: None,
+                                    data_connection_spec: None,
+                                    workflow_node_capable: true,
+                                    workflow_node_descriptor: Some(WorkflowNodeDescriptor {
+                                        app_id: app_id.clone(),
+                                        app_type: FadeAppType::ContainerService,
+                                        input_schema: json!({"type": "object"}),
+                                        output_schema: json!({"type": "object"}),
+                                        invocation_kind: "http_endpoint".to_string(),
+                                        entrypoint: Some(access_url.clone()),
+                                    }),
+                                };
+                                let rel = FadeRelease {
+                                    envelope: FadeAssetEnvelope {
+                                        workspace_id: ws.workspace_id.clone(),
+                                        workspace_type: ws.workspace_type,
+                                        organization_id: ws.organization_id.clone(),
+                                        asset_type: FadeAssetType::Release,
+                                        asset_id: rel_id.clone(),
+                                        display_name: format!("{} v{}", oss_item.name, solution.version),
+                                        owner_id: owner_id.clone(),
+                                        created_by: created_by.clone(),
+                                        policy_version: ws.policy_version,
+                                        host_id: Some(target_host.clone()),
+                                        remote_only: is_remote,
+                                        export_allowed,
+                                        created_at: now.clone(),
+                                        updated_at: now.clone(),
+                                    },
+                                    release_id: rel_id.clone(),
+                                    app_id: app_id.clone(),
+                                    version: solution.version.clone(),
+                                    artifact_sha256: sha256_hex_bytes(tpl_id.as_bytes()),
+                                    source_project_id: None,
+                                    source_checkpoint_id: None,
+                                    entrypoint_spec: "docker_compose".to_string(),
+                                    default_port: host_port,
+                                    notes: format!("Installed via Industry Solution `{}`", solution.solution_id),
+                                };
+                                let dep = FadeDeployment {
+                                    envelope: FadeAssetEnvelope {
+                                        workspace_id: ws.workspace_id.clone(),
+                                        workspace_type: ws.workspace_type,
+                                        organization_id: ws.organization_id.clone(),
+                                        asset_type: FadeAssetType::Deployment,
+                                        asset_id: dep_id.clone(),
+                                        display_name: format!("{}@{}", oss_item.name, target_host),
+                                        owner_id,
+                                        created_by,
+                                        policy_version: ws.policy_version,
+                                        host_id: Some(target_host.clone()),
+                                        remote_only: is_remote,
+                                        export_allowed,
+                                        created_at: now.clone(),
+                                        updated_at: now.clone(),
+                                    },
+                                    deployment_id: dep_id.clone(),
+                                    app_id: app_id.clone(),
+                                    release_id: rel_id,
+                                    previous_release_id: None,
+                                    target_host_id: target_host.clone(),
+                                    host_port,
+                                    driver_kind: if is_remote {
+                                        "remote_ssh_compose".to_string()
+                                    } else {
+                                        "docker_compose".to_string()
+                                    },
+                                    runtime_state: if res["container"]["status"].as_str() == Some("running") {
+                                        "runtime_running".to_string()
+                                    } else {
+                                        "planned".to_string()
+                                    },
+                                    business_health_state: "unknown".to_string(),
+                                    runtime_pid: None,
+                                    access_url: Some(access_url),
+                                    container_id: cid_opt.clone(),
+                                    attached_volume_ids: Vec::new(),
+                                    last_health_checked_at: Some(now),
+                                    last_error: None,
+                                };
+                                part.applications.push(app);
+                                part.releases.push(rel);
+                                part.deployments.push(dep);
+                                if self.save_workspace_partition(&ws_id, &part).is_ok() {
+                                    if let Some(ref cid) = cid_opt
+                                        && let Ok(store_dir) = self.v2_store_dir_for_ws(&ws_id)
+                                    {
+                                        let cfile = store_dir.join("containers.json");
+                                        if let Ok(mut ctrs) = crate::v2_hub::read_json_vec::<ManagedContainerRecord>(&cfile)
+                                            && let Some(c) = ctrs.iter_mut().find(|c| &c.container_id == cid)
+                                        {
+                                            c.app_id = Some(app_id.clone());
+                                            c.deployment_id = Some(dep_id);
+                                            let _ = wpmmcc_pm_engine::atomic_write_json(&cfile, &ctrs);
+                                        }
+                                    }
+                                    linked_app_id = Some(app_id);
+                                }
+                            }
+                        }
+
+                        if let Some(ref cid) = cid_opt {
+                            installed_containers.push((oss_item.slug.clone(), cid.clone()));
+                        }
+                        let id_label = linked_app_id
+                            .or(cid_opt)
                             .unwrap_or_else(|| oss_item.slug.clone());
                         installed_apps.push(id_label);
                     }
                     Err(e) => {
-                        warnings.push(format!("安装 OSS `{}` 未完成: {}", oss_item.name, e.message));
+                        warnings.push(format!(
+                            "[oss_install_incomplete:{}] 安装 OSS `{}` 未完成: {}",
+                            oss_item.slug, oss_item.name, e.message
+                        ));
                     }
                 }
             }
         } else if !solution.oss_project_ids.is_empty() {
-            warnings.push("本地缺少完整 OSS 目录快照，已跳过自动化容器部署并保留清单".to_string());
+            warnings.push("[oss_snapshot_unavailable] 本地缺少完整 OSS 目录快照，已跳过自动化容器部署并保留清单".to_string());
         }
 
         // 2. Mount included Skills onto selected Agents
@@ -643,16 +1308,42 @@ impl CommandBus {
             }
         }
 
-        // 3. Import optional sample workflow template into workspace v2-state
+        // 3. Import optional sample workflow template directly into `<v2_store_dir>/workflows/<wf_id>.json` (`C-03`)
         let mut imported_workflow_id = None;
         if req.install_sample_workflow
             && let Some(ref wf_raw) = solution.sample_workflow_json
             && !wf_raw.trim().is_empty()
         {
-            let wf_val: Value = serde_json::from_str(wf_raw)
-                .map_err(|e| bad_req(format!("行业方案示例工作流 JSON 格式非法: {e}")))?;
             let wf_id = format!("wf_{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let wf_def = adapt_sample_workflow_to_definition(
+                wf_raw,
+                &wf_id,
+                &ws_id,
+                &solution,
+                &installed_containers,
+            )?;
+            wpmmcc_workflow_engine::validate_workflow_dag(&wf_def)
+                .map_err(|e| bad_req(format!("示例工作流拓扑校验失败: {e}")))?;
+
             let store_dir = self.v2_store_dir_for_ws(&ws_id)?;
+            let workflows_dir = store_dir.join("workflows");
+            fs::create_dir_all(&workflows_dir)
+                .map_err(|e| io_err(format!("创建 workflows 目录失败: {e}")))?;
+            let wf_file = workflows_dir.join(format!("{wf_id}.json"));
+            let wf_bytes =
+                serde_json::to_vec_pretty(&wf_def).map_err(|e| io_err(e.to_string()))?;
+            atomic_write_bytes_with_options(
+                &wf_file,
+                &wf_bytes,
+                &AtomicWriteOptions {
+                    mode: Some(0o600),
+                    symlink_policy: SymlinkPolicy::RejectSymlink,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| io_err(format!("保存示例工作流 `{}` 失败: {e}", wf_file.display())))?;
+
+            // Keep legacy index entry for backward compatibility
             let wf_path = store_dir.join(IMPORTED_WORKFLOWS_FILE);
             let mut list: Vec<Value> = if wf_path.is_file() {
                 let raw = fs::read_to_string(&wf_path).unwrap_or_else(|_| "[]".into());
@@ -662,22 +1353,22 @@ impl CommandBus {
             };
             list.push(json!({
                 "workflow_id": wf_id,
-                "name": format!("{} · 默认工作流", solution.name),
+                "name": wf_def.name,
                 "source_solution_id": solution.solution_id,
-                "definition": wf_val,
+                "definition": wf_def,
                 "imported_at": Utc::now().to_rfc3339(),
             }));
-            let bytes = serde_json::to_vec_pretty(&list).map_err(|e| io_err(e.to_string()))?;
-            atomic_write_bytes_with_options(
-                &wf_path,
-                &bytes,
-                &AtomicWriteOptions {
-                    mode: Some(0o600),
-                    symlink_policy: SymlinkPolicy::RejectSymlink,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| io_err(format!("保存示例工作流失败: {e}")))?;
+            if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+                let _ = atomic_write_bytes_with_options(
+                    &wf_path,
+                    &bytes,
+                    &AtomicWriteOptions {
+                        mode: Some(0o600),
+                        symlink_policy: SymlinkPolicy::RejectSymlink,
+                        ..Default::default()
+                    },
+                );
+            }
             imported_workflow_id = Some(wf_id);
         }
 

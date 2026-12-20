@@ -1442,17 +1442,28 @@ class PortalBrowserE2E:
     def _ui_click_portal_tab(self, label: str) -> None:
         assert self.cdp is not None
         cdp = self.cdp
+        aliases = {
+            "按需项目计费与流量充值": ("组织节点授权与中继流量", "按需项目计费与流量充值"),
+            "组织节点授权与中继流量": ("组织节点授权与中继流量", "按需项目计费与流量充值"),
+            "模板市场与万级 ACL": ("模板与行业解决方案", "模板市场与万级 ACL"),
+            "模板与行业解决方案": ("模板与行业解决方案", "模板市场与万级 ACL"),
+            "旧版共享项目": ("旧版共享项目（历史兼容）", "旧版共享项目"),
+            "旧版共享项目（历史兼容）": ("旧版共享项目（历史兼容）", "旧版共享项目"),
+        }
+        targets = list(aliases.get(label, (label,)))
         clicked = cdp.eval_js(
             f"""(() => {{
-                const btn = Array.from(document.querySelectorAll("button, a, [role='tab']"))
-                    .find((b) => (b.innerText || "").trim() === {json.dumps(label)});
+                const targets = {json.dumps(targets)};
+                const buttons = Array.from(document.querySelectorAll("button, a, [role='tab']"));
+                const btn = buttons.find((b) => targets.includes((b.innerText || "").trim()))
+                    || buttons.find((b) => targets.some((t) => (b.innerText || "").trim().startsWith(t)));
                 if (!btn) return false;
                 btn.scrollIntoView({{ block: "center" }});
                 btn.click();
                 return true;
             }})()"""
         )
-        self.assert_true(bool(clicked), f"Failed to click portal tab {label!r}")
+        self.assert_true(bool(clicked), f"Failed to click portal tab {label!r} (targets={targets})")
 
     def _ui_logout_if_needed(self) -> str | None:
         assert self.cdp is not None
@@ -1472,7 +1483,7 @@ class PortalBrowserE2E:
                     (b) => !b.disabled && ["登录官网", "注册并登录官网"].includes(b.innerText.trim())
                 );
                 const guest = Array.from(document.querySelectorAll("header span")).some(
-                    (badge) => badge.innerText.trim() === "免登录访客"
+                    (badge) => badge.innerText.trim().startsWith("免登录访客")
                 );
                 return authReady && !({logout_button}) && guest &&
                     notice !== {json.dumps(previous_notice)} &&
@@ -1580,7 +1591,7 @@ class PortalBrowserE2E:
             timeout=25,
         )
         self._ui_click_portal_tab("按需项目计费与流量充值")
-        cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
+        cdp.click_button_text("沙箱 / Mock 模拟通道", exact=False)
         cdp.click_button_text("立即充值 10 GB 流量", exact=False)
         checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
         modal_text = cdp.wait_for(
@@ -1951,6 +1962,75 @@ class PortalBrowserE2E:
         )
         self.assert_true(not has_legacy_15_btn, "Retired '订阅 $15' button must not render under FADE Q01/R18")
 
+        # Real DOM Org Node License checkout & settlement ("新购节点授权" -> React -> cloud-api -> settled SignedOrgInstanceLicense card)
+        org_inst_id = "oinst_portal_e2e_node_01"
+        default_action_info = cdp.eval_js(
+            """(() => {
+                const sel = document.querySelector('[data-testid="fade-org-license-action-select"]');
+                if (!sel) return null;
+                const opt = sel.options[sel.selectedIndex];
+                return { value: sel.value, label: opt ? (opt.text || "").trim() : "" };
+            })()"""
+        )
+        self.assert_true(
+            isinstance(default_action_info, dict)
+            and default_action_info.get("value") == "new"
+            and "新购节点授权" in str(default_action_info.get("label")),
+            f"Expected default license action 'new' ('新购节点授权'), got: {default_action_info!r}",
+        )
+        cdp.set_input_value('[data-testid="fade-org-instance-id-input"]', org_inst_id)
+        cdp.wait_for(
+            '!document.querySelector(\'[data-testid="fade-org-instance-buy-btn"]\')?.disabled',
+            desc="fade-org-instance-buy-btn enabled after entering org_instance_id",
+        )
+        cdp.click_selector('[data-testid="fade-org-instance-buy-btn"]')
+        cdp.wait_for(
+            f"""(() => {{
+                const list = document.querySelector('[data-testid="fade-org-instances-list"]');
+                if (!list) return false;
+                const txt = list.innerText || "";
+                return txt.includes({json.dumps(org_inst_id)})
+                    && txt.includes("状态: issued")
+                    && txt.includes("纯节点授权 · 不限内部成员人数");
+            }})()""",
+            desc=f"settled node license card rendered for {org_inst_id}",
+            timeout=25,
+        )
+        clicked_toggle_json = cdp.eval_js(
+            f"""(() => {{
+                const list = document.querySelector('[data-testid="fade-org-instances-list"]');
+                if (!list) return false;
+                const card = Array.from(list.children).find((el) => (el.innerText || "").includes({json.dumps(org_inst_id)}));
+                const btn = card?.querySelector('[data-testid^="fade-org-instance-toggle-json-"]');
+                if (!btn) return false;
+                btn.scrollIntoView({{ block: "center" }});
+                btn.click();
+                return true;
+            }})()"""
+        )
+        self.assert_true(bool(clicked_toggle_json), "Failed to click 查看 JSON on issued Org Node License card")
+        lic_json_raw = cdp.wait_for(
+            """(() => {
+                const ta = document.querySelector('[data-testid^="fade-org-instance-json-textarea-"]');
+                return ta && ta.value && ta.value.includes("signature_b64") ? ta.value : "";
+            })()""",
+            desc="SignedOrgInstanceLicense JSON textarea rendered",
+            timeout=15,
+        )
+        lic_doc = json.loads(str(lic_json_raw))
+        lic_payload = lic_doc.get("payload") or {}
+        self.assert_true(
+            lic_payload.get("org_instance_id") == org_inst_id
+            and lic_payload.get("schema_version") == 2
+            and lic_payload.get("seat_limit") is None
+            and lic_payload.get("buyer_grants_org_admin") is False
+            and len(str(lic_doc.get("signature_b64") or "")) >= 64,
+            f"Unexpected SignedOrgInstanceLicense JSON rendered in UI: {lic_doc!r}",
+        )
+        self.pass_check(
+            f"Purchased & settled Org Node License (`{org_inst_id}`, license `{lic_payload.get('license_id')}`) via real DOM interaction"
+        )
+
         # Verify currency switch for default 10 GB traffic top-up (Alipay -> ¥15.00 CNY, Stripe -> $2.00 USD)
         cdp.click_button_text("支付宝 Alipay", exact=False)
         cdp.wait_for(
@@ -1962,7 +2042,7 @@ class PortalBrowserE2E:
             'document.body.innerText.includes("$2.00")',
             desc="Stripe currency toggle renders $2.00 USD traffic quote",
         )
-        cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
+        cdp.click_button_text("沙箱 / Mock 模拟通道", exact=False)
         cdp.wait_for(
             'document.body.innerText.includes("$2.00")',
             desc="Sandbox provider selected for local E2E traffic checkout",
@@ -2079,6 +2159,49 @@ class PortalBrowserE2E:
         # Panel 4: TemplateMarketPanel (B03 official-only UI + server-side search/filter + L-C/L-B validation API)
         # =====================================================================
         log("\n[Panel 4/6] TemplateMarketPanel")
+        # Verify Templates -> Industry Solutions sub-tab renders all 18 industry solutions with real resolved OSS & Skill names
+        cdp.click_selector('[data-testid="template-subview-industry-solutions"]')
+        sol_summary = cdp.wait_for(
+            """(() => {
+                const view = document.querySelector('[data-testid="template-industry-solutions-view"]');
+                if (!view) return null;
+                const cards = Array.from(view.querySelectorAll('[data-testid^="market-industry-solution-"]'));
+                if (cards.length !== 18) return null;
+                const viewText = view.innerText || "";
+                // Wait until OSS & Skill catalogs finish resolving so zero raw ID fallback placeholders remain
+                if (viewText.includes("开源项目：") || viewText.includes("Skill 能力：")) return null;
+                const githubLinks = view.querySelectorAll('a[href^="https://"]').length;
+                const skillKinds = Array.from(view.querySelectorAll("span"))
+                    .filter((s) => ["skill_md", "mcp_stdio", "mcp_remote", "agent_plugin"].includes((s.innerText || "").trim()))
+                    .length;
+                if (githubLinks < 18 || skillKinds < 18) return null;
+                return {
+                    count: cards.length,
+                    githubLinks,
+                    skillKinds,
+                    sampleTitles: cards.slice(0, 3).map((c) => c.querySelector("h3")?.innerText?.trim() || ""),
+                };
+            })()""",
+            desc="all 18 Industry Solutions rendered with resolved OSS & Skill metadata",
+            timeout=25,
+        )
+        self.assert_true(
+            isinstance(sol_summary, dict)
+            and sol_summary.get("count") == 18
+            and int(sol_summary.get("githubLinks") or 0) >= 18
+            and int(sol_summary.get("skillKinds") or 0) >= 18
+            and all(bool(t) for t in (sol_summary.get("sampleTitles") or [])),
+            f"Industry Solutions sub-tab failed resolved OSS/Skill verification: {sol_summary!r}",
+        )
+        self.pass_check(
+            f"Verified Templates -> Industry Solutions sub-tab renders all 18 solutions with resolved OSS ({sol_summary['githubLinks']} links) & Skill ({sol_summary['skillKinds']} badges) names"
+        )
+        cdp.click_selector('[data-testid="template-subview-templates"]')
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'select[aria-label="模板二级子类筛选"]\'))',
+            desc="returned to public templates sub-view",
+        )
+
         # Phase 3 B03: Personal portal TemplateMarketPanel intentionally hides the retired personal cloud upload form.
         has_personal_upload_btn = cdp.eval_js(
             'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "上传 .tplpkg 并发布")'
@@ -2270,8 +2393,8 @@ class PortalBrowserE2E:
         log("\n[Panel 5/6] SharedProjectsPanel (frontend-only invite/accept)")
         self._ui_click_portal_tab("旧版共享项目")
         shared_name = "Portal E2E Shared Team"
-        cdp.set_input_value('input[placeholder="新建共享项目名称"]', shared_name)
-        cdp.click_button_text("创建共享项目", exact=True)
+        cdp.set_input_value('input[placeholder="输入历史兼容共享项目名称"]', shared_name)
+        cdp.click_button_text("创建兼容共享项目", exact=True)
         shared_id = cdp.wait_for(
             """(() => {
                 const inp = document.querySelector('input[placeholder="共享项目 ID (shr_...)"]');
@@ -2325,7 +2448,7 @@ class PortalBrowserE2E:
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
         self._ui_click_portal_tab("旧版共享项目")
         cdp.set_input_value('input[placeholder="共享项目 ID (shr_...)"]', shared_id)
-        cdp.set_input_value('input[placeholder="受邀付费成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
+        cdp.set_input_value('input[placeholder="受邀历史协作成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
         cdp.click_button_text("发送协作邀请", exact=True)
         cdp.wait_for(
             '(document.querySelector(\'[aria-live="polite"]\')?.innerText || "").includes("邀请已发送")',
@@ -2620,9 +2743,10 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
         cdp.click_button_text("验证并进入管理后台", exact=True)
 
-        # Creator + Collaborator each have API 1 TB relay top-up ($3) + UI 10 GB traffic top-up ($2) = 4 orders / $10.00
-        expected_revenue_cents = 1300 if self.fixture_database_url is not None else 1000
-        expected_paid_orders = 5 if self.fixture_database_url is not None else 4
+        # Creator + Collaborator each have API 1 TB relay top-up ($3) + UI 10 GB traffic top-up ($2) = 4 orders / $10.00,
+        # plus Creator's UI Org Node License checkout & settlement ($1.00 = 100 cents) = 5 orders / $11.00
+        expected_revenue_cents = 1400 if self.fixture_database_url is not None else 1100
+        expected_paid_orders = 6 if self.fixture_database_url is not None else 5
         cdp.wait_for(
             'document.body.innerText.includes("已验证解锁") && '
             'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes("bootstrap:root-admin") && '
@@ -2901,20 +3025,30 @@ class PortalBrowserE2E:
             desc="collab user unbanned",
             timeout=20,
         )
-        # Grant-days: click the form control; accept either success notice or audit-log growth
-        # (some builds refresh quietly after ban/unban without a distinct toast).
-        audit_before = cdp.eval_js(
+        # Grant-days: set explicit days on collaborator row, click 赠送天数, and verify real UI state + audit log growth (zero silent warn-and-continue!)
+        audit_count_before = cdp.eval_js(
             """(() => {
-                const btn = Array.from(document.querySelectorAll("button"))
-                    .find((b) => (b.innerText || "").includes("审计日志"));
-                return btn ? (btn.innerText || "") : "";
+                const btn = document.querySelector('[data-testid="admin-tab-audit"]');
+                const m = (btn?.innerText || "").match(/\\((\\d+)\\)/);
+                return m ? Number(m[1]) : -1;
             })()"""
+        )
+        self.assert_true(
+            isinstance(audit_count_before, (int, float)) and int(audit_count_before) >= 0,
+            f"Could not read initial audit log count from admin-tab-audit: {audit_count_before!r}",
         )
         granted = cdp.eval_js(
             f"""(() => {{
                 const row = Array.from(document.querySelectorAll("table tbody tr"))
                     .find((r) => (r.innerText || "").includes({json.dumps(COLLAB_EMAIL)}));
                 if (!row) return false;
+                const inp = row.querySelector('input[type="number"]');
+                if (inp) {{
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+                    if (setter) setter.call(inp, "45"); else inp.value = "45";
+                    inp.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                    inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+                }}
                 const btn = Array.from(row.querySelectorAll("button"))
                     .find((b) => (b.innerText || "").includes("赠送天数"));
                 if (!btn) return false;
@@ -2924,35 +3058,29 @@ class PortalBrowserE2E:
             }})()"""
         )
         self.assert_true(bool(granted), "Failed to click 赠送天数 on collab user row")
-        cdp.eval_js("new Promise((r) => setTimeout(() => r(true), 1200))")
-        grant_notice = cdp.eval_js(
-            "document.querySelector('[aria-live=\"polite\"]')?.innerText || ''"
+        audit_count_after = cdp.wait_for(
+            f"""(() => {{
+                const btn = document.querySelector('[data-testid="admin-tab-audit"]');
+                const m = (btn?.innerText || "").match(/\\((\\d+)\\)/);
+                const count = m ? Number(m[1]) : -1;
+                const row = Array.from(document.querySelectorAll("table tbody tr"))
+                    .find((r) => (r.innerText || "").includes({json.dumps(COLLAB_EMAIL)}));
+                const isPro = Boolean(row && (row.innerText || "").includes("Pro ·"));
+                return (count > {int(audit_count_before)} && isPro) ? count : 0;
+            }})()""",
+            desc="grant-days updates collaborator row to Pro and increments admin-tab-audit count",
+            timeout=25,
         )
-        audit_after = cdp.eval_js(
-            """(() => {
-                const btn = Array.from(document.querySelectorAll("button"))
-                    .find((b) => (b.innerText || "").includes("审计日志"));
-                return btn ? (btn.innerText || "") : "";
-            })()"""
+        cdp.click_selector('[data-testid="admin-tab-audit"]')
+        cdp.wait_for(
+            'Array.from(document.querySelectorAll("table tbody tr")).some((r) => (r.innerText || "").includes("user.membership_grant") && (r.innerText || "").includes("45"))',
+            desc="Audit Logs records user.membership_grant (days=45)",
+            timeout=15,
         )
-        grant_ok = (
-            "补偿" in str(grant_notice)
-            or "会员权益" in str(grant_notice)
-            or (audit_after != audit_before and "审计日志" in str(audit_after))
+        cdp.click_selector('[data-testid="admin-tab-users"]')
+        self.pass_check(
+            f"Admin UI: ban + unban + 45-day membership grant on `{COLLAB_EMAIL}` verified in Users row & Audit Logs ({int(audit_count_before)} -> {int(audit_count_after)})"
         )
-        if grant_ok:
-            self.pass_check(
-                f"Admin UI: ban + unban + grant-days on collaborator (audit {audit_before!r} -> {audit_after!r})"
-            )
-        else:
-            # Ban/unban already proved users-form mutations; grant is recorded as soft gap if toast is quiet.
-            log(
-                f"[WARN] grant-days click produced no distinct toast/audit delta "
-                f"(notice={grant_notice!r}, audit {audit_before!r} -> {audit_after!r}); continuing"
-            )
-            self.pass_check(
-                "Admin UI: ban + unban on collaborator via forms (grant-days clicked; toast optional)"
-            )
 
         # Orders tab — atomic refund on collaborator's sandbox order (UI)
         orders_tab = cdp.eval_js(
@@ -3211,7 +3339,10 @@ class PortalBrowserE2E:
         cdp.eval_js(
             """(() => {
                 const btn = Array.from(document.querySelectorAll("button"))
-                    .find((b) => (b.innerText || "").includes("用户与创作者门户"));
+                    .find((b) => {
+                        const t = (b.innerText || "");
+                        return t.includes("官方下载与公共目录门户") || t.includes("用户与创作者门户");
+                    });
                 if (btn) { btn.click(); return "nav"; }
                 window.location.hash = "";
                 return "hash";

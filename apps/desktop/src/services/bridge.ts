@@ -1579,6 +1579,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "workspace_object_search",
   "project_doc_read",
   "project_doc_list",
+  "project_resource_bindings_get",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {
@@ -1603,8 +1604,27 @@ export async function dispatch(
         ? null
         : createUserIntentIdempotencyKey("ui");
 
+  const maybeEmitVaultActionRequired = (res: DynamicCommandResponse_Serialize): DynamicCommandResponse_Serialize => {
+    if (
+      !res.ok &&
+      (res.error?.code === "VAULT_LOCKED" || res.error?.code === "KEYRING_UNAVAILABLE") &&
+      request.command !== "vault_unlock" &&
+      request.command !== "vault_status" &&
+      typeof window !== "undefined" &&
+      typeof window.dispatchEvent === "function"
+    ) {
+      window.dispatchEvent(
+        new CustomEvent("wpmmcc:vault-action-required", {
+          detail: { code: res.error.code, commandId: res.command_id },
+        })
+      );
+    }
+    return res;
+  };
+
   if (isTauriRuntime()) {
-    return commands.dispatchCommand(projectDir, request, resolvedIdemKey);
+    const res = await commands.dispatchCommand(projectDir, request, resolvedIdemKey);
+    return maybeEmitVaultActionRequired(res);
   }
   if (hasUiBridge()) {
     const body: {
@@ -1618,7 +1638,8 @@ export async function dispatch(
     if (resolvedIdemKey) {
       body.idempotency_key = resolvedIdemKey;
     }
-    return uiBridgeFetch<DynamicCommandResponse_Serialize>("/api/ui/dispatch", "POST", body);
+    const res = await uiBridgeFetch<DynamicCommandResponse_Serialize>("/api/ui/dispatch", "POST", body);
+    return maybeEmitVaultActionRequired(res);
   }
   const locale = getCurrentLocale();
   return {
@@ -2320,6 +2341,7 @@ export interface FadeOrgInfoProbeDto {
   initialized: boolean;
   license_state: string;
   license_active: boolean;
+  member_backup_enabled?: boolean;
 }
 
 export async function probeFadeOrgInfo(

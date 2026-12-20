@@ -199,16 +199,7 @@ pub fn resolve_target_by_tauri(
     target: &str,
     arch: &str,
 ) -> Result<&'static TargetMapping, CloudError> {
-    let t = target.trim().to_ascii_lowercase();
-    let a = arch.trim().to_ascii_lowercase();
-    TARGET_MAPPINGS
-        .iter()
-        .find(|m| m.tauri_target == t && m.tauri_arch == a)
-        .ok_or_else(|| {
-            CloudError::UnknownTarget(format!(
-                "未知的 Tauri 更新目标组合 `{target}/{arch}`"
-            ))
-        })
+    resolve_target_by_os_arch(target, arch)
 }
 
 fn validate_component(raw: &str) -> Result<&'static str, CloudError> {
@@ -224,10 +215,10 @@ fn validate_component(raw: &str) -> Result<&'static str, CloudError> {
 fn validate_channel(raw: &str) -> Result<&'static str, CloudError> {
     match raw.trim() {
         "stable" => Ok("stable"),
-        "preview" => Ok("preview"),
+        "preview" | "beta" => Ok("preview"),
         "lts" => Ok("lts"),
         other => Err(CloudError::BadRequest(format!(
-            "不支持的发布渠道 `{other}`（仅允许 stable / preview / lts）"
+            "不支持的发布渠道 `{other}`（仅允许 stable / preview / beta / lts）"
         ))),
     }
 }
@@ -249,12 +240,35 @@ fn validate_source(raw: Option<&str>, default_src: &str) -> Result<String, Cloud
         .filter(|v| !v.is_empty())
         .unwrap_or(default_src);
     match s {
-        "portal" | "updater" | "mirror" | "offline" | "direct" | "optin_personal" => {
-            Ok(s.to_string())
-        }
+        "portal"
+        | "updater"
+        | "mirror"
+        | "offline"
+        | "offline_bundle"
+        | "direct"
+        | "optin_personal" => Ok(s.to_string()),
         other => Err(CloudError::BadRequest(format!(
             "不支持的下载来源 `{other}`"
         ))),
+    }
+}
+
+fn sanitize_object_key_segment(raw: &str) -> String {
+    let out: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out == "." || out == ".." {
+        "v".to_string()
+    } else {
+        out
     }
 }
 
@@ -1437,6 +1451,16 @@ pub struct ManifestQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct ChannelRevisionQuery {
+    #[serde(default)]
+    pub component: Option<String>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct DownloadQuery {
     #[serde(default)]
     pub source: Option<String>,
@@ -1453,11 +1477,13 @@ pub struct ServeFileQuery {
 #[derive(Debug, Deserialize)]
 pub struct DeliveryEventReq {
     pub event_id: String,
-    pub session_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub artifact_id: String,
     pub entity_etag: String,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(alias = "status")]
     pub status_code: i32,
     #[serde(default = "default_neg_one")]
     pub range_start: i64,
@@ -2624,12 +2650,12 @@ pub async fn admin_verify_artifact(
     // Promote from candidate zone to immutable content-addressed official zone (no-overwrite check!)
     let official_key = format!(
         "artifacts/{}/{}/{}/{}/{}/{}/{}/{}",
-        release.component,
-        release.version,
-        release.build_number,
-        artifact.os,
-        artifact.arch,
-        artifact.purpose,
+        sanitize_object_key_segment(&release.component),
+        sanitize_object_key_segment(&release.version),
+        sanitize_object_key_segment(&release.build_number),
+        sanitize_object_key_segment(&artifact.os),
+        sanitize_object_key_segment(&artifact.arch),
+        sanitize_object_key_segment(&artifact.purpose),
         actual_sha,
         artifact.filename
     );
@@ -2803,6 +2829,7 @@ pub async fn admin_promote_channel(
 
     // Re-check stored bytes right before promotion: tampering invalidates approval immediately!
     verify_stored_artifact_integrity_or_invalidate(&state, &artifact).await?;
+    ensure_promoted_object_key_prefix(&state, &release, &artifact).await?;
 
     // Resolve optional updater artifact bound to the exact same release & target
     let updater_artifact: Option<ArtifactRow> = if let Some(ref upd_id) = req.updater_artifact_id {
@@ -2826,6 +2853,7 @@ pub async fn admin_promote_channel(
             ));
         }
         verify_stored_artifact_integrity_or_invalidate(&state, &upd).await?;
+        ensure_promoted_object_key_prefix(&state, &release, &upd).await?;
         Some(upd)
     } else if artifact.purpose == "updater" {
         Some(artifact.clone())
@@ -2841,8 +2869,34 @@ pub async fn admin_promote_channel(
         .await?;
         if let Some(ref u) = auto_upd {
             verify_stored_artifact_integrity_or_invalidate(&state, u).await?;
+            ensure_promoted_object_key_prefix(&state, &release, u).await?;
         }
         auto_upd
+    };
+
+    // For org_server, also verify & prepare any verified sibling delivery artifact (e.g. native installer alongside offline_bundle)
+    let org_sibling_artifact: Option<ArtifactRow> = if component == "org_server" {
+        let sibling_purpose = if artifact.purpose == "offline_bundle" {
+            "installer"
+        } else {
+            "offline_bundle"
+        };
+        let sib = find_artifact_for_release_purpose(
+            &state,
+            &release.release_id,
+            sibling_purpose,
+            mapping.os,
+            mapping.arch,
+            &["verified", "published"],
+        )
+        .await?;
+        if let Some(ref s) = sib {
+            verify_stored_artifact_integrity_or_invalidate(&state, s).await?;
+            ensure_promoted_object_key_prefix(&state, &release, s).await?;
+        }
+        sib
+    } else {
+        None
     };
 
     let now = Utc::now();
@@ -2974,6 +3028,16 @@ pub async fn admin_promote_channel(
             .await
             .map_err(|e| CloudError::Internal(format!("更新更新制品发布状态失败: {e}")))?;
         }
+        if let Some(ref sib) = org_sibling_artifact {
+            sqlx::query(
+                "UPDATE software_artifacts SET status = 'published'
+                 WHERE artifact_id = $1 AND status = 'verified'",
+            )
+            .bind(&sib.artifact_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CloudError::Internal(format!("更新组织配套制品发布状态失败: {e}")))?;
+        }
 
         pg_insert_audit_tx(
             &mut tx,
@@ -3057,6 +3121,13 @@ pub async fn admin_promote_channel(
                 "UPDATE software_artifacts SET status = 'published'
                  WHERE artifact_id = ?1 AND status = 'verified'",
                 params![upd_id],
+            )?;
+        }
+        if let Some(ref sib) = org_sibling_artifact {
+            tx.execute(
+                "UPDATE software_artifacts SET status = 'published'
+                 WHERE artifact_id = ?1 AND status = 'verified'",
+                params![sib.artifact_id],
             )?;
         }
 
@@ -3707,6 +3778,174 @@ pub async fn get_public_manifest(
         }
     }
 
+    // Also query published `org_server` channel revisions for the 4 org deployment package slots
+    type OrgManifestSlot = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
+    const ORG_SLOTS: &[OrgManifestSlot] = &[
+        (
+            "org-container-amd64",
+            "linux-x64",
+            "linux",
+            "x64",
+            "offline_bundle",
+            "container_offline_bundle",
+            "独立组织后台容器离线包 (linux/amd64 OCI)",
+            "wpmmcc-org-server_oci-linux-amd64.tar.zst",
+        ),
+        (
+            "org-container-arm64",
+            "linux-arm64",
+            "linux",
+            "arm64",
+            "offline_bundle",
+            "container_offline_bundle",
+            "独立组织后台容器离线包 (linux/arm64 OCI)",
+            "wpmmcc-org-server_oci-linux-arm64.tar.zst",
+        ),
+        (
+            "org-native-linux-x64",
+            "linux-x64",
+            "linux",
+            "x64",
+            "installer",
+            "native_binary",
+            "独立组织后台原生二进制包 (Linux x64)",
+            "wpmmcc-org-server_linux-x64.tar.gz",
+        ),
+        (
+            "org-native-linux-arm64",
+            "linux-arm64",
+            "linux",
+            "arm64",
+            "installer",
+            "native_binary",
+            "独立组织后台原生二进制包 (Linux ARM64)",
+            "wpmmcc-org-server_linux-arm64.tar.gz",
+        ),
+    ];
+    let mut org_artifacts_out = Vec::with_capacity(ORG_SLOTS.len());
+    let mut org_available_count: usize = 0;
+
+    for &(slot_id, target_key, os, arch, purpose_want, delivery_type, default_label, default_filename) in
+        ORG_SLOTS
+    {
+        let rev_opt = load_latest_channel_revision(&state, "org_server", channel, target_key).await?;
+        let Some(rev) = rev_opt else {
+            org_artifacts_out.push(json!({
+                "id": slot_id,
+                "label": default_label,
+                "deliveryType": delivery_type,
+                "os": os,
+                "arch": arch,
+                "filename": default_filename,
+                "original_filename": default_filename,
+                "sha256": "",
+                "size_bytes": 0,
+                "sizeLabel": "—",
+                "available": false,
+                "status": "unpublished",
+                "revision_seq": 0,
+                "version": Value::Null,
+                "artifact_id": Value::Null,
+                "download_url": Value::Null,
+            }));
+            continue;
+        };
+        let rel_opt = load_release_by_id(&state, &rev.release_id).await?;
+        let primary_opt = load_artifact_by_id(&state, &rev.artifact_id).await?;
+        let slot_art = match primary_opt {
+            Some(ref a) if a.purpose == purpose_want => Some(a.clone()),
+            _ => {
+                find_artifact_for_release_purpose(
+                    &state,
+                    &rev.release_id,
+                    purpose_want,
+                    os,
+                    arch,
+                    &["published", "revoked"],
+                )
+                .await?
+            }
+        };
+
+        let is_revoked = rev.revoked_at.is_some()
+            || slot_art.as_ref().is_some_and(|a| a.status == "revoked");
+        let is_expired = rev.expires_at <= now_str;
+
+        if is_revoked {
+            org_artifacts_out.push(json!({
+                "id": slot_id,
+                "label": default_label,
+                "deliveryType": delivery_type,
+                "os": os,
+                "arch": arch,
+                "filename": default_filename,
+                "original_filename": default_filename,
+                "sha256": "",
+                "size_bytes": 0,
+                "sizeLabel": "—",
+                "available": false,
+                "status": "revoked",
+                "revoke_reason": rev.revoke_reason,
+                "revision_seq": rev.revision_seq,
+                "version": rel_opt.as_ref().map(|r| r.version.as_str()),
+                "artifact_id": Value::Null,
+                "download_url": Value::Null,
+            }));
+            continue;
+        }
+
+        if let (Some(rel), Some(art)) = (rel_opt, slot_art)
+            && !is_expired
+            && art.status == "published"
+        {
+            org_available_count += 1;
+            let download_url = format!("/v1/releases/download/{}", art.artifact_id);
+            org_artifacts_out.push(json!({
+                "id": slot_id,
+                "label": default_label,
+                "deliveryType": delivery_type,
+                "os": os,
+                "arch": arch,
+                "filename": art.filename,
+                "original_filename": art.filename,
+                "sha256": art.sha256,
+                "size_bytes": art.size_bytes,
+                "sizeLabel": format_size_label(art.size_bytes),
+                "available": true,
+                "status": "published",
+                "version": rel.version,
+                "build_number": rel.build_number,
+                "revision_seq": rev.revision_seq,
+                "manifest_sha256": rev.manifest_sha256,
+                "expires_at": rev.expires_at,
+                "artifact_id": art.artifact_id,
+                "package_kind": art.package_kind,
+                "signature": art.signature,
+                "signing_key_id": art.signing_key_id,
+                "download_url": download_url,
+            }));
+        } else {
+            org_artifacts_out.push(json!({
+                "id": slot_id,
+                "label": default_label,
+                "deliveryType": delivery_type,
+                "os": os,
+                "arch": arch,
+                "filename": default_filename,
+                "original_filename": default_filename,
+                "sha256": "",
+                "size_bytes": 0,
+                "sizeLabel": "—",
+                "available": false,
+                "status": if is_expired { "expired" } else { "unpublished" },
+                "revision_seq": rev.revision_seq,
+                "version": Value::Null,
+                "artifact_id": Value::Null,
+                "download_url": Value::Null,
+            }));
+        }
+    }
+
     let top_version = published_versions
         .first()
         .cloned()
@@ -3717,8 +3956,10 @@ pub async fn get_public_manifest(
         "publisher": DEFAULT_PUBLISHER,
         "channel": channel,
         "available_count": available_count,
+        "org_available_count": org_available_count,
         "generated_at": now_str,
         "artifacts": artifacts_out,
+        "org_artifacts": org_artifacts_out,
     });
 
     let mut resp = Json(payload).into_response();
@@ -3727,6 +3968,358 @@ pub async fn get_public_manifest(
         HeaderValue::from_static("public, max-age=60, must-revalidate"),
     );
     Ok(resp)
+}
+
+async fn ensure_promoted_object_key_prefix(
+    state: &CloudState,
+    release: &ReleaseRow,
+    artifact: &ArtifactRow,
+) -> Result<String, CloudError> {
+    let valid_worker_key = artifact.object_key.starts_with("artifacts/")
+        && !artifact.object_key.contains("..")
+        && artifact
+            .object_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    if valid_worker_key {
+        return Ok(artifact.object_key.clone());
+    }
+    let bytes = read_object_full(&state.object_store, &artifact.object_key).await?;
+    let actual_sha = sha256_hex(&bytes);
+    let promoted_key = format!(
+        "artifacts/{}/{}/{}/{}/{}/{}",
+        sanitize_object_key_segment(&release.component),
+        sanitize_object_key_segment(&release.release_id),
+        sanitize_object_key_segment(&artifact.os),
+        sanitize_object_key_segment(&artifact.arch),
+        actual_sha,
+        artifact.filename
+    );
+    if let Ok(existing) = read_object_full(&state.object_store, &promoted_key).await {
+        if sha256_hex(&existing) != actual_sha {
+            return Err(CloudError::ArtifactImmutable(
+                "正式对象键已存在不同字节内容，禁止覆盖".to_string(),
+            ));
+        }
+    } else {
+        state.object_store.put_object(&promoted_key, &bytes).await?;
+    }
+    if let Some(pg) = &state.pg_store {
+        sqlx::query("UPDATE software_artifacts SET object_key = $2 WHERE artifact_id = $1")
+            .bind(&artifact.artifact_id)
+            .bind(&promoted_key)
+            .execute(pg.pool())
+            .await
+            .map_err(|e| CloudError::Internal(format!("更新制品正式对象键失败: {e}")))?;
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        conn.execute(
+            "UPDATE software_artifacts SET object_key = ?2 WHERE artifact_id = ?1",
+            params![artifact.artifact_id, promoted_key],
+        )?;
+    }
+    Ok(promoted_key)
+}
+
+fn resolve_updater_download_url(headers: &HeaderMap, artifact_id: &str) -> String {
+    for key in [
+        "WPMMCC_PUBLIC_RELEASE_BASE_URL",
+        "WPMMCC_PUBLIC_API_BASE_URL",
+        "WPMMCC_PUBLIC_API_URL",
+    ] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                if trimmed.ends_with("/v1/releases") {
+                    return format!("{trimmed}/download/{artifact_id}?source=updater");
+                }
+                return format!("{trimmed}/v1/releases/download/{artifact_id}?source=updater");
+            }
+        }
+    }
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|p| matches!(*p, "https" | "http"))
+        .unwrap_or("http");
+    let host_opt = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        });
+    let origin = match host_opt {
+        Some(host) => format!("{proto}://{host}"),
+        None => "http://127.0.0.1".to_string(),
+    };
+    format!("{origin}/v1/releases/download/{artifact_id}?source=updater")
+}
+
+/// `GET /v1/releases/channel-revision` — Control-plane channel revision manifest for R2 Release Worker (`handleManifest`).
+pub async fn get_channel_revision_manifest(
+    State(state): State<CloudState>,
+    Query(q): Query<ChannelRevisionQuery>,
+) -> Result<Response, CloudError> {
+    let component = validate_component(q.component.as_deref().unwrap_or("desktop_client"))?;
+    let raw_channel = q
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CHANNEL);
+    let channel = validate_channel(raw_channel)?;
+    let target_filter = match q.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tk) => Some(resolve_target_by_portal_id(tk)?),
+        None => None,
+    };
+
+    let now_str = Utc::now().to_rfc3339();
+    let targets: Vec<&'static TargetMapping> = match target_filter {
+        Some(m) => vec![m],
+        None => TARGET_MAPPINGS.iter().collect(),
+    };
+
+    let mut active_artifacts: Vec<Value> = Vec::new();
+    let mut max_active_seq: i64 = 0;
+    let mut top_version: Option<String> = None;
+    let mut any_revision_found = false;
+    let mut revoked_seq: Option<i64> = None;
+    let mut revoked_reason: Option<String> = None;
+    let mut any_expired = false;
+
+    for mapping in targets {
+        let Some(rev) =
+            load_latest_channel_revision(&state, component, channel, mapping.target_key).await?
+        else {
+            continue;
+        };
+        any_revision_found = true;
+        let rel_opt = load_release_by_id(&state, &rev.release_id).await?;
+        let art_opt = load_artifact_by_id(&state, &rev.artifact_id).await?;
+        let is_revoked =
+            rev.revoked_at.is_some() || art_opt.as_ref().is_some_and(|a| a.status == "revoked");
+        if is_revoked {
+            revoked_seq = Some(revoked_seq.unwrap_or(0).max(rev.revision_seq));
+            if revoked_reason.is_none() {
+                revoked_reason = rev.revoke_reason.clone();
+            }
+            continue;
+        }
+        if rev.expires_at <= now_str {
+            any_expired = true;
+            continue;
+        }
+        if let (Some(rel), Some(art)) = (rel_opt, art_opt)
+            && art.status == "published"
+        {
+            max_active_seq = max_active_seq.max(rev.revision_seq);
+            if top_version.is_none() {
+                top_version = Some(rel.version.clone());
+            }
+            // Note: never expose raw `object_key` or `r2.dev` URLs in channel revision manifest.
+            active_artifacts.push(json!({
+                "id": mapping.target_key,
+                "target_key": mapping.target_key,
+                "label": mapping.default_label,
+                "os": mapping.os,
+                "arch": mapping.arch,
+                "artifact_id": art.artifact_id,
+                "filename": art.filename,
+                "original_filename": art.filename,
+                "sha256": art.sha256,
+                "size_bytes": art.size_bytes,
+                "sizeLabel": format_size_label(art.size_bytes),
+                "available": true,
+                "status": "published",
+                "purpose": art.purpose,
+                "package_kind": art.package_kind,
+                "version": rel.version,
+                "build_number": rel.build_number,
+                "revision_seq": rev.revision_seq,
+                "manifest_sha256": rev.manifest_sha256,
+                "expires_at": rev.expires_at,
+                "signature": art.signature,
+                "signing_key_id": art.signing_key_id,
+            }));
+        }
+    }
+
+    if !any_revision_found {
+        return Err(CloudError::NotFound(format!(
+            "组件 `{component}` 渠道 `{raw_channel}` 尚无已发布修订"
+        )));
+    }
+    if active_artifacts.is_empty() {
+        if let Some(r_seq) = revoked_seq {
+            let body = json!({
+                "ok": false,
+                "code": "RELEASE_REVOKED",
+                "status": "revoked",
+                "revoked": true,
+                "revoked_reason": revoked_reason.unwrap_or_else(|| "已停止分发".to_string()),
+                "channel_revision": r_seq,
+            });
+            return Ok((StatusCode::GONE, Json(body)).into_response());
+        }
+        if any_expired {
+            return Err(CloudError::ServiceUnavailable(
+                "当前渠道发布修订已超过有效期".to_string(),
+            ));
+        }
+        return Err(CloudError::NotFound(format!(
+            "组件 `{component}` 渠道 `{raw_channel}` 无有效已发布制品"
+        )));
+    }
+
+    let payload = json!({
+        "ok": true,
+        "status": "published",
+        "component": component,
+        "channel": raw_channel,
+        "channel_revision": max_active_seq,
+        "version": top_version.unwrap_or_else(|| "0.0.0".to_string()),
+        "publisher": DEFAULT_PUBLISHER,
+        "generated_at": now_str,
+        "artifacts": active_artifacts,
+    });
+    let mut resp = Json(payload).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60, must-revalidate"),
+    );
+    Ok(resp)
+}
+
+/// `GET /v1/releases/artifacts/{artifact_id}` — Control-plane artifact metadata lookup for R2 Release Worker (`fetchArtifactMetadata`).
+pub async fn get_artifact_metadata(
+    State(state): State<CloudState>,
+    AxumPath(artifact_id): AxumPath<String>,
+) -> Result<Response, CloudError> {
+    let clean_id = artifact_id.trim();
+    if clean_id.is_empty()
+        || clean_id.len() > 128
+        || clean_id == "."
+        || clean_id == ".."
+        || clean_id.contains("..")
+        || !clean_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CloudError::BadRequest("无效的 artifact_id".to_string()));
+    }
+
+    let Some(mut artifact) = load_artifact_by_id(&state, clean_id).await? else {
+        return Err(CloudError::NotFound(format!("制品 `{clean_id}` 不存在")));
+    };
+
+    let (active_published_at, revoked_reason): (Option<String>, Option<String>) =
+        if let Some(pg) = &state.pg_store {
+            let active_ts: Option<String> = sqlx::query_scalar(
+                "SELECT created_at FROM software_channel_revisions
+                 WHERE (artifact_id = $1 OR updater_artifact_id = $1) AND revoked_at IS NULL
+                 ORDER BY revision_seq DESC LIMIT 1",
+            )
+            .bind(&artifact.artifact_id)
+            .fetch_optional(pg.pool())
+            .await
+            .map_err(|e| CloudError::ServiceUnavailable(format!("检查制品渠道修订失败: {e}")))?;
+            let rev_reason: Option<String> = sqlx::query_scalar(
+                "SELECT COALESCE(revoke_reason, '已撤回') FROM software_channel_revisions
+                 WHERE (artifact_id = $1 OR updater_artifact_id = $1) AND revoked_at IS NOT NULL
+                 ORDER BY revision_seq DESC LIMIT 1",
+            )
+            .bind(&artifact.artifact_id)
+            .fetch_optional(pg.pool())
+            .await
+            .map_err(|e| CloudError::ServiceUnavailable(format!("检查制品撤回原因失败: {e}")))?;
+            (active_ts, rev_reason)
+        } else {
+            let conn = state.db.conn.lock().expect("db lock");
+            let active_ts: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM software_channel_revisions
+                     WHERE (artifact_id = ?1 OR updater_artifact_id = ?1) AND revoked_at IS NULL
+                     ORDER BY revision_seq DESC LIMIT 1",
+                    params![artifact.artifact_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let rev_reason: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(revoke_reason, '已撤回') FROM software_channel_revisions
+                     WHERE (artifact_id = ?1 OR updater_artifact_id = ?1) AND revoked_at IS NOT NULL
+                     ORDER BY revision_seq DESC LIMIT 1",
+                    params![artifact.artifact_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (active_ts, rev_reason)
+        };
+
+    if artifact.status == "revoked"
+        || (active_published_at.is_none() && revoked_reason.is_some())
+    {
+        let reason = revoked_reason.unwrap_or_else(|| "该制品已被撤回".to_string());
+        let body = json!({
+            "ok": false,
+            "code": "RELEASE_REVOKED",
+            "artifact_id": artifact.artifact_id,
+            "status": "revoked",
+            "revoked_reason": reason,
+        });
+        return Ok((StatusCode::GONE, Json(body)).into_response());
+    }
+
+    if artifact.status != "published" {
+        return Err(CloudError::NotFound(
+            "该制品尚未正式发布，禁止公网分发".to_string(),
+        ));
+    }
+
+    let Some(release) = load_release_by_id(&state, &artifact.release_id).await? else {
+        return Err(CloudError::ServiceUnavailable(
+            "制品关联版本元数据缺失".to_string(),
+        ));
+    };
+
+    if !artifact.object_key.starts_with("artifacts/") {
+        artifact.object_key =
+            ensure_promoted_object_key_prefix(&state, &release, &artifact).await?;
+    }
+
+    let published_at = active_published_at
+        .or_else(|| artifact.verified_at.clone())
+        .unwrap_or_else(|| artifact.created_at.clone());
+
+    Ok(Json(json!({
+        "ok": true,
+        "artifact_id": artifact.artifact_id,
+        "release_id": release.release_id,
+        "component": release.component,
+        "version": release.version,
+        "purpose": artifact.purpose,
+        "os": artifact.os,
+        "arch": artifact.arch,
+        "package_kind": artifact.package_kind,
+        "status": "published",
+        "sha256": artifact.sha256,
+        "filename": artifact.filename,
+        "object_key": artifact.object_key,
+        "size_bytes": artifact.size_bytes,
+        "content_type": artifact.content_type,
+        "published_at": published_at,
+        "revoked_reason": Value::Null,
+        "visibility": "public",
+        "restricted": false,
+    }))
+    .into_response())
 }
 
 /// `GET /v1/releases/desktop/{target}/{arch}/{current_version}` (Tauri Updater Endpoint)
@@ -3740,6 +4333,7 @@ pub async fn get_public_manifest(
 /// - `200 OK` JSON `{ version, build_number, revision_seq, notes, pub_date, expires_at, url, signature, sha256 }`
 pub async fn get_desktop_updater_check(
     State(state): State<CloudState>,
+    headers: HeaderMap,
     AxumPath((target, arch, current_version)): AxumPath<(String, String, String)>,
     Query(q): Query<ManifestQuery>,
 ) -> Result<Response, CloudError> {
@@ -3839,7 +4433,7 @@ pub async fn get_desktop_updater_check(
         )));
     }
 
-    let url = format!("/v1/releases/download/{}?source=updater", upd.artifact_id);
+    let url = resolve_updater_download_url(&headers, &upd.artifact_id);
     let body = json!({
         "version": rel.version,
         "build_number": rel.build_number,
@@ -4045,6 +4639,7 @@ pub async fn build_fade_release_catalog_response(
 
     Ok(json!({
         "ok": true,
+        "mock_checkout_enabled": state.mock_checkout_enabled(),
         "channel": channel,
         "indexed_count": indexed_count,
         "downloadable_count": downloadable_count,
@@ -5024,20 +5619,27 @@ async fn ingest_delivery_event_core(
     }
 }
 
-/// `POST /v1/releases/telemetry/delivery-events`
+/// `POST /v1/releases/telemetry/delivery-events` & `POST /v1/releases/telemetry/delivery`
 /// Idempotent on `event_id`; atomically merges byte-range intervals per `(session_id, artifact_id, entity_etag)`.
 pub async fn post_delivery_event(
     State(state): State<CloudState>,
     Json(req): Json<DeliveryEventReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let event_id = req.event_id.trim();
-    let session_id = req.session_id.trim();
     let entity_etag = req.entity_etag.trim();
-    if event_id.is_empty() || session_id.is_empty() || entity_etag.is_empty() {
+    if event_id.is_empty() || entity_etag.is_empty() {
         return Err(CloudError::BadRequest(
-            "event_id、session_id 和 entity_etag 不能为空".to_string(),
+            "event_id 和 entity_etag 不能为空".to_string(),
         ));
     }
+    let session_id_owned = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("direct_{event_id}"));
+    let session_id = session_id_owned.as_str();
 
     // Exclude HEAD, 304, prefetch, and bots strictly before counting!
     let is_head = req

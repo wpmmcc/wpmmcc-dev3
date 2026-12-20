@@ -1991,6 +1991,168 @@ pub(crate) async fn provision_cf_route(
     }))
 }
 
+pub(crate) async fn revoke_cf_route(
+    State(state): State<OrgServerState>,
+    headers: HeaderMap,
+    AxumPath(route_id): AxumPath<String>,
+) -> ApiResp {
+    let (now, cf_cleanup_plan) = {
+        let mut db = state.conn.lock().expect("db");
+        let Ok(conn) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "无法开启撤销 CF 路由事务");
+        };
+        let caller = match authenticate_caller(&state, &conn, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let is_admin = matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin);
+        if is_admin && caller.member.has_action(FadeAction::RevokeMemberOrDevice) {
+            if let Err(r) = enforce_org_action(
+                &state,
+                &conn,
+                &caller,
+                FadeAction::RevokeMemberOrDevice,
+                false,
+            ) {
+                return r;
+            }
+        } else if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+            return r;
+        }
+
+        let row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT member_id, grant_id, tunnel_id FROM org_cf_routes WHERE route_id = ?1",
+                params![route_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some((owner_id, grant_id, tunnel_id)) = row else {
+            return err_json(StatusCode::NOT_FOUND, "CF_ROUTE_NOT_FOUND", "CF 路由不存在");
+        };
+        if owner_id != caller.member.member_id && !is_admin {
+            return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权撤销他人 CF 路由");
+        }
+
+        let now = state.now_rfc3339();
+        let _ = conn.execute(
+            "UPDATE org_cf_routes SET status = 'revoked', revoked_at = ?1, updated_at = ?1 WHERE route_id = ?2",
+            params![now, route_id],
+        );
+
+        let vault_secret_id: Option<String> = conn
+            .query_row(
+                "SELECT vault_secret_id FROM org_cf_grants WHERE grant_id = ?1",
+                params![grant_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+
+        let sec_row: Option<(String, String, String, String)> = if let Some(ref sid) = vault_secret_id {
+            conn.query_row(
+                "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE secret_id = ?1 AND scope_kind = 'cf_tunnel'",
+                params![sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else {
+            conn.query_row(
+                "SELECT secret_id, target_id, ciphertext_b64, nonce_b64 FROM org_vault_secrets WHERE scope_kind = 'cf_tunnel' ORDER BY updated_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .unwrap_or(None)
+        };
+
+        let mut remaining_ingress = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT hostname, target_url FROM org_cf_routes
+             WHERE status != 'revoked' AND revoked_at IS NULL AND (?1 IS NULL OR tunnel_id = ?1)
+             ORDER BY created_at ASC",
+        ) && let Ok(rows) = stmt.query_map(params![tunnel_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (h, t) in rows.filter_map(Result::ok) {
+                remaining_ingress.push(json!({ "hostname": h, "service": t }));
+            }
+        }
+        remaining_ingress.push(json!({ "service": "http_status:404" }));
+
+        let cleanup_plan = sec_row.and_then(|(sid, tid, ct, nonce)| {
+            let mut env = decrypt_secret_envelope(&state, &sid, "cf_tunnel", &tid, &ct, &nonce).ok()?;
+            let api_base = env.metadata.get("api_base_url").cloned().unwrap_or_default();
+            let account_id = env.metadata.get("account_id").cloned().unwrap_or_default();
+            let eff_tid = tunnel_id
+                .clone()
+                .or_else(|| env.metadata.get("tunnel_id").cloned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            let mut tok = env
+                .secret_fields
+                .remove("api_token")
+                .or_else(|| env.secret_fields.remove("cf_tunnel_token"))
+                .unwrap_or_default();
+            if !api_base.trim().is_empty() && !account_id.trim().is_empty() && !tok.trim().is_empty() {
+                Some((api_base, account_id, eff_tid, tok, remaining_ingress))
+            } else {
+                wipe_string_in_place(&mut tok);
+                None
+            }
+        });
+
+        if let Err(r) = state.write_audit_checked(
+            &conn,
+            &caller.member.member_id,
+            "cf.route_revoke",
+            &route_id,
+            "allow",
+            "Revoked CF tunnel route",
+        ) {
+            if let Some((_, _, _, mut tok, _)) = cleanup_plan {
+                wipe_string_in_place(&mut tok);
+            }
+            return r;
+        }
+        if conn.commit().is_err() {
+            if let Some((_, _, _, mut tok, _)) = cleanup_plan {
+                wipe_string_in_place(&mut tok);
+            }
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "CF_STORAGE", "提交撤销 CF 路由失败");
+        }
+        (now, cleanup_plan)
+    };
+
+    if let Some((api_base, account_id, eff_tid, mut cf_token, ingress)) = cf_cleanup_plan {
+        let url = format!(
+            "{}/accounts/{}/cfd_tunnel/{}/configurations",
+            api_base.trim().trim_end_matches('/'),
+            account_id.trim(),
+            eff_tid.trim()
+        );
+        if let Ok(cli) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .no_proxy()
+            .build()
+        {
+            let _ = cli
+                .put(&url)
+                .bearer_auth(&cf_token)
+                .json(&json!({ "config": { "ingress": ingress } }))
+                .send()
+                .await;
+        }
+        wipe_string_in_place(&mut cf_token);
+    }
+
+    ok_json(json!({ "ok": true, "route_id": route_id, "revoked_at": now }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

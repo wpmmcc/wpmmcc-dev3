@@ -361,6 +361,7 @@ async fn c01_c08_workspace_object_search_all_types_scoring_and_zero_cross_worksp
             None,
             CommandRequest::FadeAppRegisterTyped {
                 workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                app_id: None,
                 app_name: "Apollo Console".into(),
                 app_type: FadeAppType::Shortcut,
                 shortcut_spec: Some(AppShortcutSpec {
@@ -1221,6 +1222,7 @@ services:
             None,
             CommandRequest::FadeAppRegisterTyped {
                 workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                app_id: None,
                 app_name: "Docs Portal Shortcut".into(),
                 app_type: FadeAppType::Shortcut,
                 shortcut_spec: Some(AppShortcutSpec {
@@ -1252,6 +1254,7 @@ services:
             None,
             CommandRequest::FadeAppRegisterTyped {
                 workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                app_id: None,
                 app_name: "GitHub Connector".into(),
                 app_type: FadeAppType::DataConnection,
                 shortcut_spec: None,

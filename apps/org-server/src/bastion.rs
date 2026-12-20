@@ -1345,45 +1345,92 @@ pub(crate) async fn revoke_bastion_tunnel_route(
     headers: HeaderMap,
     AxumPath(route_id): AxumPath<String>,
 ) -> ApiResp {
-    let conn = state.conn.lock().expect("db");
-    let caller = match authenticate_caller(&state, &conn, &headers) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
-        return r;
-    }
-    let owner_opt: Option<String> = conn
-        .query_row(
-            "SELECT member_id FROM org_tunnel_routes WHERE route_id = ?1",
-            params![route_id],
-            |r| r.get(0),
+    let (now, tunnel_domain, ssh_cleanup_opt) = {
+        let conn = state.conn.lock().expect("db");
+        let caller = match authenticate_caller(&state, &conn, &headers) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let is_admin = matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin);
+        if is_admin && caller.member.has_action(FadeAction::RevokeMemberOrDevice) {
+            if let Err(r) = enforce_org_action(
+                &state,
+                &conn,
+                &caller,
+                FadeAction::RevokeMemberOrDevice,
+                false,
+            ) {
+                return r;
+            }
+        } else if let Err(r) = enforce_org_action(&state, &conn, &caller, FadeAction::TunnelManage, false) {
+            return r;
+        }
+        let route_row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT member_id, host_id, tunnel_domain FROM org_tunnel_routes WHERE route_id = ?1",
+                params![route_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some((owner_id, host_id, tunnel_domain)) = route_row else {
+            return err_json(StatusCode::NOT_FOUND, "TUNNEL_ROUTE_NOT_FOUND", "隧道路由不存在");
+        };
+        if owner_id != caller.member.member_id && !is_admin {
+            return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权撤销他人隧道路由");
+        }
+        let now = state.now_rfc3339();
+        conn.execute(
+            "UPDATE org_tunnel_routes SET status = 'revoked', revoked_at = ?1, updated_at = ?1 WHERE route_id = ?2",
+            params![now, route_id],
         )
-        .optional()
-        .unwrap_or(None);
-    let Some(owner_id) = owner_opt else {
-        return err_json(StatusCode::NOT_FOUND, "TUNNEL_ROUTE_NOT_FOUND", "隧道路由不存在");
+        .ok();
+        let ssh_opt = match load_host_ssh_target_and_auth(&state, &conn, &host_id) {
+            Ok(HostSshLookup::Ready(target, auth)) => Some((*target, auth)),
+            _ => None,
+        };
+        state.write_audit(
+            &conn,
+            &caller.member.member_id,
+            "bastion.tunnel_revoke",
+            &route_id,
+            "allow",
+            format!("Revoked reverse tunnel & Caddy route for `{tunnel_domain}`"),
+        );
+        (now, tunnel_domain, ssh_opt)
     };
-    if owner_id != caller.member.member_id
-        && !matches!(caller.member.role, FadeOrgRole::Owner | FadeOrgRole::Admin)
-    {
-        return err_json(StatusCode::FORBIDDEN, "ORG_PERMISSION_DENIED", "无权撤销他人隧道路由");
+
+    // Best-effort loopback Caddy Admin API route removal over SSH without blocking revocation if host is offline
+    let mut caddy_cleanup_attempted = false;
+    let mut caddy_cleanup_ok = false;
+    if let Some((target, auth)) = ssh_cleanup_opt {
+        caddy_cleanup_attempted = true;
+        let dom_copy = tunnel_domain.clone();
+        let cleanup_fut = async move {
+            let mut sess = SshClientSession::connect(&target, &auth).await.ok()?;
+            let res = wpmmcc_remote_deploy::caddy::remove_caddy_routes_remote(
+                &mut sess,
+                None,
+                std::slice::from_ref(&dom_copy),
+            )
+            .await;
+            sess.close().await;
+            res.ok()
+        };
+        if let Ok(Some(())) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), cleanup_fut).await
+        {
+            caddy_cleanup_ok = true;
+        }
     }
-    let now = state.now_rfc3339();
-    conn.execute(
-        "UPDATE org_tunnel_routes SET status = 'revoked', revoked_at = ?1, updated_at = ?1 WHERE route_id = ?2",
-        params![now, route_id],
-    )
-    .ok();
-    state.write_audit(
-        &conn,
-        &caller.member.member_id,
-        "bastion.tunnel_revoke",
-        &route_id,
-        "allow",
-        "Revoked reverse tunnel & Caddy route",
-    );
-    ok_json(json!({ "ok": true, "route_id": route_id, "revoked_at": now }))
+
+    ok_json(json!({
+        "ok": true,
+        "route_id": route_id,
+        "revoked_at": now,
+        "caddy_cleanup_attempted": caddy_cleanup_attempted,
+        "caddy_cleanup_ok": caddy_cleanup_ok,
+    }))
 }
 
 fn build_caddy_route_add_curl_cmd(caddy_admin_addr: &str, caddy_payload_str: &str) -> String {

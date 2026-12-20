@@ -37,10 +37,20 @@ fn git_err(code: ErrorCode, msg: impl Into<String>) -> CommandError {
 }
 
 fn build_git_http_client() -> Result<reqwest::Client, CommandError> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Ok(ca_path) = std::env::var("WPMMCC_ORG_EXTRA_CA_CERT") {
+        let trimmed = ca_path.trim();
+        if !trimmed.is_empty()
+            && let Ok(pem_bytes) = std::fs::read(trimmed)
+            && let Ok(cert) = reqwest::Certificate::from_pem(&pem_bytes)
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder
         .build()
         .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("构建 Git HTTP 客户端失败: {e}")))
 }
@@ -70,6 +80,7 @@ fn map_org_git_error(status: reqwest::StatusCode, val: &Value, fallback: &str) -
 
 fn normalize_git_action(raw: &str) -> Result<&'static str, CommandError> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "repo_list" | "repo.list" | "repos" => Ok("repo_list"),
         "clone" => Ok("clone"),
         "fetch" => Ok("fetch"),
         "push" => Ok("push"),
@@ -142,6 +153,12 @@ async fn run_local_git_with_ephemeral_token(
     basic_user: Option<&str>,
 ) -> Result<String, CommandError> {
     let mut cmd = Command::new("git");
+    if let Ok(ca_path) = std::env::var("WPMMCC_ORG_EXTRA_CA_CERT") {
+        let trimmed = ca_path.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("-c").arg(format!("http.sslCAInfo={trimmed}"));
+        }
+    }
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -241,6 +258,28 @@ impl CommandBus {
             let client = build_git_http_client()?;
 
             match action {
+                "repo_list" => {
+                    let resp = client
+                        .get(format!("{base}/v1/org/git/repos"))
+                        .bearer_auth(tok)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            git_err(ErrorCode::EnvUnavailable, format!("查询组织 Git 仓库列表失败: {e}"))
+                        })?;
+                    let st = resp.status();
+                    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    if !st.is_success() {
+                        return Err(map_org_git_error(st, &val, "查询组织 Git 仓库列表失败"));
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "org_proxy",
+                        "platform": norm_platform,
+                        "action": action,
+                        "repos": val["repos"],
+                    }));
+                }
                 "pr_list" => {
                     let repo_id = req.repo_id.as_deref().map(str::trim).unwrap_or("");
                     let url = if repo_id.is_empty() {
@@ -297,14 +336,24 @@ impl CommandBus {
                         "source_branch": source_branch,
                         "target_branch": target_branch,
                     });
-                    if let Some(ref v) = req.source_commit_sha {
+                    if let Some(ref v) = req
+                        .source_head_sha
+                        .as_ref()
+                        .or(req.source_commit_sha.as_ref())
+                    {
                         create_body["source_commit_sha"] = json!(v);
+                        create_body["source_head_sha"] = json!(v);
                     }
                     if let Some(ref v) = req.target_commit_sha {
                         create_body["target_commit_sha"] = json!(v);
                     }
-                    if let Some(ref v) = req.diff_sha256 {
+                    if let Some(ref v) = req
+                        .diff_sha256
+                        .as_ref()
+                        .or(req.expected_diff_sha256.as_ref())
+                    {
                         create_body["diff_sha256"] = json!(v);
+                        create_body["expected_diff_sha256"] = json!(v);
                     }
                     if let Some(v) = req.upstream_pr_number {
                         create_body["upstream_pr_number"] = json!(v);
@@ -341,7 +390,7 @@ impl CommandBus {
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_merge 需要 pr_id / mr_id"))?;
                     let mut approve_body = json!({
                         "approve": true,
-                        "execute_merge": true,
+                        "execute_merge": req.execute_merge.unwrap_or(true),
                         "note": req.pr_description.clone().unwrap_or_default(),
                     });
                     if let Some(ref v) = req.merge_method {
@@ -353,9 +402,11 @@ impl CommandBus {
                     if let Some(ref v) = req
                         .expected_source_commit_sha
                         .as_ref()
+                        .or(req.source_head_sha.as_ref())
                         .or(req.source_commit_sha.as_ref())
                     {
                         approve_body["expected_source_commit_sha"] = json!(v);
+                        approve_body["source_head_sha"] = json!(v);
                     }
                     if let Some(ref v) = req
                         .expected_target_commit_sha
@@ -470,9 +521,13 @@ impl CommandBus {
                         return Err(map_org_git_error(st, &val, "组织 Git 代理操作被拒绝"));
                     }
                     let proxy_token = val["proxy_token"].as_str().unwrap_or("");
-                    let clean_remote = val["remote_url"]
+                    let proxy_remote_opt = val["proxy_remote_url"]
                         .as_str()
-                        .or(req.repo_url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let clean_remote = proxy_remote_opt
+                        .or_else(|| val["remote_url"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .or_else(|| req.repo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
                         .map(strip_url_userinfo)
                         .unwrap_or_default();
 
@@ -492,19 +547,34 @@ impl CommandBus {
                                 local_output = Some(out);
                             }
                             "fetch" if local_dir.exists() => {
-                                let out = run_local_git_with_ephemeral_token(
-                                    &["fetch", "--all", "--prune"],
-                                    Some(&local_dir),
-                                    Some(proxy_token),
-                                    Some("x-access-token"),
-                                )
-                                .await?;
+                                let out = if proxy_remote_opt.is_some() && !clean_remote.is_empty() {
+                                    run_local_git_with_ephemeral_token(
+                                        &["fetch", "--prune", &clean_remote],
+                                        Some(&local_dir),
+                                        Some(proxy_token),
+                                        Some("x-access-token"),
+                                    )
+                                    .await?
+                                } else {
+                                    run_local_git_with_ephemeral_token(
+                                        &["fetch", "--all", "--prune"],
+                                        Some(&local_dir),
+                                        Some(proxy_token),
+                                        Some("x-access-token"),
+                                    )
+                                    .await?
+                                };
                                 local_output = Some(out);
                             }
                             "push" if local_dir.exists() => {
                                 let branch = req.branch.as_deref().unwrap_or("HEAD");
+                                let push_remote = if proxy_remote_opt.is_some() && !clean_remote.is_empty() {
+                                    clean_remote.as_str()
+                                } else {
+                                    "origin"
+                                };
                                 let out = run_local_git_with_ephemeral_token(
-                                    &["push", "origin", branch],
+                                    &["push", push_remote, branch],
                                     Some(&local_dir),
                                     Some(proxy_token),
                                     Some("x-access-token"),
@@ -545,6 +615,7 @@ impl CommandBus {
                         "proxy_token_id": val["proxy_token_id"],
                         "expires_at": val["expires_at"],
                         "remote_url": clean_remote,
+                        "proxy_remote_url": proxy_remote_opt,
                         "upstream_credential_brokered": val["upstream_credential_brokered"],
                         "local_dir": req.local_dir,
                         "branches": branches,
