@@ -402,10 +402,19 @@ async fn handle_upstream_git_cgi(
     let project_root = st.project_root.clone();
     let body_vec = body.to_vec();
     let raw = tokio::task::spawn_blocking(move || {
+        let project_root_env = if cfg!(windows) {
+            project_root.to_string_lossy().replace('\\', "/")
+        } else {
+            project_root.to_string_lossy().into_owned()
+        };
         let mut cmd = Command::new(&backend_bin);
-        cmd.env("GIT_PROJECT_ROOT", &project_root)
+        cmd.env("GIT_PROJECT_ROOT", &project_root_env)
             .env("GIT_HTTP_EXPORT_ALL", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .env("PATH_INFO", &path_info)
             .env("REQUEST_METHOD", method.as_str())
             .env("QUERY_STRING", &query)
@@ -479,28 +488,40 @@ fn find_git_http_backend() -> PathBuf {
         .expect("git --exec-path");
     assert!(out.status.success());
     let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let bin = dir.join("git-http-backend");
+    let bin = if cfg!(windows) {
+        let exe = dir.join("git-http-backend.exe");
+        if exe.exists() {
+            exe
+        } else {
+            dir.join("git-http-backend")
+        }
+    } else {
+        dir.join("git-http-backend")
+    };
     assert!(bin.exists(), "git-http-backend missing at {}", bin.display());
     bin
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
-        .current_dir(cwd)
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ASKPASS", "/usr/bin/true")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("http_proxy")
         .env_remove("https_proxy")
-        .args(["-c", "credential.helper="])
-        .args(args)
-        .output()
-        .expect("run git")
+        .args(["-c", "credential.helper=", "-c", "core.autocrlf=false"]);
+    if !cfg!(windows) {
+        cmd.env("GIT_ASKPASS", "/usr/bin/true");
+    }
+    cmd.args(args).output().expect("run git")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

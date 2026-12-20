@@ -93,7 +93,20 @@ struct TestOrgHarness {
     sales1_tok: String,
     dept_rd: String,
     dept_sales: String,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    server_task: tokio::task::JoinHandle<()>,
     _dir: TempDirGuard,
+}
+
+impl TestOrgHarness {
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.server_task.abort();
+        let _ = self.server_task.await;
+        drop(self.state);
+    }
 }
 
 async fn spawn_bootstrapped_org(inst_id: &str, org_id: &str) -> TestOrgHarness {
@@ -111,8 +124,13 @@ async fn spawn_bootstrapped_org(inst_id: &str, org_id: &str) -> TestOrgHarness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = build_org_server_router(state.clone());
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
     });
     let base = format!("http://{addr}");
     let client = Client::builder().no_proxy().build().unwrap();
@@ -260,6 +278,8 @@ async fn spawn_bootstrapped_org(inst_id: &str, org_id: &str) -> TestOrgHarness {
         sales1_tok,
         dept_rd,
         dept_sales,
+        shutdown_tx: Some(shutdown_tx),
+        server_task,
         _dir: dir,
     }
 }
@@ -1355,12 +1375,25 @@ async fn d06_honest_db_snapshot_vs_complete_disaster_recovery_restore_set() {
     let orig_data_dir = h.state.data_dir.clone();
     let old_owner_tok = h.owner_tok.clone();
     let cloud_pubkey = h.state.trusted_cloud_pubkey_b64.lock().unwrap().clone();
-    drop(h);
+    // Close pooled keep-alive sockets and stop the axum listener so Windows releases SQLite file locks.
+    drop(client);
+    h.shutdown().await;
     // Explicitly verify original data_dir is completely gone!
-    if orig_data_dir.exists() {
-        fs::remove_dir_all(&orig_data_dir).unwrap();
+    for attempt in 0..40 {
+        if !orig_data_dir.exists() {
+            break;
+        }
+        match fs::remove_dir_all(&orig_data_dir) {
+            Ok(()) => break,
+            Err(err) if attempt + 1 < 40 => {
+                let _ = err;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("failed to remove original data_dir {}: {err}", orig_data_dir.display()),
+        }
     }
     assert!(!orig_data_dir.exists());
+    let client = Client::builder().no_proxy().build().unwrap();
 
     // 5. Restore from offsite bundle into a brand-new fresh directory!
     let fresh_root = TempDirGuard::new("org_dr_restored");
