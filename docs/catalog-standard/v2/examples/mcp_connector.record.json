@@ -1,0 +1,33 @@
+{
+  "kind": "mcp_connector",
+  "product_key": "demo-mcp-connector",
+  "title": "蓝杉日程",
+  "title_en": null,
+  "summary": "通过用户授权读取团队日历中的空闲时间，为预约提供可选时段。",
+  "description_md": "适合只读排期，用户需先完成授权，服务不创建或修改日历事件。",
+  "keywords": [],
+  "tags": [
+    "calendar"
+  ],
+  "primary_category": "collab-office",
+  "subcategory": "calendar-booking",
+  "source_url": "https://catalog.example.invalid/demo-mcp-connector",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-mcp-connector/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": null,
+  "license_note": "示例条款只允许用户授权范围内的只读日程查询。",
+  "spec": {
+    "region": "global",
+    "endpoint": "https://catalog.example.invalid/demo-mcp-connector/mcp",
+    "auth": "oauth2_pkce",
+    "access": "read_only",
+    "pkce": true,
+    "capabilities": [
+      "list_free_slots"
+    ]
+  }
+}

@@ -21097,6 +21097,47 @@ mod tests {
         assert_eq!(pool_list["total"], 1);
         assert_eq!(pool_list["items"][0]["name"], "acme/clean-tool");
 
+        // Audit advice is listed, filterable, and blocks sources that cannot be opened
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO fade_catalog_review_v1 (source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source)
+                 VALUES ('oss', 1000000, 'oss_project:gone', 'acme/gone', '', 'acme-gone', 'https://github.com/acme/gone', 'pending', 'requires_independent_review', NULL);
+                 INSERT INTO official_catalog_audit_v2 (resource_id, source, ordinal, audit_label, recommendation, flags_json, checked_on, imported_at)
+                 VALUES ('oss_project:gone', 'oss', 1000000, 'test', 'source_unavailable', '[\"source_unavailable\"]', '2026-12-22', '2026-12-22');",
+            )
+            .unwrap();
+        }
+        let pool_get = |query: &str| {
+            client
+                .get(format!("{base}/v1/admin/catalog/review-pool?{query}"))
+                .header("X-Admin-Secret", "test-admin-secret-123456")
+                .send()
+        };
+        let audited: serde_json::Value = pool_get("recommendation=source_unavailable")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(audited["total"], 1);
+        assert_eq!(audited["items"][0]["audit"]["flags"][0], "source_unavailable");
+        assert!(pool_list["items"][0]["audit"].is_null());
+        assert_eq!(
+            pool_get("recommendation=approved").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let promote_gone = client
+            .post(format!(
+                "{base}/v1/admin/catalog/review-pool/oss/1000000/promote"
+            ))
+            .header("X-Admin-Secret", "test-admin-secret-123456")
+            .json(&json!({ "primary_category": "ai-agents" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(promote_gone.status(), StatusCode::BAD_REQUEST);
+
         // Rejected item cannot be promoted
         let promote_rej = client
             .post(format!(

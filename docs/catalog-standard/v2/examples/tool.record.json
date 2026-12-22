@@ -1,0 +1,31 @@
+{
+  "kind": "tool",
+  "product_key": "demo-tool",
+  "title": "蓝杉日志查看器",
+  "title_en": null,
+  "summary": "供开发人员在本机按时间段筛选日志并将选中条目导出为文本。",
+  "description_md": "适合分析单机日志，不包含云端采集平台，也不对外提供网络服务。",
+  "keywords": [],
+  "tags": [
+    "cli"
+  ],
+  "primary_category": "client-apps",
+  "subcategory": "dev-cli",
+  "source_url": "https://catalog.example.invalid/demo-tool",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-tool/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "package_id": "demo-tool",
+    "manager": "release",
+    "install_guide": "https://catalog.example.invalid/demo-tool/install",
+    "platforms": [
+      "linux/amd64"
+    ]
+  }
+}

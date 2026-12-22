@@ -1,0 +1,29 @@
+{
+  "$schema": "../schemas/catalog-batch.schema.json",
+  "schema": "wpmmcc.catalog.batch.v1",
+  "taxonomy_version": "2026.12.21",
+  "item_type": "industry_solution",
+  "batch_id": "20261221-solution-001",
+  "prepared_by": "catalog-editor-zhang",
+  "source_note": "示例：行业方案只引用已在官方目录中上架的条目 ID（开源项目用数字 ID 字符串，Skill/MCP 用 id）。服务端发布时会再次校验引用条目均为 active。",
+  "items": [
+    {
+      "solution_id": "sol_software_dev_team",
+      "slug": "software-dev-team",
+      "industry_key": "software-dev-team",
+      "title": "小型研发团队协作套件",
+      "summary": "一套私有化部署的代码托管、任务看板、知识库和服务监控，配合 Agent 完成编码、测试与验收。",
+      "keywords": ["研发管理", "私有化 devops", "代码托管加看板", "小团队协作"],
+      "tags": ["code-hosting", "project-management", "knowledge-base", "monitoring"],
+      "oss_project_ids": ["504", "602", "601", "502"],
+      "skill_ids": ["mcp_official_git", "sk_anthropic_webapp_testing", "sk_wpmmcc_workflow"],
+      "sample_workflow": {
+        "name": "提交代码后自动跑测试并更新看板",
+        "triggers": ["webhook"],
+        "nodes": ["gitea", "uptime_kuma", "plane"]
+      },
+      "version": "1.0.0",
+      "status_request": "draft"
+    }
+  ]
+}

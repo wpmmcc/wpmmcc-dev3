@@ -1,0 +1,61 @@
+{
+  "$schema": "../schemas/catalog-batch.schema.json",
+  "schema": "wpmmcc.catalog.batch.v1",
+  "taxonomy_version": "2026.12.21",
+  "item_type": "mcp_connector",
+  "batch_id": "20261221-connector-001",
+  "prepared_by": "catalog-editor-zhang",
+  "source_note": "示例：SaaS 平台连接器。国内官方远程端点、国内自托管容器、海外官方远程端点各一条。飞书、企业微信两条沿用现有种子值，入库前需人工复核端点与镜像。",
+  "items": [
+    {
+      "platform_id": "feishu",
+      "region": "cn",
+      "title": "飞书",
+      "title_en": "Feishu / Lark",
+      "summary": "连接飞书账号后，Agent 可以读取云文档、查询多维表格、发送消息和查看日程。",
+      "keywords": ["lark", "飞书文档", "多维表格", "飞书机器人"],
+      "tags": ["messaging-platform", "office-suite", "oauth"],
+      "docs_url": "https://open.feishu.cn",
+      "transport_priority": "official_remote_http",
+      "remote_mcp_url": "https://open.feishu.cn/mcp",
+      "oauth_pkce_supported": true,
+      "auth_kind": "oauth2_pkce",
+      "capabilities": ["read_docs", "send_message", "bitable_query", "calendar_events"],
+      "review_note": "沿用现有种子值，入库前需复核端点",
+      "status_request": "draft"
+    },
+    {
+      "platform_id": "wecom",
+      "region": "cn",
+      "title": "企业微信",
+      "title_en": "WeCom",
+      "summary": "通过自托管容器连接企业微信应用，Agent 可以发送应用消息、读取微文档和审批列表。",
+      "keywords": ["企微", "wecom", "企业微信机器人", "审批"],
+      "tags": ["messaging-platform", "office-suite", "self-hosted"],
+      "docs_url": "https://developer.work.weixin.qq.com",
+      "transport_priority": "self_hosted_container",
+      "container_image": "ghcr.io/wpmmcc/mcp-wecom:1.0.0",
+      "oauth_pkce_supported": false,
+      "auth_kind": "app_credentials",
+      "capabilities": ["send_message", "wedoc_read", "approval_list", "customer_kf"],
+      "review_note": "沿用现有种子值，入库前需复核镜像是否已发布并钉扎摘要",
+      "status_request": "draft"
+    },
+    {
+      "platform_id": "notion",
+      "region": "global",
+      "title": "Notion",
+      "title_en": "Notion",
+      "summary": "连接 Notion 工作区后，Agent 可以搜索和阅读页面、创建或更新页面与数据库条目。",
+      "keywords": ["notion 笔记", "notion 数据库", "知识库同步"],
+      "tags": ["knowledge-base", "office-suite", "oauth"],
+      "docs_url": "https://developers.notion.com",
+      "transport_priority": "official_remote_http",
+      "remote_mcp_url": "https://mcp.notion.com/mcp",
+      "oauth_pkce_supported": true,
+      "auth_kind": "oauth2_pkce",
+      "capabilities": ["search_pages", "read_pages", "create_pages", "update_pages"],
+      "status_request": "draft"
+    }
+  ]
+}

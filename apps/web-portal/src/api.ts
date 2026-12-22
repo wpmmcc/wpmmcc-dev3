@@ -2460,8 +2460,39 @@ export interface McpPlatformConnectorItem {
   capabilities: string[];
 }
 
+export interface CatalogAuditInfo {
+  resource_id: string;
+  recommendation: string;
+  flags: string[];
+  license_claimed: string;
+  license_checked: string;
+  upstream_repo: string;
+  upstream_head: string;
+  upstream_tag: string;
+  checked_on: string;
+  note: string;
+}
+
+export const CATALOG_AUDIT_LABELS: Record<string, string> = {
+  retain_candidate: "建议保留",
+  manual_review: "需人工判断",
+  license_mismatch: "许可证不符",
+  license_unidentified: "许可证无法识别",
+  no_root_license: "根目录无许可证",
+  restricted_license: "限制性许可证",
+  no_readme: "缺少 README",
+  deprecated_notice: "上游声明弃用",
+  archived: "上游已归档",
+  source_unavailable: "上游无法访问",
+  placeholder_source: "占位仓库地址",
+  source_moved: "来源地址需更新",
+};
+
+/** Mirrors the server gate: these items cannot be promoted. */
+export const CATALOG_AUDIT_BLOCKING = ["source_unavailable", "placeholder_source"];
+
 export interface CatalogReviewPoolItem {
-  source: "oss" | "skill" | string;
+  source: "oss" | "skill" | "connector" | string;
   ordinal: number;
   original_id: string;
   name: string;
@@ -2471,6 +2502,7 @@ export interface CatalogReviewPoolItem {
   disposition: "pending" | "duplicate" | "rejected" | string;
   reason: string;
   matched_source?: string | null;
+  audit?: CatalogAuditInfo | null;
 }
 
 export const OFFICIAL_INDUSTRIES = [
@@ -2714,8 +2746,9 @@ export async function adminListCatalogReviewPool(
   apiBase: string,
   auth: AdminCredentials | string,
   params?: {
-    source?: "oss" | "skill" | string;
+    source?: "oss" | "skill" | "connector" | string;
     disposition?: "pending" | "duplicate" | "rejected" | string;
+    recommendation?: string;
     query?: string;
     page?: number;
     page_size?: number;
@@ -2731,6 +2764,7 @@ export async function adminListCatalogReviewPool(
   const qs = new URLSearchParams();
   if (params?.source?.trim()) qs.set("source", params.source.trim());
   if (params?.disposition?.trim()) qs.set("disposition", params.disposition.trim());
+  if (params?.recommendation?.trim()) qs.set("recommendation", params.recommendation.trim());
   if (params?.query?.trim()) qs.set("query", params.query.trim());
   if (params?.page) qs.set("page", String(params.page));
   if (params?.page_size) qs.set("page_size", String(params.page_size));

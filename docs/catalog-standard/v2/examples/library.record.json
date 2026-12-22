@@ -1,0 +1,31 @@
+{
+  "kind": "library",
+  "product_key": "demo-library",
+  "title": "蓝杉日期组件",
+  "title_en": null,
+  "summary": "为网页表单提供日期区间选择和校验，支持键盘输入和本地化显示。",
+  "description_md": "适合在已有前端项目中嵌入日期控件，必须由宿主应用提供数据和界面。",
+  "keywords": [],
+  "tags": [
+    "ui-components"
+  ],
+  "primary_category": "client-apps",
+  "subcategory": "ui-components",
+  "source_url": "https://catalog.example.invalid/demo-library",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-library/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "package_id": "demo-library",
+    "manager": "npm",
+    "install_guide": "https://catalog.example.invalid/demo-library/install",
+    "platforms": [
+      "linux/amd64"
+    ]
+  }
+}

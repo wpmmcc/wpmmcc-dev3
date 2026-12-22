@@ -7,7 +7,9 @@ use std::time::Duration;
 use clap::Parser;
 use tokio::net::TcpListener;
 use wpmmcc_cloud_api::{
-    CloudState, admin, auth, build_router, db::CloudDb, payment_providers,
+    CloudState, admin, auth, build_router, db::CloudDb,
+    official_catalog::{audit, review},
+    payment_providers,
     pg_store::PgMirrorStore,
 };
 
@@ -16,6 +18,9 @@ use wpmmcc_cloud_api::{
 struct CloudCli {
     #[arg(long, value_name = "BASELINE_REGISTRY_DIR")]
     import_fade_catalog: Option<PathBuf>,
+    /// Link the bundled catalog audit results to the review pool, then exit.
+    #[arg(long)]
+    import_catalog_audit: bool,
     #[arg(long, env = "WPMMCC_CLOUD_LISTEN", default_value = "127.0.0.1:8787")]
     listen: String,
     #[arg(long, env = "WPMMCC_CLOUD_DATA_DIR", default_value = "./.cloud-data")]
@@ -56,23 +61,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = CloudCli::parse();
 
     let db = CloudDb::open(&cli.data_dir.join("cloud.sqlite"))?;
-    if let Some(dir) = cli.import_fade_catalog {
-        let report = if let Some(ref db_url) = cli.database_url
-            && !db_url.trim().is_empty()
-        {
-            let pg = PgMirrorStore::connect(db_url).await?;
-            pg.init_schema().await?;
-            pg.health_check().await?;
-            tracing::info!(
-                "PostgreSQL dual-backend connected and migrated for catalog import: {}",
-                pg.masked_url()
-            );
-            wpmmcc_cloud_api::official_catalog::review::import_baseline_pg(&pg, &dir).await?
-        } else {
-            let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
-            wpmmcc_cloud_api::official_catalog::review::import_baseline(&mut conn, &dir)?
+    if cli.import_fade_catalog.is_some() || cli.import_catalog_audit {
+        let pg = match cli.database_url.as_deref().map(str::trim) {
+            Some(db_url) if !db_url.is_empty() => {
+                let pg = PgMirrorStore::connect(db_url).await?;
+                pg.init_schema().await?;
+                pg.health_check().await?;
+                tracing::info!(
+                    "PostgreSQL dual-backend connected and migrated for catalog import: {}",
+                    pg.masked_url()
+                );
+                Some(pg)
+            }
+            _ => None,
         };
-        println!("{}", serde_json::to_string(&report)?);
+        if let Some(dir) = &cli.import_fade_catalog {
+            let report = if let Some(pg) = &pg {
+                review::import_baseline_pg(pg, dir).await?
+            } else {
+                let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
+                review::import_baseline(&mut conn, dir)?
+            };
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        if cli.import_catalog_audit {
+            let report = if let Some(pg) = &pg {
+                audit::import_audit_pg(pg).await?
+            } else {
+                let mut conn = db.conn.lock().map_err(|_| "catalog database unavailable")?;
+                audit::import_audit(&mut conn)?
+            };
+            println!("{}", serde_json::to_string(&report)?);
+        }
         return Ok(());
     }
     let state = CloudState::new(

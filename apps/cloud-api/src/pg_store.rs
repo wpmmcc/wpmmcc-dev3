@@ -93,6 +93,7 @@ pub const PG_MIGRATION_0026: &str =
     include_str!("../migrations/0026_phase3_search_pg_trgm.sql");
 pub const PG_MIGRATION_0027: &str =
     include_str!("../migrations/0027_phase3_release_distribution_and_telemetry.sql");
+const PG_MIGRATION_0028: &str = include_str!("../migrations/0028_catalog_audit_v2.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -122,6 +123,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0025", PG_MIGRATION_0025),
     ("0026", PG_MIGRATION_0026),
     ("0027", PG_MIGRATION_0027),
+    ("0028", PG_MIGRATION_0028),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -178,6 +180,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "official_oss_catalog",
     "official_skill_catalog",
     "fade_catalog_review_v1",
+    "official_catalog_audit_v2",
     "official_industry_solutions",
     "official_mcp_connectors",
     "software_releases",
@@ -9950,9 +9953,11 @@ impl PgMirrorStore {
                 "total": rows.len()
             });
             let count_rows = sqlx::query(
-                "SELECT disposition, COUNT(*)::BIGINT FROM fade_catalog_review_v1 WHERE source = $1 GROUP BY disposition",
+                "SELECT disposition, COUNT(*)::BIGINT FROM fade_catalog_review_v1
+                 WHERE source = $1 AND ordinal < $2 GROUP BY disposition",
             )
             .bind(source)
+            .bind(crate::official_catalog::audit::AUDIT_ORDINAL_BASE)
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| map_pg_err("统计 PG 审核池分类失败", e))?;
@@ -9977,32 +9982,160 @@ impl PgMirrorStore {
         Ok(report)
     }
 
+    pub(crate) async fn import_catalog_audit(
+        &self,
+        import: &crate::official_catalog::audit::AuditImport,
+    ) -> Result<serde_json::Value, CloudError> {
+        use crate::official_catalog::audit;
+
+        let mut tx = self.begin_tx().await?;
+        let mut index = audit::PoolIndex::default();
+        for r in sqlx::query(
+            "SELECT source, ordinal, canonical_url, reason FROM fade_catalog_review_v1
+             WHERE ordinal < $1 ORDER BY source, ordinal",
+        )
+        .bind(audit::AUDIT_ORDINAL_BASE)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取 PG 审核池基线失败", e))?
+        {
+            index.add_baseline(
+                r.try_get(0).map_err(map_row_err)?,
+                r.try_get(1).map_err(map_row_err)?,
+                r.try_get(2).map_err(map_row_err)?,
+                r.try_get(3).map_err(map_row_err)?,
+            );
+        }
+        for r in sqlx::query("SELECT id, url FROM official_oss_catalog")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取 PG 开源目录失败", e))?
+        {
+            let id: i64 = r.try_get(0).map_err(map_row_err)?;
+            index.add_live_oss(id, r.try_get(1).map_err(map_row_err)?);
+        }
+        for r in sqlx::query("SELECT id, slug, url FROM official_skill_catalog")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取 PG Skill 目录失败", e))?
+        {
+            index.add_live_skill(
+                r.try_get(0).map_err(map_row_err)?,
+                r.try_get(1).map_err(map_row_err)?,
+                r.try_get(2).map_err(map_row_err)?,
+            );
+        }
+        for platform in sqlx::query_scalar::<_, String>("SELECT platform_id FROM official_mcp_connectors")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取 PG 平台连接器失败", e))?
+        {
+            index.add_live_connector(platform);
+        }
+
+        let plan = audit::plan_import(import, &index)?;
+        let mut inserted = 0usize;
+        let new_rows: Vec<_> = plan.iter().filter_map(|p| p.new_row.as_ref()).collect();
+        for chunk in new_rows.chunks(1000) {
+            let mut qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(
+                "INSERT INTO fade_catalog_review_v1 (source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source) ",
+            );
+            qb.push_values(chunk, |mut b, item| {
+                b.push_bind(item.source)
+                    .push_bind(item.ordinal)
+                    .push_bind(&item.original_id)
+                    .push_bind(&item.name)
+                    .push_bind(&item.kind)
+                    .push_bind(&item.slug)
+                    .push_bind(&item.canonical_url)
+                    .push_bind(item.disposition)
+                    .push_bind(item.reason)
+                    .push_bind(&item.matched_source);
+            });
+            qb.push(" ON CONFLICT (source, ordinal) DO NOTHING");
+            inserted += qb
+                .build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("写入 PG 审核池新增条目失败", e))?
+                .rows_affected() as usize;
+        }
+
+        sqlx::query("DELETE FROM official_catalog_audit_v2")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理 PG 旧核验结论失败", e))?;
+        let now = Utc::now().to_rfc3339();
+        for chunk in plan.chunks(1000) {
+            let mut qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(
+                "INSERT INTO official_catalog_audit_v2 (resource_id, source, ordinal, audit_label, recommendation, flags_json, license_claimed, license_checked, upstream_repo, upstream_head, upstream_tag, checked_on, note, imported_at) ",
+            );
+            qb.push_values(chunk, |mut b, p| {
+                b.push_bind(&p.item.info.resource_id)
+                    .push_bind(p.source)
+                    .push_bind(p.ordinal)
+                    .push_bind(&import.audit)
+                    .push_bind(&p.item.info.recommendation)
+                    .push_bind(serde_json::json!(p.item.info.flags).to_string())
+                    .push_bind(&p.item.info.license_claimed)
+                    .push_bind(&p.item.info.license_checked)
+                    .push_bind(&p.item.info.upstream_repo)
+                    .push_bind(&p.item.info.upstream_head)
+                    .push_bind(&p.item.info.upstream_tag)
+                    .push_bind(&p.item.info.checked_on)
+                    .push_bind(&p.item.info.note)
+                    .push_bind(&now);
+            });
+            qb.build()
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("写入 PG 核验结论失败", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 PG 核验结论导入事务失败", e))?;
+        Ok(audit::import_report(import, &plan, inserted))
+    }
+
     pub async fn list_catalog_review_pool(
         &self,
         source: Option<&str>,
         disposition: Option<&str>,
+        recommendation: Option<&str>,
         query: Option<&str>,
         page: u32,
         page_size: u32,
     ) -> Result<(usize, Vec<crate::official_catalog::review::ReviewPoolItem>), CloudError> {
-        let mut count_qb: sqlx::QueryBuilder<Postgres> =
-            sqlx::QueryBuilder::new("SELECT COUNT(*)::BIGINT FROM fade_catalog_review_v1 WHERE TRUE");
+        use crate::official_catalog::review::{REVIEW_POOL_COLUMNS, REVIEW_POOL_FROM};
+
+        let mut count_qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(format!(
+            "SELECT COUNT(*)::BIGINT FROM {REVIEW_POOL_FROM} WHERE TRUE"
+        ));
         if let Some(src) = source {
-            count_qb.push(" AND source = ").push_bind(src);
+            count_qb.push(" AND p.source = ").push_bind(src);
         }
         if let Some(disp) = disposition {
-            count_qb.push(" AND disposition = ").push_bind(disp);
+            count_qb.push(" AND p.disposition = ").push_bind(disp);
+        }
+        match recommendation {
+            Some("any") => {
+                count_qb.push(" AND a.recommendation IS NOT NULL");
+            }
+            Some(rec) => {
+                count_qb.push(" AND a.recommendation = ").push_bind(rec);
+            }
+            None => {}
         }
         let pattern = query.map(|needle| format!("%{needle}%"));
         if let Some(ref pat) = pattern {
             count_qb
-                .push(" AND (LOWER(name) LIKE ")
+                .push(" AND (LOWER(p.name) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(slug) LIKE ")
+                .push(" OR LOWER(p.slug) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(original_id) LIKE ")
+                .push(" OR LOWER(p.original_id) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(COALESCE(canonical_url, '')) LIKE ")
+                .push(" OR LOWER(COALESCE(p.canonical_url, '')) LIKE ")
                 .push_bind(pat)
                 .push(")");
         }
@@ -10013,30 +10146,38 @@ impl PgMirrorStore {
             .map_err(|e| map_pg_err("统计 PG 审核池条目失败", e))?;
 
         let offset = ((page - 1) as i64).saturating_mul(page_size as i64);
-        let mut list_qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(
-            "SELECT source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
-             FROM fade_catalog_review_v1 WHERE TRUE",
-        );
+        let mut list_qb: sqlx::QueryBuilder<Postgres> = sqlx::QueryBuilder::new(format!(
+            "SELECT {REVIEW_POOL_COLUMNS} FROM {REVIEW_POOL_FROM} WHERE TRUE"
+        ));
         if let Some(src) = source {
-            list_qb.push(" AND source = ").push_bind(src);
+            list_qb.push(" AND p.source = ").push_bind(src);
         }
         if let Some(disp) = disposition {
-            list_qb.push(" AND disposition = ").push_bind(disp);
+            list_qb.push(" AND p.disposition = ").push_bind(disp);
+        }
+        match recommendation {
+            Some("any") => {
+                list_qb.push(" AND a.recommendation IS NOT NULL");
+            }
+            Some(rec) => {
+                list_qb.push(" AND a.recommendation = ").push_bind(rec);
+            }
+            None => {}
         }
         if let Some(ref pat) = pattern {
             list_qb
-                .push(" AND (LOWER(name) LIKE ")
+                .push(" AND (LOWER(p.name) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(slug) LIKE ")
+                .push(" OR LOWER(p.slug) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(original_id) LIKE ")
+                .push(" OR LOWER(p.original_id) LIKE ")
                 .push_bind(pat)
-                .push(" OR LOWER(COALESCE(canonical_url, '')) LIKE ")
+                .push(" OR LOWER(COALESCE(p.canonical_url, '')) LIKE ")
                 .push_bind(pat)
                 .push(")");
         }
         list_qb
-            .push(" ORDER BY source ASC, ordinal ASC LIMIT ")
+            .push(" ORDER BY p.source ASC, p.ordinal ASC LIMIT ")
             .push_bind(page_size as i64)
             .push(" OFFSET ")
             .push_bind(offset);
@@ -10048,6 +10189,21 @@ impl PgMirrorStore {
             .map_err(|e| map_pg_err("分页查询 PG 审核池失败", e))?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let audit = match r.try_get::<Option<String>, _>(10).map_err(map_row_err)? {
+                None => None,
+                Some(resource_id) => Some(crate::official_catalog::audit::CatalogAuditInfo {
+                    resource_id,
+                    recommendation: r.try_get(11).map_err(map_row_err)?,
+                    flags: serde_json::from_str(&r.try_get::<String, _>(12).map_err(map_row_err)?)?,
+                    license_claimed: r.try_get(13).map_err(map_row_err)?,
+                    license_checked: r.try_get(14).map_err(map_row_err)?,
+                    upstream_repo: r.try_get(15).map_err(map_row_err)?,
+                    upstream_head: r.try_get(16).map_err(map_row_err)?,
+                    upstream_tag: r.try_get(17).map_err(map_row_err)?,
+                    checked_on: r.try_get(18).map_err(map_row_err)?,
+                    note: r.try_get(19).map_err(map_row_err)?,
+                }),
+            };
             out.push(crate::official_catalog::review::ReviewPoolItem {
                 source: r.try_get(0).map_err(map_row_err)?,
                 ordinal: r.try_get(1).map_err(map_row_err)?,
@@ -10059,6 +10215,7 @@ impl PgMirrorStore {
                 disposition: r.try_get(7).map_err(map_row_err)?,
                 reason: r.try_get(8).map_err(map_row_err)?,
                 matched_source: r.try_get(9).map_err(map_row_err)?,
+                audit,
             });
         }
         Ok((total.max(0) as usize, out))
@@ -10131,6 +10288,17 @@ impl PgMirrorStore {
             return Err(CloudError::BadRequest(
                 "该条目已存在于官方目录或属于重复条目，无需重复晋升".into(),
             ));
+        }
+        let recommendation: Option<String> = sqlx::query_scalar(
+            "SELECT recommendation FROM official_catalog_audit_v2 WHERE source = $1 AND ordinal = $2",
+        )
+        .bind(source)
+        .bind(ordinal)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取 PG 核验结论失败", e))?;
+        if let Some(rec) = &recommendation {
+            crate::official_catalog::audit::ensure_promotable(rec)?;
         }
         let Some(url) = canonical_url
             .as_deref()
@@ -10810,6 +10978,11 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
             return Err(format!("0027 PostgreSQL 迁移缺少增量定义 `{item}`"));
         }
     }
+    for item in ["official_catalog_audit_v2", "UNIQUE (source, ordinal)"] {
+        if !PG_MIGRATION_0028.contains(item) {
+            return Err(format!("0028 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
     Ok(found)
 }
 
@@ -10838,7 +11011,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 27);
+        assert_eq!(MIGRATIONS.len(), 28);
         for (index, (id, _)) in MIGRATIONS.iter().enumerate() {
             assert_eq!(*id, format!("{:04}", index + 1));
         }
