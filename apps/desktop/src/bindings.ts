@@ -795,6 +795,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 { command: "template_demo_run"; params: {
 	template_id: string,
 } } | 
+/**  T06: list demo runs that still have data under profile `demos/` (L0, UI/CLI only). */
+{ command: "template_demo_list" } | 
 /**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
 { command: "template_demo_stop"; params: {
 	demo_run_id: string,
@@ -1815,6 +1817,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 { command: "template_demo_run"; params: {
 	template_id: string,
 } } | 
+/**  T06: list demo runs that still have data under profile `demos/` (L0, UI/CLI only). */
+{ command: "template_demo_list" } | 
 /**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
 { command: "template_demo_stop"; params: {
 	demo_run_id: string,

@@ -91,7 +91,7 @@ use wpmmcc_pm_engine::{
         create_demo_run, demo_fake_env_enabled_for, env_project_id_for, lease_namespace_for,
         list_demo_runs, load_demo_run, loopback_preview_url, promote_demo_run, stop_demo_run,
         update_demo_run_record, DEMO_STATUS_BLOCKED, DEMO_STATUS_FAILED, DEMO_STATUS_READY,
-        DEMO_STATUS_STARTING, DemoRunCreateResult, DemoRunRecord,
+        DEMO_STATUS_PREPARED, DEMO_STATUS_STARTING, DemoRunCreateResult, DemoRunRecord,
     },
     official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
@@ -125,8 +125,8 @@ use wpmmcc_protocol::{
     AssociatedResourceKindDto, AssociatedResourcePresence, AssociatedResourceRowDto,
     AssociatedResourcesReportDto, EnvContrastFieldDiffDto, EnvContrastReportDto,
     ManagedEnvBindReport, ManagedEnvUnbindReport,
-    SettingsProjectsDirState, SpecDocument, TemplateDemoPromoteReport, TemplateDemoRunReport,
-    TemplateDemoStopReport, TemplateImportReport, TemplateMigrationManifest,
+    SettingsProjectsDirState, SpecDocument, TemplateDemoListReport, TemplateDemoPromoteReport, TemplateDemoRunReport,
+    TemplateDemoStopReport, TemplateDemoSummary, TemplateImportReport, TemplateMigrationManifest,
     TemplateTrustResetReport, ValidationBundle, WpmmccProject, normalize_template_category_pair,
     FitIntent, FitRequirementDto, SkillImportReportDto,
 };
@@ -1123,6 +1123,7 @@ impl CommandBus {
                     | CommandRequest::TemplateCatalogOfficial
                     | CommandRequest::TemplateInstantiateOfficial { .. }
                     | CommandRequest::TemplateDemoRun { .. }
+                    | CommandRequest::TemplateDemoList
                     | CommandRequest::TemplateDemoStop { .. }
                     | CommandRequest::TemplateDemoPromote { .. }
                     | CommandRequest::DiagnosticsExport { .. }
@@ -3609,8 +3610,8 @@ impl CommandBus {
                             s if s == DEMO_STATUS_STARTING => {
                                 vec!["prepare".into(), "up".into()]
                             }
-                            s if s == DEMO_STATUS_BLOCKED || s == DEMO_STATUS_FAILED => {
-                                vec!["prepare".into()]
+                            _ if recovery.as_ref().is_some_and(|r| r.stage == "health") => {
+                                vec!["prepare".into(), "up".into()]
                             }
                             _ => vec!["prepare".into()],
                         };
@@ -3649,12 +3650,37 @@ impl CommandBus {
                     ),
                 };
             }
+            CommandRequest::TemplateDemoList => {
+                let mut demos: Vec<TemplateDemoSummary> = list_demo_runs(&self.profile.data_dir)
+                    .into_iter()
+                    .map(|rec| TemplateDemoSummary {
+                        failure_stage: rec
+                            .status_detail
+                            .as_deref()
+                            .filter(|_| {
+                                rec.status == DEMO_STATUS_BLOCKED || rec.status == DEMO_STATUS_FAILED
+                            })
+                            .map(|detail| recovery_cta::classify_failure_detail(detail).stage),
+                        demo_run_id: rec.demo_run_id,
+                        template_id: rec.template_id,
+                        status: rec.status,
+                        status_detail: rec.status_detail,
+                        preview_url: rec.preview_url,
+                        created_at: rec.created_at,
+                    })
+                    .collect();
+                demos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                return ok_json(command_id, None, &TemplateDemoListReport { demos }, vec![], started);
+            }
             CommandRequest::TemplateDemoStop {
                 demo_run_id,
                 purge,
             } => {
                 // Tear down demo-scoped env first (compose/process); never touches formal projects.
-                let _ = self.tear_down_demo_env(demo_run_id).await;
+                // On failure keep the record and files: they are the only handle left for a retry.
+                if let Err(e) = self.tear_down_demo_env(demo_run_id, *purge).await {
+                    return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                }
                 return match stop_demo_run(&self.profile.data_dir, demo_run_id, *purge) {
                     Ok(stopped) => {
                         let report = TemplateDemoStopReport {
@@ -5678,6 +5704,7 @@ impl CommandBus {
             | CommandRequest::TemplateCatalogOfficial
             | CommandRequest::TemplateInstantiateOfficial { .. }
                     | CommandRequest::TemplateDemoRun { .. }
+                    | CommandRequest::TemplateDemoList
                     | CommandRequest::TemplateDemoStop { .. }
                     | CommandRequest::TemplateDemoPromote { .. }
                     | CommandRequest::EnvContrastBuild { .. }
@@ -8661,6 +8688,8 @@ impl CommandBus {
             return;
         }
 
+        fill_demo_compose_secrets(&mut ctx, &recipe);
+
         let mut required_failures: Vec<(String, CommandError)> = Vec::new();
         for svc in &recipe.services {
             let svc_ctx = wpmmcc_env_providers::service_scoped_context(&ctx, svc);
@@ -8695,8 +8724,16 @@ impl CommandBus {
                     .join("；"),
             );
             created.record.preview_url = None;
-            // Best-effort down of anything that did start.
-            let _ = self.demo_env_down_all(&mut ctx, &recipe).await;
+            self.rollback_failed_demo_env(&mut ctx, &recipe, &mut created.record).await;
+            let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+            return;
+        }
+
+        if let Err(detail) = self.wait_demo_services_healthy(&ctx, &recipe).await {
+            created.record.status = DEMO_STATUS_FAILED.to_string();
+            created.record.status_detail = Some(detail);
+            created.record.preview_url = None;
+            self.rollback_failed_demo_env(&mut ctx, &recipe, &mut created.record).await;
             let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
             return;
         }
@@ -8712,11 +8749,57 @@ impl CommandBus {
         let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
     }
 
+    /// Containers and processes exist right after `up`, well before they can serve the preview.
+    async fn wait_demo_services_healthy(
+        &self,
+        ctx: &EnvContext,
+        recipe: &WorkspaceRecipe,
+    ) -> Result<(), String> {
+        for svc in recipe.services.iter().filter(|s| !s.optional) {
+            let prov = self
+                .orchestrator
+                .try_resolve(&svc.provider)
+                .map_err(|e| format!("{}: {e}", svc.id))?;
+            let svc_ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
+            let limit = Duration::from_secs(if is_compose_provider(&svc.provider) { 120 } else { 30 });
+            let deadline = tokio::time::Instant::now() + limit;
+            loop {
+                let health = prov.health(&svc_ctx, svc).await;
+                if health.healthy {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "{}: 健康检查在 {} 秒内未通过：{}",
+                        svc.id,
+                        limit.as_secs(),
+                        health.detail
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn rollback_failed_demo_env(
+        &self,
+        ctx: &mut EnvContext,
+        recipe: &WorkspaceRecipe,
+        record: &mut DemoRunRecord,
+    ) {
+        if let Err(e) = self.demo_env_down_all(ctx, recipe).await {
+            let detail = record.status_detail.get_or_insert_default();
+            detail.push_str(&format!("；回收未完成：{}", e.message));
+        }
+    }
+
     async fn demo_env_down_all(
         &self,
         ctx: &mut EnvContext,
         recipe: &WorkspaceRecipe,
     ) -> Result<(), CommandError> {
+        let mut failures: Vec<(String, CommandError)> = Vec::new();
         let mut seen_whole_compose_down: BTreeSet<(String, String)> = BTreeSet::new();
         for svc in &recipe.services {
             if is_compose_provider(&svc.provider)
@@ -8742,18 +8825,39 @@ impl CommandBus {
                 }
             }
             let svc_ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
-            if let Ok(prov) = self.orchestrator.try_resolve(&svc.provider) {
-                let _ = prov.down(&svc_ctx, svc).await;
+            let down = match self.orchestrator.try_resolve(&svc.provider) {
+                Ok(prov) => prov.down(&svc_ctx, svc).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = down {
+                failures.push((svc.id.clone(), env_err_to_cmd_err(e)));
             }
         }
         let _ = wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(
             &ctx.project_root,
         );
-        Ok(())
+        let Some((_, first)) = failures.first() else {
+            return Ok(());
+        };
+        Err(CommandError {
+            code: first.code,
+            message: failures
+                .iter()
+                .map(|(id, e)| format!("{id}: {}", e.message))
+                .collect::<Vec<_>>()
+                .join("；"),
+            hint: first.hint.clone(),
+            retryable: true,
+        })
     }
 
     /// Tear down env for a single demo_run_id (compose/process + port leases). Never touches formal projects.
-    async fn tear_down_demo_env(&self, demo_run_id: &str) -> Result<(), CommandError> {
+    /// `remove_volumes` also deletes the demo's own named compose volumes.
+    async fn tear_down_demo_env(
+        &self,
+        demo_run_id: &str,
+        remove_volumes: bool,
+    ) -> Result<(), CommandError> {
         let record = match load_demo_run(&self.profile.data_dir, demo_run_id) {
             Ok(r) => r,
             Err(_) => return Ok(()),
@@ -8766,10 +8870,19 @@ impl CommandBus {
             .join("workspace");
         if workspace.is_dir() {
             if let Ok(recipe) = load_workspace_recipe(&workspace) {
-                if let Ok(mut ctx) =
-                    self.build_demo_env_context(&workspace, &record, &recipe, false)
-                {
-                    let _ = self.demo_env_down_all(&mut ctx, &recipe).await;
+                let mut ctx = self.build_demo_env_context(&workspace, &record, &recipe, false)?;
+                if remove_volumes {
+                    ctx.scoped_env
+                        .insert("WPMMCC_COMPOSE_REMOVE_VOLUMES".into(), "1".into());
+                }
+                let result = self.demo_env_down_all(&mut ctx, &recipe).await;
+                // These runs never started a container, so a missing engine must not trap them.
+                let never_started = matches!(
+                    record.status.as_str(),
+                    DEMO_STATUS_BLOCKED | DEMO_STATUS_PREPARED
+                ) || demo_fake_env_enabled_for(&self.profile.data_dir);
+                if !never_started {
+                    result?;
                 }
             } else {
                 let _ = wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(
@@ -12560,13 +12673,12 @@ impl CommandBus {
                     }
                 }
                 RunningServiceRuntime::Demo(demo_run_id) => {
-                    if let Err(e) = self.tear_down_demo_env(demo_run_id).await {
+                    if let Err(e) = self.tear_down_demo_env(demo_run_id, false).await {
                         failures.push(format!(
                             "demo {demo_run_id}: {}",
                             e.message
                         ));
-                    }
-                    if let Err(e) = stop_demo_run(&self.profile.data_dir, demo_run_id, false) {
+                    } else if let Err(e) = stop_demo_run(&self.profile.data_dir, demo_run_id, false) {
                         failures.push(format!("demo {demo_run_id} stop: {e}"));
                     }
                 }
@@ -17257,6 +17369,39 @@ fn sanitize_port_env_suffix(service_id: &str) -> String {
         "DEFAULT".to_string()
     } else {
         out
+    }
+}
+
+/// Required compose variables have no default, so an unset password blocks `up`. Demo values are
+/// random and live only in the containers: teardown does not need them, and promotion creates its own.
+fn fill_demo_compose_secrets(ctx: &mut EnvContext, recipe: &WorkspaceRecipe) {
+    let mut required = Vec::new();
+    for svc in recipe.services.iter().filter(|s| is_compose_provider(&s.provider)) {
+        if let Some(file) = svc.compose_file.as_deref()
+            && let Ok(raw) = fs::read_to_string(ctx.project_root.join(&svc.workdir).join(file))
+        {
+            required.extend(wpmmcc_env_providers::extract_required_compose_vars(&raw));
+        }
+    }
+    let (urls, scalars): (Vec<String>, Vec<String>) = required
+        .into_iter()
+        .filter(|var| var != "PUBLIC_URL")
+        .partition(|var| is_connection_url_secret_key(var));
+    for var in scalars {
+        ctx.scoped_env.entry(var).or_insert_with_key(|var| {
+            if is_laravel_style_app_key(var) {
+                synthesize_laravel_app_key()
+            } else {
+                random_dev_secret_token(24)
+            }
+        });
+    }
+    for var in urls {
+        if !ctx.scoped_env.contains_key(&var)
+            && let Some(url) = synthesize_dev_database_url(&var, &ctx.scoped_env)
+        {
+            ctx.scoped_env.insert(var, url);
+        }
     }
 }
 
@@ -24117,6 +24262,101 @@ mod tests {
             )
             .await;
         assert!(purge.ok, "{:?}", purge.error);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn t06_demo_fills_required_compose_secrets_of_every_demo_package() {
+        for pkg in wpmmcc_pm_engine::demo_packages::DEMO_PACKAGES {
+            let dir = temp_dir("t06-demo-secrets");
+            wpmmcc_pm_engine::official_templates::instantiate_official_template(
+                pkg.template_id,
+                &dir,
+                "Demo",
+            )
+            .unwrap();
+            let recipe = load_workspace_recipe(&dir).unwrap();
+            let mut ctx = EnvContext {
+                project_id: "demo-secrets".into(),
+                project_root: dir.clone(),
+                scoped_env: BTreeMap::new(),
+                allocated_ports: BTreeMap::new(),
+                explicit_env_keys: BTreeSet::new(),
+            };
+            fill_demo_compose_secrets(&mut ctx, &recipe);
+
+            for svc in recipe.services.iter().filter(|s| is_compose_provider(&s.provider)) {
+                let raw =
+                    fs::read_to_string(dir.join(&svc.workdir).join(svc.compose_file.as_deref().unwrap()))
+                        .unwrap();
+                let required = wpmmcc_env_providers::extract_required_compose_vars(&raw);
+                assert!(!required.is_empty(), "{}", pkg.template_id);
+                for var in required {
+                    assert!(
+                        ctx.scoped_env.get(&var).is_some_and(|v| v.len() >= 16),
+                        "{}: {var} must be filled before compose up",
+                        pkg.template_id
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A stop that cannot reach the engine must not claim success or drop the only handle to the
+    /// containers; stopped runs stay listed so their data can still be purged.
+    #[tokio::test]
+    async fn t06_demo_stop_failure_keeps_record_and_stopped_runs_stay_listed() {
+        let home = temp_dir("t06-demo-stop-fail");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-stop")));
+        let sentinel = bus
+            .profile
+            .data_dir
+            .join(wpmmcc_pm_engine::demo_run::DEMO_FAKE_ENV_SENTINEL);
+        fs::write(&sentinel, b"1").unwrap();
+        let call = async |req| bus.dispatch(&CallerContext::HumanUi, None, req).await;
+
+        let run = call(CommandRequest::TemplateDemoRun {
+            template_id: "official-web-wordpress-cms".into(),
+        })
+        .await;
+        let data = run.data.unwrap();
+        let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();
+        let workspace = PathBuf::from(data["workspace_dir"].as_str().unwrap());
+        let compose = workspace.join("deploy/docker-compose.yml");
+        let parked = workspace.join("deploy/parked.yml");
+        fs::remove_file(&sentinel).unwrap();
+        fs::rename(&compose, &parked).unwrap();
+
+        for purge in [false, true] {
+            let stop = call(CommandRequest::TemplateDemoStop {
+                demo_run_id: demo_run_id.clone(),
+                purge,
+            })
+            .await;
+            assert!(!stop.ok, "stop must report the failed teardown");
+        }
+        let listed = call(CommandRequest::TemplateDemoList).await.data.unwrap();
+        assert_eq!(listed["demos"][0]["demo_run_id"], demo_run_id.as_str());
+        assert_eq!(listed["demos"][0]["status"], "ready");
+        assert!(workspace.is_dir());
+
+        fs::rename(&parked, &compose).unwrap();
+        fs::write(&sentinel, b"1").unwrap();
+        for (purge, left) in [(false, 1), (true, 0)] {
+            let stop = call(CommandRequest::TemplateDemoStop {
+                demo_run_id: demo_run_id.clone(),
+                purge,
+            })
+            .await;
+            assert!(stop.ok, "{:?}", stop.error);
+            let listed = call(CommandRequest::TemplateDemoList).await.data.unwrap();
+            let demos = listed["demos"].as_array().unwrap();
+            assert_eq!(demos.len(), left);
+            if left == 1 {
+                assert_eq!(demos[0]["status"], "stopped");
+            }
+        }
         let _ = fs::remove_dir_all(home);
     }
 
