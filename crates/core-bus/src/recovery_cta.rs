@@ -90,7 +90,10 @@ pub struct RecoveryCta {
 /// Classify a free-text status_detail / error message into stage + recovery CTA.
 pub fn classify_failure_detail(detail: &str) -> RecoveryCta {
     let lower = detail.to_ascii_lowercase();
-    let (stage, action) = if lower.contains("docker")
+    let (stage, action) = if lower.contains("健康检查") && !lower.contains("不可用") {
+        // Checked first: the probe detail that follows usually mentions the engine by name.
+        (FailureStage::Health, RecoveryAction::CheckHealth)
+    } else if lower.contains("docker")
         || lower.contains("engine")
         || lower.contains("不可用")
         || lower.contains("unavailable")
@@ -176,5 +179,13 @@ mod tests {
         let c = classify_failure_detail("preview health check timeout");
         assert_eq!(c.stage, "health");
         assert_eq!(c.action, "check_health");
+    }
+
+    #[test]
+    fn health_timeout_is_not_mistaken_for_a_missing_engine() {
+        let c = classify_failure_detail("cms: 健康检查在 120 秒内未通过：wordpress: Docker (health: starting)");
+        assert_eq!(c.stage, "health");
+        let c = classify_failure_detail("cms: 健康检查在 120 秒内未通过：容器引擎不可用或状态未知（blocked）");
+        assert_eq!(c.stage, "engine");
     }
 }

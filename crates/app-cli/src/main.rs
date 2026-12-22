@@ -1603,7 +1603,9 @@ enum TemplateSub {
         #[arg(long)]
         id: String,
     },
-    /// T06: stop a demo run; `--purge` deletes only that demo_run_id tree.
+    /// T06: list demo runs that still have data in this profile.
+    DemoList,
+    /// T06: stop a demo run; `--purge` deletes that demo_run_id tree and its container volumes.
     DemoStop {
         #[arg(long = "demo-run-id")]
         demo_run_id: String,
@@ -3642,6 +3644,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 overwrite,
             },
             TemplateSub::DemoRun { id } => CommandRequest::TemplateDemoRun { template_id: id },
+            TemplateSub::DemoList => CommandRequest::TemplateDemoList,
             TemplateSub::DemoStop {
                 demo_run_id,
                 purge,
@@ -7212,6 +7215,7 @@ mod tests {
             demo_ids,
             vec![
                 "template.demo.run",
+                "template.demo.list",
                 "template.demo.stop",
                 "template.demo.promote",
             ]
@@ -7239,7 +7243,12 @@ mod tests {
                 .iter()
                 .find(|d| d.command_id == command_id)
                 .expect("descriptor");
-            assert_eq!(desc.permission, wpmmcc_protocol::PermissionLevel::L3HumanOnly);
+            let expected_permission = if command_id == "template.demo.list" {
+                wpmmcc_protocol::PermissionLevel::L0Read
+            } else {
+                wpmmcc_protocol::PermissionLevel::L3HumanOnly
+            };
+            assert_eq!(desc.permission, expected_permission, "{command_id}");
             assert!(desc.mcp_tool_name.is_none());
             assert!(desc
                 .supported_surfaces

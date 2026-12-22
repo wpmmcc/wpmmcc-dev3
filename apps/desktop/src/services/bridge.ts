@@ -846,6 +846,22 @@ export interface OfficialTemplateSummaryDto {
   requires_login: boolean;
 }
 
+export interface TemplateDemoSummaryDto {
+  demo_run_id: string;
+  template_id: string;
+  status: string;
+  status_detail?: string | null;
+  failure_stage?: string | null;
+  preview_url?: string | null;
+  created_at: string;
+}
+
+export interface TemplateDemoRunReportDto {
+  demo_run_id: string;
+  template_id: string;
+  stage_timeline: string[];
+}
+
 export interface DiagnosticBundleReportDto {
   output_path: string;
   archive_bytes: number;
@@ -1507,6 +1523,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "project_git_remote_get",
   "project_git_identity_get",
   "project_orphan_volumes_list",
+  "template_demo_list",
   "project_resources_list",
   "change_delta_list",
   "secret_list_keys",

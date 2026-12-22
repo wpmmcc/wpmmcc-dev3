@@ -12,6 +12,7 @@ import {
   GitBranch,
   Layers,
   Package,
+  Play,
   RefreshCw,
   RotateCcw,
   Search,
@@ -44,6 +45,7 @@ interface IndustrySolutionListResponseDto {
   items: IndustrySolutionItemDto[];
   sync_source: string;
 }
+import TemplateDemoPanel, { isDemoTemplate, useTemplateDemos } from "../components/TemplateDemoPanel";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import OpenSourceProjectsView from "./OpenSourceProjectsView";
 import SkillsView from "./SkillsView";
@@ -323,6 +325,8 @@ export default function TemplatesView({
   const [sourceOriginFilter, setSourceOriginFilter] = useState<
     "all" | TemplateSourceOrigin
   >("all");
+  const canOpenPersonalProject = !activeWorkspace || activeWorkspace.workspace_type === "personal";
+  const demoController = useTemplateDemos(canOpenPersonalProject);
   const [officialTemplates, setOfficialTemplates] = useState<OfficialTemplateSummaryDto[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
   const [cloudPageMeta, setCloudPageMeta] = useState<{
@@ -2764,6 +2768,15 @@ export default function TemplatesView({
             </div>
           </Panel>
 
+          <TemplateDemoPanel
+            controller={demoController}
+            templates={officialTemplates}
+            onPromoted={(dir) => {
+              onProjectsChanged();
+              if (canOpenPersonalProject) onSelectProjectDir(dir);
+            }}
+          />
+
           <Panel>
             <PanelHeader
               title={t("v2ProjectTplMarketSectionTitle")}
@@ -2878,7 +2891,26 @@ export default function TemplatesView({
                             </div>
                             <p className="text-[11px] text-ink-600">{item.description}</p>
                           </div>
-                          <div className="mt-3 pt-2 border-t border-ink-100">
+                          <div className="mt-3 space-y-2 pt-2 border-t border-ink-100">
+                            {isDemoTemplate(item) && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="w-full"
+                                data-testid={`run-demo-${item.template_id}`}
+                                disabled={demoController.runningTemplateId !== null}
+                                onClick={() => void demoController.run(item.template_id)}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                <span>
+                                  {t(
+                                    demoController.runningTemplateId === item.template_id
+                                      ? "templatesRunDemoRunning"
+                                      : "templatesRunDemoBtn",
+                                  )}
+                                </span>
+                              </Button>
+                            )}
                             <Button
                               size="sm"
                               className="w-full"

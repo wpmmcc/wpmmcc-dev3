@@ -2505,6 +2505,28 @@ pub struct TemplateDemoRunReport {
     pub import: TemplateImportReport,
 }
 
+/// One demo run kept under profile `demos/`, including stopped or failed runs whose data remains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoSummary {
+    pub demo_run_id: String,
+    pub template_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    /// Same values as `TemplateDemoRunReport.failure_stage`; set only when blocked/failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoListReport {
+    /// Newest first.
+    pub demos: Vec<TemplateDemoSummary>,
+}
+
 /// T06: stop and/or purge a single demo run (never touches formal projects).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateDemoStopReport {
@@ -3698,6 +3720,8 @@ pub enum CommandRequest {
     TemplateDemoRun {
         template_id: String,
     },
+    /// T06: list demo runs that still have data under profile `demos/` (L0, UI/CLI only).
+    TemplateDemoList,
     /// T06: env-down then stop/purge a single demo_run_id tree (never formal projects).
     TemplateDemoStop {
         demo_run_id: String,
@@ -5126,6 +5150,7 @@ const DESC_RUNTIME_INSTALL: CommandDescriptor = desc("runtime.install", Permissi
 const DESC_TEMPLATE_CATALOG_OFFICIAL: CommandDescriptor = desc("template.catalog.official", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_catalog_official.v2", "wpmmcc.res.official_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_INSTANTIATE_OFFICIAL: CommandDescriptor = desc("template.instantiate.official", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_instantiate_official.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_DEMO_RUN: CommandDescriptor = desc("template.demo.run", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_run.v2", "wpmmcc.res.template_demo_run.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_LIST: CommandDescriptor = desc("template.demo.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_demo_list.v2", "wpmmcc.res.template_demo_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_DEMO_STOP: CommandDescriptor = desc("template.demo.stop", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_stop.v2", "wpmmcc.res.template_demo_stop.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_DEMO_PROMOTE: CommandDescriptor = desc("template.demo.promote", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_promote.v2", "wpmmcc.res.template_demo_promote.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_ENV_CONTRAST_BUILD: CommandDescriptor = desc("env.contrast.build", PermissionLevel::L0Read, None, "wpmmcc.cmd.env_contrast_build.v2", "wpmmcc.res.env_contrast_report.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -5387,6 +5412,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_CATALOG_OFFICIAL,
     DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
     DESC_TEMPLATE_DEMO_RUN,
+    DESC_TEMPLATE_DEMO_LIST,
     DESC_TEMPLATE_DEMO_STOP,
     DESC_TEMPLATE_DEMO_PROMOTE,
     DESC_ENV_CONTRAST_BUILD,
@@ -5648,6 +5674,7 @@ impl CommandRequest {
             Self::TemplateCatalogOfficial => &DESC_TEMPLATE_CATALOG_OFFICIAL,
             Self::TemplateInstantiateOfficial { .. } => &DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
             Self::TemplateDemoRun { .. } => &DESC_TEMPLATE_DEMO_RUN,
+            Self::TemplateDemoList => &DESC_TEMPLATE_DEMO_LIST,
             Self::TemplateDemoStop { .. } => &DESC_TEMPLATE_DEMO_STOP,
             Self::TemplateDemoPromote { .. } => &DESC_TEMPLATE_DEMO_PROMOTE,
             Self::EnvContrastBuild { .. } => &DESC_ENV_CONTRAST_BUILD,
@@ -5862,6 +5889,7 @@ impl CommandRequest {
             | Self::ProjectGitRemoteGet { .. }
             | Self::ProjectGitIdentityGet
             | Self::ProjectOrphanVolumesList
+            | Self::TemplateDemoList
             | Self::ChangeDeltaList
             | Self::SecretListKeys { .. }
             | Self::TemplatePreview { .. }
@@ -6597,7 +6625,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 255);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 256);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -6667,6 +6695,7 @@ mod tests {
                 user_email: "ada@example.com".into(),
             },
             CommandRequest::ProjectOrphanVolumesList,
+            CommandRequest::TemplateDemoList,
             CommandRequest::ProjectOrphanVolumeClear {
                 tombstone_id: "ovt_1".into(),
             },
@@ -8301,9 +8330,13 @@ mod tests {
     fn t08_template_demo_descriptors_and_cli_ui_error_classification_parity() {
         let demo_descs: Vec<_> = ALL_COMMAND_DESCRIPTORS
             .iter()
-            .filter(|d| d.command_id.starts_with("template.demo."))
+            .filter(|d| d.command_id.starts_with("template.demo.") && d.command_id != "template.demo.list")
             .collect();
         assert_eq!(demo_descs.len(), 3);
+        let list = CommandRequest::TemplateDemoList;
+        assert_eq!(list.permission_level(), PermissionLevel::L0Read);
+        assert_eq!(list.descriptor().supported_surfaces, SURFACES_UI_CLI);
+        assert!(!list.is_mcp_exposed());
 
         let requests = [
             CommandRequest::TemplateDemoRun {
