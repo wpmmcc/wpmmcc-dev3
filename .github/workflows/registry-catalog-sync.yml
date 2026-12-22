@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -47,7 +47,7 @@ jobs:
           subprocess.run(["cargo", "test", "-p", "wpmmcc-runtime-mgr", "signed_registry::tests"], check=True)
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: registry-sync-report
@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Build CLI & Verify 6 Profile Live Containers
         run: |
@@ -72,14 +72,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Build CLI & Desktop Headless Bridge for Batch-2 Serial Check
         run: |
           cargo build -p wpmmcc-app-cli --bin wpmmcc-dev -p wpmmcc-desktop --bin wpmmcc-desktop
           python3 scripts/test-official-templates-batch2-create-only.py
           python3 scripts/test-official-templates-batch2-env-serial.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: batch2-env-serial-results

@@ -40,7 +40,7 @@ jobs:
       CARGO_TERM_COLOR: always
       WPMMCC_VALIDATE_LC_SMOKE: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain & target
         uses: dtolnay/rust-toolchain@stable
@@ -64,7 +64,7 @@ jobs:
             --bundle-out "validation-bundle-${{ matrix.name }}.json"
 
       - name: Upload Validation Bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: validation-bundle-lb-${{ matrix.name }}
           path: validation-bundle-${{ matrix.name }}.json
@@ -80,7 +80,7 @@ jobs:
       CARGO_TERM_COLOR: always
       WPMMCC_VALIDATE_LC_SMOKE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -113,7 +113,7 @@ jobs:
           PY
 
       - name: Upload L-C bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: validation-bundle-lc-linux-x64
           path: validation-bundle-lc-linux-x64.json

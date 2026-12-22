@@ -53,13 +53,13 @@ jobs:
           --health-timeout=5s
           --health-retries=12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -71,10 +71,10 @@ jobs:
             patchelf pkg-config libdbus-1-dev zstd postgresql-client sqlite3
 
       - name: Setup Node 22 & pnpm 12
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -120,7 +120,7 @@ jobs:
 
       - name: Upload PostgreSQL E2E Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2-postgres16-prod-report
           path: reports/
@@ -149,7 +149,7 @@ jobs:
           --health-timeout=5s
           --health-retries=12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Ensure MinIO S3 container is running on 127.0.0.1:9000
         run: |
@@ -172,7 +172,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -184,10 +184,10 @@ jobs:
             patchelf pkg-config libdbus-1-dev zstd sqlite3
 
       - name: Setup Node 22 & pnpm 12
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -317,7 +317,7 @@ jobs:
 
       - name: Upload Docker & MinIO S3 Reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2-docker-and-minio-s3-reports
           path: reports/
@@ -333,10 +333,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Chrome / Chromium for CDP UI Automation
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: stable
 
@@ -344,7 +344,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -356,10 +356,10 @@ jobs:
             patchelf pkg-config libdbus-1-dev xvfb xauth zstd
 
       - name: Setup Node 22 & pnpm 12
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -387,7 +387,7 @@ jobs:
 
       - name: Upload Dual-UI Browser E2E Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2-dual-browser-ui-report
           path: reports/
@@ -416,7 +416,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -424,7 +424,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Setup Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -446,10 +446,10 @@ jobs:
         run: choco install zstandard -y --no-progress
 
       - name: Setup Node 22 & pnpm 12
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -493,7 +493,7 @@ jobs:
 
       - name: Upload Cross-OS Matrix Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: v2-cross-os-${{ matrix.platform }}
           path: |

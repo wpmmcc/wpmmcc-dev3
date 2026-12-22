@@ -54,10 +54,10 @@ jobs:
     env:
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
@@ -70,7 +70,7 @@ jobs:
           python scripts/run-web-portal-browser-e2e.py \
             --target-dir target/debug \
             --export-validation-fixtures "$RUNNER_TEMP/portal-validation-fixtures"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: portal-validation-fixtures
           path: ${{ runner.temp }}/portal-validation-fixtures
@@ -135,21 +135,21 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
 
     steps: &client-steps
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Setup Node & pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -167,7 +167,7 @@ jobs:
           $env:PATH = "$msys\clangarm64\bin;$msys\usr\bin;$env:PATH"
           & "$msys\clangarm64\bin\qemu-system-aarch64.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: matrix.platform == 'win-arm64'
         with:
           go-version: '1.25.x'
@@ -218,7 +218,7 @@ jobs:
       # apt chromium is unreliable on GH Ubuntu images; use setup-chrome on x64 only.
       - name: Install Chrome (Linux x64)
         if: matrix.platform == 'linux-x64'
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@v2
         id: setup-chrome-linux
         with:
           chrome-version: stable
@@ -261,7 +261,7 @@ jobs:
       # browser-actions/setup-chrome does not support windows-arm64.
       - name: Install Chrome (Windows x64)
         if: matrix.platform == 'win-x64'
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@v2
         id: setup-chrome
         with:
           chrome-version: stable
@@ -442,7 +442,7 @@ jobs:
 
       - name: Upload pack + deep reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: 6os-client-portal-${{ matrix.platform }}
           path: |
@@ -536,10 +536,10 @@ jobs:
       WPMMCC_SECRET_BACKEND: file
       CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
@@ -553,11 +553,11 @@ jobs:
         if: inputs.scope == 'windows-fit-skills'
         run: python scripts/verify-core-product-gaps-e2e.py --bin-dir target/${{ matrix.target }}/debug
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: inputs.scope != 'windows-fit-skills'
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: inputs.scope != 'windows-fit-skills'
         with:
           node-version: "22"
@@ -572,12 +572,12 @@ jobs:
       - name: Install Chrome for Portal CDP (x64)
         if: inputs.scope == 'windows-portal' && matrix.name == 'win-x64'
         id: recheck-chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: stable
       - name: Get this run's signed Docker evidence
         if: inputs.scope == 'windows-portal'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: portal-validation-fixtures
           path: ${{ runner.temp }}/portal-validation-fixtures
@@ -616,7 +616,7 @@ jobs:
             --timeout 240 --trace-env-control --report-copy "docs/recheck-native-${{ matrix.name }}.json"
       - name: Upload native WebView report
         if: always() && inputs.scope == 'windows-native-ui'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: recheck-native-${{ matrix.name }}
           path: docs/recheck-native-${{ matrix.name }}.json
@@ -635,18 +635,18 @@ jobs:
       WPMMCC_SECRET_BACKEND: file
       CARGO_BUILD_TARGET: aarch64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Reproduce concurrent installer cleanup
         run: python scripts/test-portal-installer-cleanup.py
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
@@ -683,10 +683,10 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm, macos-15-intel, macos-latest, ubuntu-22.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Probe only the local Docker engine
@@ -708,10 +708,10 @@ jobs:
           - os: windows-11-arm
             arch: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Boot and unregister a disposable same-architecture Linux instance
@@ -729,10 +729,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: msys2/setup-msys2@v2
@@ -740,7 +740,7 @@ jobs:
         with:
           msystem: CLANGARM64
           install: mingw-w64-clang-aarch64-qemu mingw-w64-clang-aarch64-ncurses
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: inputs.scope != 'windows-arm64-qemu'
         with:
           go-version: '1.25.x'
@@ -781,11 +781,11 @@ jobs:
         env:
           MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
         run: python scripts/probe-ci-arm64-qemu.py "$env:MSYS_ROOT" --docker
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: inputs.scope == 'windows-arm64-portal' || inputs.scope == 'windows-arm64-delivery'
         with:
           node-version: "22"
@@ -833,10 +833,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Check hosted ARM64 virtualization and WSL status
@@ -860,10 +860,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Verify probe failure and cleanup paths
@@ -871,11 +871,11 @@ jobs:
       - name: Build and serve a disposable Compose fixture to Windows
         if: inputs.scope == 'windows-x64-docker'
         run: python scripts/probe-ci-wsl2.py x86_64 --docker
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: inputs.scope != 'windows-x64-docker'
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: inputs.scope != 'windows-x64-docker'
         with:
           node-version: "22"
@@ -913,10 +913,10 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install ARM64 VM tools
@@ -945,10 +945,10 @@ jobs:
       WPMMCC_SECRET_BACKEND: file
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install local Docker and VM tools
@@ -956,10 +956,10 @@ jobs:
       - name: Start and verify the isolated Linux Docker engine
         env: *mac-env
         run: *mac-start
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: pnpm
