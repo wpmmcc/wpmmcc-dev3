@@ -1,0 +1,175 @@
+{
+  "schema": "wpmmcc.catalog.review-batch.v1",
+  "batch": "example-oss",
+  "prepared_on": "2026-12-23",
+  "items": [
+    {
+      "source": "oss",
+      "ordinal": 1004,
+      "pool": {
+        "name": "excalidraw/excalidraw",
+        "kind": "",
+        "slug": "",
+        "canonical_url": "https://github.com/excalidraw/excalidraw",
+        "audit": {
+          "checked_on": "2026-12-22",
+          "flags": [],
+          "license_checked": "MIT",
+          "license_claimed": "MIT",
+          "note": "",
+          "recommendation": "retain_candidate",
+          "resource_id": "oss_project:excalidraw-excalidraw",
+          "upstream_head": "9743fa54f920",
+          "upstream_repo": "excalidraw/excalidraw",
+          "upstream_tag": "v0.9.0"
+        }
+      },
+      "evidence": {
+        "checked_on": "2026-12-23",
+        "repo": "excalidraw/excalidraw",
+        "commit": "c2afe49b0c37eef1983e65fc6a4a15d873a1fd0c",
+        "stars": 137878,
+        "pushed": "2026-12-22",
+        "language": "TypeScript",
+        "description": "Virtual whiteboard for sketching hand-drawn like diagrams",
+        "topics": [
+          "productivity",
+          "collaboration",
+          "diagrams",
+          "drawing",
+          "whiteboard",
+          "canvas",
+          "hacktoberfest"
+        ],
+        "license_checked": "MIT",
+        "license_file": "LICENSE",
+        "readme_file": "README.md",
+        "readme_excerpt": "<p align=\"center\">\n  <a href=\"https://excalidraw.com\" target=\"_blank\" rel=\"noopener\">\n    <picture>\n      <source media=\"(prefers-color-scheme: dark)\" srcset=\".github/assets/banner-dark.png\">\n      <img alt=\"Excalidraw whiteboard: hand-drawn like diagrams, real-time collaboration, end-to-end encrypt…（示例已截短）",
+        "compose_files": [
+          "docker-compose.yml"
+        ],
+        "compose_excerpt": "services:\n  excalidraw:\n    build:\n      context: .\n      args:\n        - NODE_ENV=development\n    container_name: excalidraw\n    ports:\n      - \"3000:80\"\n    restart: on-failure\n    stdin_open: true\n    healthcheck:\n      disable: true\n    environment:\n      - NODE_ENV=development\n    volumes:\n    …（示例已截短）",
+        "dockerfiles": [
+          "Dockerfile",
+          ".codesandbox/Dockerfile",
+          "examples/with-script-in-browser/.codesandbox/Dockerfile"
+        ],
+        "dockerfile_ports": [
+          "HEALTHCHECK CMD wget -q -O /dev/null http://localhost || exit 1"
+        ],
+        "manifests": [
+          "package.json"
+        ]
+      },
+      "blockers": [],
+      "decision": "release",
+      "reason": "",
+      "note": "",
+      "accepted": {},
+      "license_basis": "",
+      "release": {
+        "name": "Excalidraw",
+        "description": "在浏览器里画手绘风格的流程图、线框图和示意图，适合需要协作讨论方案的团队自行部署。",
+        "primary_category": "collab-office",
+        "subcategory": "doc-office",
+        "tags": [
+          "design",
+          "self-hosted",
+          "react",
+          "typescript"
+        ],
+        "license": "MIT",
+        "source_url": "https://github.com/excalidraw/excalidraw",
+        "review_note": "用途见 README 首段；许可证见根目录 LICENSE（MIT）；端口取自 docker-compose.yml 的 3000:80，该编排为开发模式，因此定为 L2。",
+        "delivery_form": "deployable_service",
+        "lang": "TypeScript",
+        "tier": "L2",
+        "homepage": "https://excalidraw.com",
+        "recommended_preset": "node-ts",
+        "default_port": 3000,
+        "health_path": "/"
+      }
+    },
+    {
+      "source": "oss",
+      "ordinal": 8,
+      "pool": {
+        "name": "Comfy-Org/ComfyUI",
+        "kind": "",
+        "slug": "",
+        "canonical_url": "https://github.com/comfy-org/comfyui",
+        "audit": {
+          "checked_on": "2026-12-22",
+          "flags": [],
+          "license_checked": "GPL-3.0",
+          "license_claimed": "GPL-3.0-only",
+          "note": "",
+          "recommendation": "retain_candidate",
+          "resource_id": "oss_project:comfy-org-comfyui",
+          "upstream_head": "ea055412d7c3",
+          "upstream_repo": "Comfy-Org/ComfyUI",
+          "upstream_tag": "v0.9.2"
+        }
+      },
+      "evidence": {
+        "checked_on": "2026-12-23",
+        "repo": "Comfy-Org/ComfyUI",
+        "commit": "4543fb7c0eaf3a23800dfc3c7f574fdc64bd4bff",
+        "stars": 152510,
+        "pushed": "2026-12-22",
+        "language": "Python",
+        "description": "The most powerful and modular diffusion model GUI, api and backend with a graph/nodes interface. The fastest local inference engine in the world.",
+        "topics": [
+          "stable-diffusion",
+          "pytorch",
+          "ai",
+          "python",
+          "comfy",
+          "comfyui"
+        ],
+        "license_checked": "GPL-3.0",
+        "license_file": "LICENSE",
+        "readme_file": "README.md",
+        "readme_excerpt": "<div align=\"center\">\n\n# ComfyUI\n\n**The most powerful and modular AI engine for content creation.**\n\n[![Website](https://img.shields.io/badge/comfy.org-4285F4?style=flat)](https://www.comfy.org/)\n[![Discord](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2Fcom…（示例已截短）",
+        "gpl_statements": [],
+        "license_options": [
+          "GPL-3.0-only",
+          "GPL-3.0-or-later"
+        ],
+        "compose_files": [],
+        "compose_excerpt": "",
+        "dockerfiles": [],
+        "dockerfile_ports": [],
+        "manifests": [
+          "pyproject.toml",
+          "requirements.txt"
+        ]
+      },
+      "blockers": [
+        "license_form_unclear"
+      ],
+      "decision": "hold",
+      "reason": "license_form_unclear",
+      "note": "GPL 系列无法确认 -only 或 -or-later",
+      "accepted": {},
+      "license_basis": "",
+      "release": {
+        "name": "",
+        "description": "",
+        "primary_category": "",
+        "subcategory": "",
+        "tags": [],
+        "license": "",
+        "source_url": "https://github.com/Comfy-Org/ComfyUI",
+        "review_note": "",
+        "delivery_form": "",
+        "lang": "Python",
+        "tier": "",
+        "homepage": "https://www.comfy.org/",
+        "recommended_preset": "",
+        "default_port": null,
+        "health_path": ""
+      }
+    }
+  ]
+}

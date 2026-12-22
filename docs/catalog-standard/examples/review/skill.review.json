@@ -1,0 +1,285 @@
+{
+  "schema": "wpmmcc.catalog.review-batch.v1",
+  "batch": "example-skill",
+  "prepared_on": "2026-12-23",
+  "items": [
+    {
+      "source": "skill",
+      "ordinal": 1010492,
+      "pool": {
+        "name": "Brainstorming 智能体编排与工程流",
+        "kind": "skill_md",
+        "slug": "brainstorming",
+        "canonical_url": "https://github.com/obra/superpowers/blob/main/skills/brainstorming/skill.md",
+        "audit": {
+          "checked_on": "2026-12-22",
+          "flags": [],
+          "license_checked": "MIT",
+          "license_claimed": "MIT",
+          "note": "",
+          "recommendation": "retain_candidate",
+          "resource_id": "skill:brainstorming",
+          "upstream_head": "522986dabe61",
+          "upstream_repo": "obra/superpowers",
+          "upstream_tag": "v7.1.0"
+        }
+      },
+      "evidence": {
+        "checked_on": "2026-12-23",
+        "repo": "obra/superpowers",
+        "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+        "stars": 342212,
+        "pushed": "2026-12-18",
+        "language": "Shell",
+        "description": "An agentic skills framework & software development methodology that works.",
+        "topics": [
+          "ai",
+          "brainstorming",
+          "coding",
+          "obra",
+          "sdlc",
+          "skills",
+          "superpowers",
+          "subagent-driven-development"
+        ],
+        "license_checked": "MIT",
+        "license_file": "LICENSE",
+        "readme_file": "README.md",
+        "readme_excerpt": "# Superpowers\n\nSuperpowers is a complete software development methodology for your coding agents, built on top of a set of composable skills and some initial instructions that make sure your agent uses them.\n\n## Table of Contents\n\n- [How it works](#how-it-works)\n- [Commercial Services](#commercial-s…（示例已截短）",
+        "folder": "skills/brainstorming",
+        "folder_files": [
+          "SKILL.md",
+          "builder-check-prompt.md",
+          "scripts/frame-template.html",
+          "scripts/helper.js",
+          "scripts/server.cjs",
+          "scripts/start-server.sh",
+          "scripts/stop-server.sh",
+          "visual-companion.md"
+        ],
+        "skill_excerpt": "---\nname: brainstorming\ndescription: \"You MUST use this before any creative work - creating features, building components, adding functionality, modifying behavior, or planning anything new, in software or out of it (a talk, a business, a renovation).\"\n---\n\n# Brainstorming\n\nYou are very good at buil…（示例已截短）"
+      },
+      "blockers": [],
+      "decision": "release",
+      "reason": "",
+      "note": "",
+      "accepted": {},
+      "license_basis": "",
+      "release": {
+        "name": "需求头脑风暴",
+        "description": "动手做功能或方案之前，引导智能体通过提问弄清真实需求、约束和取舍，再给出可执行的方案。",
+        "primary_category": "ai-agents",
+        "subcategory": "coding-assistant",
+        "tags": [
+          "agent",
+          "spec",
+          "prompt"
+        ],
+        "license": "MIT",
+        "source_url": "https://github.com/obra/superpowers/tree/main/skills/brainstorming",
+        "review_note": "用途见 SKILL.md 正文；仓库根目录 LICENSE 为 MIT；脚本只启动本机预览页，未见外传数据；适用 Agent 取自仓库 README 安装章节。",
+        "publisher": "obra",
+        "source_tier": "official_curated",
+        "install_cmd": "npx skills add obra/superpowers --skill brainstorming",
+        "compatible_agents": [
+          "claude-code",
+          "codex",
+          "cursor",
+          "opencode"
+        ]
+      }
+    },
+    {
+      "source": "skill",
+      "ordinal": 1000707,
+      "pool": {
+        "name": "YouTube 字幕提取服务",
+        "kind": "mcp_stdio",
+        "slug": "docker-mcp-youtube-transcript",
+        "canonical_url": "https://github.com/jkawamoto/mcp-youtube-transcript",
+        "audit": {
+          "checked_on": "2026-12-22",
+          "flags": [],
+          "license_checked": "MIT",
+          "license_claimed": "MIT",
+          "note": "",
+          "recommendation": "retain_candidate",
+          "resource_id": "mcp_server:docker-mcp-youtube-transcript",
+          "upstream_head": "9c74eeb135d9",
+          "upstream_repo": "jkawamoto/mcp-youtube-transcript",
+          "upstream_tag": "v0.8.5"
+        }
+      },
+      "evidence": {
+        "checked_on": "2026-12-23",
+        "repo": "jkawamoto/mcp-youtube-transcript",
+        "commit": "9c74eeb135d958ee4ee7d660af61a63d188b9e09",
+        "stars": 512,
+        "pushed": "2026-12-05",
+        "language": "Python",
+        "description": "MCP server retrieving transcripts of YouTube videos",
+        "topics": [
+          "mcp-server",
+          "python",
+          "youtube"
+        ],
+        "license_checked": "MIT",
+        "license_file": "LICENSE",
+        "readme_file": "README.md",
+        "readme_excerpt": "English | [日本語](README.ja.md)\n\n# YouTube Transcript MCP Server\n\n[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)\n[![Python Application](https://github.com/jkawamoto/mcp-youtube-transcript/actions/wo…（示例已截短）",
+        "folder": "",
+        "folder_files": [
+          ".dockerignore",
+          ".github/FUNDING.yml",
+          ".github/workflows/python-app.yaml",
+          ".github/workflows/release.yml",
+          ".gitignore",
+          ".mcpbignore",
+          ".pre-commit-config.yaml",
+          ".python-version"
+        ],
+        "packages": [
+          {
+            "runner": "uvx",
+            "name": "mcp-youtube-transcript",
+            "published": true,
+            "links_back": true
+          }
+        ],
+        "start_lines": [
+          "[![Python Application](https://github.com/jkawamoto/mcp-youtube-transcript/actions/workflows/python-app.yaml/badge.svg)]",
+          "[![GitHub License](https://img.shields.io/github/license/jkawamoto/mcp-youtube-transcript)](https://github.com/jkawamoto",
+          "[![Dockerhub](https://img.shields.io/badge/Docker-mcp%2Fyoutube--transcript-blue.svg)](https://hub.docker.com/mcp/server",
+          "> You'll need [`uv`](https://docs.astral.sh/uv) installed on your system to use `uvx` command."
+        ],
+        "images": [],
+        "env_names": [
+          "HTTPS_PROXY",
+          "SCRAPINGANT_API_TOKEN",
+          "WEBSHARE_PROXY_PASSWORD",
+          "WEBSHARE_PROXY_USERNAME"
+        ]
+      },
+      "blockers": [
+        "maybe_needs_config"
+      ],
+      "decision": "release",
+      "reason": "",
+      "note": "",
+      "accepted": {
+        "maybe_needs_config": "README 中的变量只用于可选代理，默认配置不含任何变量即可启动。"
+      },
+      "license_basis": "",
+      "release": {
+        "name": "YouTube 字幕提取",
+        "description": "让智能体按视频地址读取 YouTube 字幕、时间轴和标题信息，用于整理笔记或提炼长视频内容。",
+        "primary_category": "ai-agents",
+        "subcategory": "mcp-server",
+        "tags": [
+          "mcp",
+          "video",
+          "python"
+        ],
+        "license": "MIT",
+        "source_url": "https://github.com/jkawamoto/mcp-youtube-transcript",
+        "review_note": "用途和工具见 README；根目录 LICENSE 为 MIT；包名与 pyproject.toml 一致，PyPI 页面指回本仓库；适用 Agent 取自安装章节。",
+        "publisher": "jkawamoto",
+        "source_tier": "official_curated",
+        "install_cmd": "uvx mcp-youtube-transcript",
+        "compatible_agents": [
+          "claude-desktop",
+          "cursor"
+        ]
+      }
+    },
+    {
+      "source": "skill",
+      "ordinal": 1000691,
+      "pool": {
+        "name": "n8n 工作流节点服务",
+        "kind": "mcp_stdio",
+        "slug": "docker-mcp-n8n",
+        "canonical_url": "https://github.com/czlonkowski/n8n-mcp",
+        "audit": {
+          "checked_on": "2026-12-22",
+          "flags": [],
+          "license_checked": "MIT",
+          "license_claimed": "MIT",
+          "note": "",
+          "recommendation": "retain_candidate",
+          "resource_id": "mcp_server:docker-mcp-n8n",
+          "upstream_head": "35d8d6ab0f73",
+          "upstream_repo": "czlonkowski/n8n-mcp",
+          "upstream_tag": "v2.99.2"
+        }
+      },
+      "evidence": {
+        "checked_on": "2026-12-23",
+        "repo": "czlonkowski/n8n-mcp",
+        "commit": "35d8d6ab0f73d6e927846ac348e157b2a0a710aa",
+        "stars": 23442,
+        "pushed": "2026-12-21",
+        "language": "TypeScript",
+        "description": "MCP server that lets Claude, ChatGPT, Cursor and other AI assistants operate n8n: debug, edit, validate, test and build workflows on any n8n instance",
+        "topics": [
+          "mcp",
+          "mcp-server",
+          "n8n",
+          "workflows"
+        ],
+        "license_checked": "MIT",
+        "license_file": "LICENSE",
+        "readme_file": "README.md",
+        "readme_excerpt": "# n8n-MCP\n\n[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)\n[![GitHub stars](https://img.shields.io/github/stars/czlonkowski/n8n-mcp?style=social)](https://github.com/czlonkowski/n8n-mcp)\n[![npm version](https://img.shields.io/npm/v/n8n-mcp.…（示例已截短）",
+        "folder": "",
+        "folder_files": [
+          ".claude/agents/code-reviewer.md",
+          ".claude/agents/context-manager.md",
+          ".claude/agents/debugger.md",
+          ".claude/agents/deployment-engineer.md",
+          ".claude/agents/mcp-backend-engineer.md",
+          ".claude/agents/n8n-mcp-tester.md",
+          ".claude/agents/technical-researcher.md",
+          ".claude/agents/test-automator.md"
+        ],
+        "packages": [
+          {
+            "runner": "npx",
+            "name": "n8n-mcp",
+            "published": true,
+            "links_back": true
+          }
+        ],
+        "start_lines": [
+          "> **Naming note:** n8n's documentation uses `n8n-mcp` as the example connection name for its built-in server in some cli",
+          "**Want to self-host?** See the [Self-Hosting Guide](./docs/SELF_HOSTING.md) for npx, Docker, Railway, and local installa",
+          "- [Self-Hosting Guide](./docs/SELF_HOSTING.md) - npx, Docker, Railway, and local installation"
+        ],
+        "images": [],
+        "env_names": []
+      },
+      "blockers": [
+        "maybe_needs_config"
+      ],
+      "decision": "hold",
+      "reason": "needs_config",
+      "note": "上游自托管说明要求设置 MCP_MODE=stdio，否则客户端报解析错误；目录存不下环境变量。",
+      "accepted": {},
+      "license_basis": "",
+      "release": {
+        "name": "",
+        "description": "",
+        "primary_category": "",
+        "subcategory": "",
+        "tags": [],
+        "license": "MIT",
+        "source_url": "https://github.com/czlonkowski/n8n-mcp",
+        "review_note": "",
+        "publisher": "",
+        "source_tier": "official_curated",
+        "install_cmd": "",
+        "compatible_agents": []
+      }
+    }
+  ]
+}

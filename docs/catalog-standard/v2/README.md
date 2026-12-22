@@ -44,7 +44,7 @@
 | `deprecated_notice` | 69 | 上游声明弃用 | 人工审核后可以 |
 | `placeholder_source` | 25 | `yourusername` 一类占位地址 | **禁止** |
 
-“可以”指系统不拦截，不表示许可或质量合格。平台连接器目前没有晋升入口，只能查看。
+“可以”指系统不拦截，不表示许可或质量合格。逐条审核按 [../REVIEW.md](../REVIEW.md) 执行。平台连接器目前没有晋升入口，只能查看。
 
 ## 4. 导入
 
@@ -79,4 +79,4 @@ python3 scripts/build-catalog-audit-import.py build <审核包.zip> --facts fact
 
 - 一审认为以下**线上连接器种子**的端点已过时，本次未修改，需对照官方文档复核：飞书、Atlassian、Cloudflare（observability 端点）。
 - `DECISIONS.md` 中的事项由产品和法务裁定。
-- 逐条独立复核仍未开始。
+- 逐条独立复核按 [../REVIEW.md](../REVIEW.md) 在单独的审核窗口进行，截至 2026-12-23 尚未在正式服务器上开始。

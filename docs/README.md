@@ -9,7 +9,7 @@
 > * 数据、配置、检查点与协议兼容性规范：[./compatibility.md](./compatibility.md)
 > * 生产 PostgreSQL / R2 容灾演练手册：[./ops-dr-runbook.md](./ops-dr-runbook.md)
 > * 全仓第三方依赖零 OpenSSL / 零 GPL 清单：[./THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)
-> * 官方目录内容标准（开源项目 / Skill / MCP / 连接器 / 行业方案的字段、批量入库、展示搜索与后台维护，草案）：[./catalog-standard/README.md](./catalog-standard/README.md)；V2 重审规则与一审导入：[./catalog-standard/v2/README.md](./catalog-standard/v2/README.md)
+> * 官方目录内容标准（开源项目 / Skill / MCP / 连接器 / 行业方案的字段、批量入库、展示搜索与后台维护，草案）：[./catalog-standard/README.md](./catalog-standard/README.md)；V2 重审规则与一审导入：[./catalog-standard/v2/README.md](./catalog-standard/v2/README.md)；待审核池的审核与放出标准：[./catalog-standard/REVIEW.md](./catalog-standard/REVIEW.md)
 > * **产品架构决策**：[./architecture/README.md](./architecture/README.md)（[决策 Q1–Q25](./architecture/00-open-questions.md) · [迭代 S0–S4](./architecture/09-iteration-plan.md) · [评审 10](./architecture/10-review-config-template-and-relationship.md) · [Docker 与智能镜像 16](./architecture/16-unified-docker-and-smart-image-rules.md) · [**安装/布局/协同与 W6–W9 测试计划 17**](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）  
 >   · 模板配置化**已满足、不再改架构**；容器底座收敛为**标准 Docker + Compose v2**；重心=关系/流程标准化与独立合作体验；正式测试=**GitHub 六平台 Runner**
 > * **系统全景（项目/模板/容器/Agent 架构·功能·业务流·测试）**：[./panorama/README.md](./panorama/README.md)

@@ -36,3 +36,6 @@ __pycache__/
 
 # Local review notes (keep out of public commits)
 /iss/
+
+# Catalog review working files (index, batches, decisions)
+/.catalog-review/

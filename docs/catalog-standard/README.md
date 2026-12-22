@@ -1,7 +1,9 @@
 # 官方目录内容标准（开源项目 / Skill / MCP 服务 / Agent 插件 / 平台连接器 / 行业方案）
 
-> 状态：**标准草案 + 工具已可用，服务端与客户端改造未实施**。
-> 词表版本：`taxonomy.json` `2026.12.21`。批量格式：`wpmmcc.catalog.batch.v1`。
+> **要审核和放出待审核池里的条目，直接看 [REVIEW.md](./REVIEW.md)。**
+>
+> 状态：标准草案与工具可用；审核放出流程已实现，其余服务端与客户端改造见第 8 节。
+> 词表版本：`taxonomy.json` `2026.12.23`。批量格式：`wpmmcc.catalog.batch.v1`。
 > 重审规则与 2026-12-22 一审导入见 [v2/README.md](./v2/README.md)。
 > 本文只规定“内容怎么写、怎么入库、怎么展示和维护”。第 8 节列出要落地本标准还需要改的代码，按 AGENTS.md 第 2 节属于契约变更，须单独立项、联动修改后再验收。
 
@@ -10,14 +12,18 @@
 | 文件 | 用途 |
 |---|---|
 | `docs/catalog-standard/README.md` | 本标准 |
-| `docs/catalog-standard/taxonomy.json` | 受控词表：8 个一级分类、57 个子分类、交付形态、档位、预设、能力类型、发布者类型、MCP 鉴权/传输/运行方式/权限、连接器区域、17 个兼容 Agent、许可证分级与 SPDX 映射、83 个标签（含中文名和同义词） |
+| `docs/catalog-standard/REVIEW.md` | 待审核池的审核与放出标准、操作步骤、开场指令 |
+| `docs/catalog-standard/taxonomy.json` | 受控词表：8 个一级分类、57 个子分类、交付形态、档位、预设、能力类型、发布者类型、MCP 鉴权/传输/运行方式/权限、连接器区域、17 个兼容 Agent、许可证分级与 SPDX 映射、139 个标签（含中文名和同义词） |
 | `docs/catalog-standard/schemas/catalog-batch.schema.json` | 批量文件 JSON Schema（结构校验，可接入编辑器提示） |
 | `docs/catalog-standard/examples/*.batch.json` | 六种类型的批量示例 |
+| `docs/catalog-standard/examples/review/*.review.json` | 审核批次示例（放出与搁置各有真实例子） |
 | `docs/catalog-standard/examples/oss-projects.batch.csv` | 开源项目 CSV 示例（表格维护用） |
 | `docs/catalog-standard/examples/skills/wpmmcc-release/SKILL.md` | 平台自有 Skill 正文示例 |
 | `docs/catalog-standard/migration/seed-subcategory-remap.json` | 现有 60 个开源项目、24 个能力条目的子分类与许可证修正映射 |
 | `scripts/catalog-batch-validate.py` | 校验 / CSV 转换 / 生成后台请求（只用标准库，不联网） |
 | `scripts/test_catalog_batch_validate.py` | 校验脚本单元测试 |
+| `scripts/catalog-review-batch.py`、`scripts/test_catalog_review_batch.py` | 审核批量工具（取证、校验、试跑、提交、发布、下架、报告）及其测试 |
+| `apps/cloud-api/catalog-data/taxonomy.json` | 服务端内置的词表副本，必须与本目录的 `taxonomy.json` 完全一致，单元测试会检查 |
 
 ## 1. 现状问题
 
@@ -231,7 +237,7 @@
 {
   "$schema": "../schemas/catalog-batch.schema.json",
   "schema": "wpmmcc.catalog.batch.v1",
-  "taxonomy_version": "2026.12.21",
+  "taxonomy_version": "2026.12.23",
   "item_type": "oss_project",
   "batch_id": "20261221-oss-001",
   "prepared_by": "catalog-editor-zhang",
@@ -375,7 +381,15 @@ Skill/MCP/插件：同上，下架状态为 `deprecated`；安全问题为 `quar
 4. 可部署服务逐条核对端口、探活路径和预设，不能保留服务端默认值。
 5. 迁移结果整理成批量文件，经 4.2 校验后走 4.3 的审核流程，不直接改库。
 
-## 8. 落地所需代码改动（提案，未实施）
+## 8. 落地所需代码改动
+
+已完成的部分只覆盖“待审核池放出”这条路径（`POST /v1/admin/catalog/review-pool/{source}/{ordinal}/promote`）：
+
+- 名称、简介、分类、标签、许可证、运行信息都能写入并公开；Skill 目录表新增 `tags`、`license`（C1 部分）。
+- 分类、标签、许可证按内置词表校验，缺项或不在词表中会拒绝（C2 部分）。
+- 支持只试跑不写入（C3 部分）。
+
+以下表格中的其余内容仍未实施。
 
 按 AGENTS.md 第 2 节，以下每项都要同时更新 `apps/cloud-api/openapi.yaml`、SQLite 与 PostgreSQL 迁移、桌面端和网页端类型、i18n 中英文键，并补正常路径与拒绝路径测试。
 
