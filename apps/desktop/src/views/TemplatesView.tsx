@@ -2223,7 +2223,7 @@ export default function TemplatesView({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-ink-900">{it.name}</span>
-                        <Badge tone="neutral">{`${it.tier} · ★ ${it.stars}`}</Badge>
+                        <Badge tone="neutral">{it.stars > 0 ? `${it.tier} · ★ ${it.stars}` : it.tier}</Badge>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-500">
                         <span>{`${it.cat} · ${it.lang}`}</span>

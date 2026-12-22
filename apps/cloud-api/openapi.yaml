@@ -4309,6 +4309,9 @@ paths:
     post:
       tags: [Admin]
       summary: Admin upsert official Skill/MCP/plugin catalog item
+      description: >-
+        `tags` (array of dictionary ids) and `license` (SPDX) are optional; omitting them keeps the
+        stored values.
       operationId: adminUpsertSkillItem
       security:
         - AdminSecretAuth: []
@@ -4648,14 +4651,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  ok:
-                    type: boolean
-                  promoted_id:
-                    type: string
-                  source:
-                    type: string
+                $ref: "#/components/schemas/AdminPromoteReviewPoolResp"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -9314,19 +9310,127 @@ components:
 
     AdminPromoteReviewPoolReq:
       type: object
+      description: >-
+        Public content of the released item. Category, tag, license, tier, preset and agent ids come
+        from docs/catalog-standard/taxonomy.json. Omitted fields fall back to placeholders listed in
+        `defaulted_fields`, unless `require_complete` is set.
       properties:
+        name:
+          type: string
+          nullable: true
+          minLength: 2
+          maxLength: 60
+        description:
+          type: string
+          nullable: true
+          description: One-sentence summary; 15-100 characters when `require_complete` is set
         primary_category:
           type: string
           nullable: true
         subcategory:
           type: string
           nullable: true
+          description: Must belong to `primary_category`
+        tags:
+          type: array
+          nullable: true
+          maxItems: 6
+          items:
+            type: string
+        license:
+          type: string
+          nullable: true
+          description: Registered SPDX id, or a flat AND/OR expression of them
+        source_url:
+          type: string
+          nullable: true
+          description: Exact upstream URL. Must stay in the reviewed repository or the one it moved to
+        review_note:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: Stored in the audit log only
         delivery_form:
           type: string
           nullable: true
-        description:
+          enum: [deployable_service, dev_framework_starter, cli_desktop_tool]
+        homepage:
           type: string
           nullable: true
+        lang:
+          type: string
+          nullable: true
+        tier:
+          type: string
+          nullable: true
+          enum: [L1, L2, L3, L4]
+        recommended_preset:
+          type: string
+          nullable: true
+        default_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+        health_path:
+          type: string
+          nullable: true
+        publisher:
+          type: string
+          nullable: true
+        source_tier:
+          type: string
+          nullable: true
+          enum: [official_vendor, official_curated]
+        install_cmd:
+          type: string
+          nullable: true
+          description: Real install or start command; the https endpoint for `mcp_http`
+        skill_markdown:
+          type: string
+          nullable: true
+        compatible_agents:
+          type: array
+          nullable: true
+          items:
+            type: string
+        require_complete:
+          type: boolean
+          default: false
+          description: Reject the request when any field would fall back to a placeholder
+        dry_run:
+          type: boolean
+          default: false
+          description: Run every check without writing anything
+
+    AdminPromoteReviewPoolResp:
+      type: object
+      required: [ok, source, status, digest_sha256, defaulted_fields]
+      properties:
+        ok:
+          type: boolean
+        dry_run:
+          type: boolean
+        promoted_id:
+          type: string
+          description: Absent on a dry run
+        source:
+          type: string
+        status:
+          type: string
+          enum: [dry_run, approved_pending_publish, active]
+        requires_publisher_release:
+          type: boolean
+        approved_version:
+          type: string
+        sequence:
+          type: integer
+        digest_sha256:
+          type: string
+        defaulted_fields:
+          type: array
+          items:
+            type: string
 
     McpPlatformCatalogItem:
       type: object

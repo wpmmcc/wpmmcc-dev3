@@ -1,6 +1,6 @@
 {
   "schema": "wpmmcc.catalog.seed-remap.v1",
-  "taxonomy_version": "2026.12.21",
+  "taxonomy_version": "2026.12.23",
   "notes": "现有种子（apps/cloud-api/src/official_catalog.rs）到 taxonomy v1 子分类的一一映射，以及许可证 ID 修正。一级分类不变。由迁移脚本或后台批量更新使用。",
   "oss_projects": [
     {

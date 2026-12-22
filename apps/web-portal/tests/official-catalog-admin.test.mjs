@@ -148,3 +148,33 @@ test("Review pool requests carry the audit recommendation filter", async () => {
   assert.equal(params.has("disposition"), false);
   for (const id of api.CATALOG_AUDIT_BLOCKING) assert.ok(api.CATALOG_AUDIT_LABELS[id]);
 });
+
+test("Releasing a review item sends the reviewer's full metadata", async () => {
+  const api = await import("../src/api.ts");
+  const origFetch = globalThis.fetch;
+  let sent;
+  globalThis.fetch = async (url, init) => {
+    sent = { url: String(url), body: JSON.parse(init.body) };
+    return new Response(
+      JSON.stringify({ ok: true, source: "oss", status: "approved_pending_publish", promoted_id: "1", defaulted_fields: [] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  const content = {
+    name: "Acme CRM",
+    description: "可自行部署的客户管理系统，支持线索、合同与回款跟踪。",
+    primary_category: "app-backend",
+    subcategory: "crm",
+    tags: ["crm", "self-hosted"],
+    license: "AGPL-3.0-or-later",
+    require_complete: true,
+  };
+  try {
+    const res = await api.adminPromoteCatalogReviewItem("https://api.wpmmcc.dev", { secret: "s" }, "oss", 9001, content);
+    assert.deepEqual(res.defaulted_fields, []);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(sent.url, "https://api.wpmmcc.dev/v1/admin/catalog/review-pool/oss/9001/promote");
+  assert.deepEqual(sent.body, content);
+});

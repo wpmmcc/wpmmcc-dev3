@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::release::{self, AdminPromoteReviewPoolReq, PoolRow, ReleaseDetail};
 use crate::{
     CloudError, CloudState,
     pg_store::PgMirrorStore,
-    storage::sha256_hex,
     templates::{CatalogGovernanceRole, verify_catalog_governance_role},
 };
 
@@ -482,18 +482,6 @@ pub async fn admin_list_review_pool(
     })))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct AdminPromoteReviewPoolReq {
-    #[serde(default)]
-    pub primary_category: Option<String>,
-    #[serde(default)]
-    pub subcategory: Option<String>,
-    #[serde(default)]
-    pub delivery_form: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
 /// `POST /v1/admin/catalog/review-pool/{source}/{ordinal}/promote`
 /// Runs anti-poisoning security gate checks before promoting an item into the official curated catalog.
 pub async fn admin_promote_review_pool_item(
@@ -528,45 +516,12 @@ pub async fn admin_promote_review_pool_item(
     }
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let primary = req
-        .primary_category
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("ai-agents");
-    if !super::VALID_PRIMARY_CATEGORIES
-        .iter()
-        .any(|(id, _)| *id == primary)
-    {
-        return Err(CloudError::BadRequest(format!("不支持的一级分类 `{primary}`")));
-    }
-    let sub = req
-        .subcategory
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("general");
-    let form = req
-        .delivery_form
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("deployable_service");
-    if src == "oss" && !super::VALID_OSS_DELIVERY_FORMS.contains(&form) {
-        return Err(CloudError::BadRequest(format!(
-            "不支持的开源项目交付形态 `{form}`"
-        )));
-    }
-
     if let Some(pg) = &state.pg_store {
         let resp = pg
             .promote_catalog_review_item(
                 src,
                 ordinal,
-                primary,
-                sub,
-                form,
-                req.description.as_deref(),
+                &req,
                 &admin_actor.actor,
                 &admin_actor.admin_id,
                 reviewer_staging,
@@ -575,8 +530,9 @@ pub async fn admin_promote_review_pool_item(
         return Ok(Json(resp));
     }
 
-    let conn = state.db.conn.lock().expect("db");
-    let row: Option<ReviewPoolItem> = conn
+    let mut conn = state.db.conn.lock().expect("db");
+    let tx = conn.transaction()?;
+    let row: Option<ReviewPoolItem> = tx
         .query_row(
             &format!(
                 "SELECT {REVIEW_POOL_COLUMNS} FROM {REVIEW_POOL_FROM} WHERE p.source = ?1 AND p.ordinal = ?2"
@@ -605,7 +561,7 @@ pub async fn admin_promote_review_pool_item(
     if let Some(audit) = &item.audit {
         super::audit::ensure_promotable(&audit.recommendation)?;
     }
-    let Some(url) = item
+    let Some(reviewed_url) = item
         .canonical_url
         .as_deref()
         .map(str::trim)
@@ -615,200 +571,163 @@ pub async fn admin_promote_review_pool_item(
             "安全门禁拒绝：缺少有效的 https:// 上游来源地址".into(),
         ));
     };
+    let content = release::prepare(
+        &PoolRow {
+            source: src,
+            ordinal,
+            name: &item.name,
+            kind: &item.kind,
+            slug: &item.slug,
+            url: reviewed_url,
+            upstream_repo: item.audit.as_ref().map_or("", |a| a.upstream_repo.as_str()),
+        },
+        &req,
+    )?;
 
     let now = Utc::now().to_rfc3339();
-    let cat_label = super::primary_category_label(primary);
     let target_status = if reviewer_staging {
         "approved_pending_publish"
     } else {
         "active"
     };
-    let (promoted_id, promoted_digest): (String, String) = if src == "oss" {
-        let description = req
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("由历史审核池人工安全审核晋升的官方开源项目：{}", item.name));
-        super::verify_oss_anti_poisoning(&item.name, url, &description)?;
-
-        let dup_url: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM official_oss_catalog WHERE LOWER(url) = LOWER(?1)",
-                params![url],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(existing_id) = dup_url {
-            return Err(CloudError::BadRequest(format!(
-                "该仓库 URL 已存在于官方目录 (#{existing_id})"
-            )));
-        }
-
-        let next_id: i64 = conn
-            .query_row(
+    let promoted_digest = content.digest();
+    let promoted_id = match &content.detail {
+        ReleaseDetail::Oss {
+            slug_base,
+            delivery_form,
+            homepage,
+            lang,
+            tier,
+            preset,
+            port,
+            health_path,
+        } => {
+            let dup_url: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM official_oss_catalog WHERE LOWER(url) = LOWER(?1)",
+                    params![content.url],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_id) = dup_url {
+                return Err(CloudError::BadRequest(format!(
+                    "该仓库 URL 已存在于官方目录 (#{existing_id})"
+                )));
+            }
+            if req.dry_run {
+                return Ok(Json(content.dry_run_response(src)));
+            }
+            let next_id: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(id), 1000) + 1 FROM official_oss_catalog",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(1001);
-        let slug_base = if item.slug.trim().is_empty() {
-            item.name
-                .to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_string()
-        } else {
-            item.slug.clone()
-        };
-        let unique_slug = format!("{slug_base}-{next_id}");
-        conn.execute(
-            "INSERT INTO official_oss_catalog (
-                id, slug, name, url, homepage, primary_category, subcategory,
-                category_label, subcategory_label, delivery_form, tier,
-                recommended_preset, default_port, health_path, license, lang,
-                stars, tags, description, status, updated_by, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, ?9, 'L2', 'node-ts', 3000, '/health', '', '', 0, 'review-pool', ?10, ?11, ?12, ?13)",
-            params![
-                next_id,
-                unique_slug,
-                item.name.trim(),
-                url,
-                primary,
-                sub,
-                cat_label,
-                cat_label,
-                form,
-                description,
-                target_status,
-                admin_actor.actor,
-                now
-            ],
-        )?;
-        let digest =
-            super::compute_oss_digest_sha256(item.name.trim(), url, primary, form, &description);
-        let promoted_str = next_id.to_string();
-        if reviewer_staging {
-            super::record_catalog_review_staging_sqlite(
-                &conn,
-                "oss",
-                &promoted_str,
-                &admin_actor,
-                "1.0.0",
-                &digest,
-                &now,
             )?;
-        }
-        (promoted_str, digest)
-    } else {
-        let kind = item.kind.trim();
-        if !super::VALID_SKILL_KINDS.contains(&kind) {
-            return Err(CloudError::BadRequest(format!(
-                "安全门禁拒绝：不支持的 Skill 类型 `{kind}`"
-            )));
-        }
-        let description = req
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("由历史审核池人工安全审核晋升的官方能力：{}", item.name));
-        let slug_base = if item.slug.trim().is_empty() {
-            item.name
-                .to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .trim_matches('-')
-                .to_string()
-        } else {
-            item.slug.clone()
-        };
-        let unique_slug = format!("{slug_base}-r{ordinal}");
-        let skill_id = format!("sk_{}", unique_slug.replace('-', "_"));
-        let install_cmd = if kind == "mcp_http" {
-            url.to_string()
-        } else {
-            format!("wpmmcc-dev skill import --skill-id {unique_slug}")
-        };
-        let md = format!(
-            "---\nname: {}\ndescription: {}\nsource: {}\nkind: {}\ncategory: {}/{}\n---\n\n# {}\n\n{}\n\n- Upstream: {}\n- Verified Entrypoint: `{}`\n",
-            unique_slug, description, url, kind, primary, sub, item.name, description, url, install_cmd
-        );
-        let (can_pub, _, _, gate_failures) =
-            super::verify_skill_supply_chain_gates(url, &install_cmd, &md, "active");
-        if !can_pub {
-            return Err(CloudError::BadRequest(format!(
-                "安全门禁拒绝：Skill 未通过防投毒检查: {}",
-                gate_failures.join("; ")
-            )));
-        }
-        let dup_sk: Option<String> = conn
-            .query_row(
-                "SELECT id FROM official_skill_catalog WHERE id = ?1 OR LOWER(slug) = LOWER(?2) OR LOWER(url) = LOWER(?3)",
-                params![skill_id, unique_slug, url],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(existing) = dup_sk {
-            return Err(CloudError::BadRequest(format!(
-                "该 Skill 已存在于官方目录 (`{existing}`)"
-            )));
-        }
-        let sha = sha256_hex(md.as_bytes());
-        let agents_json = serde_json::to_string(&vec![
-            "claude-code",
-            "codex",
-            "gemini-cli",
-            "cursor",
-        ])?;
-        let can_publish_flag: i64 = if reviewer_staging { 0 } else { 1 };
-        conn.execute(
-            "INSERT INTO official_skill_catalog (
-                id, slug, name, kind, source_tier, primary_category, subcategory,
-                category_label, publisher, url, description, install_cmd,
-                skill_markdown, compatible_agents_json, content_sha256,
-                lifecycle_state, can_publish, updated_by, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 'official_curated', ?5, ?6, ?7, 'wpmmcc Review Pool', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-            params![
-                skill_id,
-                unique_slug,
-                item.name.trim(),
-                kind,
-                primary,
-                sub,
-                cat_label,
-                url,
-                description,
-                install_cmd,
-                md,
-                agents_json,
-                sha,
-                target_status,
-                can_publish_flag,
-                admin_actor.actor,
-                now
-            ],
-        )?;
-        if reviewer_staging {
-            super::record_catalog_review_staging_sqlite(
-                &conn,
-                "skill",
-                &skill_id,
-                &admin_actor,
-                "1.0.0",
-                &sha,
-                &now,
+            tx.execute(
+                "INSERT INTO official_oss_catalog (
+                    id, slug, name, url, homepage, primary_category, subcategory,
+                    category_label, subcategory_label, delivery_form, tier,
+                    recommended_preset, default_port, health_path, license, lang,
+                    stars, tags, description, status, updated_by, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, ?17, ?18, ?19, ?20, ?21)",
+                params![
+                    next_id,
+                    format!("{slug_base}-{next_id}"),
+                    content.name,
+                    content.url,
+                    homepage,
+                    content.primary,
+                    content.subcategory,
+                    content.category_label,
+                    content.subcategory_label,
+                    delivery_form,
+                    tier,
+                    preset,
+                    port,
+                    health_path,
+                    content.license,
+                    lang,
+                    content.tags,
+                    content.description,
+                    target_status,
+                    admin_actor.actor,
+                    now
+                ],
             )?;
+            next_id.to_string()
         }
-        (skill_id, sha)
+        ReleaseDetail::Skill {
+            id,
+            slug,
+            kind,
+            publisher,
+            source_tier,
+            install_cmd,
+            markdown,
+            agents_json,
+            content_sha256,
+        } => {
+            let dup_sk: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM official_skill_catalog WHERE id = ?1 OR LOWER(slug) = LOWER(?2) OR LOWER(url) = LOWER(?3)",
+                    params![id, slug, content.url],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = dup_sk {
+                return Err(CloudError::BadRequest(format!(
+                    "该 Skill 已存在于官方目录 (`{existing}`)"
+                )));
+            }
+            if req.dry_run {
+                return Ok(Json(content.dry_run_response(src)));
+            }
+            tx.execute(
+                "INSERT INTO official_skill_catalog (
+                    id, slug, name, kind, source_tier, primary_category, subcategory,
+                    category_label, publisher, url, description, install_cmd,
+                    skill_markdown, compatible_agents_json, content_sha256,
+                    lifecycle_state, can_publish, updated_by, updated_at, tags, license
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                params![
+                    id,
+                    slug,
+                    content.name,
+                    kind,
+                    source_tier,
+                    content.primary,
+                    content.subcategory,
+                    content.category_label,
+                    publisher,
+                    content.url,
+                    content.description,
+                    install_cmd,
+                    markdown,
+                    agents_json,
+                    content_sha256,
+                    target_status,
+                    i64::from(!reviewer_staging),
+                    admin_actor.actor,
+                    now,
+                    content.tags,
+                    content.license
+                ],
+            )?;
+            id.clone()
+        }
     };
 
-    conn.execute(
+    if reviewer_staging {
+        super::record_catalog_review_staging_sqlite(
+            &tx,
+            src,
+            &promoted_id,
+            &admin_actor,
+            "1.0.0",
+            &promoted_digest,
+            &now,
+        )?;
+    }
+    tx.execute(
         "UPDATE fade_catalog_review_v1
          SET disposition = 'duplicate', reason = ?1, matched_source = ?2
          WHERE source = ?3 AND ordinal = ?4",
@@ -824,57 +743,47 @@ pub async fn admin_promote_review_pool_item(
         ],
     )?;
 
-    if reviewer_staging {
-        let _ = conn.execute(
-            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
-             VALUES (?1, ?2, 'catalog.review_pool.stage_approved', ?3, ?4, ?5)",
-            params![
-                format!("aud_{}", Uuid::new_v4().simple()),
-                admin_actor.actor,
-                promoted_id,
-                json!({
-                    "source": src,
-                    "ordinal": ordinal,
-                    "url": url,
-                    "status": "approved_pending_publish",
-                    "digest_sha256": promoted_digest,
-                })
-                .to_string(),
-                now
-            ],
-        );
-        return Ok(Json(json!({
-            "ok": true,
-            "promoted_id": promoted_id,
-            "source": src,
-            "status": "approved_pending_publish",
-            "requires_publisher_release": true,
-            "digest_sha256": promoted_digest,
-            "approved_version": "1.0.0",
-        })));
-    }
-
-    let (_, seq, _) = super::bump_catalog_sequence(&conn)?;
-    let _ = conn.execute(
-        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
-         VALUES (?1, ?2, 'catalog.review_pool.promote', ?3, ?4, ?5)",
-        params![
-            format!("aud_{}", Uuid::new_v4().simple()),
-            admin_actor.actor,
-            promoted_id,
-            json!({"source": src, "ordinal": ordinal, "url": url, "sequence": seq, "digest_sha256": promoted_digest}).to_string(),
-            now
-        ],
-    );
-
-    Ok(Json(json!({
+    let mut response = json!({
         "ok": true,
         "promoted_id": promoted_id,
         "source": src,
-        "status": "active",
-        "sequence": seq,
+        "status": target_status,
         "digest_sha256": promoted_digest,
-    })))
+        "defaulted_fields": content.defaulted_fields,
+    });
+    let mut audit_detail = json!({
+        "source": src,
+        "ordinal": ordinal,
+        "url": content.url,
+        "digest_sha256": promoted_digest,
+        "defaulted_fields": content.defaulted_fields,
+        "review_note": content.review_note,
+    });
+    let action = if reviewer_staging {
+        response["requires_publisher_release"] = json!(true);
+        response["approved_version"] = json!("1.0.0");
+        audit_detail["status"] = json!(target_status);
+        "catalog.review_pool.stage_approved"
+    } else {
+        let (_, seq, _) = super::bump_catalog_sequence(&tx)?;
+        response["sequence"] = json!(seq);
+        audit_detail["sequence"] = json!(seq);
+        "catalog.review_pool.promote"
+    };
+    tx.execute(
+        "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            format!("aud_{}", Uuid::new_v4().simple()),
+            admin_actor.actor,
+            action,
+            promoted_id,
+            audit_detail.to_string(),
+            now
+        ],
+    )?;
+    tx.commit()?;
+    Ok(Json(response))
 }
 
 #[cfg(test)]

@@ -2413,6 +2413,9 @@ export interface OfficialCatalogSkillItem {
   install_cmd: string;
   skill_markdown?: string;
   compatible_agents: string[];
+  /** Comma-separated tag ids; absent from servers and snapshots older than migration 0029. */
+  tags?: string;
+  license?: string;
   content_sha256: string;
   lifecycle_state: string;
   can_publish: boolean;
@@ -2778,21 +2781,45 @@ export async function adminListCatalogReviewPool(
   );
 }
 
+export interface CatalogReleaseContent {
+  name?: string;
+  description?: string;
+  primary_category?: string;
+  subcategory?: string;
+  tags?: string[];
+  license?: string;
+  source_url?: string;
+  delivery_form?: string;
+  homepage?: string;
+  lang?: string;
+  tier?: string;
+  recommended_preset?: string;
+  default_port?: number;
+  health_path?: string;
+  publisher?: string;
+  source_tier?: string;
+  install_cmd?: string;
+  skill_markdown?: string;
+  compatible_agents?: string[];
+  review_note?: string;
+  require_complete?: boolean;
+  dry_run?: boolean;
+}
+
 export async function adminPromoteCatalogReviewItem(
   apiBase: string,
   auth: AdminCredentials | string,
   source: "oss" | "skill" | string,
   ordinal: number,
-  payload?: {
-    primary_category?: string;
-    subcategory?: string;
-    delivery_form?: string;
-    description?: string;
-  }
+  payload?: CatalogReleaseContent
 ): Promise<{
   ok: boolean;
-  promoted_id: string;
+  /** Absent for a dry run, which writes nothing. */
+  promoted_id?: string;
   source: string;
+  dry_run?: boolean;
+  /** Fields the request left out and the server filled with placeholders. */
+  defaulted_fields?: string[];
   status?: string;
   requires_publisher_release?: boolean;
   approved_version?: string;
@@ -2919,6 +2946,9 @@ export async function adminUpsertOfficialSkillItem(
     install_cmd: string;
     skill_markdown?: string;
     compatible_agents?: string[];
+    /** Omit `tags` or `license` to keep the stored value. */
+    tags?: string;
+    license?: string;
     lifecycle_state?: string;
   }
 ): Promise<{

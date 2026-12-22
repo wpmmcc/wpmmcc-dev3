@@ -51,6 +51,7 @@ import {
   getPrimaryGroup,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../templateTaxonomy";
+import { catalogTagLabels } from "../catalogTaxonomy";
 
 const TEMPLATE_PAGE_LIMIT = 24;
 const SEARCH_DEBOUNCE_MS = 250;
@@ -74,6 +75,20 @@ interface Props {
 function isSafeHttpUrl(raw?: string): boolean {
   if (!raw) return false;
   return /^https?:\/\//i.test(raw.trim());
+}
+
+function CatalogTags({ tags }: { tags?: string }) {
+  const labels = catalogTagLabels(tags);
+  if (labels.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1">
+      {labels.map((label) => (
+        <span key={label} className="rounded-full bg-white px-1.5 py-0.5 text-[10px] text-slate-600 ring-1 ring-slate-200">
+          {label}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function renderReviewBadge(tpl: PortalTemplateItem) {
@@ -331,6 +346,12 @@ export default function TemplateMarketPanel({
       });
     return () => ac.abort();
   }, [subView, apiBase, refreshNonce, debouncedEcoQuery, ecoCategory, ecoDeliveryForm, ecoSkillKind]);
+
+  // The snapshot only stands in for an unfiltered list; an empty search result must stay empty.
+  const shownOss =
+    ossItems.length > 0 || debouncedEcoQuery || ecoCategory || ecoDeliveryForm ? ossItems : ossSnapshot.slice(0, 24);
+  const shownSkills =
+    skillItems.length > 0 || debouncedEcoQuery || ecoCategory || ecoSkillKind ? skillItems : skillSnapshot.slice(0, 24);
 
   const ossLookup = useMemo(() => {
     const map = new Map<string, OfficialCatalogOssItem>();
@@ -977,7 +998,7 @@ export default function TemplateMarketPanel({
                 </h3>
               </div>
               <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
-                {(ossItems.length > 0 ? ossItems : ossSnapshot.slice(0, 24)).map((oss) => (
+                {shownOss.map((oss) => (
                   <div
                     key={oss.id}
                     className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1"
@@ -1020,8 +1041,10 @@ export default function TemplateMarketPanel({
                         </>
                       )}
                     </div>
+                    <CatalogTags tags={oss.tags} />
                   </div>
                 ))}
+                {shownOss.length === 0 && <p className="text-xs text-slate-500">没有匹配的条目。</p>}
               </div>
             </div>
 
@@ -1033,7 +1056,7 @@ export default function TemplateMarketPanel({
                 </h3>
               </div>
               <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
-                {(skillItems.length > 0 ? skillItems : skillSnapshot.slice(0, 24)).map((sk) => (
+                {shownSkills.map((sk) => (
                   <div
                     key={sk.id}
                     className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 space-y-1"
@@ -1060,6 +1083,12 @@ export default function TemplateMarketPanel({
                     <p className="text-[11px] text-slate-700">{sk.description}</p>
                     <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500">
                       <span>{sk.publisher}</span>
+                      {sk.license && (
+                        <>
+                          <span>·</span>
+                          <span>{sk.license}</span>
+                        </>
+                      )}
                       {sk.install_cmd && (
                         <>
                           <span>·</span>
@@ -1069,8 +1098,10 @@ export default function TemplateMarketPanel({
                         </>
                       )}
                     </div>
+                    <CatalogTags tags={sk.tags} />
                   </div>
                 ))}
+                {shownSkills.length === 0 && <p className="text-xs text-slate-500">没有匹配的条目。</p>}
               </div>
             </div>
           </div>

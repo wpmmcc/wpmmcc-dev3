@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0028_catalog_audit_v2.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0029_skill_catalog_tags_license.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -959,6 +959,9 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "fade_org_instance_licenses", "activated_org_pubkey_b64", "TEXT")?;
     ensure_sqlite_column(conn, "fade_org_instance_licenses", "seat_limit", "INTEGER")?;
     crate::official_catalog::init_sqlite_official_catalog_tables(conn)?;
+    for column in ["tags", "license"] {
+        ensure_sqlite_column(conn, "official_skill_catalog", column, "TEXT NOT NULL DEFAULT ''")?;
+    }
     // PERF-02 + Phase 3 (T05 / D5): visibility, recency keyset, and normalized search indexes.
     // SQLite has no pg_trgm; LOWER(...) expression indexes + composite visibility indexes keep
     // exact/prefix/visibility scans fast while preserving 1-2 char CJK LIKE accuracy.

@@ -1778,15 +1778,74 @@ async fn w03_review_pool_three_role_promote_to_publish_no_409_and_status_bypass_
         .unwrap();
     assert_eq!(pub_promote_blocked.status(), StatusCode::FORBIDDEN);
 
-    // 2. template_reviewer promotes review-pool OSS & Skill -> approved_pending_publish with approved_version="1.0.0"
-    let rev_oss: serde_json::Value = client
-        .post(format!("{}/v1/admin/catalog/review-pool/oss/9001/promote", srv.base))
-        .bearer_auth(&reviewer_tok)
-        .json(&serde_json::json!({
-            "primary_category": "app-backend",
-            "delivery_form": "deployable_service"
-        }))
-        .send()
+    // 2. A strict request must name everything the public card shows.
+    let promote_oss = |body: serde_json::Value| {
+        client
+            .post(format!("{}/v1/admin/catalog/review-pool/oss/9001/promote", srv.base))
+            .bearer_auth(&reviewer_tok)
+            .json(&body)
+            .send()
+    };
+    let incomplete = promote_oss(serde_json::json!({
+        "primary_category": "app-backend",
+        "require_complete": true
+    }))
+    .await
+    .unwrap();
+    assert_eq!(incomplete.status(), StatusCode::BAD_REQUEST);
+
+    // A dry run validates and returns the digest, but writes nothing.
+    let mut oss_body = serde_json::json!({
+        "name": "Acme CRM",
+        "description": "可自行部署的客户管理系统，支持线索、合同与回款跟踪。",
+        "primary_category": "app-backend",
+        "subcategory": "crm",
+        "tags": ["crm", "self-hosted"],
+        "license": "AGPL-3.0-or-later",
+        "source_url": "https://github.com/acme/review-pool-crm",
+        "delivery_form": "deployable_service",
+        "homepage": "https://acme.dev/crm",
+        "lang": "TypeScript",
+        "tier": "L2",
+        "recommended_preset": "web-fullstack",
+        "default_port": 3010,
+        "health_path": "/healthz",
+        "review_note": "README 与 LICENSE 已核对",
+        "require_complete": true,
+        "dry_run": true
+    });
+    let dry_oss: serde_json::Value = promote_oss(oss_body.clone())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dry_oss["status"], "dry_run");
+    {
+        let conn = srv.state.db.conn.lock().expect("db lock");
+        let written: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM official_oss_catalog WHERE url='https://github.com/acme/review-pool-crm'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count promoted oss");
+        assert_eq!(written, 0);
+        let disposition: String = conn
+            .query_row(
+                "SELECT disposition FROM fade_catalog_review_v1 WHERE source='oss' AND ordinal=9001",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read pool disposition");
+        assert_eq!(disposition, "pending");
+    }
+
+    // template_reviewer promotes OSS & Skill -> approved_pending_publish with approved_version="1.0.0"
+    oss_body["dry_run"] = serde_json::json!(false);
+    let rev_oss: serde_json::Value = promote_oss(oss_body)
         .await
         .unwrap()
         .error_for_status()
@@ -1796,13 +1855,28 @@ async fn w03_review_pool_three_role_promote_to_publish_no_409_and_status_bypass_
         .unwrap();
     assert_eq!(rev_oss["status"], "approved_pending_publish");
     assert_eq!(rev_oss["approved_version"], "1.0.0");
+    assert_eq!(rev_oss["digest_sha256"], dry_oss["digest_sha256"]);
+    assert_eq!(rev_oss["defaulted_fields"], serde_json::json!([]));
     let promoted_oss_id = rev_oss["promoted_id"].as_str().unwrap();
     let promoted_oss_sha = rev_oss["digest_sha256"].as_str().unwrap();
 
     let rev_sk: serde_json::Value = client
         .post(format!("{}/v1/admin/catalog/review-pool/skill/9002/promote", srv.base))
         .bearer_auth(&reviewer_tok)
-        .json(&serde_json::json!({ "primary_category": "ai-agents" }))
+        .json(&serde_json::json!({
+            "name": "Acme 商品接口",
+            "description": "把 Acme 店铺的商品与订单数据提供给智能体查询。",
+            "primary_category": "ai-agents",
+            "subcategory": "mcp-server",
+            "tags": ["mcp", "ecommerce"],
+            "license": "MIT",
+            "source_url": "https://github.com/acme/review-pool-mcp",
+            "publisher": "Acme",
+            "source_tier": "official_vendor",
+            "install_cmd": "https://mcp.acme.dev/mcp",
+            "compatible_agents": ["claude-code", "codex", "cursor"],
+            "require_complete": true
+        }))
         .send()
         .await
         .unwrap()
@@ -1862,6 +1936,40 @@ async fn w03_review_pool_three_role_promote_to_publish_no_409_and_status_bypass_
     assert_eq!(pub_sk["status"], "active");
     assert_eq!(pub_sk["id"], promoted_sk_id);
     assert_eq!(pub_sk["item_id"], promoted_sk_id);
+
+    // What the reviewer entered is what the public catalog serves.
+    let public_items = |path: &'static str| {
+        let client = client.clone();
+        let base = srv.base.clone();
+        async move {
+            client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let oss_page = public_items("/v1/catalog/oss?query=Acme%20CRM").await;
+    let oss_item = &oss_page["items"][0];
+    assert_eq!(oss_item["name"], "Acme CRM", "{oss_page}");
+    assert_eq!(oss_item["sub"], "客户关系管理");
+    assert_eq!(oss_item["tags"], "crm,self-hosted");
+    assert_eq!(oss_item["license"], "AGPL-3.0-or-later");
+    assert_eq!(oss_item["lang"], "TypeScript");
+    assert_eq!(oss_item["default_port"], 3010);
+    assert_eq!(oss_item["health_path"], "/healthz");
+    let sk_page = public_items("/v1/catalog/skills?query=ecommerce").await;
+    let sk_item = &sk_page["items"][0];
+    assert_eq!(sk_item["name"], "Acme 商品接口", "{sk_page}");
+    assert_eq!(sk_item["tags"], "mcp,ecommerce");
+    assert_eq!(sk_item["license"], "MIT");
+    assert_eq!(sk_item["publisher"], "Acme");
+    assert_eq!(sk_item["install_cmd"], "https://mcp.acme.dev/mcp");
 
     // 4. template_publisher CANNOT bypass 3-role review via /status or /industry-solutions/{id}/publish on drafts!
     let draft_oss: serde_json::Value = client

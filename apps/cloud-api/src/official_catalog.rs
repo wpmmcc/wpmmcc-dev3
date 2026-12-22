@@ -15,6 +15,7 @@
 //!    `GET|POST /v1/admin/catalog/skills`, `POST /v1/admin/catalog/skills/{id}/status`, `DELETE /v1/admin/catalog/skills/{id}`).
 
 pub mod audit;
+pub mod release;
 pub mod review;
 
 use axum::{
@@ -122,7 +123,9 @@ pub fn init_sqlite_official_catalog_tables(conn: &Connection) -> rusqlite::Resul
             lifecycle_state TEXT NOT NULL DEFAULT 'active',
             can_publish INTEGER NOT NULL DEFAULT 1,
             updated_by TEXT NOT NULL DEFAULT 'system',
-            updated_at TEXT NOT NULL
+            updated_at TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            license TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_official_skill_cat_state
             ON official_skill_catalog (lifecycle_state, primary_category, kind);
@@ -1352,12 +1355,12 @@ fn load_skill_rows(conn: &Connection, include_inactive: bool) -> Result<Vec<Valu
     let sql = if include_inactive {
         "SELECT id, slug, name, kind, source_tier, primary_category, subcategory, category_label,
                 publisher, url, description, install_cmd, skill_markdown, compatible_agents_json,
-                content_sha256, lifecycle_state, can_publish, updated_by, updated_at
+                content_sha256, lifecycle_state, can_publish, updated_by, updated_at, tags, license
          FROM official_skill_catalog ORDER BY id ASC"
     } else {
         "SELECT id, slug, name, kind, source_tier, primary_category, subcategory, category_label,
                 publisher, url, description, install_cmd, skill_markdown, compatible_agents_json,
-                content_sha256, lifecycle_state, can_publish, updated_by, updated_at
+                content_sha256, lifecycle_state, can_publish, updated_by, updated_at, tags, license
          FROM official_skill_catalog WHERE can_publish = 1 AND lifecycle_state = 'active' ORDER BY id ASC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -1388,6 +1391,8 @@ fn load_skill_rows(conn: &Connection, include_inactive: bool) -> Result<Vec<Valu
                 "can_publish": r.get::<_, i64>(16)? != 0,
                 "updated_by": r.get::<_, String>(17)?,
                 "updated_at": r.get::<_, String>(18)?,
+                "tags": r.get::<_, String>(19)?,
+                "license": r.get::<_, String>(20)?,
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1725,7 +1730,8 @@ pub async fn search_public_skill_catalog(
                 || it["name"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw)
                 || it["slug"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw)
                 || it["description"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw)
-                || it["publisher"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw);
+                || it["publisher"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw)
+                || it["tags"].as_str().unwrap_or("").to_ascii_lowercase().contains(&kw);
             match_cat && match_kind && match_kw
         })
         .collect();
@@ -2161,6 +2167,12 @@ pub struct AdminUpsertSkillReq {
     pub skill_markdown: Option<String>,
     #[serde(default)]
     pub compatible_agents: Option<Vec<String>>,
+    /// Omit to keep the stored value.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Omit to keep the stored value.
+    #[serde(default)]
+    pub license: Option<String>,
     #[serde(default)]
     pub lifecycle_state: Option<String>,
 }
@@ -2269,6 +2281,11 @@ pub async fn admin_upsert_skill_item(
         ]
     });
     let agents_json = serde_json::to_string(&agents)?;
+    let tags = req.tags.as_deref().map(release::validate_tags).transpose()?;
+    let license = req.license.as_deref().map(str::trim);
+    if let Some(license) = license.filter(|l| !l.is_empty()) {
+        release::validate_license(license)?;
+    }
     let now = Utc::now().to_rfc3339();
 
     if let Some(pg) = &state.pg_store {
@@ -2291,6 +2308,8 @@ pub async fn admin_upsert_skill_item(
                 &sha,
                 &effective_state,
                 can_pub,
+                tags.as_deref(),
+                license,
                 &gates_passed,
                 &admin_actor.actor,
             )
@@ -2317,8 +2336,9 @@ pub async fn admin_upsert_skill_item(
                 id, slug, name, kind, source_tier, primary_category, subcategory,
                 category_label, publisher, url, description, install_cmd,
                 skill_markdown, compatible_agents_json, content_sha256,
-                lifecycle_state, can_publish, updated_by, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                lifecycle_state, can_publish, updated_by, updated_at, tags, license
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+                COALESCE(?20, ''), COALESCE(?21, ''))
              ON CONFLICT(id) DO UPDATE SET
                 slug = excluded.slug,
                 name = excluded.name,
@@ -2337,7 +2357,9 @@ pub async fn admin_upsert_skill_item(
                 lifecycle_state = excluded.lifecycle_state,
                 can_publish = excluded.can_publish,
                 updated_by = excluded.updated_by,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                tags = COALESCE(?20, tags),
+                license = COALESCE(?21, license)",
             params![
                 id,
                 slug,
@@ -2357,7 +2379,9 @@ pub async fn admin_upsert_skill_item(
                 effective_state,
                 i64::from(can_pub),
                 admin_actor.actor,
-                now
+                now,
+                tags,
+                license
             ],
         )?;
 
@@ -4177,7 +4201,7 @@ pub async fn admin_publish_official_catalog_item(
             update_catalog_item_state_pg(pg, kind, &snap.canonical_id, next_status, &authed.actor, &now)
                 .await?;
             let seq = pg.bump_official_catalog_sequence(&now).await?;
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
                  VALUES ($1, $2, $3, $4, $5, NOW())",
             )
@@ -4195,7 +4219,8 @@ pub async fn admin_publish_official_catalog_item(
                 .to_string(),
             )
             .execute(pg.pool())
-            .await;
+            .await
+            .map_err(|e| CloudError::Internal(format!("写入 PG 目录审计日志失败: {e}")))?;
             return Ok(Json(json!({
                 "ok": true,
                 "kind": kind,
@@ -4284,7 +4309,7 @@ pub async fn admin_publish_official_catalog_item(
         .await
         .map_err(|e| CloudError::Internal(format!("更新 PG 目录发布人记录失败: {e}")))?;
         let seq = pg.bump_official_catalog_sequence(&now).await?;
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
              VALUES ($1, $2, 'catalog.governance.publish', $3, $4, NOW())",
         )
@@ -4304,7 +4329,8 @@ pub async fn admin_publish_official_catalog_item(
             .to_string(),
         )
         .execute(pg.pool())
-        .await;
+        .await
+        .map_err(|e| CloudError::Internal(format!("写入 PG 目录审计日志失败: {e}")))?;
         return Ok(Json(json!({
             "ok": true,
             "kind": kind,
@@ -4318,7 +4344,8 @@ pub async fn admin_publish_official_catalog_item(
         })));
     }
 
-    let conn = state.db.conn.lock().expect("db");
+    let mut conn = state.db.conn.lock().expect("db");
+    let conn = conn.transaction()?;
     ensure_catalog_governance_table_sqlite(&conn)?;
     let Some(snap) = load_catalog_item_snapshot_sqlite(&conn, kind, &id)? else {
         return Err(CloudError::NotFound(format!("未找到官方目录条目 {kind}:{id}")));
@@ -4328,7 +4355,7 @@ pub async fn admin_publish_official_catalog_item(
         let next_status = if kind == "skill" { "deprecated" } else { "delisted" };
         update_catalog_item_state_sqlite(&conn, kind, &snap.canonical_id, next_status, &authed.actor, &now)?;
         let (_, seq, _) = bump_catalog_sequence(&conn)?;
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -4339,7 +4366,8 @@ pub async fn admin_publish_official_catalog_item(
                 json!({"kind": kind, "status": next_status, "reason": reason, "sequence": seq}).to_string(),
                 now
             ],
-        );
+        )?;
+        conn.commit()?;
         return Ok(Json(json!({
             "ok": true,
             "kind": kind,
@@ -4431,7 +4459,7 @@ pub async fn admin_publish_official_catalog_item(
         params![kind, snap.canonical_id, authed.actor, authed.admin_id, now],
     )?;
     let (_, seq, _) = bump_catalog_sequence(&conn)?;
-    let _ = conn.execute(
+    conn.execute(
         "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
          VALUES (?1, ?2, 'catalog.governance.publish', ?3, ?4, ?5)",
         params![
@@ -4450,7 +4478,8 @@ pub async fn admin_publish_official_catalog_item(
             .to_string(),
             now
         ],
-    );
+    )?;
+    conn.commit()?;
 
     Ok(Json(json!({
         "ok": true,

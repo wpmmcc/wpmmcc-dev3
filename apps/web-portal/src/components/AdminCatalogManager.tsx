@@ -38,6 +38,7 @@ import {
   OFFICIAL_OSS_DELIVERY_FORMS,
   OFFICIAL_SKILL_KINDS,
   type AdminCredentials,
+  type CatalogReleaseContent,
   type CatalogReviewPoolItem,
   type IndustrySolutionItem,
   type OfficialCatalogGovernanceKind,
@@ -48,6 +49,7 @@ import {
   getTemplateGovernanceCapabilities,
   governanceStageMeta,
 } from "./AdminConsolePanel";
+import CatalogReleaseForm from "./CatalogReleaseForm";
 
 interface Props {
   apiBase: string;
@@ -98,9 +100,7 @@ export default function AdminCatalogManager({
   const [reviewPage, setReviewPage] = useState(1);
   const [reviewTotal, setReviewTotal] = useState(0);
   const [reviewItems, setReviewItems] = useState<CatalogReviewPoolItem[]>([]);
-  const [promoteCategory, setPromoteCategory] = useState("ai-agents");
-  const [promoteForm, setPromoteForm] = useState("deployable_service");
-  const [promoteDesc, setPromoteDesc] = useState("");
+  const [releaseItem, setReleaseItem] = useState<CatalogReviewPoolItem | null>(null);
 
   // OSS upsert form state
   const [ossEditId, setOssEditId] = useState<number | null>(null);
@@ -172,6 +172,7 @@ export default function AdminCatalogManager({
 
   const loadReviewPool = async (pageOverride?: number) => {
     setReviewPoolBusy(true);
+    setReleaseItem(null);
     try {
       const nextPage = pageOverride ?? reviewPage;
       const resp = await adminListCatalogReviewPool(apiBase, adminAuth, {
@@ -380,7 +381,7 @@ export default function AdminCatalogManager({
     }
   };
 
-  const handlePromoteReviewItem = async (item: CatalogReviewPoolItem) => {
+  const handlePromoteReviewItem = async (item: CatalogReviewPoolItem, content: CatalogReleaseContent) => {
     setReviewPoolBusy(true);
     try {
       const res = await adminPromoteCatalogReviewItem(
@@ -388,12 +389,9 @@ export default function AdminCatalogManager({
         adminAuth,
         item.source,
         item.ordinal,
-        {
-          primary_category: promoteCategory,
-          delivery_form: item.source === "oss" ? promoteForm : undefined,
-          description: promoteDesc.trim() || undefined,
-        }
+        content
       );
+      setReleaseItem(null);
       await Promise.all([loadCatalogs(true), loadReviewPool(reviewPage)]);
       onNotify(
         res.status === "approved_pending_publish"
@@ -753,41 +751,16 @@ export default function AdminCatalogManager({
             </div>
           </div>
 
-          {/* Promotion classification defaults */}
-          <div className="grid grid-cols-1 gap-2 rounded-xl border border-indigo-100 bg-white p-3 sm:grid-cols-3">
-            <select
-              value={promoteCategory}
-              onChange={(e) => setPromoteCategory(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-            >
-              {OFFICIAL_CATALOG_PRIMARY_CATEGORIES.map((c) => (
-                <option key={c.id} value={c.id}>
-                  晋升目标领域：{c.label}
-                </option>
-              ))}
-            </select>
-            {reviewSource === "oss" && (
-              <select
-                value={promoteForm}
-                onChange={(e) => setPromoteForm(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                {OFFICIAL_OSS_DELIVERY_FORMS.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    交付形态：{f.label}
-                  </option>
-                ))}
-              </select>
-            )}
-            <input
-              value={promoteDesc}
-              onChange={(e) => setPromoteDesc(e.target.value)}
-              placeholder="可选：人工审核备注/官方说明（留空自动生成）"
-              className={`rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs ${
-                reviewSource === "skill" ? "sm:col-span-2" : ""
-              }`}
+          {releaseItem && (
+            <CatalogReleaseForm
+              key={`${releaseItem.source}-${releaseItem.ordinal}`}
+              item={releaseItem}
+              busy={reviewPoolBusy}
+              publishesDirectly={isSuperAdmin}
+              onSubmit={(content) => void handlePromoteReviewItem(releaseItem, content)}
+              onCancel={() => setReleaseItem(null)}
             />
-          </div>
+          )}
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
             <table className="w-full border-collapse text-left text-xs">
@@ -890,11 +863,11 @@ export default function AdminCatalogManager({
                             CATALOG_AUDIT_BLOCKING.includes(it.audit?.recommendation ?? "") ||
                             !govCaps.canReview
                           }
-                          onClick={() => void handlePromoteReviewItem(it)}
+                          onClick={() => setReleaseItem(it)}
                           className="inline-flex items-center min-w-[7rem] gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3 w-3" />
-                          {isSuperAdmin ? "安全审核并直接晋升" : "独立审核通过（转待发布）"}
+                          填写资料并审核
                         </button>
                       </td>
                     </tr>
@@ -1246,7 +1219,7 @@ export default function AdminCatalogManager({
                         </span>
                       </div>
                       <div className="mt-0.5 text-[10px] text-slate-400">
-                        {it.sub} · {it.license} · ★ {it.stars}
+                        {[it.sub, it.license, it.stars > 0 && `★ ${it.stars}`].filter(Boolean).join(" · ")}
                       </div>
                     </td>
                     <td className="py-2.5 pr-3 font-mono text-[11px] text-slate-700">
