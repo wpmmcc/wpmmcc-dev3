@@ -1,0 +1,33 @@
+{
+  "kind": "skill",
+  "product_key": "demo-skill",
+  "title": "蓝杉变更摘要",
+  "title_en": null,
+  "summary": "指导编码助手将变更按模块归纳为发布摘要并列出需要手工核对的项目。",
+  "description_md": "面向维护发布记录的开发者，需提供版本差异，不代替实际回归测试。",
+  "keywords": [],
+  "tags": [
+    "release"
+  ],
+  "primary_category": "ai-agents",
+  "subcategory": "coding-assistant",
+  "source_url": "https://catalog.example.invalid/demo-skill",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-skill/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "frontmatter_name": "demo-skill",
+    "skill_url": "https://catalog.example.invalid/demo-skill/1.2.0/SKILL.md",
+    "attachments": [
+      "references/checklist.md"
+    ],
+    "agents": [
+      "claude-code"
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "kind": "industry_solution",
+  "product_key": "demo-industry-solution",
+  "title": "蓝杉门店协作",
+  "title_en": null,
+  "summary": "将门店库存和日程信息组合起来，帮助仓管人员安排补货和验收。",
+  "description_md": "适合多门店补货，需要库存系统和日程连接器分别可用，不含支付环节。",
+  "keywords": [],
+  "tags": [
+    "inventory"
+  ],
+  "primary_category": null,
+  "subcategory": null,
+  "source_url": "https://catalog.example.invalid/demo-industry-solution",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-industry-solution/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "members": [
+      "demo-business-app",
+      "demo-mcp-connector"
+    ],
+    "workflow": "先筛选库存低于补货线的商品，再查询日程中的可选验收时段，最后由仓管人员确认。"
+  }
+}

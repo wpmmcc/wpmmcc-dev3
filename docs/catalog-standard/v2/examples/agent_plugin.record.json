@@ -1,0 +1,34 @@
+{
+  "kind": "agent_plugin",
+  "product_key": "demo-agent-plugin",
+  "title": "蓝杉评审面板",
+  "title_en": null,
+  "summary": "在编辑器中汇总待评审的文件和关联说明，帮助开发者逐项核对变更。",
+  "description_md": "面向使用指定宿主的开发团队，需读取当前工作区，不申请写入权限。",
+  "keywords": [],
+  "tags": [
+    "code-review"
+  ],
+  "primary_category": "ai-agents",
+  "subcategory": "coding-assistant",
+  "source_url": "https://catalog.example.invalid/demo-agent-plugin",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-agent-plugin/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "plugin_id": "demo-agent-plugin",
+    "marketplace": "蓝杉示范市场",
+    "manifest_url": "https://catalog.example.invalid/demo-agent-plugin/1.2.0/plugin.json",
+    "agents": [
+      "claude-code"
+    ],
+    "permissions": [
+      "workspace.read"
+    ]
+  }
+}

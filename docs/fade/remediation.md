@@ -76,7 +76,7 @@
 
 **R08/R09 进行中（本机 macOS Docker Desktop 仅 n8n 备份与独立恢复已验证，远端/WordPress/其他平台未验证）**：Owner 已接入登记主机分层、远端写入 L3、独立目标恢复与卷传输校验。桌面已编写授权主机选择、确认提示与独立恢复端口输入。仅限官方 WordPress、n8n 配置，恢复仍依赖源版本记录与 Owner 托管配置。已在 macOS Docker Desktop 29.5.2 上通过真实 n8n（`1.72.1`）本机格式 1 归档备份（10.59s，4.51 MiB）与独立新端口恢复双活（7.88s），并修复 `engine_command` 使用 `Command::output()` 覆盖文件 stdout 导致卷归档为空、以及 `handle_fade_command` 未 `Box::pin` 导致恢复路径栈溢出的真实缺陷。WordPress、远端部署与恢复、原服务失败恢复、卷属主与其他平台仍未验证；远端 WordPress 运行后修改的绑定目录尚无完整备份证据。R10 切换回滚未完成，不计入真实验收。
 
-**R13 进行中，未运行**：官网新增离线参数 `--import-fade-catalog <基线 registry 目录>`。只在获准托管 Runner 的临时数据目录执行 `wpmmcc-cloud-api --data-dir <临时目录> --import-fade-catalog <基线 registry 目录>`。输入取自上方固定基线的 `oss-catalog-27458.json.gz`、`skill-catalog-7917.json.gz`，校验 Git 对象和记录总数。只写官网 SQLite 的 `fade_catalog_review_v1`，按来源和从零开始的序号追溯，历史安装命令与截断摘要不进入待审表。核对两类 `pending + duplicate + rejected` 分别为 27,458、7,917，第二次 `inserted` 均为零，公开表与签名序列不变；改动输入任一字节必须拒绝。未实导，不声明已对账或可安装。
+**R13 进行中**：官网新增离线参数 `--import-fade-catalog <基线 registry 目录>`。只在获准托管 Runner 的临时数据目录执行 `wpmmcc-cloud-api --data-dir <临时目录> --import-fade-catalog <基线 registry 目录>`。输入取自上方固定基线的 `oss-catalog-27458.json.gz`、`skill-catalog-7917.json.gz`，校验 Git 对象和记录总数。只写官网 SQLite 的 `fade_catalog_review_v1`，按来源和从零开始的序号追溯，历史安装命令与截断摘要不进入待审表。核对两类 `pending + duplicate + rejected` 分别为 27,458、7,917，第二次 `inserted` 均为零，公开表与签名序列不变；改动输入任一字节必须拒绝。2026-12-22 已在本机全新 SQLite 与 PostgreSQL 16 实导并对账：开源 27,401 待审、57 重复，技能类 1,213 待审、47 重复、6,657 拒绝，重复导入新增为零，公开表与签名序列不变；未在托管 Runner 或生产库执行，不声明可安装。同日新增 `--import-catalog-audit`，把 15,487 条一审核验结论关联到待审池，见[目录标准 V2](../catalog-standard/v2/README.md)。
 
 **R10 进行中，未运行**：已编写本机直连迁往登记远端、目标探活及回滚前备份。固定域名或网关必须保留入口，真实切换和失败回切未接通，当前拒绝迁移；直连需确认地址变化。待补中断恢复、升级和回滚后的副本管理。
 

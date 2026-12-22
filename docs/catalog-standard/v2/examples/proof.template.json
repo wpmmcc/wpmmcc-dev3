@@ -1,0 +1,12 @@
+{
+  "claim": "source",
+  "kind": "upstream",
+  "url": "https://catalog.example.invalid/product/docs",
+  "observed_at": "<实际时间含时区>",
+  "observer": "<真实代号>",
+  "locator": "<章节或行号>",
+  "finding": "<说明此版本能证明的产品身份、用户和主要用途>",
+  "file": "<由 hash 给出>",
+  "sha256": "<由 hash 给出>",
+  "binding": "<由 hash 给出>"
+}

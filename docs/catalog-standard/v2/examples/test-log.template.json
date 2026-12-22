@@ -1,0 +1,10 @@
+{
+  "resource_id": "<原 ID>",
+  "revision": "<对应修订号>",
+  "phase": "run",
+  "platform": "<OS/架构/宿主版本>",
+  "steps": "<实际执行步骤>",
+  "expected": "<事前判据>",
+  "observed": "<真实现象与脱敏记录>",
+  "result": "<按实测填 pass 或 fail>"
+}

@@ -1,0 +1,38 @@
+{
+  "kind": "mcp_server",
+  "product_key": "demo-mcp-server",
+  "title": "蓝杉文档检索",
+  "title_en": null,
+  "summary": "让智能体按关键词查询产品文档，返回相关段落和对应的章节链接。",
+  "description_md": "适合知识检索，只读取已授权的文档集合，不能发布或更改内容。",
+  "keywords": [],
+  "tags": [
+    "mcp"
+  ],
+  "primary_category": "ai-agents",
+  "subcategory": "mcp-server",
+  "source_url": "https://catalog.example.invalid/demo-mcp-server",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-mcp-server/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "transport": "stdio",
+    "runtime": "npx",
+    "package_id": "@demo/docs@1.2.0",
+    "endpoint": null,
+    "auth": "none",
+    "access": "read_only",
+    "env": [],
+    "tools": [
+      "search_docs"
+    ],
+    "agents": [
+      "claude-code"
+    ]
+  }
+}

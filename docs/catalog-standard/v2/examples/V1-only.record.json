@@ -1,0 +1,24 @@
+{
+  "kind": "framework",
+  "product_key": "demo-framework",
+  "title": "蓝杉站点框架",
+  "title_en": null,
+  "summary": "让前端开发者通过路由模块和页面组件构建带服务端渲染的网站。",
+  "description_md": "适合有代码维护能力的团队，需要编写页面和路由，不能直接作为成品网站使用。",
+  "keywords": [],
+  "tags": [
+    "ssr"
+  ],
+  "primary_category": "app-backend",
+  "subcategory": "fullstack-starter",
+  "source_url": "https://catalog.example.invalid/demo-framework",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-framework/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": null,
+  "license_note": "未取得对应版本许可原文，仅作资料说明。",
+  "spec": null
+}

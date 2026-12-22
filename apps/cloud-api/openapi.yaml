@@ -4559,7 +4559,7 @@ paths:
   /v1/admin/catalog/review-pool:
     get:
       tags: [Admin]
-      summary: Search 27,458 OSS + 7,917 Skill review pool (`fade_catalog_review_v1`)
+      summary: Search the unpublished review pool (`fade_catalog_review_v1`) with first-pass audit advice
       operationId: adminListCatalogReviewPool
       security:
         - AdminSecretAuth: []
@@ -4571,13 +4571,20 @@ paths:
           required: false
           schema:
             type: string
-            enum: [oss, skill]
+            enum: [oss, skill, connector]
         - name: disposition
           in: query
           required: false
           schema:
             type: string
             enum: [pending, duplicate, rejected]
+        - name: recommendation
+          in: query
+          required: false
+          description: First-pass audit recommendation, or `any` for every audited row
+          schema:
+            type: string
+            enum: [any, retain_candidate, manual_review, license_mismatch, license_unidentified, no_root_license, restricted_license, no_readme, deprecated_notice, archived, source_unavailable, placeholder_source]
         - name: query
           in: query
           required: false
@@ -4600,6 +4607,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AdminReviewPoolResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
         "500":
@@ -9252,6 +9261,39 @@ components:
         matched_source:
           type: string
           nullable: true
+        audit:
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/CatalogAuditInfo"
+
+    CatalogAuditInfo:
+      type: object
+      description: First-pass audit advice. It never approves or publishes an item; `source_unavailable` and `placeholder_source` items cannot be promoted.
+      required: [resource_id, recommendation, flags, license_claimed, license_checked, upstream_repo, upstream_head, upstream_tag, checked_on, note]
+      properties:
+        resource_id:
+          type: string
+        recommendation:
+          type: string
+        flags:
+          type: array
+          items:
+            type: string
+        license_claimed:
+          type: string
+        license_checked:
+          type: string
+          description: SPDX id read from the upstream license, `NONE` when absent, or `LicenseRef-Custom`
+        upstream_repo:
+          type: string
+        upstream_head:
+          type: string
+        upstream_tag:
+          type: string
+        checked_on:
+          type: string
+        note:
+          type: string
 
     AdminReviewPoolResp:
       type: object

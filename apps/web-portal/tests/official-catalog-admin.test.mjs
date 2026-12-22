@@ -122,3 +122,29 @@ test("W-03: TemplateMarketPanel exposes 行业解决方案 sub-menu and AdminCon
   assert.match(adminSrc, /release_verifier/);
   assert.match(adminSrc, /release_publisher/);
 });
+
+test("Review pool requests carry the audit recommendation filter", async () => {
+  const api = await import("../src/api.ts");
+  const origFetch = globalThis.fetch;
+  let requested = "";
+  globalThis.fetch = async (url) => {
+    requested = String(url);
+    return new Response(JSON.stringify({ ok: true, total: 0, page: 1, page_size: 12, items: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    await api.adminListCatalogReviewPool("https://api.wpmmcc.dev", { secret: "s" }, {
+      source: "connector",
+      recommendation: "any",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const params = new URL(requested).searchParams;
+  assert.equal(params.get("source"), "connector");
+  assert.equal(params.get("recommendation"), "any");
+  assert.equal(params.has("disposition"), false);
+  for (const id of api.CATALOG_AUDIT_BLOCKING) assert.ok(api.CATALOG_AUDIT_LABELS[id]);
+});

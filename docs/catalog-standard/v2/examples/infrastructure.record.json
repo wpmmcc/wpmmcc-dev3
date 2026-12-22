@@ -1,0 +1,48 @@
+{
+  "kind": "infrastructure",
+  "product_key": "demo-infrastructure",
+  "title": "蓝杉消息代理",
+  "title_en": null,
+  "summary": "为设备端转发传感器数据，供后端按主题订阅并分发到业务系统。",
+  "description_md": "用于设备通信，需要已有消息生产者和订阅方，不是业务管理页面。",
+  "keywords": [],
+  "tags": [
+    "mqtt"
+  ],
+  "primary_category": "hardware-iot",
+  "subcategory": "mqtt-messaging",
+  "source_url": "https://catalog.example.invalid/demo-infrastructure",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-infrastructure/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "artifact": "registry.example.invalid/demo-infrastructure@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "manifest_url": "https://catalog.example.invalid/demo-infrastructure/1.2.0/compose.yaml",
+    "ports": [
+      {
+        "internal": 1883,
+        "external": null,
+        "protocol": "tcp"
+      }
+    ],
+    "health": {
+      "type": "tcp",
+      "target": "1883",
+      "expect": "连接成功，另做消息回环验证"
+    },
+    "env": [],
+    "volumes": [
+      "/data"
+    ],
+    "dependencies": [],
+    "requirements": "2 CPU，4 GB RAM，10 GB 磁盘（演示数据）",
+    "platforms": [
+      "linux/amd64"
+    ]
+  }
+}

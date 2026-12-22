@@ -1,0 +1,48 @@
+{
+  "kind": "business_app",
+  "product_key": "demo-business-app",
+  "title": "蓝杉库存",
+  "title_en": null,
+  "summary": "帮助门店记录采购入库、销售出库和盘点差异，按商品查看剩余库存。",
+  "description_md": "面向多仓小型零售团队，支持按仓库对账；不处理付款或发票。",
+  "keywords": [],
+  "tags": [
+    "inventory"
+  ],
+  "primary_category": "app-backend",
+  "subcategory": "inventory-assets",
+  "source_url": "https://catalog.example.invalid/demo-business-app",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-business-app/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "artifact": "registry.example.invalid/demo-business-app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "manifest_url": "https://catalog.example.invalid/demo-business-app/1.2.0/compose.yaml",
+    "ports": [
+      {
+        "internal": 8080,
+        "external": null,
+        "protocol": "tcp"
+      }
+    ],
+    "health": {
+      "type": "http",
+      "target": "/ready",
+      "expect": "200 且 status=ready"
+    },
+    "env": [],
+    "volumes": [
+      "/data"
+    ],
+    "dependencies": [],
+    "requirements": "2 CPU，4 GB RAM，10 GB 磁盘（演示数据）",
+    "platforms": [
+      "linux/amd64"
+    ]
+  }
+}

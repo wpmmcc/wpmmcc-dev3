@@ -18,6 +18,8 @@ import {
   adminDeleteOfficialOssItem,
   adminDeleteOfficialSkillItem,
   adminListCatalogReviewPool,
+  CATALOG_AUDIT_BLOCKING,
+  CATALOG_AUDIT_LABELS,
   adminListIndustrySolutions,
   adminListOfficialOssCatalog,
   adminListOfficialSkillCatalog,
@@ -86,11 +88,12 @@ export default function AdminCatalogManager({
   const [solVersion, setSolVersion] = useState("1.0.0");
   const [solStatus, setSolStatus] = useState<"draft" | "active" | "delisted">("draft");
 
-  // Review Pool (27,458 OSS / 7,917 Skills) state
+  // Review Pool (pinned baseline + catalog audit additions) state
   const [reviewPoolOpen, setReviewPoolOpen] = useState(false);
   const [reviewPoolBusy, setReviewPoolBusy] = useState(false);
-  const [reviewSource, setReviewSource] = useState<"oss" | "skill">("oss");
-  const [reviewDisposition, setReviewDisposition] = useState<"pending" | "duplicate" | "rejected">("pending");
+  const [reviewSource, setReviewSource] = useState<"oss" | "skill" | "connector">("oss");
+  const [reviewDisposition, setReviewDisposition] = useState<"" | "pending" | "duplicate" | "rejected">("pending");
+  const [reviewRecommendation, setReviewRecommendation] = useState("");
   const [reviewQuery, setReviewQuery] = useState("");
   const [reviewPage, setReviewPage] = useState(1);
   const [reviewTotal, setReviewTotal] = useState(0);
@@ -173,7 +176,8 @@ export default function AdminCatalogManager({
       const nextPage = pageOverride ?? reviewPage;
       const resp = await adminListCatalogReviewPool(apiBase, adminAuth, {
         source: reviewSource,
-        disposition: reviewDisposition,
+        disposition: reviewDisposition || undefined,
+        recommendation: reviewRecommendation || undefined,
         query: reviewQuery.trim() || undefined,
         page: nextPage,
         page_size: 12,
@@ -183,7 +187,7 @@ export default function AdminCatalogManager({
       setReviewPage(resp.page ?? nextPage);
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : "加载历史审核池 (27,458 / 7,917) 失败",
+        err instanceof Error ? err.message : "加载待审核池失败",
         "error"
       );
     } finally {
@@ -643,7 +647,7 @@ export default function AdminCatalogManager({
             }`}
           >
             <ArrowUpRight className="h-3.5 w-3.5" />
-            审核池晋升 (27,458 / 7,917)
+            待审核池
           </button>
           <button
             type="button"
@@ -667,13 +671,13 @@ export default function AdminCatalogManager({
             <div>
               <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                 <ShieldCheck className="h-4 w-4 text-indigo-600" />
-                <span>历史开源与 Skill 审核池（27,458 OSS + 7,917 Skill · 安全门禁晋升）</span>
+                <span>开源、Skill 与平台连接器待审核池</span>
                 <span className="rounded-full bg-indigo-100 px-2 py-0.5 font-mono text-[10px] text-indigo-800">
                   共 {reviewTotal} 条匹配
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] text-slate-600">
-                未审核条目仅在官网管理员后台可见；晋升前强制执行防投毒/HTTPS/入口安全检查并自动递增官方签名快照序号。
+                未审核条目仅在官网管理员后台可见。核验结论是一审建议，不代表批准；上游无法访问或使用占位地址的条目禁止晋升。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -681,26 +685,50 @@ export default function AdminCatalogManager({
                 data-testid="admin-review-pool-source-select"
                 value={reviewSource}
                 onChange={(e) => {
-                  setReviewSource(e.target.value as "oss" | "skill");
+                  const next = e.target.value as "oss" | "skill" | "connector";
+                  setReviewSource(next);
+                  setReviewDisposition(next === "connector" ? "" : "pending");
                   setReviewPage(1);
                 }}
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
               >
-                <option value="oss">OSS 开源池 (27,458)</option>
-                <option value="skill">Skill / MCP 池 (7,917)</option>
+                <option value="oss">开源项目</option>
+                <option value="skill">Skill / MCP / 插件</option>
+                <option value="connector">平台连接器</option>
               </select>
               <select
                 data-testid="admin-review-pool-disposition-select"
                 value={reviewDisposition}
                 onChange={(e) => {
-                  setReviewDisposition(e.target.value as "pending" | "duplicate" | "rejected");
+                  setReviewDisposition(e.target.value as "" | "pending" | "duplicate" | "rejected");
                   setReviewPage(1);
                 }}
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
               >
+                <option value="">全部状态</option>
                 <option value="pending">待审核 (pending)</option>
                 <option value="duplicate">已重复/已晋升 (duplicate)</option>
                 <option value="rejected">已拦截 (rejected)</option>
+              </select>
+              <select
+                data-testid="admin-review-pool-recommendation-select"
+                aria-label="核验结论"
+                value={reviewRecommendation}
+                onChange={(e) => {
+                  setReviewRecommendation(e.target.value);
+                  setReviewPage(1);
+                }}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="">全部核验结论</option>
+                <option value="any">仅看已核验</option>
+                {Object.entries(CATALOG_AUDIT_LABELS)
+                  .filter(([id]) => id !== "source_moved")
+                  .map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
               </select>
               <input
                 data-testid="admin-review-pool-search-input"
@@ -768,6 +796,7 @@ export default function AdminCatalogManager({
                   <th className="px-3 py-2 font-medium">来源#序号</th>
                   <th className="px-3 py-2 font-medium">名称 / Slug</th>
                   <th className="px-3 py-2 font-medium">HTTPS 上游地址</th>
+                  <th className="min-w-[10rem] px-3 py-2 font-medium">一审核验</th>
                   <th className="px-3 py-2 font-medium">审核状态</th>
                   <th className="px-3 py-2 text-right font-medium">操作</th>
                 </tr>
@@ -775,7 +804,7 @@ export default function AdminCatalogManager({
               <tbody className="divide-y divide-slate-100">
                 {reviewItems.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-3 py-6 text-center text-slate-400">
+                    <td colSpan={6} className="px-3 py-6 text-center text-slate-400">
                       {reviewPoolBusy ? "正在查询审核池..." : "当前筛选条件下无审核池条目。"}
                     </td>
                   </tr>
@@ -791,8 +820,51 @@ export default function AdminCatalogManager({
                           {it.slug || it.original_id} {it.kind ? `· ${it.kind}` : ""}
                         </div>
                       </td>
-                      <td className="max-w-xs truncate px-3 py-2 font-mono text-[10px] text-slate-600">
+                      <td
+                        className="max-w-[14rem] truncate px-3 py-2 font-mono text-[10px] text-slate-600"
+                        title={it.canonical_url ?? undefined}
+                      >
                         {it.canonical_url ?? "-"}
+                      </td>
+                      <td className="max-w-sm px-3 py-2 text-[11px] text-slate-600">
+                        {it.audit ? (
+                          <div data-testid={`admin-review-audit-${it.source}-${it.ordinal}`} className="space-y-0.5">
+                            <span
+                              className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                CATALOG_AUDIT_BLOCKING.includes(it.audit.recommendation)
+                                  ? "bg-rose-100 text-rose-800"
+                                  : it.audit.recommendation === "retain_candidate"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : "bg-amber-100 text-amber-800"
+                              }`}
+                            >
+                              {CATALOG_AUDIT_LABELS[it.audit.recommendation] ?? it.audit.recommendation}
+                            </span>
+                            {it.audit.license_checked && (
+                              <div>
+                                许可证 {it.audit.license_checked === "NONE" ? "未找到" : it.audit.license_checked}
+                                {it.audit.flags.includes("license_mismatch") && `（原登记 ${it.audit.license_claimed}）`}
+                              </div>
+                            )}
+                            {it.audit.flags.some((f) => f !== it.audit?.recommendation && f !== "license_mismatch") && (
+                              <div>
+                                {it.audit.flags
+                                  .filter((f) => f !== it.audit?.recommendation && f !== "license_mismatch")
+                                  .map((f) => CATALOG_AUDIT_LABELS[f] ?? f)
+                                  .join("、")}
+                                {it.audit.flags.includes("source_moved") && `：${it.audit.upstream_repo}`}
+                              </div>
+                            )}
+                            {it.audit.note && (
+                              <div className="line-clamp-3" title={it.audit.note}>
+                                {it.audit.note}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-400">核验于 {it.audit.checked_on}</div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">未核验</span>
+                        )}
                       </td>
                       <td className="px-3 py-2">
                         <span
@@ -811,9 +883,15 @@ export default function AdminCatalogManager({
                         <button
                           type="button"
                           data-testid={`admin-review-promote-${it.source}-${it.ordinal}`}
-                          disabled={reviewPoolBusy || it.disposition !== "pending" || !govCaps.canReview}
+                          disabled={
+                            reviewPoolBusy ||
+                            it.disposition !== "pending" ||
+                            it.source === "connector" ||
+                            CATALOG_AUDIT_BLOCKING.includes(it.audit?.recommendation ?? "") ||
+                            !govCaps.canReview
+                          }
                           onClick={() => void handlePromoteReviewItem(it)}
-                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+                          className="inline-flex items-center min-w-[7rem] gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
                         >
                           <CheckCircle2 className="h-3 w-3" />
                           {isSuperAdmin ? "安全审核并直接晋升" : "独立审核通过（转待发布）"}

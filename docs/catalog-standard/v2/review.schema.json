@@ -1,0 +1,986 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "V2 复审批次（编辑器结构检查；跨行及证据规则以 audit.py 为准）",
+  "type": "array",
+  "items": {
+    "$ref": "#/$defs/review"
+  },
+  "minItems": 1,
+  "maxItems": 50,
+  "uniqueItems": true,
+  "$defs": {
+    "review": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "enum": [
+            "wpmmcc.catalog.review.v2"
+          ]
+        },
+        "resource_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "legacy_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "decision": {
+          "enum": [
+            "pending",
+            "hold",
+            "reject",
+            "merge",
+            "retain"
+          ]
+        },
+        "merge_into": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "editor": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "reviewer": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "reviewed_on": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 10
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "level": {
+          "enum": [
+            "V0",
+            "V1",
+            "V2",
+            "V3",
+            "V4"
+          ]
+        },
+        "content_status": {
+          "enum": [
+            "pending",
+            "reviewed"
+          ]
+        },
+        "source_status": {
+          "enum": [
+            "unknown",
+            "verified"
+          ]
+        },
+        "license_status": {
+          "enum": [
+            "unknown",
+            "unverifiable",
+            "restricted",
+            "verified"
+          ]
+        },
+        "runtime_status": {
+          "enum": [
+            "not_tested",
+            "passed",
+            "failed"
+          ]
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/record"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proof"
+          },
+          "minItems": 0,
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "schema",
+        "resource_id",
+        "legacy_id",
+        "input_sha256",
+        "decision",
+        "merge_into",
+        "reason",
+        "editor",
+        "reviewer",
+        "reviewed_on",
+        "level",
+        "content_status",
+        "source_status",
+        "license_status",
+        "runtime_status",
+        "record",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "record": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "business_app",
+            "ai_app",
+            "infrastructure",
+            "framework",
+            "library",
+            "tool",
+            "skill",
+            "agent_plugin",
+            "mcp_server",
+            "mcp_connector",
+            "industry_solution"
+          ]
+        },
+        "product_key": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 110,
+          "pattern": "^[a-z0-9][a-z0-9._-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "title_en": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 60
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 15,
+          "maxLength": 100
+        },
+        "description_md": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 4000
+        },
+        "keywords": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 30
+          },
+          "minItems": 0,
+          "maxItems": 12,
+          "uniqueItems": true
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 50
+          },
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true
+        },
+        "primary_category": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subcategory": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "homepage_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 600,
+              "pattern": "^https://"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "docs_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 600,
+              "pattern": "^https://"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maintainer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "vendor_verified": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "license": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "license_note": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 5,
+              "maxLength": 500
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "spec": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/service"
+            },
+            {
+              "$ref": "#/$defs/package"
+            },
+            {
+              "$ref": "#/$defs/skill"
+            },
+            {
+              "$ref": "#/$defs/plugin"
+            },
+            {
+              "$ref": "#/$defs/mcp"
+            },
+            {
+              "$ref": "#/$defs/connector"
+            },
+            {
+              "$ref": "#/$defs/solution"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "product_key",
+        "title",
+        "title_en",
+        "summary",
+        "description_md",
+        "keywords",
+        "tags",
+        "primary_category",
+        "subcategory",
+        "source_url",
+        "homepage_url",
+        "docs_url",
+        "maintainer",
+        "channel",
+        "vendor_verified",
+        "revision",
+        "license",
+        "license_note",
+        "spec"
+      ],
+      "additionalProperties": false
+    },
+    "proof": {
+      "type": "object",
+      "properties": {
+        "claim": {
+          "enum": [
+            "source",
+            "vendor",
+            "license",
+            "install",
+            "config",
+            "compatibility",
+            "tools",
+            "run",
+            "lifecycle"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "upstream",
+            "vendor_docs",
+            "license_text",
+            "terms",
+            "manifest",
+            "agent_matrix",
+            "tools_list",
+            "test_log",
+            "lifecycle_log"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "observed_at": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 40
+        },
+        "observer": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 240
+        },
+        "finding": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 800
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "binding": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "claim",
+        "kind",
+        "url",
+        "observed_at",
+        "observer",
+        "locator",
+        "finding",
+        "file",
+        "sha256",
+        "binding"
+      ],
+      "additionalProperties": false
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "manifest_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "internal": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "external": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "protocol": {
+                "enum": [
+                  "tcp",
+                  "udp"
+                ]
+              }
+            },
+            "required": [
+              "internal",
+              "external",
+              "protocol"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "health": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "http",
+                "tcp",
+                "command",
+                "container"
+              ]
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            "expect": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            }
+          },
+          "required": [
+            "type",
+            "target",
+            "expect"
+          ],
+          "additionalProperties": false
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]*$"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "secret": {
+                "type": "boolean"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 250
+              }
+            },
+            "required": [
+              "name",
+              "required",
+              "secret",
+              "purpose"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 50,
+          "uniqueItems": true
+        },
+        "volumes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 0,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 0,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "requirements": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "artifact",
+        "manifest_url",
+        "ports",
+        "health",
+        "env",
+        "volumes",
+        "dependencies",
+        "requirements",
+        "platforms"
+      ],
+      "additionalProperties": false
+    },
+    "package": {
+      "type": "object",
+      "properties": {
+        "package_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "manager": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "install_guide": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "package_id",
+        "manager",
+        "install_guide",
+        "platforms"
+      ],
+      "additionalProperties": false
+    },
+    "skill": {
+      "type": "object",
+      "properties": {
+        "frontmatter_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "skill_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 0,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "frontmatter_name",
+        "skill_url",
+        "attachments",
+        "agents"
+      ],
+      "additionalProperties": false
+    },
+    "plugin": {
+      "type": "object",
+      "properties": {
+        "plugin_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "marketplace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 250
+        },
+        "manifest_url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 0,
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "plugin_id",
+        "marketplace",
+        "manifest_url",
+        "agents",
+        "permissions"
+      ],
+      "additionalProperties": false
+    },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "transport": {
+          "enum": [
+            "stdio",
+            "streamable_http",
+            "sse"
+          ]
+        },
+        "runtime": {
+          "enum": [
+            "npx",
+            "uvx",
+            "docker",
+            "binary",
+            "remote"
+          ]
+        },
+        "package_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 250
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "endpoint": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 600,
+              "pattern": "^https://"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auth": {
+          "enum": [
+            "none",
+            "api_key",
+            "bearer_token",
+            "oauth2_pkce",
+            "app_credentials"
+          ]
+        },
+        "access": {
+          "enum": [
+            "read_only",
+            "read_write"
+          ]
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]*$"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "secret": {
+                "type": "boolean"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 250
+              }
+            },
+            "required": [
+              "name",
+              "required",
+              "secret",
+              "purpose"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 50,
+          "uniqueItems": true
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 1,
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "transport",
+        "runtime",
+        "package_id",
+        "endpoint",
+        "auth",
+        "access",
+        "env",
+        "tools",
+        "agents"
+      ],
+      "additionalProperties": false
+    },
+    "connector": {
+      "type": "object",
+      "properties": {
+        "region": {
+          "enum": [
+            "cn",
+            "global"
+          ]
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600,
+          "pattern": "^https://"
+        },
+        "auth": {
+          "enum": [
+            "none",
+            "api_key",
+            "bearer_token",
+            "oauth2_pkce",
+            "app_credentials"
+          ]
+        },
+        "access": {
+          "enum": [
+            "read_only",
+            "read_write"
+          ]
+        },
+        "pkce": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "region",
+        "endpoint",
+        "auth",
+        "access",
+        "pkce",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "solution": {
+      "type": "object",
+      "properties": {
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          },
+          "minItems": 2,
+          "maxItems": 50,
+          "uniqueItems": true
+        },
+        "workflow": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 1500
+        }
+      },
+      "required": [
+        "members",
+        "workflow"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

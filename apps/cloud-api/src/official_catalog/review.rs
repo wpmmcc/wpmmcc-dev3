@@ -58,6 +58,8 @@ pub struct ReviewPoolItem {
     pub disposition: String,
     pub reason: String,
     pub matched_source: Option<String>,
+    #[serde(default)]
+    pub audit: Option<super::audit::CatalogAuditInfo>,
 }
 
 pub(crate) struct PreparedReviewRow {
@@ -270,9 +272,10 @@ fn reconcile(conn: &mut Connection, projects: &[Row], skills: &[Row]) -> Result<
         let mut counts = json!({"pending":0,"duplicate":0,"rejected":0,"inserted":inserted,"total":rows.len()});
         {
             let mut query = tx.prepare(
-                "SELECT disposition, COUNT(*) FROM fade_catalog_review_v1 WHERE source=?1 GROUP BY disposition",
+                "SELECT disposition, COUNT(*) FROM fade_catalog_review_v1
+                 WHERE source=?1 AND ordinal < ?2 GROUP BY disposition",
             )?;
-            let mut cursor = query.query([source])?;
+            let mut cursor = query.query(params![source, super::audit::AUDIT_ORDINAL_BASE])?;
             let mut total = 0usize;
             while let Some(record) = cursor.next()? {
                 let status: String = record.get(0)?;
@@ -296,6 +299,9 @@ pub struct AdminReviewPoolQuery {
     pub source: Option<String>,
     #[serde(default)]
     pub disposition: Option<String>,
+    /// Audit recommendation id, or `any` for every audited row.
+    #[serde(default)]
+    pub recommendation: Option<String>,
     #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
@@ -304,6 +310,47 @@ pub struct AdminReviewPoolQuery {
     pub page: Option<u32>,
     #[serde(default)]
     pub page_size: Option<u32>,
+}
+
+pub(crate) const REVIEW_POOL_FROM: &str = "fade_catalog_review_v1 p \
+     LEFT JOIN official_catalog_audit_v2 a ON a.source = p.source AND a.ordinal = p.ordinal";
+pub(crate) const REVIEW_POOL_COLUMNS: &str =
+    "p.source, p.ordinal, p.original_id, p.name, p.kind, p.slug, p.canonical_url, \
+     p.disposition, p.reason, p.matched_source, \
+     a.resource_id, a.recommendation, a.flags_json, a.license_claimed, a.license_checked, \
+     a.upstream_repo, a.upstream_head, a.upstream_tag, a.checked_on, a.note";
+
+fn review_pool_item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewPoolItem> {
+    let audit = match r.get::<_, Option<String>>(10)? {
+        None => None,
+        Some(resource_id) => Some(super::audit::CatalogAuditInfo {
+            resource_id,
+            recommendation: r.get(11)?,
+            flags: serde_json::from_str(&r.get::<_, String>(12)?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, e.into())
+            })?,
+            license_claimed: r.get(13)?,
+            license_checked: r.get(14)?,
+            upstream_repo: r.get(15)?,
+            upstream_head: r.get(16)?,
+            upstream_tag: r.get(17)?,
+            checked_on: r.get(18)?,
+            note: r.get(19)?,
+        }),
+    };
+    Ok(ReviewPoolItem {
+        source: r.get(0)?,
+        ordinal: r.get(1)?,
+        original_id: r.get(2)?,
+        name: r.get(3)?,
+        kind: r.get(4)?,
+        slug: r.get(5)?,
+        canonical_url: r.get(6)?,
+        disposition: r.get(7)?,
+        reason: r.get(8)?,
+        matched_source: r.get(9)?,
+        audit,
+    })
 }
 
 /// `GET /v1/admin/catalog/review-pool` — Paginated search over `fade_catalog_review_v1`.
@@ -330,10 +377,10 @@ pub async fn admin_list_review_pool(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(src) = source
-        && !matches!(src, "oss" | "skill")
+        && !matches!(src, "oss" | "skill" | "connector")
     {
         return Err(CloudError::BadRequest(format!(
-            "不支持的审核池来源 `{src}`（须为 oss 或 skill）"
+            "不支持的审核池来源 `{src}`（须为 oss、skill 或 connector）"
         )));
     }
     let disposition = q
@@ -348,6 +395,17 @@ pub async fn admin_list_review_pool(
             "不支持的审核状态 `{disp}`（须为 pending / duplicate / rejected）"
         )));
     }
+    let recommendation = q
+        .recommendation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rec) = recommendation
+        && rec != "any"
+        && !super::audit::RECOMMENDATIONS.contains(&rec)
+    {
+        return Err(CloudError::BadRequest(format!("不支持的核验结论 `{rec}`")));
+    }
     let kw = q
         .query
         .as_deref()
@@ -359,24 +417,32 @@ pub async fn admin_list_review_pool(
     let page_size = q.page_size.unwrap_or(24).clamp(1, 100);
 
     let (total, items) = if let Some(pg) = &state.pg_store {
-        pg.list_catalog_review_pool(source, disposition, kw.as_deref(), page, page_size)
+        pg.list_catalog_review_pool(source, disposition, recommendation, kw.as_deref(), page, page_size)
             .await?
     } else {
         let conn = state.db.conn.lock().expect("db");
         let mut clauses: Vec<String> = Vec::new();
         let mut bind_vals: Vec<String> = Vec::new();
         if let Some(src) = source {
-            clauses.push(format!("source = ?{}", bind_vals.len() + 1));
+            clauses.push(format!("p.source = ?{}", bind_vals.len() + 1));
             bind_vals.push(src.to_string());
         }
         if let Some(disp) = disposition {
-            clauses.push(format!("disposition = ?{}", bind_vals.len() + 1));
+            clauses.push(format!("p.disposition = ?{}", bind_vals.len() + 1));
             bind_vals.push(disp.to_string());
+        }
+        match recommendation {
+            Some("any") => clauses.push("a.recommendation IS NOT NULL".into()),
+            Some(rec) => {
+                clauses.push(format!("a.recommendation = ?{}", bind_vals.len() + 1));
+                bind_vals.push(rec.to_string());
+            }
+            None => {}
         }
         if let Some(ref needle) = kw {
             let idx = bind_vals.len() + 1;
             clauses.push(format!(
-                "(LOWER(name) LIKE ?{idx} OR LOWER(slug) LIKE ?{idx} OR LOWER(original_id) LIKE ?{idx} OR LOWER(COALESCE(canonical_url, '')) LIKE ?{idx})"
+                "(LOWER(p.name) LIKE ?{idx} OR LOWER(p.slug) LIKE ?{idx} OR LOWER(p.original_id) LIKE ?{idx} OR LOWER(COALESCE(p.canonical_url, '')) LIKE ?{idx})"
             ));
             bind_vals.push(format!("%{needle}%"));
         }
@@ -385,7 +451,7 @@ pub async fn admin_list_review_pool(
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let count_sql = format!("SELECT COUNT(*) FROM fade_catalog_review_v1 {where_sql}");
+        let count_sql = format!("SELECT COUNT(*) FROM {REVIEW_POOL_FROM} {where_sql}");
         let total: i64 = conn.query_row(
             &count_sql,
             rusqlite::params_from_iter(bind_vals.iter()),
@@ -394,28 +460,15 @@ pub async fn admin_list_review_pool(
 
         let offset = ((page - 1) as i64).saturating_mul(page_size as i64);
         let list_sql = format!(
-            "SELECT source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
-             FROM fade_catalog_review_v1 {where_sql}
-             ORDER BY source ASC, ordinal ASC
+            "SELECT {REVIEW_POOL_COLUMNS}
+             FROM {REVIEW_POOL_FROM} {where_sql}
+             ORDER BY p.source ASC, p.ordinal ASC
              LIMIT {} OFFSET {}",
             page_size, offset
         );
         let mut stmt = conn.prepare(&list_sql)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
-                Ok(ReviewPoolItem {
-                    source: r.get(0)?,
-                    ordinal: r.get(1)?,
-                    original_id: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    slug: r.get(5)?,
-                    canonical_url: r.get(6)?,
-                    disposition: r.get(7)?,
-                    reason: r.get(8)?,
-                    matched_source: r.get(9)?,
-                })
-            })?
+            .query_map(rusqlite::params_from_iter(bind_vals.iter()), review_pool_item_from_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         (total.max(0) as usize, rows)
     };
@@ -525,23 +578,11 @@ pub async fn admin_promote_review_pool_item(
     let conn = state.db.conn.lock().expect("db");
     let row: Option<ReviewPoolItem> = conn
         .query_row(
-            "SELECT source, ordinal, original_id, name, kind, slug, canonical_url, disposition, reason, matched_source
-             FROM fade_catalog_review_v1 WHERE source = ?1 AND ordinal = ?2",
+            &format!(
+                "SELECT {REVIEW_POOL_COLUMNS} FROM {REVIEW_POOL_FROM} WHERE p.source = ?1 AND p.ordinal = ?2"
+            ),
             params![src, ordinal],
-            |r| {
-                Ok(ReviewPoolItem {
-                    source: r.get(0)?,
-                    ordinal: r.get(1)?,
-                    original_id: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    slug: r.get(5)?,
-                    canonical_url: r.get(6)?,
-                    disposition: r.get(7)?,
-                    reason: r.get(8)?,
-                    matched_source: r.get(9)?,
-                })
-            },
+            review_pool_item_from_row,
         )
         .optional()?;
 
@@ -560,6 +601,9 @@ pub async fn admin_promote_review_pool_item(
         return Err(CloudError::BadRequest(
             "该条目已存在于官方目录或属于重复条目，无需重复晋升".into(),
         ));
+    }
+    if let Some(audit) = &item.audit {
+        super::audit::ensure_promotable(&audit.recommendation)?;
     }
     let Some(url) = item
         .canonical_url

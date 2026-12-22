@@ -14,6 +14,7 @@
 //!    (`GET|POST /v1/admin/catalog/oss`, `POST /v1/admin/catalog/oss/{id}/status`, `DELETE /v1/admin/catalog/oss/{id}`,
 //!    `GET|POST /v1/admin/catalog/skills`, `POST /v1/admin/catalog/skills/{id}/status`, `DELETE /v1/admin/catalog/skills/{id}`).
 
+pub mod audit;
 pub mod review;
 
 use axum::{
@@ -140,6 +141,25 @@ pub fn init_sqlite_official_catalog_tables(conn: &Connection) -> rusqlite::Resul
         );
         CREATE INDEX IF NOT EXISTS fade_catalog_review_status_v1
             ON fade_catalog_review_v1(disposition, source);
+        CREATE TABLE IF NOT EXISTS official_catalog_audit_v2 (
+            resource_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            audit_label TEXT NOT NULL,
+            recommendation TEXT NOT NULL,
+            flags_json TEXT NOT NULL DEFAULT '[]',
+            license_claimed TEXT NOT NULL DEFAULT '',
+            license_checked TEXT NOT NULL DEFAULT '',
+            upstream_repo TEXT NOT NULL DEFAULT '',
+            upstream_head TEXT NOT NULL DEFAULT '',
+            upstream_tag TEXT NOT NULL DEFAULT '',
+            checked_on TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            imported_at TEXT NOT NULL,
+            UNIQUE(source, ordinal)
+        );
+        CREATE INDEX IF NOT EXISTS idx_official_catalog_audit_v2_recommendation
+            ON official_catalog_audit_v2 (recommendation, source);
         CREATE TABLE IF NOT EXISTS official_industry_solutions (
             solution_id TEXT PRIMARY KEY,
             slug TEXT NOT NULL UNIQUE,

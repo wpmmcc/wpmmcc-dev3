@@ -1,0 +1,50 @@
+{
+  "kind": "ai_app",
+  "product_key": "demo-ai-app",
+  "title": "蓝杉问答",
+  "title_en": null,
+  "summary": "为文档维护团队检索产品说明，在生成的回答旁标出所引用的章节。",
+  "description_md": "适用于有现成资料的客服团队，需另配模型服务，不代替人工确认。",
+  "keywords": [],
+  "tags": [
+    "rag"
+  ],
+  "primary_category": "ai-agents",
+  "subcategory": "rag-knowledge",
+  "source_url": "https://catalog.example.invalid/demo-ai-app",
+  "homepage_url": null,
+  "docs_url": "https://catalog.example.invalid/demo-ai-app/docs",
+  "maintainer": "蓝杉演示组织",
+  "channel": "自有演示站",
+  "vendor_verified": false,
+  "revision": "1.2.0",
+  "license": "MIT",
+  "license_note": null,
+  "spec": {
+    "artifact": "registry.example.invalid/demo-ai-app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "manifest_url": "https://catalog.example.invalid/demo-ai-app/1.2.0/compose.yaml",
+    "ports": [
+      {
+        "internal": 8080,
+        "external": null,
+        "protocol": "tcp"
+      }
+    ],
+    "health": {
+      "type": "http",
+      "target": "/ready",
+      "expect": "200 且 status=ready"
+    },
+    "env": [],
+    "volumes": [
+      "/data"
+    ],
+    "dependencies": [
+      "外部模型服务"
+    ],
+    "requirements": "2 CPU，4 GB RAM，10 GB 磁盘（演示数据）",
+    "platforms": [
+      "linux/amd64"
+    ]
+  }
+}

@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0027_phase3_release_distribution_and_telemetry.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` .. `0028_catalog_audit_v2.sql`.
 
 use std::fs;
 use std::path::Path;
