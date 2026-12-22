@@ -1,0 +1,893 @@
+{
+  "schema": "wpmmcc.catalog.seed-remap.v1",
+  "taxonomy_version": "2026.12.21",
+  "notes": "现有种子（apps/cloud-api/src/official_catalog.rs）到 taxonomy v1 子分类的一一映射，以及许可证 ID 修正。一级分类不变。由迁移脚本或后台批量更新使用。",
+  "oss_projects": [
+    {
+      "id": 101,
+      "name": "langgenius/dify",
+      "primary_category": "ai-agents",
+      "old_subcategory": "agent-orchestration",
+      "old_subcategory_label": "智能体编排与 RAG 平台",
+      "new_subcategory": "agent-orchestration",
+      "new_subcategory_label": "智能体编排与应用平台"
+    },
+    {
+      "id": 102,
+      "name": "ollama/ollama",
+      "primary_category": "ai-agents",
+      "old_subcategory": "llm-runtime",
+      "old_subcategory_label": "本地模型推理与网关",
+      "new_subcategory": "llm-runtime",
+      "new_subcategory_label": "模型推理与网关"
+    },
+    {
+      "id": 103,
+      "name": "open-webui/open-webui",
+      "primary_category": "ai-agents",
+      "old_subcategory": "llm-runtime",
+      "old_subcategory_label": "本地模型推理与网关",
+      "new_subcategory": "llm-runtime",
+      "new_subcategory_label": "模型推理与网关"
+    },
+    {
+      "id": 104,
+      "name": "infiniflow/ragflow",
+      "primary_category": "ai-agents",
+      "old_subcategory": "rag-knowledge",
+      "old_subcategory_label": "深度文档解析与知识库",
+      "new_subcategory": "rag-knowledge",
+      "new_subcategory_label": "RAG 与知识库"
+    },
+    {
+      "id": 105,
+      "name": "BerriAI/litellm",
+      "primary_category": "ai-agents",
+      "old_subcategory": "llm-runtime",
+      "old_subcategory_label": "本地模型推理与网关",
+      "new_subcategory": "llm-runtime",
+      "new_subcategory_label": "模型推理与网关"
+    },
+    {
+      "id": 201,
+      "name": "WordPress/WordPress",
+      "primary_category": "web-content",
+      "old_subcategory": "cms-portal",
+      "old_subcategory_label": "门户与内容管理系统",
+      "new_subcategory": "cms-portal",
+      "new_subcategory_label": "内容管理与门户"
+    },
+    {
+      "id": 202,
+      "name": "TryGhost/Ghost",
+      "primary_category": "web-content",
+      "old_subcategory": "cms-portal",
+      "old_subcategory_label": "门户与内容管理系统",
+      "new_subcategory": "publishing-newsletter",
+      "new_subcategory_label": "内容出版与邮件订阅"
+    },
+    {
+      "id": 203,
+      "name": "medusajs/medusa",
+      "primary_category": "web-content",
+      "old_subcategory": "commerce-retail",
+      "old_subcategory_label": "电商独立站与数字零售",
+      "new_subcategory": "commerce-retail",
+      "new_subcategory_label": "电商独立站"
+    },
+    {
+      "id": 204,
+      "name": "astro-build/astro",
+      "primary_category": "web-content",
+      "old_subcategory": "docs-wiki",
+      "old_subcategory_label": "文档站与内容前端",
+      "new_subcategory": "docs-wiki",
+      "new_subcategory_label": "文档站与内容前端"
+    },
+    {
+      "id": 301,
+      "name": "twentyhq/twenty",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "CRM / ERP 与核心业务系统",
+      "new_subcategory": "crm",
+      "new_subcategory_label": "客户关系管理",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 302,
+      "name": "odoo/odoo",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "CRM / ERP 与核心业务系统",
+      "new_subcategory": "erp-suite",
+      "new_subcategory_label": "ERP 与制造管理",
+      "license_fix": {
+        "from": "LGPL-3.0",
+        "to": "LGPL-3.0-only"
+      }
+    },
+    {
+      "id": 303,
+      "name": "supabase/supabase",
+      "primary_category": "app-backend",
+      "old_subcategory": "baas-auth",
+      "old_subcategory_label": "BaaS 后端底座与身份认证",
+      "new_subcategory": "baas-auth",
+      "new_subcategory_label": "BaaS 与身份认证"
+    },
+    {
+      "id": 304,
+      "name": "nocodb/nocodb",
+      "primary_category": "app-backend",
+      "old_subcategory": "lowcode-internal",
+      "old_subcategory_label": "低代码与多维表格后台",
+      "new_subcategory": "lowcode-internal",
+      "new_subcategory_label": "低代码与多维表格",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 305,
+      "name": "vercel/next.js",
+      "primary_category": "app-backend",
+      "old_subcategory": "fullstack-starter",
+      "old_subcategory_label": "全栈工程研发框架",
+      "new_subcategory": "fullstack-starter",
+      "new_subcategory_label": "全栈研发框架"
+    },
+    {
+      "id": 306,
+      "name": "fastapi/fastapi",
+      "primary_category": "app-backend",
+      "old_subcategory": "fullstack-starter",
+      "old_subcategory_label": "全栈工程研发框架",
+      "new_subcategory": "fullstack-starter",
+      "new_subcategory_label": "全栈研发框架"
+    },
+    {
+      "id": 401,
+      "name": "metabase/metabase",
+      "primary_category": "data-bi",
+      "old_subcategory": "bi-analytics",
+      "old_subcategory_label": "商业智能与数据可视化",
+      "new_subcategory": "bi-analytics",
+      "new_subcategory_label": "商业智能与可视化",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 402,
+      "name": "redis/redis",
+      "primary_category": "data-bi",
+      "old_subcategory": "relational-cache",
+      "old_subcategory_label": "数据库、缓存与搜索引擎",
+      "new_subcategory": "cache-kv",
+      "new_subcategory_label": "缓存与键值存储",
+      "license_fix": {
+        "from": "RSALv2",
+        "to": "LicenseRef-RSALv2"
+      }
+    },
+    {
+      "id": 403,
+      "name": "postgres/postgres",
+      "primary_category": "data-bi",
+      "old_subcategory": "relational-cache",
+      "old_subcategory_label": "数据库、缓存与搜索引擎",
+      "new_subcategory": "relational-db",
+      "new_subcategory_label": "关系型数据库"
+    },
+    {
+      "id": 404,
+      "name": "minio/minio",
+      "primary_category": "data-bi",
+      "old_subcategory": "object-storage",
+      "old_subcategory_label": "对象存储与数据湖",
+      "new_subcategory": "object-storage",
+      "new_subcategory_label": "对象存储",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 405,
+      "name": "meilisearch/meilisearch",
+      "primary_category": "data-bi",
+      "old_subcategory": "relational-cache",
+      "old_subcategory_label": "数据库、缓存与搜索引擎",
+      "new_subcategory": "search-engine",
+      "new_subcategory_label": "全文与混合检索"
+    },
+    {
+      "id": 406,
+      "name": "qdrant/qdrant",
+      "primary_category": "data-bi",
+      "old_subcategory": "relational-cache",
+      "old_subcategory_label": "数据库、缓存与搜索引擎",
+      "new_subcategory": "vector-db",
+      "new_subcategory_label": "向量数据库"
+    },
+    {
+      "id": 501,
+      "name": "n8n-io/n8n",
+      "primary_category": "automation-ops",
+      "old_subcategory": "workflow-automation",
+      "old_subcategory_label": "跨系统工作流与业务编排",
+      "new_subcategory": "workflow-automation",
+      "new_subcategory_label": "工作流自动化",
+      "license_fix": {
+        "from": "Sustainable-Use",
+        "to": "LicenseRef-Sustainable-Use"
+      }
+    },
+    {
+      "id": 502,
+      "name": "louislam/uptime-kuma",
+      "primary_category": "automation-ops",
+      "old_subcategory": "observability",
+      "old_subcategory_label": "业务探活监控与可观测性",
+      "new_subcategory": "observability",
+      "new_subcategory_label": "监控与可观测性"
+    },
+    {
+      "id": 503,
+      "name": "grafana/grafana",
+      "primary_category": "automation-ops",
+      "old_subcategory": "observability",
+      "old_subcategory_label": "业务探活监控与可观测性",
+      "new_subcategory": "observability",
+      "new_subcategory_label": "监控与可观测性",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 504,
+      "name": "go-gitea/gitea",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "old_subcategory_label": "代码托管、网关与 CI/CD",
+      "new_subcategory": "git-cicd",
+      "new_subcategory_label": "代码托管与 CI/CD"
+    },
+    {
+      "id": 505,
+      "name": "caddyserver/caddy",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "old_subcategory_label": "代码托管、网关与 CI/CD",
+      "new_subcategory": "gateway-proxy",
+      "new_subcategory_label": "网关与反向代理"
+    },
+    {
+      "id": 506,
+      "name": "aquasecurity/trivy",
+      "primary_category": "automation-ops",
+      "old_subcategory": "security-audit",
+      "old_subcategory_label": "安全扫描与供应链审计",
+      "new_subcategory": "security-audit",
+      "new_subcategory_label": "安全扫描与审计"
+    },
+    {
+      "id": 601,
+      "name": "outline/outline",
+      "primary_category": "collab-office",
+      "old_subcategory": "project-issue",
+      "old_subcategory_label": "团队知识库与项目协作",
+      "new_subcategory": "knowledge-base",
+      "new_subcategory_label": "团队知识库",
+      "license_fix": {
+        "from": "BSL-1.1",
+        "to": "BUSL-1.1"
+      }
+    },
+    {
+      "id": 602,
+      "name": "makeplane/plane",
+      "primary_category": "collab-office",
+      "old_subcategory": "project-issue",
+      "old_subcategory_label": "团队知识库与项目协作",
+      "new_subcategory": "project-issue",
+      "new_subcategory_label": "项目管理与任务协作",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 603,
+      "name": "RocketChat/Rocket.Chat",
+      "primary_category": "collab-office",
+      "old_subcategory": "im-meeting",
+      "old_subcategory_label": "私有化即时通讯与日程",
+      "new_subcategory": "im-chat",
+      "new_subcategory_label": "即时通讯"
+    },
+    {
+      "id": 604,
+      "name": "Stirling-Tools/Stirling-PDF",
+      "primary_category": "collab-office",
+      "old_subcategory": "doc-office",
+      "old_subcategory_label": "文档转换与办公自动化",
+      "new_subcategory": "doc-office",
+      "new_subcategory_label": "文档处理与办公"
+    },
+    {
+      "id": 701,
+      "name": "tauri-apps/tauri",
+      "primary_category": "client-apps",
+      "old_subcategory": "desktop-tauri-electron",
+      "old_subcategory_label": "跨平台桌面与移动框架",
+      "new_subcategory": "desktop-mobile-framework",
+      "new_subcategory_label": "跨平台桌面与移动框架",
+      "license_fix": {
+        "from": "Apache-2.0/MIT",
+        "to": "Apache-2.0 OR MIT"
+      }
+    },
+    {
+      "id": 702,
+      "name": "shadcn-ui/ui",
+      "primary_category": "client-apps",
+      "old_subcategory": "desktop-tauri-electron",
+      "old_subcategory_label": "跨平台桌面与移动框架",
+      "new_subcategory": "ui-components",
+      "new_subcategory_label": "UI 组件与前端设计"
+    },
+    {
+      "id": 703,
+      "name": "BurntSushi/ripgrep",
+      "primary_category": "client-apps",
+      "old_subcategory": "desktop-tauri-electron",
+      "old_subcategory_label": "开发者极速 CLI 工具",
+      "new_subcategory": "dev-cli",
+      "new_subcategory_label": "开发者命令行工具"
+    },
+    {
+      "id": 801,
+      "name": "home-assistant/core",
+      "primary_category": "hardware-iot",
+      "old_subcategory": "iot-home",
+      "old_subcategory_label": "物联网中枢与边缘网关",
+      "new_subcategory": "smart-home",
+      "new_subcategory_label": "智能家居与物联网中枢"
+    },
+    {
+      "id": 802,
+      "name": "eclipse-mosquitto/mosquitto",
+      "primary_category": "hardware-iot",
+      "old_subcategory": "embedded-firmware",
+      "old_subcategory_label": "MQTT 消息与嵌入式通信",
+      "new_subcategory": "mqtt-messaging",
+      "new_subcategory_label": "MQTT 与设备通信"
+    },
+    {
+      "id": 901,
+      "name": "saleor/saleor",
+      "primary_category": "web-content",
+      "old_subcategory": "commerce-retail",
+      "old_subcategory_label": "电商独立站与数字零售",
+      "new_subcategory": "commerce-retail",
+      "new_subcategory_label": "电商独立站"
+    },
+    {
+      "id": 902,
+      "name": "opensourcepos/opensourcepos",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "门店收银与进销存",
+      "new_subcategory": "pos-retail",
+      "new_subcategory_label": "门店收银与进销存"
+    },
+    {
+      "id": 903,
+      "name": "TomBursch/kitchenowl",
+      "primary_category": "app-backend",
+      "old_subcategory": "lowcode-internal",
+      "old_subcategory_label": "餐饮后厨与采购协同",
+      "new_subcategory": "food-service",
+      "new_subcategory_label": "餐饮与后厨管理",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 904,
+      "name": "classroomio/classroomio",
+      "primary_category": "web-content",
+      "old_subcategory": "docs-wiki",
+      "old_subcategory_label": "在线教学与教培 LMS",
+      "new_subcategory": "elearning",
+      "new_subcategory_label": "在线教学",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 905,
+      "name": "informatici/openhospital",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "诊所病历与医疗信息系统",
+      "new_subcategory": "healthcare",
+      "new_subcategory_label": "医疗与诊所信息系统",
+      "license_fix": {
+        "from": "GPL-2.0",
+        "to": "GPL-2.0-only"
+      }
+    },
+    {
+      "id": 906,
+      "name": "calcom/cal.diy",
+      "primary_category": "collab-office",
+      "old_subcategory": "im-meeting",
+      "old_subcategory_label": "智能预约与排班日历",
+      "new_subcategory": "calendar-booking",
+      "new_subcategory_label": "预约与日程",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 907,
+      "name": "frappe/erpnext",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "制造 MES 与企业 ERP",
+      "new_subcategory": "erp-suite",
+      "new_subcategory_label": "ERP 与制造管理",
+      "license_fix": {
+        "from": "GPL-3.0",
+        "to": "GPL-3.0-only"
+      }
+    },
+    {
+      "id": 908,
+      "name": "sysadminsmedia/homebox",
+      "primary_category": "app-backend",
+      "old_subcategory": "lowcode-internal",
+      "old_subcategory_label": "仓储资产与物资台账",
+      "new_subcategory": "inventory-assets",
+      "new_subcategory_label": "仓储与资产台账",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 909,
+      "name": "traccar/traccar",
+      "primary_category": "hardware-iot",
+      "old_subcategory": "iot-home",
+      "old_subcategory_label": "车队调度与 GPS 遥测",
+      "new_subcategory": "fleet-gps",
+      "new_subcategory_label": "车队与 GPS 遥测"
+    },
+    {
+      "id": 910,
+      "name": "akaunting/akaunting",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "中小企业财务记账",
+      "new_subcategory": "finance-accounting",
+      "new_subcategory_label": "财务记账与发票",
+      "license_fix": {
+        "from": "GPL-3.0",
+        "to": "GPL-3.0-only"
+      }
+    },
+    {
+      "id": 911,
+      "name": "invoiceninja/invoiceninja",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "发票开具与报价收款",
+      "new_subcategory": "finance-accounting",
+      "new_subcategory_label": "财务记账与发票"
+    },
+    {
+      "id": 912,
+      "name": "docusealco/docuseal",
+      "primary_category": "collab-office",
+      "old_subcategory": "doc-office",
+      "old_subcategory_label": "电子合同签署与法务归档",
+      "new_subcategory": "esign-contract",
+      "new_subcategory_label": "电子签署与合同",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 913,
+      "name": "etewiah/property_web_builder",
+      "primary_category": "web-content",
+      "old_subcategory": "cms-portal",
+      "old_subcategory_label": "房产展示与物业门户",
+      "new_subcategory": "real-estate",
+      "new_subcategory_label": "房产与物业门户"
+    },
+    {
+      "id": 914,
+      "name": "frappe/hrms",
+      "primary_category": "app-backend",
+      "old_subcategory": "crm-erp",
+      "old_subcategory_label": "人力资源、考勤与薪酬",
+      "new_subcategory": "hr-payroll",
+      "new_subcategory_label": "人力资源与薪酬",
+      "license_fix": {
+        "from": "GPL-3.0",
+        "to": "GPL-3.0-only"
+      }
+    },
+    {
+      "id": 915,
+      "name": "gitroomhq/postiz-app",
+      "primary_category": "web-content",
+      "old_subcategory": "cms-portal",
+      "old_subcategory_label": "多平台社媒内容分发",
+      "new_subcategory": "social-media",
+      "new_subcategory_label": "社媒内容分发",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 916,
+      "name": "knadh/listmonk",
+      "primary_category": "web-content",
+      "old_subcategory": "cms-portal",
+      "old_subcategory_label": "邮件订阅与自动化触达",
+      "new_subcategory": "publishing-newsletter",
+      "new_subcategory_label": "内容出版与邮件订阅",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 917,
+      "name": "chatwoot/chatwoot",
+      "primary_category": "collab-office",
+      "old_subcategory": "im-meeting",
+      "old_subcategory_label": "全渠道在线客服工作台",
+      "new_subcategory": "helpdesk-ticketing",
+      "new_subcategory_label": "客服与工单"
+    },
+    {
+      "id": 918,
+      "name": "zammad/zammad",
+      "primary_category": "collab-office",
+      "old_subcategory": "project-issue",
+      "old_subcategory_label": "SLA 工单与售后支持",
+      "new_subcategory": "helpdesk-ticketing",
+      "new_subcategory_label": "客服与工单",
+      "license_fix": {
+        "from": "AGPL-3.0",
+        "to": "AGPL-3.0-only"
+      }
+    },
+    {
+      "id": 919,
+      "name": "apache/superset",
+      "primary_category": "data-bi",
+      "old_subcategory": "bi-analytics",
+      "old_subcategory_label": "企业级大数据 BI 平台",
+      "new_subcategory": "bi-analytics",
+      "new_subcategory_label": "商业智能与可视化"
+    },
+    {
+      "id": 920,
+      "name": "Qloapps/QloApps",
+      "primary_category": "web-content",
+      "old_subcategory": "commerce-retail",
+      "old_subcategory_label": "酒店预订与房态 PMS",
+      "new_subcategory": "hospitality-booking",
+      "new_subcategory_label": "酒店与预订"
+    },
+    {
+      "id": 921,
+      "name": "discourse/discourse",
+      "primary_category": "collab-office",
+      "old_subcategory": "im-meeting",
+      "old_subcategory_label": "社区议事与公共门户",
+      "new_subcategory": "community-forum",
+      "new_subcategory_label": "社区论坛",
+      "license_fix": {
+        "from": "GPL-2.0",
+        "to": "GPL-2.0-only"
+      }
+    },
+    {
+      "id": 922,
+      "name": "farmOS/farmOS",
+      "primary_category": "hardware-iot",
+      "old_subcategory": "iot-home",
+      "old_subcategory_label": "智慧农业与农场台账",
+      "new_subcategory": "smart-agriculture",
+      "new_subcategory_label": "智慧农业",
+      "license_fix": {
+        "from": "GPL-2.0",
+        "to": "GPL-2.0-only"
+      }
+    },
+    {
+      "id": 923,
+      "name": "pterodactyl/panel",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "old_subcategory_label": "游戏联机服编排面板",
+      "new_subcategory": "game-server",
+      "new_subcategory_label": "游戏服务器面板"
+    },
+    {
+      "id": 924,
+      "name": "directus/directus",
+      "primary_category": "app-backend",
+      "old_subcategory": "baas-auth",
+      "old_subcategory_label": "无头数据底座与运营后台",
+      "new_subcategory": "headless-data",
+      "new_subcategory_label": "无头 CMS 与数据后台",
+      "license_fix": {
+        "from": "BSL-1.1",
+        "to": "BUSL-1.1"
+      }
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "sk_wpmmcc_workflow",
+      "slug": "wpmmcc-workflow",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "ai-agents",
+      "old_subcategory": "coding-assistant",
+      "new_subcategory": "coding-assistant",
+      "new_subcategory_label": "编程助手与研发规范"
+    },
+    {
+      "id": "sk_wpmmcc_spec_elicit",
+      "slug": "wpmmcc-spec-elicit",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "ai-agents",
+      "old_subcategory": "coding-assistant",
+      "new_subcategory": "coding-assistant",
+      "new_subcategory_label": "编程助手与研发规范"
+    },
+    {
+      "id": "sk_anthropic_frontend_design",
+      "slug": "frontend-design",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "client-apps",
+      "old_subcategory": "desktop-tauri-electron",
+      "new_subcategory": "ui-components",
+      "new_subcategory_label": "UI 组件与前端设计"
+    },
+    {
+      "id": "sk_anthropic_webapp_testing",
+      "slug": "webapp-testing",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "new_subcategory": "testing-qa",
+      "new_subcategory_label": "自动化测试与验收"
+    },
+    {
+      "id": "sk_anthropic_mcp_builder",
+      "slug": "mcp-builder",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "ai-agents",
+      "old_subcategory": "mcp-server",
+      "new_subcategory": "mcp-server",
+      "new_subcategory_label": "MCP 服务与工具开发"
+    },
+    {
+      "id": "sk_anthropic_pdf",
+      "slug": "pdf-processing",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "collab-office",
+      "old_subcategory": "doc-office",
+      "new_subcategory": "doc-office",
+      "new_subcategory_label": "文档处理与办公"
+    },
+    {
+      "id": "sk_anthropic_docx",
+      "slug": "docx-processing",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "collab-office",
+      "old_subcategory": "doc-office",
+      "new_subcategory": "doc-office",
+      "new_subcategory_label": "文档处理与办公"
+    },
+    {
+      "id": "sk_anthropic_xlsx",
+      "slug": "xlsx-modeling",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "data-bi",
+      "old_subcategory": "bi-analytics",
+      "new_subcategory": "bi-analytics",
+      "new_subcategory_label": "商业智能与可视化"
+    },
+    {
+      "id": "sk_openai_sec_audit",
+      "slug": "security-code-review",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "automation-ops",
+      "old_subcategory": "security-audit",
+      "new_subcategory": "security-audit",
+      "new_subcategory_label": "安全扫描与审计"
+    },
+    {
+      "id": "sk_vercel_nextjs_router",
+      "slug": "nextjs-app-router-best-practices",
+      "kind": "skill_md",
+      "item_type": "skill",
+      "primary_category": "app-backend",
+      "old_subcategory": "fullstack-starter",
+      "new_subcategory": "fullstack-starter",
+      "new_subcategory_label": "全栈研发框架"
+    },
+    {
+      "id": "mcp_official_filesystem",
+      "slug": "mcp-server-filesystem",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "ai-agents",
+      "old_subcategory": "mcp-server",
+      "new_subcategory": "mcp-server",
+      "new_subcategory_label": "MCP 服务与工具开发"
+    },
+    {
+      "id": "mcp_official_git",
+      "slug": "mcp-server-git",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "new_subcategory": "git-cicd",
+      "new_subcategory_label": "代码托管与 CI/CD"
+    },
+    {
+      "id": "mcp_official_github",
+      "slug": "mcp-server-github",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "automation-ops",
+      "old_subcategory": "cicd-devops",
+      "new_subcategory": "git-cicd",
+      "new_subcategory_label": "代码托管与 CI/CD"
+    },
+    {
+      "id": "mcp_official_postgres",
+      "slug": "mcp-server-postgres",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "data-bi",
+      "old_subcategory": "relational-cache",
+      "new_subcategory": "relational-db",
+      "new_subcategory_label": "关系型数据库"
+    },
+    {
+      "id": "mcp_official_sqlite",
+      "slug": "mcp-server-sqlite",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "data-bi",
+      "old_subcategory": "bi-analytics",
+      "new_subcategory": "relational-db",
+      "new_subcategory_label": "关系型数据库"
+    },
+    {
+      "id": "mcp_official_memory",
+      "slug": "mcp-server-memory",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "ai-agents",
+      "old_subcategory": "rag-knowledge",
+      "new_subcategory": "rag-knowledge",
+      "new_subcategory_label": "RAG 与知识库"
+    },
+    {
+      "id": "mcp_official_fetch",
+      "slug": "mcp-server-fetch",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "web-content",
+      "old_subcategory": "docs-wiki",
+      "new_subcategory": "web-scraping",
+      "new_subcategory_label": "网页抓取与内容采集"
+    },
+    {
+      "id": "mcp_playwright_official",
+      "slug": "playwright-mcp",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "client-apps",
+      "old_subcategory": "desktop-tauri-electron",
+      "new_subcategory": "browser-automation",
+      "new_subcategory_label": "浏览器自动化"
+    },
+    {
+      "id": "mcp_supabase_official",
+      "slug": "supabase-mcp",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "app-backend",
+      "old_subcategory": "baas-auth",
+      "new_subcategory": "baas-auth",
+      "new_subcategory_label": "BaaS 与身份认证"
+    },
+    {
+      "id": "mcp_stripe_official",
+      "slug": "stripe-agent-toolkit-mcp",
+      "kind": "mcp_stdio",
+      "item_type": "mcp_server",
+      "primary_category": "web-content",
+      "old_subcategory": "commerce-retail",
+      "new_subcategory": "payments-billing",
+      "new_subcategory_label": "支付与订阅计费"
+    },
+    {
+      "id": "mcp_cloudflare_remote",
+      "slug": "cloudflare-observability-mcp",
+      "kind": "mcp_http",
+      "item_type": "mcp_server",
+      "primary_category": "automation-ops",
+      "old_subcategory": "observability",
+      "new_subcategory": "observability",
+      "new_subcategory_label": "监控与可观测性"
+    },
+    {
+      "id": "mcp_sentry_remote",
+      "slug": "sentry-issues-mcp",
+      "kind": "mcp_http",
+      "item_type": "mcp_server",
+      "primary_category": "automation-ops",
+      "old_subcategory": "observability",
+      "new_subcategory": "observability",
+      "new_subcategory_label": "监控与可观测性"
+    },
+    {
+      "id": "plg_claude_code_official",
+      "slug": "claude-plugins-official",
+      "kind": "agent_plugin",
+      "item_type": "agent_plugin",
+      "primary_category": "ai-agents",
+      "old_subcategory": "coding-assistant",
+      "new_subcategory": "coding-assistant",
+      "new_subcategory_label": "编程助手与研发规范"
+    },
+    {
+      "id": "plg_github_awesome_copilot",
+      "slug": "github-awesome-copilot",
+      "kind": "agent_plugin",
+      "item_type": "agent_plugin",
+      "primary_category": "ai-agents",
+      "old_subcategory": "coding-assistant",
+      "new_subcategory": "coding-assistant",
+      "new_subcategory_label": "编程助手与研发规范"
+    }
+  ]
+}

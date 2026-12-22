@@ -1,0 +1,97 @@
+{
+  "$schema": "../schemas/catalog-batch.schema.json",
+  "schema": "wpmmcc.catalog.batch.v1",
+  "taxonomy_version": "2026.12.21",
+  "item_type": "mcp_server",
+  "batch_id": "20261221-mcp-001",
+  "prepared_by": "catalog-editor-zhang",
+  "source_note": "示例：第三方知名 MCP 服务。本地 npx 启动、本地 Docker 启动（需要密钥环境变量）、远程 HTTP 端点各一条。",
+  "items": [
+    {
+      "slug": "microsoft-playwright-mcp",
+      "kind": "mcp_stdio",
+      "title": "Playwright 浏览器自动化",
+      "title_en": "Playwright MCP",
+      "summary": "让 Agent 通过页面无障碍树操作真实浏览器：打开网页、点击、填表、截图，适合网页测试和信息采集。",
+      "keywords": ["浏览器控制", "网页自动化", "playwright", "自动填表"],
+      "tags": ["browser-automation", "e2e-testing", "mcp", "official-vendor"],
+      "primary_category": "client-apps",
+      "subcategory": "browser-automation",
+      "publisher": "Microsoft",
+      "publisher_type": "vendor_official",
+      "source_url": "https://github.com/microsoft/playwright-mcp",
+      "license": "Apache-2.0",
+      "install_cmd": "npx -y @playwright/mcp@latest",
+      "mcp": {
+        "transport": "stdio",
+        "runtime": "npx",
+        "package": "@playwright/mcp",
+        "auth_kind": "none",
+        "access": "read_write",
+        "env": [],
+        "tools": ["browser_navigate", "browser_click", "browser_type", "browser_snapshot", "browser_take_screenshot"]
+      },
+      "compatible_agents": ["claude-code", "codex", "cursor", "windsurf", "cline", "vscode", "claude-desktop"],
+      "status_request": "draft"
+    },
+    {
+      "slug": "github-mcp-server",
+      "kind": "mcp_stdio",
+      "title": "GitHub 仓库与 PR 协作",
+      "title_en": "GitHub MCP Server",
+      "summary": "GitHub 官方 MCP 服务，让 Agent 检索仓库、读写 Issue 和 Pull Request、查看 Actions 运行状态。",
+      "keywords": ["github", "pull request", "issue 管理", "代码评审"],
+      "tags": ["git", "code-review", "issue-tracking", "mcp", "official-vendor"],
+      "primary_category": "automation-ops",
+      "subcategory": "git-cicd",
+      "publisher": "GitHub",
+      "publisher_type": "vendor_official",
+      "source_url": "https://github.com/github/github-mcp-server",
+      "license": "MIT",
+      "install_cmd": "docker run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server",
+      "mcp": {
+        "transport": "stdio",
+        "runtime": "docker",
+        "package": "ghcr.io/github/github-mcp-server",
+        "auth_kind": "bearer_token",
+        "access": "read_write",
+        "env": [
+          {
+            "name": "GITHUB_PERSONAL_ACCESS_TOKEN",
+            "required": true,
+            "secret": true,
+            "description": "GitHub 个人访问令牌，建议只授予所需仓库的最小权限；由客户端存入系统钥匙串，不写入项目文件。"
+          }
+        ],
+        "tools": ["search_repositories", "get_issue", "create_issue", "get_pull_request", "create_pull_request"]
+      },
+      "compatible_agents": ["claude-code", "codex", "cursor", "windsurf", "cline", "vscode", "claude-desktop"],
+      "status_request": "draft"
+    },
+    {
+      "slug": "sentry-remote-mcp",
+      "kind": "mcp_http",
+      "title": "Sentry 线上错误排查",
+      "title_en": "Sentry MCP",
+      "summary": "Sentry 官方远程 MCP 端点，让 Agent 查询线上异常、聚合崩溃和堆栈，辅助定位问题根因。",
+      "keywords": ["错误监控", "崩溃分析", "sentry", "线上排障"],
+      "tags": ["error-tracking", "observability", "mcp", "oauth", "official-vendor"],
+      "primary_category": "automation-ops",
+      "subcategory": "observability",
+      "publisher": "Sentry",
+      "publisher_type": "vendor_official",
+      "source_url": "https://github.com/getsentry/sentry-mcp",
+      "install_cmd": "https://mcp.sentry.dev/mcp",
+      "mcp": {
+        "transport": "streamable_http",
+        "runtime": "remote",
+        "endpoint_url": "https://mcp.sentry.dev/mcp",
+        "auth_kind": "oauth2_pkce",
+        "access": "read_only",
+        "env": []
+      },
+      "compatible_agents": ["claude-code", "codex", "cursor", "windsurf", "vscode", "claude-desktop"],
+      "status_request": "draft"
+    }
+  ]
+}

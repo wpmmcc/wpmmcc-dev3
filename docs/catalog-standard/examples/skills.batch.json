@@ -1,0 +1,50 @@
+{
+  "$schema": "../schemas/catalog-batch.schema.json",
+  "schema": "wpmmcc.catalog.batch.v1",
+  "taxonomy_version": "2026.12.21",
+  "item_type": "skill",
+  "batch_id": "20261221-skill-001",
+  "prepared_by": "catalog-editor-zhang",
+  "source_note": "示例：厂商官方 Skill 一条（正文由服务端按上游生成占位 frontmatter），平台官方 Skill 一条（正文来自同目录 SKILL.md）。wpmmcc-release 的 source_url 是占位地址，仓库中未找到平台 Skill 的对外公开地址，入库前必须替换。",
+  "items": [
+    {
+      "slug": "anthropic-webapp-testing",
+      "kind": "skill_md",
+      "skill_name": "webapp-testing",
+      "title": "Web 应用端到端测试",
+      "title_en": "Web App Testing",
+      "summary": "让 Agent 用 Playwright 打开真实浏览器验证页面功能、检查控制台报错并截图留证。",
+      "keywords": ["playwright 测试", "页面验收", "前端回归", "截图对比"],
+      "tags": ["e2e-testing", "browser-automation", "official-vendor"],
+      "primary_category": "automation-ops",
+      "subcategory": "testing-qa",
+      "publisher": "Anthropic",
+      "publisher_type": "vendor_official",
+      "source_url": "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
+      "license": "Apache-2.0",
+      "install_cmd": "npx skills add anthropics/skills --skill webapp-testing",
+      "compatible_agents": ["claude-code", "codex", "cursor", "gemini-cli", "factory-droid"],
+      "status_request": "draft"
+    },
+    {
+      "slug": "wpmmcc-release",
+      "kind": "skill_md",
+      "skill_name": "wpmmcc-release",
+      "title": "发版前检查",
+      "title_en": "Release Preflight",
+      "summary": "准备离线交付包或发布候选时，按 preflight、产物准备、门禁清单三步检查，避免漏项。",
+      "keywords": ["发版检查", "离线交付", "release preflight", "交付门禁"],
+      "tags": ["release", "ci-cd"],
+      "primary_category": "automation-ops",
+      "subcategory": "git-cicd",
+      "publisher": "wpmmcc",
+      "publisher_type": "wpmmcc_official",
+      "source_url": "https://catalog.example.invalid/skills/wpmmcc-release",
+      "install_cmd": "wpmmcc-dev skill import --skill-id wpmmcc-release --scope project",
+      "compatible_agents": ["claude-code", "codex", "cursor", "factory-droid", "trae", "codebuddy"],
+      "version": "1.1.0",
+      "skill_markdown_path": "skills/wpmmcc-release/SKILL.md",
+      "status_request": "draft"
+    }
+  ]
+}

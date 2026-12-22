@@ -1,0 +1,28 @@
+{
+  "$schema": "../schemas/catalog-batch.schema.json",
+  "schema": "wpmmcc.catalog.batch.v1",
+  "taxonomy_version": "2026.12.21",
+  "item_type": "agent_plugin",
+  "batch_id": "20261221-plugin-001",
+  "prepared_by": "catalog-editor-zhang",
+  "source_note": "示例：Agent 插件市场一条。插件只对 target_agents 列出的 Agent 有效。",
+  "items": [
+    {
+      "slug": "anthropic-claude-plugins-official",
+      "kind": "agent_plugin",
+      "title": "Claude Code 插件市场",
+      "title_en": "Claude Code Official Plugins",
+      "summary": "Anthropic 维护的 Claude Code 插件市场，包含代码审查、提交规范和安全钩子等插件。",
+      "keywords": ["claude code 插件", "plugin marketplace", "代码审查插件"],
+      "tags": ["code-review", "agent", "official-vendor"],
+      "primary_category": "ai-agents",
+      "subcategory": "coding-assistant",
+      "publisher": "Anthropic",
+      "publisher_type": "vendor_official",
+      "source_url": "https://github.com/anthropics/claude-plugins-official",
+      "install_cmd": "/plugin marketplace add anthropics/claude-plugins-official",
+      "target_agents": ["claude-code"],
+      "status_request": "draft"
+    }
+  ]
+}
